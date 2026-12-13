@@ -31,7 +31,9 @@ import {
   ChevronRight,
   ChevronUp,
   Eye,
+  HelpCircle,
   Lightbulb,
+  RefreshCw,
   Swords,
   XCircle,
 } from "lucide-react";
@@ -70,6 +72,41 @@ function SeverityBadge({ severity }: { severity: string | null }) {
   return (
     <Badge variant={cfg.variant} className="text-xs font-semibold uppercase tracking-wide shrink-0">
       {cfg.label}
+    </Badge>
+  );
+}
+
+export function ScoringMethodBadge({ method }: { method?: string | null }) {
+  if (!method) return null;
+  if (method === "binding_v1") {
+    return (
+      <Badge
+        variant="default"
+        className="text-[10px] font-medium shrink-0"
+        title="Exact parameter binding conflict (binding_v1)"
+      >
+        Exact binding
+      </Badge>
+    );
+  }
+  if (method.startsWith("llm")) {
+    return (
+      <Badge
+        variant="outline"
+        className="text-[10px] font-medium text-muted-foreground shrink-0"
+        title={`Detected by LLM judge (${method})`}
+      >
+        LLM
+      </Badge>
+    );
+  }
+  return (
+    <Badge
+      variant="outline"
+      className="text-[10px] font-mono text-muted-foreground shrink-0"
+      title={`Scoring method: ${method}`}
+    >
+      {method}
     </Badge>
   );
 }
@@ -184,6 +221,19 @@ function ConflictPairRow({
 
   return (
     <div className="rounded border overflow-hidden text-xs">
+      {(c.disputed_question || c.scoring_method) && (
+        <div className="flex items-center justify-between gap-2 border-b px-3 py-1.5 bg-muted/20">
+          {c.disputed_question ? (
+            <p className="flex items-center gap-1.5 text-[11px] font-medium text-foreground/90 min-w-0">
+              <HelpCircle className="h-3 w-3 text-amber-500 shrink-0" />
+              <span className="truncate">{c.disputed_question}</span>
+            </p>
+          ) : (
+            <span />
+          )}
+          <ScoringMethodBadge method={c.scoring_method} />
+        </div>
+      )}
       <div className="grid grid-cols-[1fr,auto,1fr]">
         <Side side={left} repeated={repeatedLeft} />
         <div className="flex items-center justify-center px-2 border-x bg-muted/30">
@@ -235,7 +285,7 @@ function ConflictPairRow({
 
 // ── Group card ──────────────────────────────────────────────────────────────
 
-function ConflictGroupCard({
+export function ConflictGroupCard({
   group,
   onAdjudicate,
 }: {
@@ -247,6 +297,24 @@ function ConflictGroupCard({
   const rep = group.representative;
   const openConflicts = group.open_conflicts ?? [];
   const isSelf = group.conflict_kind === "self_contradiction";
+
+  // Normalise representative pair to match group.agent_a / group.agent_b ordering
+  // so Agent A's outcome and decision ID are never attributed to Agent B.
+  const flipRep = rep ? rep.agent_a !== group.agent_a : false;
+  const alignedRep = rep
+    ? {
+        agentA: flipRep ? rep.agent_b : rep.agent_a,
+        agentB: flipRep ? rep.agent_a : rep.agent_b,
+        outcomeA: flipRep ? rep.outcome_b : rep.outcome_a,
+        outcomeB: flipRep ? rep.outcome_a : rep.outcome_b,
+        decisionAId: flipRep ? rep.decision_b_id : rep.decision_a_id,
+        decisionBId: flipRep ? rep.decision_a_id : rep.decision_b_id,
+        runA: flipRep ? rep.run_b : rep.run_a,
+        runB: flipRep ? rep.run_a : rep.run_b,
+        decidedAtA: flipRep ? rep.decided_at_b : rep.decided_at_a,
+        decidedAtB: flipRep ? rep.decided_at_a : rep.decided_at_b,
+      }
+    : null;
 
   const traceCount = countDistinctTraces(openConflicts);
   const decisionCount = countDistinctDecisions(openConflicts);
@@ -276,6 +344,7 @@ function ConflictGroupCard({
               <Badge variant={decisionTypeBadgeVariant(group.decision_type)} className="font-mono text-xs">
                 {group.decision_type}
               </Badge>
+              <ScoringMethodBadge method={rep?.scoring_method} />
             </div>
 
             {/* ── Row 2: counts ── */}
@@ -331,32 +400,38 @@ function ConflictGroupCard({
           </div>
         </div>
 
-        {/* ── Conflict summary — explanation first, outcomes as context ── */}
-        {rep && (rep.explanation || rep.outcome_a || rep.outcome_b) && (
+        {/* ── Conflict summary — disputed question & explanation first, outcomes as context ── */}
+        {rep && alignedRep && (rep.disputed_question || rep.explanation || alignedRep.outcomeA || alignedRep.outcomeB) && (
           <div className="space-y-2 text-xs">
+            {rep.disputed_question && (
+              <p className="flex items-start gap-1.5 text-sm font-medium text-foreground leading-snug">
+                <HelpCircle className="h-3.5 w-3.5 text-amber-500 shrink-0 mt-0.5" />
+                <span>{rep.disputed_question}</span>
+              </p>
+            )}
             {rep.explanation && (
               <p className="text-sm text-foreground/80 leading-snug">
                 {truncate(rep.explanation, 220)}
               </p>
             )}
             <div className="space-y-1">
-              {rep.outcome_a && (
+              {alignedRep.outcomeA && (
                 <div className="flex gap-2 items-start">
                   <Badge variant="outline" className="font-mono text-[10px] shrink-0 mt-0.5">
                     {group.agent_a}
                   </Badge>
                   <span className="text-muted-foreground leading-snug">
-                    {truncate(rep.outcome_a, 140)}
+                    {truncate(alignedRep.outcomeA, 140)}
                   </span>
                 </div>
               )}
-              {rep.outcome_b && (
+              {alignedRep.outcomeB && (
                 <div className="flex gap-2 items-start">
                   <Badge variant="outline" className="font-mono text-[10px] shrink-0 mt-0.5">
                     {!isSelf ? group.agent_b : group.agent_a}
                   </Badge>
                   <span className="text-muted-foreground leading-snug">
-                    {truncate(rep.outcome_b, 140)}
+                    {truncate(alignedRep.outcomeB, 140)}
                   </span>
                 </div>
               )}
@@ -374,46 +449,46 @@ function ConflictGroupCard({
                 <p className="text-xs text-muted-foreground italic">
                   All conflicts in this group have been resolved.
                 </p>
-                {rep && (
+                {rep && alignedRep && (
                   <div className="rounded border overflow-hidden text-xs">
                     <div className="grid grid-cols-[1fr,auto,1fr]">
                       <Link
-                        to={`/decisions/${rep.run_a ?? rep.decision_a_id}`}
+                        to={`/decisions/${alignedRep.runA ?? alignedRep.decisionAId}`}
                         className="p-3 block transition-colors hover:bg-muted/50 min-w-0"
                       >
                         <div className="flex items-center gap-1.5 mb-1.5 flex-wrap">
                           <Badge variant="outline" className="font-mono text-[10px] shrink-0">
-                            {rep.agent_a}
+                            {alignedRep.agentA}
                           </Badge>
-                          {rep.decided_at_a && (
+                          {alignedRep.decidedAtA && (
                             <span className="text-[10px] text-muted-foreground tabular-nums">
-                              {formatDate(rep.decided_at_a)}
+                              {formatDate(alignedRep.decidedAtA)}
                             </span>
                           )}
                         </div>
                         <p className="leading-snug text-foreground/80">
-                          {truncate(rep.outcome_a, 120)}
+                          {truncate(alignedRep.outcomeA, 120)}
                         </p>
                       </Link>
                       <div className="flex items-center justify-center px-2 border-x bg-muted/30">
                         <span className="text-[10px] font-medium text-muted-foreground">vs</span>
                       </div>
                       <Link
-                        to={`/decisions/${rep.run_b ?? rep.decision_b_id}`}
+                        to={`/decisions/${alignedRep.runB ?? alignedRep.decisionBId}`}
                         className="p-3 block transition-colors hover:bg-muted/50 min-w-0"
                       >
                         <div className="flex items-center gap-1.5 mb-1.5 flex-wrap">
                           <Badge variant="outline" className="font-mono text-[10px] shrink-0">
-                            {rep.agent_b}
+                            {alignedRep.agentB}
                           </Badge>
-                          {rep.decided_at_b && (
+                          {alignedRep.decidedAtB && (
                             <span className="text-[10px] text-muted-foreground tabular-nums">
-                              {formatDate(rep.decided_at_b)}
+                              {formatDate(alignedRep.decidedAtB)}
                             </span>
                           )}
                         </div>
                         <p className="leading-snug text-foreground/80">
-                          {truncate(rep.outcome_b, 120)}
+                          {truncate(alignedRep.outcomeB, 120)}
                         </p>
                       </Link>
                     </div>
@@ -491,7 +566,7 @@ export default function Conflicts() {
   const queryClient = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
 
-  const page = Math.max(0, parseInt(searchParams.get("page") ?? "0", 10));
+  const page = Math.max(1, Number.parseInt(searchParams.get("page") ?? "1", 10) || 1);
   const agentFilter = searchParams.get("agent") ?? "";
   // Default to "open" so the page loads showing actionable conflicts.
   // "all" is an explicit param value; absence of the param means "open".
@@ -519,12 +594,12 @@ export default function Conflicts() {
   });
   const recommendation = conflictDetail?.recommendation ?? null;
 
-  const { data, isPending } = useQuery({
+  const { data, isPending, isError, error, refetch } = useQuery({
     queryKey: ["conflict-groups", page, agentFilter, statusFilter],
     queryFn: () =>
       listConflictGroups({
         limit: PAGE_SIZE,
-        offset: page * PAGE_SIZE,
+        offset: (page - 1) * PAGE_SIZE,
         ...(agentFilter ? { agent_id: agentFilter } : {}),
         // "all" is the UI sentinel for no filter; don't forward it to the API.
         ...(statusFilter && statusFilter !== "all" ? { status: statusFilter } : {}),
@@ -548,6 +623,9 @@ export default function Conflicts() {
       }),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["conflict-groups"] });
+      queryClient.invalidateQueries({ queryKey: ["conflicts"] });
+      queryClient.invalidateQueries({ queryKey: ["conflict-detail"] });
+      queryClient.invalidateQueries({ queryKey: ["dashboard"] });
       setAdjudicateTarget(null);
       setAdjudicateNote("");
       setAdjudicateWinner(null);
@@ -578,10 +656,11 @@ export default function Conflicts() {
   }
 
   function goToPage(p: number) {
+    const nextPage = Math.max(1, p);
     const params: Record<string, string> = {};
     if (agentFilter) params.agent = agentFilter;
     if (statusFilter) params.status = statusFilter;
-    if (p > 0) params.page = String(p);
+    if (nextPage > 1) params.page = String(nextPage);
     setSearchParams(params);
   }
 
@@ -669,6 +748,30 @@ export default function Conflicts() {
             <Skeleton key={i} className="h-32 w-full" />
           ))}
         </div>
+      ) : isError ? (
+        <div role="alert" className="flex flex-col items-center py-14 text-center">
+          <div className="relative mb-4">
+            <div className="absolute inset-0 rounded-full blur-xl bg-destructive/10" />
+            <AlertTriangle className="relative h-10 w-10 text-destructive/60" />
+          </div>
+          <p className="text-sm font-medium text-foreground">
+            Failed to load conflicts
+          </p>
+          <p className="text-xs text-muted-foreground mt-1 max-w-md">
+            {error instanceof Error
+              ? error.message
+              : "An unexpected error occurred while fetching conflicts."}
+          </p>
+          <Button
+            variant="outline"
+            size="sm"
+            className="mt-4"
+            onClick={() => refetch()}
+          >
+            <RefreshCw className="h-3.5 w-3.5 mr-1.5" />
+            Retry
+          </Button>
+        </div>
       ) : !groups?.length ? (
         <div className="flex flex-col items-center py-14 text-center">
           <div className="relative mb-4">
@@ -702,15 +805,15 @@ export default function Conflicts() {
           {data && data.total > PAGE_SIZE && (
             <div className="flex items-center justify-between">
               <p className="text-sm text-muted-foreground">
-                Showing {page * PAGE_SIZE + 1}&ndash;
-                {Math.min((page + 1) * PAGE_SIZE, data.total)} of{" "}
+                Showing {(page - 1) * PAGE_SIZE + 1}&ndash;
+                {Math.min(page * PAGE_SIZE, data.total)} of{" "}
                 {data.total.toLocaleString()}
               </p>
               <div className="flex gap-2">
                 <Button
                   variant="outline"
                   size="sm"
-                  disabled={page === 0}
+                  disabled={page <= 1}
                   onClick={() => goToPage(page - 1)}
                 >
                   <ChevronLeft className="h-4 w-4" />
@@ -719,7 +822,7 @@ export default function Conflicts() {
                 <Button
                   variant="outline"
                   size="sm"
-                  disabled={page >= totalPages - 1}
+                  disabled={page >= totalPages}
                   onClick={() => goToPage(page + 1)}
                 >
                   Next
@@ -752,6 +855,16 @@ export default function Conflicts() {
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-4 py-2">
+            {/* Disputed question */}
+            {adjudicateTarget?.disputed_question && (
+              <div className="rounded-md border bg-amber-500/5 border-amber-500/20 p-3 flex items-start gap-2">
+                <HelpCircle className="h-4 w-4 text-amber-500 shrink-0 mt-0.5" />
+                <p className="text-sm font-medium text-foreground leading-snug">
+                  {adjudicateTarget.disputed_question}
+                </p>
+              </div>
+            )}
+
             {/* Recommendation */}
             {isLoadingDetail && (
               <div className="rounded-md border border-dashed p-3">
