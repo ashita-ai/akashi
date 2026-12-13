@@ -119,9 +119,14 @@ func (l *LiteDB) GetConflictStatusCounts(ctx context.Context, orgID uuid.UUID, f
 		     COUNT(DISTINCT cg.id),
 		     COALESCE(SUM(CASE WHEN EXISTS (
 		         SELECT 1 FROM scored_conflicts sc2
-		         WHERE sc2.group_id = cg.id AND sc2.status = 'open'
+		         WHERE sc2.group_id = cg.id AND sc2.org_id = cg.org_id AND sc2.status = 'open'
 		     ) THEN 1 ELSE 0 END), 0)
-		 FROM conflict_groups cg WHERE cg.org_id = ?`
+		 FROM conflict_groups cg
+		 WHERE cg.org_id = ?
+		   AND EXISTS (
+		       SELECT 1 FROM scored_conflicts sc
+		       WHERE sc.group_id = cg.id AND sc.org_id = cg.org_id
+		   )`
 	gArgs := []any{uuidStr(orgID)}
 	if from != nil {
 		gq += " AND cg.last_detected_at >= ?"

@@ -1433,6 +1433,14 @@ func (s *Scorer) ClearUnvalidatedConflicts(ctx context.Context) (int, error) {
 	n := int(tag.RowsAffected())
 
 	if n > 0 {
+		if _, err := tx.Exec(ctx,
+			`DELETE FROM conflict_groups cg
+			 WHERE NOT EXISTS (
+			     SELECT 1 FROM scored_conflicts sc
+			     WHERE sc.group_id = cg.id
+			 )`); err != nil {
+			return 0, fmt.Errorf("conflicts: prune orphaned groups after clear unvalidated: %w", err)
+		}
 		if err := storage.InsertMutationAuditTx(ctx, tx, storage.MutationAuditEntry{
 			ActorAgentID: "system",
 			ActorRole:    "platform_admin",
@@ -1510,6 +1518,14 @@ func (s *Scorer) ClearAllConflicts(ctx context.Context) (int, error) {
 	n := int(tag.RowsAffected())
 
 	if n > 0 {
+		if _, err := tx.Exec(ctx,
+			`DELETE FROM conflict_groups cg
+			 WHERE NOT EXISTS (
+			     SELECT 1 FROM scored_conflicts sc
+			     WHERE sc.group_id = cg.id
+			 )`); err != nil {
+			return 0, fmt.Errorf("conflicts: prune orphaned groups after clear all: %w", err)
+		}
 		if err := storage.InsertMutationAuditTx(ctx, tx, storage.MutationAuditEntry{
 			ActorAgentID: "system",
 			ActorRole:    "platform_admin",

@@ -145,10 +145,14 @@ func (db *DB) GetConflictStatusCounts(ctx context.Context, orgID uuid.UUID, from
 		SELECT count(*),
 		       count(*) FILTER (WHERE EXISTS (
 		           SELECT 1 FROM scored_conflicts sc2
-		           WHERE sc2.group_id = cg.id AND sc2.status = 'open'
+		           WHERE sc2.group_id = cg.id AND sc2.org_id = cg.org_id AND sc2.status = 'open'
 		       ))
 		FROM conflict_groups cg
-		WHERE cg.org_id = $1`
+		WHERE cg.org_id = $1
+		  AND EXISTS (
+		      SELECT 1 FROM scored_conflicts sc
+		      WHERE sc.group_id = cg.id AND sc.org_id = cg.org_id
+		  )`
 	gArgs := []any{orgID}
 	if from != nil {
 		gArgs = append(gArgs, *from)
