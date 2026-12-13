@@ -397,6 +397,12 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	return err
 }
 
+// CloseTouchPool stops the background API key last-seen update workers.
+// Safe to call multiple times or during partial-init cleanup.
+func (s *Server) CloseTouchPool() {
+	s.touchPool.Close()
+}
+
 // CloseSignupLimiter releases the signup rate limiter's resources (cleanup goroutine).
 // Safe to call when signup is disabled (signupLimiter is nil).
 func (s *Server) CloseSignupLimiter() {

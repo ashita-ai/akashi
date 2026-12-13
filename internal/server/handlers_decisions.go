@@ -936,16 +936,24 @@ func (h *Handlers) HandleDecisionTimeline(w http.ResponseWriter, r *http.Request
 		h.writeInternalError(w, r, "authorization check failed", authErr)
 		return
 	}
+	var allowedAgents []string
 	if granted != nil {
-		if agentID != nil {
-			if !granted[*agentID] {
-				writeError(w, r, http.StatusForbidden, model.ErrCodeForbidden,
-					"no access to this agent's timeline")
-				return
-			}
-		} else if len(granted) == 1 && claims != nil && granted[claims.AgentID] {
-			selfID := claims.AgentID
-			agentID = &selfID
+		if agentID != nil && !granted[*agentID] {
+			writeError(w, r, http.StatusForbidden, model.ErrCodeForbidden,
+				"no access to this agent's timeline")
+			return
+		}
+		if len(granted) == 0 {
+			writeJSON(w, r, http.StatusOK, model.TimelineResponse{
+				Granularity: granularity,
+				Buckets:     []model.TimelineBucket{},
+				Projects:    []string{},
+			})
+			return
+		}
+		allowedAgents = make([]string, 0, len(granted))
+		for id := range granted {
+			allowedAgents = append(allowedAgents, id)
 		}
 	}
 
@@ -961,7 +969,7 @@ func (h *Handlers) HandleDecisionTimeline(w http.ResponseWriter, r *http.Request
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		buckets, buckErr = h.db.GetDecisionTimeline(r.Context(), orgID, granularity, agentID, project, from, to, topN)
+		buckets, buckErr = h.db.GetDecisionTimelineScoped(r.Context(), orgID, granularity, agentID, project, from, to, topN, allowedAgents)
 	}()
 	go func() {
 		defer wg.Done()

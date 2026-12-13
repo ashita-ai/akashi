@@ -218,11 +218,11 @@ func (s *Scorer) scoreBindingsWithStore(ctx context.Context, store bindingStore,
 
 	collided := make(map[uuid.UUID]struct{}, len(built))
 	for _, conflict := range built {
-		if d.OutcomeEmbedding != nil {
+		if d.Embedding != nil {
 			topicLabel := storage.TruncateOutcome(d.Outcome, 120)
 			groupID, grpErr := store.FindOrCreateTopicGroup(ctx,
 				orgID, d.AgentID, conflict.AgentB, conflict.ConflictKind,
-				d.DecisionType, *d.OutcomeEmbedding, topicLabel,
+				d.DecisionType, *d.Embedding, topicLabel,
 				conflict.EarliestPossibleAt,
 			)
 			if grpErr != nil {

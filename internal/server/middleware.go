@@ -1052,7 +1052,11 @@ func (g *gzipResponseWriter) Write(b []byte) (int, error) {
 func (g *gzipResponseWriter) Flush() {
 	if g.gz != nil {
 		_ = g.gz.Flush()
-	} else if g.wroteHeader && !g.headerSent {
+	} else if !g.headerSent {
+		if !g.wroteHeader {
+			g.wroteHeader = true
+			g.statusCode = http.StatusOK
+		}
 		g.headerSent = true
 		g.ResponseWriter.WriteHeader(g.statusCode)
 	}

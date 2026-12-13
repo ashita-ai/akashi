@@ -165,6 +165,7 @@ func New(opts ...Option) (*App, error) {
 		defer cancel()
 		if srv != nil {
 			srv.CloseSignupLimiter()
+			srv.CloseTouchPool()
 		}
 		if limiter != nil {
 			_ = limiter.Close()
@@ -590,10 +591,14 @@ func (a *App) Run(ctx context.Context) error {
 	runCtx, runCancel := context.WithCancel(ctx)
 	defer runCancel()
 
-	// Start background services.
-	a.buf.Start(runCtx)
+	// Start background services. Buffer and outbox run on context.Background()
+	// because Shutdown() explicitly drives their lifecycle in Phases 2 and 3
+	// AFTER Phase 1 finishes draining in-flight HTTP requests. Cancelling them
+	// via runCtx would close the WAL and stop flushLoop while HTTP handlers are
+	// still appending final events.
+	a.buf.Start(context.Background())
 	if a.outbox != nil {
-		a.outbox.Start(runCtx)
+		a.outbox.Start(context.Background())
 	}
 	if a.broker != nil {
 		a.bgLoops.Add(1)

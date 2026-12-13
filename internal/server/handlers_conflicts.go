@@ -734,16 +734,26 @@ func (h *Handlers) HandleConflictAnalytics(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if granted != nil {
-		if filters.AgentID != nil {
-			if !granted[*filters.AgentID] {
-				writeError(w, r, http.StatusForbidden, model.ErrCodeForbidden,
-					"no access to this agent's conflict analytics")
-				return
-			}
-		} else if len(granted) == 1 && claims != nil && granted[claims.AgentID] {
-			selfID := claims.AgentID
-			filters.AgentID = &selfID
+		if filters.AgentID != nil && !granted[*filters.AgentID] {
+			writeError(w, r, http.StatusForbidden, model.ErrCodeForbidden,
+				"no access to this agent's conflict analytics")
+			return
 		}
+		if len(granted) == 0 {
+			writeJSON(w, r, http.StatusOK, model.ConflictAnalytics{
+				Period:         model.TimePeriod{Start: filters.From, End: filters.To},
+				ByAgentPair:    []model.AgentPairConflictStats{},
+				ByDecisionType: []model.DecisionTypeConflictStats{},
+				BySeverity:     []model.SeverityConflictStats{},
+				Trend:          []model.ConflictTrendPoint{},
+			})
+			return
+		}
+		allowed := make([]string, 0, len(granted))
+		for id := range granted {
+			allowed = append(allowed, id)
+		}
+		filters.AllowedAgents = allowed
 	}
 
 	analytics, err := h.db.GetConflictAnalytics(r.Context(), orgID, filters)

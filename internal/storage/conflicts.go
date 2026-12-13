@@ -1713,11 +1713,12 @@ func (db *DB) GetAgentWinRates(ctx context.Context, orgID uuid.UUID, agentIDs []
 // ConflictAnalyticsFilters holds the time range and optional filters
 // for the conflict analytics aggregation queries.
 type ConflictAnalyticsFilters struct {
-	From         time.Time
-	To           time.Time
-	AgentID      *string
-	DecisionType *string
-	ConflictKind *string
+	From          time.Time
+	To            time.Time
+	AgentID       *string
+	AllowedAgents []string
+	DecisionType  *string
+	ConflictKind  *string
 }
 
 // analyticsWhere appends WHERE conditions for analytics filters.
@@ -1728,6 +1729,11 @@ func analyticsWhere(f ConflictAnalyticsFilters, argOffset int) (string, []any) {
 	if f.AgentID != nil {
 		clause += fmt.Sprintf(" AND (sc.agent_a = $%d OR sc.agent_b = $%d)", argOffset, argOffset)
 		args = append(args, *f.AgentID)
+		argOffset++
+	}
+	if len(f.AllowedAgents) > 0 {
+		clause += fmt.Sprintf(" AND sc.agent_a = ANY($%d) AND sc.agent_b = ANY($%d)", argOffset, argOffset)
+		args = append(args, f.AllowedAgents)
 		argOffset++
 	}
 	if f.DecisionType != nil {

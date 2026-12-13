@@ -1007,6 +1007,12 @@ type ExportCursor struct {
 //
 // Conflicts are counted from scored_conflicts.
 func (db *DB) GetDecisionTimeline(ctx context.Context, orgID uuid.UUID, granularity string, agentID, project *string, from, to time.Time, topN int) ([]model.TimelineBucket, error) {
+	return db.GetDecisionTimelineScoped(ctx, orgID, granularity, agentID, project, from, to, topN, nil)
+}
+
+// GetDecisionTimelineScoped is like GetDecisionTimeline, optionally restricting
+// decisions and conflict counts to agents in allowedAgents when non-empty.
+func (db *DB) GetDecisionTimelineScoped(ctx context.Context, orgID uuid.UUID, granularity string, agentID, project *string, from, to time.Time, topN int, allowedAgents []string) ([]model.TimelineBucket, error) {
 	truncFn := "day"
 	if granularity == "week" {
 		truncFn = "week"
@@ -1027,6 +1033,11 @@ func (db *DB) GetDecisionTimeline(ctx context.Context, orgID uuid.UUID, granular
 	if agentID != nil && *agentID != "" {
 		conditions = append(conditions, fmt.Sprintf("agent_id = $%d", idx))
 		args = append(args, *agentID)
+		idx++
+	}
+	if len(allowedAgents) > 0 {
+		conditions = append(conditions, fmt.Sprintf("agent_id = ANY($%d)", idx))
+		args = append(args, allowedAgents)
 		idx++
 	}
 	if project != nil && *project != "" {
@@ -1157,6 +1168,12 @@ func (db *DB) GetDecisionTimeline(ctx context.Context, orgID uuid.UUID, granular
 		conflictConditions = append(conflictConditions,
 			fmt.Sprintf("(sc.agent_a = $%d OR sc.agent_b = $%d)", conflictIdx, conflictIdx))
 		conflictArgs = append(conflictArgs, *agentID)
+		conflictIdx++
+	}
+	if len(allowedAgents) > 0 {
+		conflictConditions = append(conflictConditions,
+			fmt.Sprintf("(sc.agent_a = ANY($%d) AND sc.agent_b = ANY($%d))", conflictIdx, conflictIdx))
+		conflictArgs = append(conflictArgs, allowedAgents)
 		conflictIdx++
 	}
 	if project != nil && *project != "" {

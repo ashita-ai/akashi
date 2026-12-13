@@ -1181,11 +1181,11 @@ func (s *Scorer) persistConflictVerdict(
 		appendConflictExplanation(&c, note)
 	}
 
-	if d.OutcomeEmbedding != nil {
+	if d.Embedding != nil {
 		topicLabel := storage.TruncateOutcome(d.Outcome, 120)
 		groupID, grpErr := s.db.FindOrCreateTopicGroup(ctx,
 			orgID, d.AgentID, cand.AgentID, kind,
-			d.DecisionType, *d.OutcomeEmbedding, topicLabel,
+			d.DecisionType, *d.Embedding, topicLabel,
 			c.EarliestPossibleAt,
 		)
 		if grpErr != nil {
