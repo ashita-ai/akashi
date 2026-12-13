@@ -42,6 +42,7 @@ TOOLS:
 - akashi_resolve: resolve a conflict or mark it as a false positive (set winner or false_positive)
 - akashi_reconcile: resolve a conflict with a synthesis decision that retires both sides
 - akashi_assess: record whether a prior decision turned out to be correct
+- akashi_pending_assessments: find prior decisions past their assessment window awaiting outcome feedback
 - akashi_stats: aggregate health metrics for the decision trail
 
 CHECK BEFORE: choosing architecture/technology, starting a review or audit,
@@ -69,8 +70,9 @@ type Server struct {
 
 	highConfidenceWarnThreshold float32
 	standardTypes               map[string]bool
-	autoAssessor                *autoassess.Assessor   // optional auto-assessor for conflict resolution signals
-	pendingAssessor             *pendingassess.Service // optional outcome-assessment prompt source (issue #716)
+	completenessProfiles        map[string]quality.CompletenessProfile // optional per-type tip profile overrides (AKASHI_COMPLETENESS_PROFILES)
+	autoAssessor                *autoassess.Assessor                   // optional auto-assessor for conflict resolution signals
+	pendingAssessor             *pendingassess.Service                 // optional outcome-assessment prompt source (issue #716)
 }
 
 // SetCheckNotify registers a callback that fires whenever akashi_check is called.
@@ -100,6 +102,13 @@ func (s *Server) SetAutoAssessor(a *autoassess.Assessor) {
 // thread-safe with concurrent tool calls.
 func (s *Server) SetPendingAssessor(p *pendingassess.Service) {
 	s.pendingAssessor = p
+}
+
+// SetCompletenessProfiles configures per-decision-type completeness tip profile
+// overrides (AKASHI_COMPLETENESS_PROFILES). Call once at startup; pass nil to
+// use quality.DefaultProfiles.
+func (s *Server) SetCompletenessProfiles(profiles map[string]quality.CompletenessProfile) {
+	s.completenessProfiles = profiles
 }
 
 // New creates and configures a new MCP server with all resources, tools, and prompts.

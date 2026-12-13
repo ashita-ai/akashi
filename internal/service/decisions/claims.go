@@ -57,35 +57,40 @@ func (s *Service) generateClaims(ctx context.Context, decisionID, orgID uuid.UUI
 		return nil
 	}
 
-	// Embed all claims in a single batch call.
-	texts := make([]string, len(extracted))
-	for i, e := range extracted {
-		texts[i] = e.text
-	}
-	vecs, err := s.embedder.EmbedBatch(ctx, texts)
-	if err != nil {
-		return fmt.Errorf("claims: embed batch: %w", err)
-	}
-
-	// Build claim records.
+	// Embed claims in bounded batch chunks (at most maxEmbedBatchSize per call).
 	claims := make([]storage.Claim, 0, len(extracted))
-	for i, e := range extracted {
-		if i >= len(vecs) {
-			break
+	for start := 0; start < len(extracted); start += maxEmbedBatchSize {
+		end := min(start+maxEmbedBatchSize, len(extracted))
+		chunk := extracted[start:end]
+
+		texts := make([]string, len(chunk))
+		for i, e := range chunk {
+			texts[i] = e.text
 		}
-		if err := s.validateEmbeddingDims(vecs[i]); err != nil {
-			s.logger.Warn("claims: dimension mismatch, skipping claim", "decision_id", decisionID, "claim_idx", i, "error", err)
-			continue
+		vecs, err := s.embedder.EmbedBatch(ctx, texts)
+		if err != nil {
+			return fmt.Errorf("claims: embed batch: %w", err)
 		}
-		emb := vecs[i]
-		claims = append(claims, storage.Claim{
-			DecisionID: decisionID,
-			OrgID:      orgID,
-			ClaimIdx:   i,
-			ClaimText:  e.text,
-			Category:   e.category,
-			Embedding:  &emb,
-		})
+		if len(vecs) != len(chunk) {
+			return fmt.Errorf("claims: embed batch returned %d vectors for %d inputs", len(vecs), len(chunk))
+		}
+
+		for i, e := range chunk {
+			claimIdx := start + i
+			if err := s.validateEmbeddingDims(vecs[i]); err != nil {
+				s.logger.Warn("claims: dimension mismatch, skipping claim", "decision_id", decisionID, "claim_idx", claimIdx, "error", err)
+				continue
+			}
+			emb := vecs[i]
+			claims = append(claims, storage.Claim{
+				DecisionID: decisionID,
+				OrgID:      orgID,
+				ClaimIdx:   claimIdx,
+				ClaimText:  e.text,
+				Category:   e.category,
+				Embedding:  &emb,
+			})
+		}
 	}
 
 	if len(claims) == 0 {
