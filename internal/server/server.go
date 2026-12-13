@@ -28,6 +28,7 @@ type Server struct {
 	handler    http.Handler
 	handlers   *Handlers
 	logger     *slog.Logger
+	touchPool  *touchLastSeenPool
 }
 
 // Handler returns the root HTTP handler for use in tests.
@@ -331,15 +332,24 @@ func New(cfg ServerConfig) *Server {
 		fn(mux, roleFn)
 	}
 
+	// Start bounded worker pool for TouchLastSeen updates, owned by this Server
+	// instance so workers exit cleanly during Shutdown. 4 workers is sufficient
+	// — each update is a single UPDATE with 5s timeout, so the pool can sustain
+	// ~200 updates/sec which far exceeds realistic authenticated request rates.
+	touchPool := newTouchLastSeenPool(cfg.DB, 4)
+
 	// Middleware chain (outermost executes first):
-	// request ID → security headers → CORS → tracing → logging → baggage → auth → recovery → rateLimit → handler.
+	// request ID → security headers → CORS → tracing → logging → baggage → preAuthRateLimit → auth → gzip → recovery → rateLimit → handler.
 	var handler http.Handler = mux
 	if cfg.RateLimiter != nil {
 		handler = rateLimitMiddleware(cfg.RateLimiter, cfg.Logger, cfg.TrustProxy, handler)
 	}
 	handler = recoveryMiddleware(cfg.Logger, handler)
 	handler = gzipMiddleware(handler)
-	handler = authMiddleware(cfg.JWTMgr, cfg.DB, handler)
+	handler = authMiddlewareWithTouchPool(cfg.JWTMgr, cfg.DB, touchPool, handler)
+	if cfg.RateLimiter != nil {
+		handler = preAuthRateLimitMiddleware(cfg.RateLimiter, cfg.Logger, cfg.TrustProxy, handler)
+	}
 	handler = baggageMiddleware(handler)
 	handler = loggingMiddleware(cfg.Logger, handler)
 	handler = tracingMiddleware(handler)
@@ -353,11 +363,6 @@ func New(cfg ServerConfig) *Server {
 		handler = cfg.Middlewares[i](handler)
 	}
 
-	// Start bounded worker pool for TouchLastSeen updates. 4 workers is sufficient
-	// — each update is a single UPDATE with 5s timeout, so the pool can sustain
-	// ~200 updates/sec which far exceeds realistic authenticated request rates.
-	StartTouchLastSeenWorkers(cfg.DB, 4)
-
 	return &Server{
 		httpServer: &http.Server{
 			Addr:         fmt.Sprintf(":%d", cfg.Port),
@@ -366,9 +371,10 @@ func New(cfg ServerConfig) *Server {
 			WriteTimeout: cfg.WriteTimeout,
 			IdleTimeout:  2 * cfg.ReadTimeout, // Prevent accumulation of idle connections.
 		},
-		handler:  handler,
-		handlers: h,
-		logger:   cfg.Logger,
+		handler:   handler,
+		handlers:  h,
+		logger:    cfg.Logger,
+		touchPool: touchPool,
 	}
 }
 
@@ -383,10 +389,12 @@ func (s *Server) Start() error {
 	return s.httpServer.ListenAndServe()
 }
 
-// Shutdown gracefully shuts down the HTTP server.
+// Shutdown gracefully shuts down the HTTP server and drains background workers.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.logger.Info("http server shutting down")
-	return s.httpServer.Shutdown(ctx)
+	err := s.httpServer.Shutdown(ctx)
+	s.touchPool.Close()
+	return err
 }
 
 // CloseSignupLimiter releases the signup rate limiter's resources (cleanup goroutine).

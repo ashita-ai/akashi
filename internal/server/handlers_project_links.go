@@ -1,10 +1,39 @@
 package server
 
 import (
+	"errors"
 	"net/http"
+	"time"
 
 	"github.com/ashita-ai/akashi/internal/model"
 )
+
+// normalizeProjectLink validates link_type against the allowlist and normalizes
+// project ordering. Bidirectional "conflict_scope" links are sorted so (A,B) and
+// (B,A) map to the same unique key; unidirectional "alias" links preserve
+// project_a (alias) -> project_b (canonical) direction.
+func normalizeProjectLink(projectA, projectB, linkType string) (string, string, string, error) {
+	if projectA == "" || projectB == "" {
+		return "", "", "", errors.New("project_a and project_b are required")
+	}
+	if projectA == projectB {
+		return "", "", "", errors.New("project_a and project_b must be different")
+	}
+	if linkType == "" {
+		linkType = "conflict_scope"
+	}
+	switch linkType {
+	case "conflict_scope":
+		if projectA > projectB {
+			projectA, projectB = projectB, projectA
+		}
+	case "alias":
+		// Preserve alias (project_a) -> canonical (project_b) direction.
+	default:
+		return "", "", "", errors.New("link_type must be one of: conflict_scope, alias")
+	}
+	return projectA, projectB, linkType, nil
+}
 
 // HandleCreateProjectLink handles POST /v1/project-links (admin-only).
 func (h *Handlers) HandleCreateProjectLink(w http.ResponseWriter, r *http.Request) {
@@ -17,24 +46,61 @@ func (h *Handlers) HandleCreateProjectLink(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	if req.ProjectA == "" || req.ProjectB == "" {
-		writeError(w, r, http.StatusBadRequest, model.ErrCodeInvalidInput, "project_a and project_b are required")
-		return
-	}
-	if req.ProjectA == req.ProjectB {
-		writeError(w, r, http.StatusBadRequest, model.ErrCodeInvalidInput, "project_a and project_b must be different")
+	projectA, projectB, linkType, err := normalizeProjectLink(req.ProjectA, req.ProjectB, req.LinkType)
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, model.ErrCodeInvalidInput, err.Error())
 		return
 	}
 
-	linkType := req.LinkType
-	if linkType == "" {
-		linkType = "conflict_scope"
-	}
+	if linkType == "alias" {
+		// Prevent alias chains in both directions:
+		// 1. projectB (canonical) must not itself be an alias source (B -> C).
+		existingCanonical, err := h.db.ResolveProjectAlias(r.Context(), orgID, projectB)
+		if err != nil {
+			h.writeInternalError(w, r, "failed to check alias target", err)
+			return
+		}
+		if existingCanonical != "" {
+			writeError(w, r, http.StatusConflict, model.ErrCodeConflict,
+				"cannot create alias chain: project_b is already an alias for "+existingCanonical)
+			return
+		}
+		// 2. projectA (alias) must not already be a canonical target (X -> A).
+		isTarget, err := h.db.IsAliasTarget(r.Context(), orgID, projectA)
+		if err != nil {
+			h.writeInternalError(w, r, "failed to check alias source", err)
+			return
+		}
+		if isTarget {
+			writeError(w, r, http.StatusConflict, model.ErrCodeConflict,
+				"cannot create alias chain: project_a is already a canonical target of another alias")
+			return
+		}
 
-	// Normalize order so (A,B) and (B,A) produce the same unique constraint key.
-	projectA, projectB := req.ProjectA, req.ProjectB
-	if projectA > projectB {
-		projectA, projectB = projectB, projectA
+		if err := h.db.CreateProjectAlias(r.Context(), orgID, projectA, projectB, claims.AgentID); err != nil {
+			h.writeInternalError(w, r, "failed to create project alias", err)
+			return
+		}
+
+		pl := model.ProjectLink{
+			OrgID:     orgID,
+			ProjectA:  projectA,
+			ProjectB:  projectB,
+			LinkType:  linkType,
+			CreatedBy: claims.AgentID,
+			CreatedAt: time.Now().UTC(),
+		}
+		// Best-effort lookup to return the persisted ID and timestamp.
+		if links, _, listErr := h.db.ListProjectLinks(r.Context(), orgID, 50, 0); listErr == nil {
+			for _, candidate := range links {
+				if candidate.LinkType == "alias" && candidate.ProjectA == projectA && candidate.ProjectB == projectB {
+					pl = candidate
+					break
+				}
+			}
+		}
+		writeJSON(w, r, http.StatusCreated, pl)
+		return
 	}
 
 	audit := h.buildAuditEntry(r, orgID, "create_project_link", "project_link", "", nil, nil, nil)
@@ -86,7 +152,11 @@ func (h *Handlers) HandleDeleteProjectLink(w http.ResponseWriter, r *http.Reques
 	// Verify the link exists before deleting (for audit before_data).
 	pl, err := h.db.GetProjectLink(r.Context(), orgID, id)
 	if err != nil {
-		writeError(w, r, http.StatusNotFound, model.ErrCodeNotFound, "project link not found")
+		if isNotFoundError(err) {
+			writeError(w, r, http.StatusNotFound, model.ErrCodeNotFound, "project link not found")
+			return
+		}
+		h.writeInternalError(w, r, "failed to get project link", err)
 		return
 	}
 
@@ -114,6 +184,10 @@ func (h *Handlers) HandleGrantAllProjectLinks(w http.ResponseWriter, r *http.Req
 	linkType := req.LinkType
 	if linkType == "" {
 		linkType = "conflict_scope"
+	}
+	if linkType != "conflict_scope" {
+		writeError(w, r, http.StatusBadRequest, model.ErrCodeInvalidInput, "link_type must be conflict_scope")
+		return
 	}
 
 	audit := h.buildAuditEntry(r, orgID, "grant_all_project_links", "project_link", "", nil, nil, nil)

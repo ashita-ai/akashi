@@ -246,12 +246,20 @@ func (h *Handlers) HandleListAssessments(w http.ResponseWriter, r *http.Request)
 
 	assessments, err := h.db.ListAssessments(r.Context(), orgID, decisionID)
 	if err != nil {
+		if isNotFoundError(err) {
+			writeError(w, r, http.StatusNotFound, model.ErrCodeNotFound, "decision not found")
+			return
+		}
 		h.writeInternalError(w, r, "failed to list assessments", err)
 		return
 	}
 
 	summary, err := h.db.GetAssessmentSummary(r.Context(), orgID, decisionID)
 	if err != nil {
+		if isNotFoundError(err) {
+			writeError(w, r, http.StatusNotFound, model.ErrCodeNotFound, "decision not found")
+			return
+		}
 		h.writeInternalError(w, r, "failed to get assessment summary", err)
 		return
 	}

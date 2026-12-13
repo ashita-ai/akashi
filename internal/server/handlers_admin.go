@@ -236,7 +236,11 @@ func (h *Handlers) HandleCreateGrant(w http.ResponseWriter, r *http.Request) {
 	// Get grantee agent.
 	grantee, err := h.db.GetAgentByAgentID(r.Context(), orgID, req.GranteeAgentID)
 	if err != nil {
-		writeError(w, r, http.StatusNotFound, model.ErrCodeNotFound, "grantee agent not found")
+		if isNotFoundError(err) {
+			writeError(w, r, http.StatusNotFound, model.ErrCodeNotFound, "grantee agent not found")
+			return
+		}
+		h.writeInternalError(w, r, "failed to get grantee agent", err)
 		return
 	}
 
@@ -291,7 +295,11 @@ func (h *Handlers) HandleDeleteGrant(w http.ResponseWriter, r *http.Request) {
 	// Verify the grant exists and belongs to the caller's org.
 	grant, err := h.db.GetGrant(r.Context(), orgID, grantID)
 	if err != nil {
-		writeError(w, r, http.StatusNotFound, model.ErrCodeNotFound, "grant not found")
+		if isNotFoundError(err) {
+			writeError(w, r, http.StatusNotFound, model.ErrCodeNotFound, "grant not found")
+			return
+		}
+		h.writeInternalError(w, r, "failed to get grant", err)
 		return
 	}
 
@@ -461,6 +469,25 @@ func (h *Handlers) HandleDeleteAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	claims := ClaimsFromContext(r.Context())
+
+	// Fetch target agent and enforce role hierarchy: a caller cannot delete an
+	// agent whose role rank is equal to or higher than their own.
+	target, err := h.db.GetAgentByAgentID(r.Context(), orgID, agentID)
+	if err != nil {
+		if isNotFoundError(err) {
+			writeError(w, r, http.StatusNotFound, model.ErrCodeNotFound, "agent not found")
+			return
+		}
+		h.writeInternalError(w, r, "failed to get agent", err)
+		return
+	}
+	if model.RoleRank(claims.Role) <= model.RoleRank(target.Role) {
+		writeError(w, r, http.StatusForbidden, model.ErrCodeForbidden,
+			"cannot delete agent with role equal to or higher than your own")
+		return
+	}
+
 	// Block deletion if an active legal hold covers this agent's decisions.
 	holdActive, err := h.db.ActiveHoldsExistForAgent(r.Context(), orgID, agentID)
 	if err != nil {
@@ -473,7 +500,6 @@ func (h *Handlers) HandleDeleteAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	claims := ClaimsFromContext(r.Context())
 	initiatedBy := claims.ActorID()
 
 	audit := h.buildAuditEntry(r, orgID, "delete_agent", "agent", agentID,
@@ -486,6 +512,12 @@ func (h *Handlers) HandleDeleteAgent(w http.ResponseWriter, r *http.Request) {
 		}
 		h.writeInternalError(w, r, "failed to delete agent data", err)
 		return
+	}
+
+	// Invalidate all cached grant sets in this org because grants referencing
+	// the deleted agent may have been cached for other callers.
+	if h.grantCache != nil {
+		h.grantCache.InvalidateOrg(orgID.String())
 	}
 
 	// Record the GDPR erasure in the operation-level deletion log.
@@ -565,6 +597,11 @@ func (h *Handlers) HandleUpdateAgentTags(w http.ResponseWriter, r *http.Request)
 		}
 		h.writeInternalError(w, r, "failed to update agent tags", err)
 		return
+	}
+
+	// Tag changes affect tag-based grants across the org; flush the org's cache.
+	if h.grantCache != nil {
+		h.grantCache.InvalidateOrg(orgID.String())
 	}
 
 	writeJSON(w, r, http.StatusOK, agent)
