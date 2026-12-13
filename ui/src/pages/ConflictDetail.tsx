@@ -10,10 +10,12 @@ import { formatDate, formatRelativeTime } from "@/lib/utils";
 import {
   ArrowLeft,
   CheckCircle2,
+  HelpCircle,
   Lightbulb,
   Swords,
   XCircle,
 } from "lucide-react";
+import { ScoringMethodBadge } from "./Conflicts";
 import { useState } from "react";
 
 function truncate(text: string, maxLen: number): string {
@@ -112,6 +114,8 @@ export default function ConflictDetail() {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["conflict-detail", conflictId] });
       queryClient.invalidateQueries({ queryKey: ["conflict-groups"] });
+      queryClient.invalidateQueries({ queryKey: ["conflicts"] });
+      queryClient.invalidateQueries({ queryKey: ["dashboard"] });
       setResolveNote("");
       setResolveWinner(null);
       setResolveError(null);
@@ -176,6 +180,7 @@ export default function ConflictDetail() {
               <Badge variant={decisionTypeBadgeVariant(conflict.decision_type)} className="font-mono text-xs">
                 {conflict.decision_type}
               </Badge>
+              <ScoringMethodBadge method={conflict.scoring_method} />
             </div>
             {conflict.category && (
               <span className="text-xs text-muted-foreground">Category: {conflict.category}</span>
@@ -187,11 +192,24 @@ export default function ConflictDetail() {
         </div>
       </div>
 
-      {/* Explanation */}
-      {conflict.explanation && (
+      {/* Disputed question & Explanation */}
+      {(conflict.disputed_question || conflict.explanation) && (
         <Card>
-          <CardContent className="pt-5">
-            <p className="text-sm leading-relaxed">{conflict.explanation}</p>
+          <CardContent className="pt-5 space-y-2.5">
+            {conflict.disputed_question && (
+              <div className="flex items-start gap-2">
+                <HelpCircle className="h-4 w-4 text-amber-500 shrink-0 mt-0.5" />
+                <div>
+                  <p className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground mb-0.5">
+                    Disputed Question
+                  </p>
+                  <p className="text-sm font-medium leading-snug">{conflict.disputed_question}</p>
+                </div>
+              </div>
+            )}
+            {conflict.explanation && (
+              <p className="text-sm leading-relaxed text-foreground/90">{conflict.explanation}</p>
+            )}
           </CardContent>
         </Card>
       )}
@@ -384,6 +402,12 @@ export default function ConflictDetail() {
               <dt className="text-muted-foreground">Conflict kind</dt>
               <dd>{conflict.conflict_kind}</dd>
             </div>
+            {conflict.scoring_method && (
+              <div>
+                <dt className="text-muted-foreground">Scoring method</dt>
+                <dd className="font-mono">{conflict.scoring_method}</dd>
+              </div>
+            )}
             <div>
               <dt className="text-muted-foreground">Decision A</dt>
               <dd className="font-mono">{conflict.decision_a_id.slice(0, 8)}…</dd>

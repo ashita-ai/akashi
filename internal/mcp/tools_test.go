@@ -1020,13 +1020,13 @@ func TestHandleSessionCurrent(t *testing.T) {
 func TestHandleSessionCurrent_NilClaims(t *testing.T) {
 	ctx := context.Background()
 
-	contents, err := testServer.handleSessionCurrent(ctx, mcplib.ReadResourceRequest{
+	_, err := testServer.handleSessionCurrent(ctx, mcplib.ReadResourceRequest{
 		Params: mcplib.ReadResourceParams{
 			URI: "akashi://session/current",
 		},
 	})
-	require.NoError(t, err, "should succeed without claims (skips access filtering)")
-	require.Len(t, contents, 1)
+	require.Error(t, err, "unauthenticated request must be rejected")
+	assert.Contains(t, err.Error(), "authentication required")
 }
 
 func TestHandleDecisionsRecent(t *testing.T) {
@@ -1057,13 +1057,13 @@ func TestHandleDecisionsRecent(t *testing.T) {
 func TestHandleDecisionsRecent_NilClaims(t *testing.T) {
 	ctx := context.Background()
 
-	contents, err := testServer.handleDecisionsRecent(ctx, mcplib.ReadResourceRequest{
+	_, err := testServer.handleDecisionsRecent(ctx, mcplib.ReadResourceRequest{
 		Params: mcplib.ReadResourceParams{
 			URI: "akashi://decisions/recent",
 		},
 	})
-	require.NoError(t, err, "should succeed without claims")
-	require.Len(t, contents, 1)
+	require.Error(t, err, "unauthenticated request must be rejected")
+	assert.Contains(t, err.Error(), "authentication required")
 }
 
 func TestHandleAgentHistory(t *testing.T) {
@@ -1103,13 +1103,13 @@ func TestHandleAgentHistory_NilClaims(t *testing.T) {
 	mustTrace(t, agentID, "investigation", "nil claims agent history", 0.6)
 
 	uri := "akashi://agent/" + agentID + "/history"
-	contents, err := testServer.handleAgentHistory(ctx, mcplib.ReadResourceRequest{
+	_, err := testServer.handleAgentHistory(ctx, mcplib.ReadResourceRequest{
 		Params: mcplib.ReadResourceParams{
 			URI: uri,
 		},
 	})
-	require.NoError(t, err, "should succeed without claims (skips access check)")
-	require.Len(t, contents, 1)
+	require.Error(t, err, "unauthenticated request must be rejected")
+	assert.Contains(t, err.Error(), "authentication required")
 }
 
 func TestHandleAgentHistory_InvalidURI(t *testing.T) {
@@ -1368,8 +1368,7 @@ func TestHandleStats(t *testing.T) {
 	assert.Greater(t, resp.Agents, 0, "should have at least one agent")
 }
 
-func TestHandleStats_NilClaimsStillWorks(t *testing.T) {
-	// handleStats doesn't check claims — it's a read-only aggregate endpoint.
+func TestHandleStats_NilClaims(t *testing.T) {
 	result, err := testServer.handleStats(context.Background(), mcplib.CallToolRequest{
 		Params: mcplib.CallToolParams{
 			Name:      "akashi_stats",
@@ -1377,14 +1376,8 @@ func TestHandleStats_NilClaimsStillWorks(t *testing.T) {
 		},
 	})
 	require.NoError(t, err)
-	require.False(t, result.IsError, "stats should work without auth claims")
-
-	var resp struct {
-		TraceHealth map[string]any `json:"trace_health"`
-		Agents      int            `json:"agents"`
-	}
-	require.NoError(t, json.Unmarshal([]byte(parseToolText(t, result)), &resp))
-	assert.NotNil(t, resp.TraceHealth)
+	require.True(t, result.IsError, "stats must reject unauthenticated callers")
+	assert.Contains(t, parseToolText(t, result), "authentication required")
 }
 
 // ---------- resolveProjectFilter tests ----------
@@ -1554,26 +1547,43 @@ func TestHandleQuery_FullFormat(t *testing.T) {
 // ---------- mcpTraceHash ----------
 
 func TestMCPTraceHash_Deterministic(t *testing.T) {
-	h1, err := mcpTraceHash("agent", "architecture", "chose Redis", 0.8, "good fit", nil, nil, nil, nil)
+	in := mcpTraceHashInput{
+		AgentID:      "agent",
+		DecisionType: "architecture",
+		Outcome:      "chose Redis",
+		Confidence:   0.8,
+		Reasoning:    "good fit",
+	}
+	h1, err := mcpTraceHash(in)
 	require.NoError(t, err)
 
-	h2, err := mcpTraceHash("agent", "architecture", "chose Redis", 0.8, "good fit", nil, nil, nil, nil)
+	h2, err := mcpTraceHash(in)
 	require.NoError(t, err)
 	assert.Equal(t, h1, h2, "same inputs should produce the same hash")
 
 	// Different outcome should produce a different hash.
-	h3, err := mcpTraceHash("agent", "architecture", "chose Memcached", 0.8, "good fit", nil, nil, nil, nil)
+	inDiff := in
+	inDiff.Outcome = "chose Memcached"
+	h3, err := mcpTraceHash(inDiff)
 	require.NoError(t, err)
 	assert.NotEqual(t, h1, h3, "different outcome should produce different hash")
 }
 
 func TestMCPTraceHash_WithPrecedentRef(t *testing.T) {
 	ref := uuid.New()
+	base := mcpTraceHashInput{
+		AgentID:      "agent",
+		DecisionType: "architecture",
+		Outcome:      "chose Redis",
+		Confidence:   0.8,
+	}
 
-	h1, err := mcpTraceHash("agent", "architecture", "chose Redis", 0.8, "", nil, nil, nil, nil)
+	h1, err := mcpTraceHash(base)
 	require.NoError(t, err)
 
-	h2, err := mcpTraceHash("agent", "architecture", "chose Redis", 0.8, "", nil, nil, &ref, nil)
+	withRef := base
+	withRef.PrecedentRef = &ref
+	h2, err := mcpTraceHash(withRef)
 	require.NoError(t, err)
 
 	assert.NotEqual(t, h1, h2, "adding precedent_ref should change the hash")
@@ -1581,11 +1591,19 @@ func TestMCPTraceHash_WithPrecedentRef(t *testing.T) {
 
 func TestMCPTraceHash_WithSupersedesID(t *testing.T) {
 	sid := uuid.New()
+	base := mcpTraceHashInput{
+		AgentID:      "agent",
+		DecisionType: "architecture",
+		Outcome:      "chose Redis",
+		Confidence:   0.8,
+	}
 
-	h1, err := mcpTraceHash("agent", "architecture", "chose Redis", 0.8, "", nil, nil, nil, nil)
+	h1, err := mcpTraceHash(base)
 	require.NoError(t, err)
 
-	h2, err := mcpTraceHash("agent", "architecture", "chose Redis", 0.8, "", nil, nil, nil, &sid)
+	withSid := base
+	withSid.SupersedesID = &sid
+	h2, err := mcpTraceHash(withSid)
 	require.NoError(t, err)
 
 	assert.NotEqual(t, h1, h2, "adding supersedes_id should change the hash")
@@ -3266,7 +3284,7 @@ func TestHandleResolve_GroupDoesNotRelabelPriorResolutions(t *testing.T) {
 func TestComputeMissingFields_TaskTip(t *testing.T) {
 	reasoning := "detailed reasoning that is over one hundred characters long so it passes the threshold requirement here"
 	// Without task: tip should be present.
-	tips := computeMissingFields("architecture", "chose Redis with 5min TTL", 0.7, &reasoning, nil, nil, false, false, false, quality.DefaultStandardDecisionTypes)
+	tips := computeMissingFields("architecture", "chose Redis with 5min TTL", 0.7, &reasoning, nil, nil, false, false, false, quality.DefaultStandardDecisionTypes, nil)
 	found := false
 	for _, tip := range tips {
 		if strings.Contains(tip, "Add task") {
@@ -3277,7 +3295,7 @@ func TestComputeMissingFields_TaskTip(t *testing.T) {
 	assert.True(t, found, "should include task tip when hasTask is false")
 
 	// With task: tip should be absent.
-	tips = computeMissingFields("architecture", "chose Redis with 5min TTL", 0.7, &reasoning, nil, nil, false, false, true, quality.DefaultStandardDecisionTypes)
+	tips = computeMissingFields("architecture", "chose Redis with 5min TTL", 0.7, &reasoning, nil, nil, false, false, true, quality.DefaultStandardDecisionTypes, nil)
 	found = false
 	for _, tip := range tips {
 		if strings.Contains(tip, "Add task") {
@@ -3368,7 +3386,7 @@ func TestComputeMissingFields_EvidenceTips(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			tips := computeMissingFields("architecture", "chose X", 0.7, &reasoning, fullAlts, tc.evidence, true, true, true, quality.DefaultStandardDecisionTypes)
+			tips := computeMissingFields("architecture", "chose X", 0.7, &reasoning, fullAlts, tc.evidence, true, true, true, quality.DefaultStandardDecisionTypes, nil)
 
 			// Filter to only evidence-related tips.
 			var evidenceTips []string
@@ -3397,14 +3415,14 @@ func TestComputeMissingFields_ModelTip(t *testing.T) {
 	reasoning := "some reasoning that is long enough to pass the 100 char threshold -- padding padding padding padding padding"
 
 	t.Run("no model tip when model present", func(t *testing.T) {
-		tips := computeMissingFields("architecture", "chose postgres", 0.8, &reasoning, nil, nil, false, true, true, quality.DefaultStandardDecisionTypes)
+		tips := computeMissingFields("architecture", "chose postgres", 0.8, &reasoning, nil, nil, false, true, true, quality.DefaultStandardDecisionTypes, nil)
 		for _, tip := range tips {
 			assert.NotContains(t, tip, "model")
 		}
 	})
 
 	t.Run("model tip when model absent and not inferred", func(t *testing.T) {
-		tips := computeMissingFields("architecture", "chose postgres", 0.8, &reasoning, nil, nil, false, false, true, quality.DefaultStandardDecisionTypes)
+		tips := computeMissingFields("architecture", "chose postgres", 0.8, &reasoning, nil, nil, false, false, true, quality.DefaultStandardDecisionTypes, nil)
 		found := false
 		for _, tip := range tips {
 			if assert.ObjectsAreEqual(tip, `Pass "model" (e.g. "claude-opus-4-6") so decisions can be correlated by model capability tier`) {
@@ -3556,7 +3574,7 @@ func TestComputeMissingFields_InvestigationSuppressesAltsAndEvidence(t *testing.
 	// Investigation profile: no alternatives expected, no evidence expected.
 	// Tips for alternatives and evidence should not appear.
 	reasoning := "long enough reasoning that exceeds the 100 char threshold for testing purposes padding padding pad"
-	tips := computeMissingFields("investigation", "root cause identified", 0.7, &reasoning, nil, nil, false, true, true, quality.DefaultStandardDecisionTypes)
+	tips := computeMissingFields("investigation", "root cause identified", 0.7, &reasoning, nil, nil, false, true, true, quality.DefaultStandardDecisionTypes, nil)
 
 	for _, tip := range tips {
 		assert.NotContains(t, tip, "alternative", "investigation should not get alternatives tip")
@@ -3569,7 +3587,7 @@ func TestComputeMissingFields_SecurityGetsAltsAndEvidence(t *testing.T) {
 	// Security profile: alternatives expected, evidence expected.
 	// Tips for both should appear when missing.
 	reasoning := "long enough reasoning that exceeds the 100 char threshold for testing purposes padding padding pad"
-	tips := computeMissingFields("security", "chose Argon2id for hashing", 0.7, &reasoning, nil, nil, false, true, true, quality.DefaultStandardDecisionTypes)
+	tips := computeMissingFields("security", "chose Argon2id for hashing", 0.7, &reasoning, nil, nil, false, true, true, quality.DefaultStandardDecisionTypes, nil)
 
 	hasAlts := false
 	hasEvidence := false
@@ -3589,7 +3607,7 @@ func TestComputeMissingFields_ConfidencePenaltyWarning(t *testing.T) {
 	// Security max_confidence_no_evidence = 0.75.
 	// Confidence 0.80 with no evidence should trigger a warning tip.
 	reasoning := "long enough reasoning that exceeds the 100 char threshold for testing purposes padding padding pad"
-	tips := computeMissingFields("security", "chose Argon2id for hashing", 0.80, &reasoning, nil, nil, false, true, true, quality.DefaultStandardDecisionTypes)
+	tips := computeMissingFields("security", "chose Argon2id for hashing", 0.80, &reasoning, nil, nil, false, true, true, quality.DefaultStandardDecisionTypes, nil)
 
 	found := false
 	for _, tip := range tips {
@@ -3604,7 +3622,7 @@ func TestComputeMissingFields_NoConfidencePenaltyWithEvidence(t *testing.T) {
 	// Even though confidence exceeds threshold, having evidence should suppress the warning.
 	reasoning := "long enough reasoning that exceeds the 100 char threshold for testing purposes padding padding pad"
 	evidence := []model.TraceEvidence{{SourceType: "document", Content: "OWASP guideline"}}
-	tips := computeMissingFields("security", "chose Argon2id for hashing", 0.80, &reasoning, nil, evidence, false, true, true, quality.DefaultStandardDecisionTypes)
+	tips := computeMissingFields("security", "chose Argon2id for hashing", 0.80, &reasoning, nil, evidence, false, true, true, quality.DefaultStandardDecisionTypes, nil)
 
 	for _, tip := range tips {
 		assert.NotContains(t, tip, "exceeds max", "confidence penalty should not appear when evidence is provided")
@@ -3612,16 +3630,18 @@ func TestComputeMissingFields_NoConfidencePenaltyWithEvidence(t *testing.T) {
 }
 
 func TestComputeMissingFields_PlanningReasoningIsPrimaryFactor(t *testing.T) {
-	// Planning profile: no alternatives, no evidence → reasoning is the primary factor.
-	tips := computeMissingFields("planning", "split into phases", 0.7, nil, nil, nil, false, true, true, quality.DefaultStandardDecisionTypes)
+	// Scoring is uniform across all decision types: reasoning contributes +30%
+	// even when alternatives/evidence tips are suppressed by the planning profile.
+	tips := computeMissingFields("planning", "split into phases", 0.7, nil, nil, nil, false, true, true, quality.DefaultStandardDecisionTypes, nil)
 
 	found := false
 	for _, tip := range tips {
-		if strings.Contains(tip, "up to 65%") {
+		assert.NotContains(t, tip, "up to 65%", "planning must not report stale non-uniform +up to 65% weight")
+		if strings.Contains(tip, "+30%") {
 			found = true
 		}
 	}
-	assert.True(t, found, "planning should show elevated reasoning weight label, got: %v", tips)
+	assert.True(t, found, "planning should show exact uniform +30%% reasoning weight, got: %v", tips)
 }
 
 func TestHandleResolve_GroupID(t *testing.T) {
@@ -3901,7 +3921,7 @@ func TestHandleResolve_GroupID_WinningAgentMismatch(t *testing.T) {
 
 func TestComputeMissingFields_ArchitectureReasoningWeightLabel(t *testing.T) {
 	// Architecture profile: alternatives and evidence expected → plain 25%.
-	tips := computeMissingFields("architecture", "chose Redis", 0.7, nil, nil, nil, false, true, true, quality.DefaultStandardDecisionTypes)
+	tips := computeMissingFields("architecture", "chose Redis", 0.7, nil, nil, nil, false, true, true, quality.DefaultStandardDecisionTypes, nil)
 
 	found := false
 	for _, tip := range tips {

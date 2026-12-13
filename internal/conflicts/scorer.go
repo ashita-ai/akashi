@@ -50,21 +50,10 @@ const (
 	supersedesReasonMaxDetail = 300
 )
 
-// agentContextString extracts a string value from the agent_context JSONB map.
-// Returns "" if the map is nil, the key is missing, or the value is not a string.
+// agentContextString extracts a string value from the agent_context JSONB map
+// (checking client, server, and flat namespaces via nestedContextString).
 func agentContextString(ctx map[string]any, key string) string {
-	if ctx == nil {
-		return ""
-	}
-	v, ok := ctx[key]
-	if !ok {
-		return ""
-	}
-	s, ok := v.(string)
-	if !ok {
-		return ""
-	}
-	return s
+	return nestedContextString(ctx, key)
 }
 
 // uuidString returns the string representation of a UUID pointer, or "" if nil.
@@ -136,6 +125,10 @@ type Scorer struct {
 	// suppressionSampleRate is the fraction of structurally-suppressed pairs
 	// persisted to suppressed_pair_samples for blind labelling. 0 disables.
 	suppressionSampleRate float64
+
+	// maxGap caps the allowed |ValidFrom_A - ValidFrom_B| temporal gap for
+	// candidate pairs before LLM validation (ADR-017 Decision 5). Zero disables.
+	maxGap time.Duration
 }
 
 // WithCandidateFinder wires a Qdrant-backed CandidateFinder for conflict candidate
@@ -236,6 +229,24 @@ func (s *Scorer) WithCrossEncoder(ce CrossEncoder, threshold float64) *Scorer {
 	s.crossEncoder = ce
 	s.crossEncoderThreshold = threshold
 	return s
+}
+
+// WithMaxGap sets the maximum allowed temporal gap |ValidFrom_A - ValidFrom_B|
+// between a decision and a candidate pair before LLM validation (ADR-017
+// Decision 5). Pairs farther apart than d are skipped. Set to 0 (default) to
+// disable the temporal window prefilter. Negative values are ignored.
+func (s *Scorer) WithMaxGap(d time.Duration) *Scorer {
+	if d >= 0 {
+		s.maxGap = d
+	}
+	return s
+}
+
+func exceedsMaxGap(a, b time.Time, maxGap time.Duration) bool {
+	if maxGap <= 0 {
+		return false
+	}
+	return a.Sub(b).Abs() > maxGap
 }
 
 // NewScorer creates a conflict scorer. If validator is nil, a NoopValidator is
@@ -430,6 +441,30 @@ func (s *Scorer) ScoreForDecision(ctx context.Context, decisionID, orgID uuid.UU
 	s.scoreForDecision(ctx, decisionID, orgID, nil)
 }
 
+type candidateScore struct {
+	cand       model.Decision
+	topicSim   float64
+	outcomeSim float64 // raw outcome embedding cosine similarity (before divergence)
+	bestSig    float64
+	bestDiv    float64
+	bestMethod string
+	bestOutA   string
+	bestOutB   string
+	claimFragA *string
+	claimFragB *string
+	confWeight float64
+	decay      float64
+}
+
+type validationVerdict struct {
+	method           string
+	explanation      *string
+	category         *string
+	severity         *string
+	relationship     *string
+	disputedQuestion *string
+}
+
 // scoreForDecision is the internal implementation. The optional pairCache
 // prevents duplicate LLM calls during backfill when multiple goroutines
 // process different decisions that find each other as candidates.
@@ -447,30 +482,136 @@ func (s *Scorer) scoreForDecision(ctx context.Context, decisionID, orgID uuid.UU
 
 	// Bindings are joined before any text scoring. A declared parameter
 	// collision is exact and does not depend on the two decisions looking
-	// alike, so it must not be gated behind embedding retrieval — the pairs
-	// that declare the same parameter are not necessarily the pairs that
-	// score as similar.
-	s.scoreBindings(ctx, d, orgID)
+	// alike, so it must not be gated behind embedding retrieval. Any pair
+	// that collides on a declared binding is recorded as binding_v1 and
+	// skipped by the Qdrant/LLM loop below.
+	bindingCollided := s.scoreBindings(ctx, d, orgID)
 	if d.Embedding == nil || d.OutcomeEmbedding == nil {
 		s.logger.Debug("conflict scorer: decision lacks embeddings", "decision_id", decisionID)
 		return
 	}
-
 	if s.finder == nil {
 		s.logger.Debug("conflict scorer: no candidate finder configured, skipping", "decision_id", decisionID)
 		return
 	}
 
-	// Build the project scope for candidate search. When the decision has a
-	// project, include it plus any linked projects (via project_links table).
-	// When no project is set, projects stays nil → matches only nil-project decisions.
+	candidates, ok := s.fetchCandidates(ctx, d, decisionID, orgID)
+	if !ok {
+		return // transient lookup/hydration failure — leave unscored so backfill retries
+	}
+	if len(candidates) == 0 {
+		// Clean 0-candidate result: mark scored so backfill stops re-fetching
+		// this decision on every tick.
+		s.markDecisionScored(ctx, decisionID, orgID)
+		return
+	}
+
+	// Build a set of revision chain IDs to exclude. Intentional revisions
+	// (via supersedes_id) are corrections, not conflicts.
+	revisionChain := make(map[uuid.UUID]bool)
+	if chainIDs, err := s.db.GetRevisionChainIDs(ctx, decisionID, orgID); err == nil {
+		for _, id := range chainIDs {
+			revisionChain[id] = true
+		}
+	}
+
+	_, isNoop := s.validator.(NoopValidator)
+	hasScorer := s.pairwiseScorer != nil || !isNoop
+
+	var suppressionSamples []storage.SuppressedPairSample
+	scored, suppressionSamples := s.scoreAndRankCandidates(
+		ctx, d, orgID, candidates, revisionChain, bindingCollided, suppressionSamples,
+	)
+
+	fpRateLookup := s.newFPRateLookup(ctx, orgID)
+	ticketRefsA := extractTicketRefs(d)
+
+	examined := 0
+	inserted := 0
+	for _, sc := range scored {
+		directToScorer := hasScorer && sc.topicSim >= s.decisionTopicSimFloor
+
+		// Early exit: if significance is below the early-exit floor AND this
+		// candidate does not qualify for the directToScorer bypass, skip it.
+		if s.earlyExitFloor > 0 && sc.bestSig < s.earlyExitFloor && !directToScorer {
+			if !hasScorer {
+				s.logger.Debug("conflict scorer: early exit (no scorer)",
+					"decision_id", decisionID,
+					"significance", sc.bestSig,
+					"floor", s.earlyExitFloor,
+					"remaining", len(scored)-examined)
+				break
+			}
+			continue
+		}
+
+		// FP pattern suppression: when the historical FP rate for this
+		// decision type pair exceeds 80%, double the significance threshold.
+		// Only count fpPatternFiltered when the doubled threshold actually
+		// filters out a pair that would otherwise have passed s.threshold.
+		effectiveThreshold := s.threshold
+		fpDoubled := fpRateLookup(d.DecisionType, sc.cand.DecisionType) > 0.80
+		if fpDoubled {
+			effectiveThreshold *= 2.0
+		}
+		if sc.bestSig < effectiveThreshold && !directToScorer {
+			if fpDoubled && sc.bestSig >= s.threshold {
+				s.metrics.fpPatternFiltered.Add(ctx, 1)
+			}
+			continue
+		}
+
+		var suppressed bool
+		suppressed, suppressionSamples = s.evaluateStructuralFilters(
+			ctx, d, sc, directToScorer, suppressionSamples,
+		)
+		if suppressed {
+			continue
+		}
+
+		examined++
+
+		if !isNoop && s.pairwiseScorer == nil && !s.passesCrossEncoder(ctx, decisionID, sc) {
+			continue
+		}
+
+		ticketRefsB := extractTicketRefs(sc.cand)
+		verdict, isConflict := s.validateCandidatePair(
+			ctx, d, sc, ticketRefsA, ticketRefsB, isNoop, cache,
+		)
+		if !isConflict {
+			continue
+		}
+
+		if s.persistConflictVerdict(ctx, d, sc, verdict, ticketRefsA, ticketRefsB, orgID) {
+			inserted++
+		}
+	}
+
+	s.flushSuppressionSamples(ctx, orgID, suppressionSamples)
+	s.metrics.candidatesExamined.Record(ctx, float64(examined))
+	if inserted > 0 {
+		s.logger.Info("conflict scorer: scored conflicts", "decision_id", decisionID, "inserted", inserted)
+	}
+	s.markDecisionScored(ctx, decisionID, orgID)
+}
+
+func (s *Scorer) markDecisionScored(ctx context.Context, decisionID, orgID uuid.UUID) {
+	if err := s.db.MarkDecisionConflictScored(ctx, decisionID, orgID); err != nil {
+		s.logger.Warn("conflict scorer: mark scored failed", "decision_id", decisionID, "error", err)
+	}
+}
+
+// fetchCandidates queries Qdrant for similar decisions and hydrates them from
+// Postgres. Returns (candidates, true) on clean completion (even if 0 candidates
+// were found) and (nil, false) on transient errors so callers skip marking scored.
+func (s *Scorer) fetchCandidates(ctx context.Context, d model.Decision, decisionID, orgID uuid.UUID) ([]model.Decision, bool) {
 	var projects []string
 	if d.Project != nil && *d.Project != "" {
 		projects = []string{*d.Project}
 		linked, err := s.db.LinkedProjects(ctx, orgID, *d.Project, "conflict_scope")
 		if err != nil {
 			s.logger.Warn("conflict scorer: linked projects lookup failed", "decision_id", decisionID, "error", err)
-			// Continue with just the source project — graceful degradation.
 		} else {
 			projects = append(projects, linked...)
 		}
@@ -479,16 +620,12 @@ func (s *Scorer) scoreForDecision(ctx context.Context, decisionID, orgID uuid.UU
 	qdrantResults, err := s.finder.FindSimilar(ctx, orgID, d.Embedding.Slice(), decisionID, projects, s.candidateLimit)
 	if err != nil {
 		s.logger.Warn("conflict scorer: qdrant find similar failed", "decision_id", decisionID, "error", err)
-		return
+		return nil, false
 	}
 	if len(qdrantResults) == 0 {
-		return
+		return nil, true
 	}
 
-	// Hydrate candidate IDs from Postgres to get full model data
-	// (outcome_embedding, reasoning, agent_context) for the scoring pipeline.
-	// GetDecisionEmbeddings and GetDecisionsByIDs are independent queries on
-	// the same ID set — run them in parallel to halve the latency (#554).
 	neighborIDs := make([]uuid.UUID, len(qdrantResults))
 	for i, r := range qdrantResults {
 		neighborIDs[i] = r.DecisionID
@@ -511,12 +648,9 @@ func (s *Scorer) scoreForDecision(ctx context.Context, decisionID, orgID uuid.UU
 	})
 	if err := g.Wait(); err != nil {
 		s.logger.Warn("conflict scorer: hydrate candidates failed", "decision_id", decisionID, "error", err)
-		return
+		return nil, false
 	}
 
-	// Assemble candidate list: only include decisions present in both maps
-	// (i.e. those that have both embeddings). Re-attach embeddings since
-	// GetDecisionsByIDs doesn't return them.
 	candidates := make([]model.Decision, 0, len(embMap))
 	for id, embs := range embMap {
 		cand, ok := candidateMap[id]
@@ -527,54 +661,41 @@ func (s *Scorer) scoreForDecision(ctx context.Context, decisionID, orgID uuid.UU
 		cand.OutcomeEmbedding = &embs[1]
 		candidates = append(candidates, cand)
 	}
+	return candidates, true
+}
 
-	if len(candidates) == 0 {
-		return
-	}
-
-	// Build a set of revision chain IDs to exclude. Intentional revisions
-	// (via supersedes_id) are corrections, not conflicts.
-	revisionChain := make(map[uuid.UUID]bool)
-	if chainIDs, err := s.db.GetRevisionChainIDs(ctx, decisionID, orgID); err == nil {
-		for _, id := range chainIDs {
-			revisionChain[id] = true
-		}
-	}
-
-	// Check once whether an LLM validator is active. Used both for the
-	// directToLLM bypass below and for the validation gate further down.
-	_, isNoop := s.validator.(NoopValidator)
-	hasScorer := s.pairwiseScorer != nil || !isNoop
-
-	// --- Pre-computation pass: compute cheap significance for all candidates,
-	// then sort descending so the most promising pairs are examined first and
-	// early exit can prune the tail. ---
-	type candidateScore struct {
-		cand       model.Decision
-		topicSim   float64
-		outcomeSim float64 // raw outcome embedding cosine similarity (before divergence)
-		bestSig    float64
-		bestDiv    float64
-		bestMethod string
-		bestOutA   string
-		bestOutB   string
-		claimFragA *string
-		claimFragB *string
-		confWeight float64
-		decay      float64
-	}
-
-	// Structural suppressions sampled for false-negative measurement. Flushed
-	// once after the sorted iteration loop below; nil and allocation-free when
-	// sampling is disabled (the default).
-	var suppressionSamples []storage.SuppressedPairSample
-
+// scoreAndRankCandidates pre-filters candidates (binding collisions, revision
+// chains, temporal max-gap window, confidence floor), computes cheap
+// significance scores, and returns them sorted descending by bestSig.
+func (s *Scorer) scoreAndRankCandidates(
+	ctx context.Context,
+	d model.Decision,
+	orgID uuid.UUID,
+	candidates []model.Decision,
+	revisionChain map[uuid.UUID]bool,
+	bindingCollided map[uuid.UUID]struct{},
+	suppressionSamples []storage.SuppressedPairSample,
+) ([]candidateScore, []storage.SuppressedPairSample) {
 	scored := make([]candidateScore, 0, len(candidates))
 	for _, cand := range candidates {
 		if cand.OutcomeEmbedding == nil {
 			continue
 		}
+		if _, hasBinding := bindingCollided[cand.ID]; hasBinding {
+			s.logger.Debug("conflict scorer: skipping LLM scoring for binding-collided pair",
+				"decision_a", d.ID, "decision_b", cand.ID)
+			continue
+		}
 		if revisionChain[cand.ID] {
+			continue
+		}
+		if exceedsMaxGap(d.ValidFrom, cand.ValidFrom, s.maxGap) {
+			if s.metrics.maxGapFiltered != nil {
+				s.metrics.maxGapFiltered.Add(ctx, 1)
+			}
+			s.logger.Debug("conflict scorer: temporal max-gap filter skipped pair",
+				"decision_a", d.ID, "decision_b", cand.ID,
+				"gap", d.ValidFrom.Sub(cand.ValidFrom).Abs(), "max_gap", s.maxGap)
 			continue
 		}
 
@@ -582,14 +703,13 @@ func (s *Scorer) scoreForDecision(ctx context.Context, decisionID, orgID uuid.UU
 		// have very low confidence. Applied before cosine similarity to save CPU.
 		if float64(d.Confidence)*float64(cand.Confidence) < confidenceFloorProduct {
 			s.metrics.confidenceFloorFiltered.Add(ctx, 1)
-			s.sampleSuppression(&suppressionSamples, ruleConfidenceFloor, decisionID, cand.ID)
+			s.sampleSuppression(&suppressionSamples, ruleConfidenceFloor, d.ID, cand.ID)
 			continue
 		}
 
 		topicSim := cosineSimilarity(d.Embedding.Slice(), cand.Embedding.Slice())
 		s.metrics.candidatesEvaluated.Add(ctx, 1)
 
-		// Full-outcome scoring.
 		outcomeSim := cosineSimilarity(d.OutcomeEmbedding.Slice(), cand.OutcomeEmbedding.Slice())
 		outcomeDiv := math.Max(0, 1.0-outcomeSim)
 		outcomeSig := topicSim * outcomeDiv
@@ -600,9 +720,8 @@ func (s *Scorer) scoreForDecision(ctx context.Context, decisionID, orgID uuid.UU
 		bestOutA := d.Outcome
 		bestOutB := cand.Outcome
 
-		// Claim-level scoring for high topic-similarity pairs.
 		var claimFragA, claimFragB *string
-		if topicSim >= s.decisionTopicSimFloor {
+		if s.db != nil && topicSim >= s.decisionTopicSimFloor {
 			claimSig, claimDiv, claimA, claimB := s.bestClaimConflict(ctx, d.ID, cand.ID, orgID, topicSim)
 			if claimSig > bestSig {
 				bestSig = claimSig
@@ -616,11 +735,9 @@ func (s *Scorer) scoreForDecision(ctx context.Context, decisionID, orgID uuid.UU
 			}
 		}
 
-		// Confidence weighting.
 		confWeight := math.Sqrt(float64(d.Confidence) * float64(cand.Confidence))
 		bestSig *= confWeight
 
-		// Temporal decay.
 		decay := 1.0
 		if s.decayLambda > 0 {
 			daysBetween := math.Abs(d.ValidFrom.Sub(cand.ValidFrom).Hours() / 24)
@@ -644,17 +761,18 @@ func (s *Scorer) scoreForDecision(ctx context.Context, decisionID, orgID uuid.UU
 		})
 	}
 
-	// Sort candidates by pre-computed significance descending so the
-	// most promising pairs are examined first and early exit is effective.
 	sort.Slice(scored, func(i, j int) bool {
 		return scored[i].bestSig > scored[j].bestSig
 	})
+	return scored, suppressionSamples
+}
 
-	// --- FP pattern cache: lazy-loaded historical FP rates by decision type pair ---
+// newFPRateLookup builds a per-run lazy cache of historical FP rates by
+// normalized decision-type pair.
+func (s *Scorer) newFPRateLookup(ctx context.Context, orgID uuid.UUID) func(typeA, typeB string) float64 {
 	type typePairKey struct{ a, b string }
 	fpRateCache := make(map[typePairKey]float64)
-	fpRateLookup := func(typeA, typeB string) float64 {
-		// Normalize order so (A,B) and (B,A) share a cache entry.
+	return func(typeA, typeB string) float64 {
 		a, b := strings.ToLower(typeA), strings.ToLower(typeB)
 		if a > b {
 			a, b = b, a
@@ -671,663 +789,504 @@ func (s *Scorer) scoreForDecision(ctx context.Context, decisionID, orgID uuid.UU
 		fpRateCache[key] = rate
 		return rate
 	}
+}
 
-	// --- Sorted iteration with early exit ---
-	examined := 0
-	inserted := 0
-	for _, sc := range scored {
-		// High-topic-similarity pairs bypass the cosine-divergence significance
-		// gate when an LLM validator or external pairwise scorer is active.
-		// Bi-encoders cannot detect stance opposition for same-topic decisions
-		// ("X is correct" vs "X is wrong" embed close together). The LLM is the
-		// right classifier for this. See: NLI literature on bi-encoder limits.
-		directToScorer := hasScorer && sc.topicSim >= s.decisionTopicSimFloor
+// evaluateStructuralFilters runs the ordered pre-LLM structural suppression
+// rules. Returns (true, updatedSamples) if the pair is suppressed.
+func (s *Scorer) evaluateStructuralFilters(
+	ctx context.Context,
+	d model.Decision,
+	sc candidateScore,
+	directToScorer bool,
+	suppressionSamples []storage.SuppressedPairSample,
+) (bool, []storage.SuppressedPairSample) {
+	decisionID := d.ID
 
-		// Early exit: if significance is below the early-exit floor AND this
-		// candidate does not qualify for the directToScorer bypass, skip it.
-		// When no scorer is active, no candidate can bypass, so we can break
-		// immediately (all remaining candidates are worse). When a scorer IS
-		// active, later candidates with high topicSim might still qualify via
-		// the bypass, so we continue instead of break.
-		if s.earlyExitFloor > 0 && sc.bestSig < s.earlyExitFloor && !directToScorer {
-			if !hasScorer {
-				s.logger.Debug("conflict scorer: early exit (no scorer)",
-					"decision_id", decisionID,
-					"significance", sc.bestSig,
-					"floor", s.earlyExitFloor,
-					"remaining", len(scored)-examined)
-				break
-			}
-			continue
+	if isComplementaryWorkflowPair(d, sc.cand) {
+		s.metrics.workflowFiltered.Add(ctx, 1)
+		s.logger.Debug("conflict scorer: workflow filter suppressed pair",
+			"decision_a", decisionID, "decision_b", sc.cand.ID,
+			"type_a", d.DecisionType, "type_b", sc.cand.DecisionType,
+			"agent_a", d.AgentID, "agent_b", sc.cand.AgentID)
+		s.sampleSuppression(&suppressionSamples, ruleWorkflow, decisionID, sc.cand.ID)
+		return true, suppressionSamples
+	}
+
+	if isCoordinatedChange(d, sc.cand) {
+		s.metrics.coordinatedFiltered.Add(ctx, 1)
+		s.logger.Debug("conflict scorer: coordinated change filter suppressed pair",
+			"decision_a", decisionID, "decision_b", sc.cand.ID,
+			"agent_a", d.AgentID, "agent_b", sc.cand.AgentID)
+		s.sampleSuppression(&suppressionSamples, ruleCoordinatedChange, decisionID, sc.cand.ID)
+		return true, suppressionSamples
+	}
+
+	if isCrossBranchMechanical(d, sc.cand) {
+		s.metrics.crossBranchFiltered.Add(ctx, 1)
+		s.logger.Debug("conflict scorer: cross-branch mechanical filter suppressed pair",
+			"decision_a", decisionID, "decision_b", sc.cand.ID,
+			"branch_a", extractGitBranch(d.AgentContext),
+			"branch_b", extractGitBranch(sc.cand.AgentContext))
+		s.sampleSuppression(&suppressionSamples, ruleCrossBranchMechanical, decisionID, sc.cand.ID)
+		return true, suppressionSamples
+	}
+
+	if isSameBranchSelfCorrection(d, sc.cand) {
+		s.metrics.selfCorrectionFiltered.Add(ctx, 1)
+		s.logger.Debug("conflict scorer: same-branch self-correction suppressed pair",
+			"decision_a", decisionID, "decision_b", sc.cand.ID,
+			"agent_id", d.AgentID,
+			"branch", extractGitBranch(d.AgentContext))
+		s.sampleSuppression(&suppressionSamples, ruleSelfCorrection, decisionID, sc.cand.ID)
+		return true, suppressionSamples
+	}
+
+	if isSameAgentSameTicketRefinement(d, sc.cand) {
+		s.metrics.supersedesCandidateFiltered.Add(ctx, 1)
+		ticket := extractTicketRef(d)
+		s.logger.Debug("conflict scorer: same-agent same-ticket refinement suppressed pair",
+			"decision_a", decisionID, "decision_b", sc.cand.ID,
+			"agent_id", d.AgentID,
+			"ticket_ref", ticket)
+		s.recordSupersedesSuggestion(ctx, d, sc.cand, sc.topicSim, ticket)
+		s.sampleSuppression(&suppressionSamples, ruleSupersedesRefinement, decisionID, sc.cand.ID)
+		return true, suppressionSamples
+	}
+
+	if isCrossAgentPrecedentRefinement(d, sc.cand) {
+		s.metrics.crossAgentPrecedentFiltered.Add(ctx, 1)
+		s.logger.Debug("conflict scorer: cross-agent precedent refinement suppressed pair",
+			"decision_a", decisionID, "decision_b", sc.cand.ID,
+			"agent_a", d.AgentID, "agent_b", sc.cand.AgentID,
+			"ticket_ref", extractTicketRef(d))
+		s.sampleSuppression(&suppressionSamples, ruleCrossAgentPrecedent, decisionID, sc.cand.ID)
+		return true, suppressionSamples
+	}
+
+	if isTemporalReassessment(d, sc.cand) {
+		s.metrics.temporalReassessmentFiltered.Add(ctx, 1)
+		s.logger.Debug("conflict scorer: temporal re-assessment suppressed pair",
+			"decision_a", decisionID, "decision_b", sc.cand.ID,
+			"type_a", d.DecisionType, "type_b", sc.cand.DecisionType,
+			"project", derefString(d.Project),
+			"delta", d.ValidFrom.Sub(sc.cand.ValidFrom).Abs())
+		s.sampleSuppression(&suppressionSamples, ruleTemporalReassessment, decisionID, sc.cand.ID)
+		return true, suppressionSamples
+	}
+
+	if isOperationalStateProgression(d, sc.cand) {
+		s.metrics.operationalProgressionFiltered.Add(ctx, 1)
+		s.logger.Debug("conflict scorer: operational state-progression suppressed pair",
+			"decision_a", decisionID, "decision_b", sc.cand.ID,
+			"type_a", d.DecisionType, "type_b", sc.cand.DecisionType,
+			"project", derefString(d.Project),
+			"delta", d.ValidFrom.Sub(sc.cand.ValidFrom).Abs())
+		s.sampleSuppression(&suppressionSamples, ruleOperationalProgression, decisionID, sc.cand.ID)
+		return true, suppressionSamples
+	}
+
+	if isDisjointWorkItem(d, sc.cand) {
+		s.metrics.disjointWorkItemFiltered.Add(ctx, 1)
+		s.logger.Debug("conflict scorer: disjoint work-item filter suppressed pair",
+			"decision_a", decisionID, "decision_b", sc.cand.ID,
+			"type_a", d.DecisionType, "type_b", sc.cand.DecisionType,
+			"project", derefString(d.Project),
+			"refs_a", extractWorkItemRefs(d), "refs_b", extractWorkItemRefs(sc.cand))
+		s.sampleSuppression(&suppressionSamples, ruleDisjointWorkItem, decisionID, sc.cand.ID)
+		return true, suppressionSamples
+	}
+
+	if isDisjointResource(d, sc.cand) {
+		s.metrics.disjointResourceFiltered.Add(ctx, 1)
+		s.logger.Debug("conflict scorer: disjoint resource filter suppressed pair",
+			"decision_a", decisionID, "decision_b", sc.cand.ID,
+			"type_a", d.DecisionType, "type_b", sc.cand.DecisionType,
+			"project", derefString(d.Project),
+			"refs_a", extractResourceRefs(d), "refs_b", extractResourceRefs(sc.cand))
+		s.sampleSuppression(&suppressionSamples, ruleDisjointResource, decisionID, sc.cand.ID)
+		return true, suppressionSamples
+	}
+
+	if s.outcomeSimFloor > 0 && sc.outcomeSim >= s.outcomeSimFloor &&
+		sc.bestMethod != "claim" && !directToScorer {
+		s.metrics.outcomeSimFiltered.Add(ctx, 1)
+		s.logger.Debug("conflict scorer: outcome similarity floor suppressed pair",
+			"decision_a", decisionID, "decision_b", sc.cand.ID,
+			"outcome_sim", sc.outcomeSim, "floor", s.outcomeSimFloor)
+		s.sampleSuppression(&suppressionSamples, ruleOutcomeSimFloor, decisionID, sc.cand.ID)
+		return true, suppressionSamples
+	}
+
+	return false, suppressionSamples
+}
+
+// passesCrossEncoder evaluates the optional cross-encoder reranker. Fails open
+// on errors so LLM validation acts as the fallback.
+func (s *Scorer) passesCrossEncoder(ctx context.Context, decisionID uuid.UUID, sc candidateScore) bool {
+	if s.crossEncoder == nil {
+		return true
+	}
+	ceScore, ceErr := s.crossEncoder.ScoreContradiction(ctx, sc.bestOutA, sc.bestOutB)
+	switch {
+	case ceErr != nil:
+		s.logger.Warn("conflict scorer: cross-encoder failed, falling back to LLM",
+			"error", ceErr, "decision_a", decisionID, "decision_b", sc.cand.ID)
+		return true
+	case ceScore < s.crossEncoderThreshold:
+		s.logger.Debug("conflict scorer: cross-encoder filtered out pair",
+			"score", ceScore, "threshold", s.crossEncoderThreshold,
+			"decision_a", decisionID, "decision_b", sc.cand.ID)
+		return false
+	default:
+		s.logger.Debug("conflict scorer: cross-encoder passed pair to LLM",
+			"score", ceScore, "threshold", s.crossEncoderThreshold,
+			"decision_a", decisionID, "decision_b", sc.cand.ID)
+		return true
+	}
+}
+
+// validateCandidatePair runs the confirmation gate: external pairwise scorer,
+// built-in LLM validator (including supersession suggestion routing), or noop
+// claim-level confirmation.
+func (s *Scorer) validateCandidatePair(
+	ctx context.Context,
+	d model.Decision,
+	sc candidateScore,
+	ticketRefsA, ticketRefsB []string,
+	isNoop bool,
+	cache *pairCache,
+) (validationVerdict, bool) {
+	cand := sc.cand
+	decisionID := d.ID
+
+	switch {
+	case s.pairwiseScorer != nil:
+		if cache != nil && cache.checkAndMark(decisionID, cand.ID) {
+			s.logger.Debug("conflict scorer: pair already evaluated, skipping external scorer call",
+				"decision_a", decisionID, "decision_b", cand.ID)
+			return validationVerdict{}, false
 		}
-
-		// FP pattern suppression: when the historical FP rate for this
-		// decision type pair exceeds 80%, double the significance threshold.
-		// This creates a feedback loop from labeled data — type pairs that
-		// consistently produce false positives get stricter gating.
-		effectiveThreshold := s.threshold
-		fpRate := fpRateLookup(d.DecisionType, sc.cand.DecisionType)
-		if fpRate > 0.80 {
-			effectiveThreshold *= 2.0
-			s.metrics.fpPatternFiltered.Add(ctx, 1)
-		}
-		if sc.bestSig < effectiveThreshold && !directToScorer {
-			continue
-		}
-
-		// Complementary workflow filter: suppress conflict creation when the
-		// pair matches a structural pattern (review→fix, same-agent refinement,
-		// or non-superseding precedent chain). Applied after scoring but before
-		// the confirmation gate to save LLM cost and eliminate false positives
-		// that embedding math cannot distinguish from genuine conflicts.
-		// Precedent-linked pairs with supersession keywords pass through (#452).
-		if isComplementaryWorkflowPair(d, sc.cand) {
-			s.metrics.workflowFiltered.Add(ctx, 1)
-			s.logger.Debug("conflict scorer: workflow filter suppressed pair",
-				"decision_a", decisionID, "decision_b", sc.cand.ID,
-				"type_a", d.DecisionType, "type_b", sc.cand.DecisionType,
-				"agent_a", d.AgentID, "agent_b", sc.cand.AgentID)
-			s.sampleSuppression(&suppressionSamples, ruleWorkflow, decisionID, sc.cand.ID)
-			continue
-		}
-
-		// Coordinated change filter: suppress conflict when decisions share
-		// the same commit, PR, or branch (within a temporal window). Two
-		// decisions from the same commit/PR are coordinated by definition —
-		// they implement the same change across different layers (model,
-		// handler, storage, UI, docs) and are complementary, not contradictory.
-		// See issue #517 for the false positive analysis motivating this.
-		if isCoordinatedChange(d, sc.cand) {
-			s.metrics.coordinatedFiltered.Add(ctx, 1)
-			s.logger.Debug("conflict scorer: coordinated change filter suppressed pair",
-				"decision_a", decisionID, "decision_b", sc.cand.ID,
-				"agent_a", d.AgentID, "agent_b", sc.cand.AgentID)
-			s.sampleSuppression(&suppressionSamples, ruleCoordinatedChange, decisionID, sc.cand.ID)
-			continue
-		}
-
-		// Cross-branch mechanical operation filter: suppress conflict when two
-		// decisions on different branches both describe mechanical operations
-		// (migration renumbering, rebase conflict resolution). These are
-		// parallel correct work, not disagreement. See issue #692.
-		if isCrossBranchMechanical(d, sc.cand) {
-			s.metrics.crossBranchFiltered.Add(ctx, 1)
-			s.logger.Debug("conflict scorer: cross-branch mechanical filter suppressed pair",
-				"decision_a", decisionID, "decision_b", sc.cand.ID,
-				"branch_a", nestedContextString(d.AgentContext, "git_branch"),
-				"branch_b", nestedContextString(sc.cand.AgentContext, "git_branch"))
-			s.sampleSuppression(&suppressionSamples, ruleCrossBranchMechanical, decisionID, sc.cand.ID)
-			continue
-		}
-
-		// Same-branch self-correction filter: when the same agent revises
-		// their own decision on the same branch, this is iterative refinement
-		// rather than a self-contradiction. Auto-suppress before LLM call.
-		// See issue #692 §3.
-		if isSameBranchSelfCorrection(d, sc.cand) {
-			s.metrics.selfCorrectionFiltered.Add(ctx, 1)
-			s.logger.Debug("conflict scorer: same-branch self-correction suppressed pair",
-				"decision_a", decisionID, "decision_b", sc.cand.ID,
-				"agent_id", d.AgentID,
-				"branch", nestedContextString(d.AgentContext, "git_branch"))
-			s.sampleSuppression(&suppressionSamples, ruleSelfCorrection, decisionID, sc.cand.ID)
-			continue
-		}
-
-		// Same-agent same-ticket refinement filter: when the same agent
-		// traces a refinement of their own prior decision on the same ticket
-		// without setting supersedes_id, treat it as a missed-link refinement
-		// rather than a self-contradiction. Broader than the same-branch
-		// filter above — refinements can span branches (e.g. layer-2 PR
-		// followed by layer-3 PR on the same ticket).
-		// See issue #709; the suggestion record (PR-2, #710) is written
-		// below so akashi_check can surface it on the agent's next call.
-		if isSameAgentSameTicketRefinement(d, sc.cand) {
-			s.metrics.supersedesCandidateFiltered.Add(ctx, 1)
-			ticket := extractTicketRef(d)
-			s.logger.Debug("conflict scorer: same-agent same-ticket refinement suppressed pair",
-				"decision_a", decisionID, "decision_b", sc.cand.ID,
-				"agent_id", d.AgentID,
-				"ticket_ref", ticket)
-			s.recordSupersedesSuggestion(ctx, d, sc.cand, sc.topicSim, ticket)
-			s.sampleSuppression(&suppressionSamples, ruleSupersedesRefinement, decisionID, sc.cand.ID)
-			continue
-		}
-
-		// Cross-agent precedent-linked refinement filter: when two different
-		// agents trace decisions on the same ticket and one explicitly cites
-		// the other via precedent_ref, the cite IS the declaration that the
-		// later decision builds on the earlier — even when the LLM validator
-		// (which already sees PrecedentLinked, see validator.go) classifies
-		// them as contradiction because the outcomes mention competing
-		// implementation details. The agent's explicit cite is a stronger
-		// signal than the LLM's inference. Bails on supersession keywords so
-		// declared reversals still reach the validator.
-		if isCrossAgentPrecedentRefinement(d, sc.cand) {
-			s.metrics.crossAgentPrecedentFiltered.Add(ctx, 1)
-			s.logger.Debug("conflict scorer: cross-agent precedent refinement suppressed pair",
-				"decision_a", decisionID, "decision_b", sc.cand.ID,
-				"agent_a", d.AgentID, "agent_b", sc.cand.AgentID,
-				"ticket_ref", extractTicketRef(d))
-			s.sampleSuppression(&suppressionSamples, ruleCrossAgentPrecedent, decisionID, sc.cand.ID)
-			continue
-		}
-
-		// Temporal re-assessment filter: two review-type decisions on the
-		// same project, recorded sufficiently far apart with no precedent
-		// link, are re-measurements rather than contradictions. Quantitative
-		// metrics in assessments (FP rates, scores, percentages) drift over
-		// time without invalidating earlier snapshots. See issue #705.
-		if isTemporalReassessment(d, sc.cand) {
-			s.metrics.temporalReassessmentFiltered.Add(ctx, 1)
-			s.logger.Debug("conflict scorer: temporal re-assessment suppressed pair",
-				"decision_a", decisionID, "decision_b", sc.cand.ID,
-				"type_a", d.DecisionType, "type_b", sc.cand.DecisionType,
-				"project", derefString(d.Project),
-				"delta", d.ValidFrom.Sub(sc.cand.ValidFrom).Abs())
-			s.sampleSuppression(&suppressionSamples, ruleTemporalReassessment, decisionID, sc.cand.ID)
-			continue
-		}
-
-		// Operational state-progression filter: two operational-execution
-		// decisions on the same project, recorded far apart with no reversal
-		// vocabulary and no precedent link, are sequential steps in an incident
-		// timeline rather than a contradiction. Operational sibling of the
-		// temporal re-assessment filter above — operational state mutates over
-		// time the way measured metrics drift over time, so an action recorded
-		// long ago does not contradict a later one on the same system. This is
-		// the dominant live FP class (2026-06 cross-ticket pgstream/CDC
-		// over-clustering audit). See isOperationalStateProgression.
-		if isOperationalStateProgression(d, sc.cand) {
-			s.metrics.operationalProgressionFiltered.Add(ctx, 1)
-			s.logger.Debug("conflict scorer: operational state-progression suppressed pair",
-				"decision_a", decisionID, "decision_b", sc.cand.ID,
-				"type_a", d.DecisionType, "type_b", sc.cand.DecisionType,
-				"project", derefString(d.Project),
-				"delta", d.ValidFrom.Sub(sc.cand.ValidFrom).Abs())
-			s.sampleSuppression(&suppressionSamples, ruleOperationalProgression, decisionID, sc.cand.ID)
-			continue
-		}
-
-		// Disjoint work-item filter: two work-item-scoped decisions (reviews,
-		// plans) on the same project that reference entirely different work
-		// items — different PRs or different tickets — examine different
-		// code/scope and cannot contradict each other. This is the structural,
-		// PR-aware escalation of the disjoint-ticket validator prompt hint
-		// (eef7eb2c), which the LLM ignored on dense shared-subsystem
-		// vocabulary; it is the dominant 2026-06-23 false-positive class (9 of
-		// 19 open) and the mechanism behind the single-review fan-out (a review
-		// of "PR #1539" matched against nine other-PR/-ticket decisions).
-		// Direction-setting types are excluded so genuine design forks stay
-		// detectable. See isDisjointWorkItem.
-		if isDisjointWorkItem(d, sc.cand) {
-			s.metrics.disjointWorkItemFiltered.Add(ctx, 1)
-			s.logger.Debug("conflict scorer: disjoint work-item filter suppressed pair",
-				"decision_a", decisionID, "decision_b", sc.cand.ID,
-				"type_a", d.DecisionType, "type_b", sc.cand.DecisionType,
-				"project", derefString(d.Project),
-				"refs_a", extractWorkItemRefs(d), "refs_b", extractWorkItemRefs(sc.cand))
-			s.sampleSuppression(&suppressionSamples, ruleDisjointWorkItem, decisionID, sc.cand.ID)
-			continue
-		}
-
-		// Disjoint resource filter: two operational/investigation decisions on
-		// the same project that reference entirely different infrastructure
-		// resources — different connector_/org_ identifiers — act on different
-		// data planes and cannot contradict. This is the resource-identity
-		// sibling of the disjoint work-item filter above: live incident-recovery
-		// traces carry no PR/ticket ref, so that filter never sees them; they
-		// name a connector_/org_ token instead. Dominant live FP class
-		// (2026-06-24 cross-connector restart-storm over-clustering). Direction-
-		// setting types are excluded and the data-loss guard is preserved so
-		// genuine forks and data-safety pairs still reach the validator. See
-		// isDisjointResource.
-		if isDisjointResource(d, sc.cand) {
-			s.metrics.disjointResourceFiltered.Add(ctx, 1)
-			s.logger.Debug("conflict scorer: disjoint resource filter suppressed pair",
-				"decision_a", decisionID, "decision_b", sc.cand.ID,
-				"type_a", d.DecisionType, "type_b", sc.cand.DecisionType,
-				"project", derefString(d.Project),
-				"refs_a", extractResourceRefs(d), "refs_b", extractResourceRefs(sc.cand))
-			s.sampleSuppression(&suppressionSamples, ruleDisjointResource, decisionID, sc.cand.ID)
-			continue
-		}
-
-		// Outcome similarity floor: when outcome embeddings are nearly
-		// identical AND the pair did not qualify for the directToScorer
-		// bypass, suppress as complementary. This catches coordinated
-		// changes without PR/commit metadata (the fallback for #517).
-		// Threshold is calibrated from the same basis as claimDivFloor
-		// (see defaultOutcomeSimFloor). 0 disables.
-		//
-		// Two exceptions prevent this from suppressing genuine conflicts:
-		// 1. directToScorer pairs are exempt: the bypass exists to handle
-		//    bi-encoder stance blindness ("X is correct" vs "X is wrong"
-		//    embed close together). The LLM is the right classifier for these.
-		// 2. claim-level divergence: when claim-level scoring found genuine
-		//    disagreement, claims provide a more precise signal than
-		//    full-outcome similarity.
-		if s.outcomeSimFloor > 0 && sc.outcomeSim >= s.outcomeSimFloor &&
-			sc.bestMethod != "claim" && !directToScorer {
-			s.metrics.outcomeSimFiltered.Add(ctx, 1)
-			s.logger.Debug("conflict scorer: outcome similarity floor suppressed pair",
-				"decision_a", decisionID, "decision_b", sc.cand.ID,
-				"outcome_sim", sc.outcomeSim, "floor", s.outcomeSimFloor)
-			s.sampleSuppression(&suppressionSamples, ruleOutcomeSimFloor, decisionID, sc.cand.ID)
-			continue
-		}
-
-		examined++
-
-		cand := sc.cand
-		ticketRefsA := extractTicketRefs(d)
-		ticketRefsB := extractTicketRefs(cand)
-
-		// Cross-encoder reranking: pre-filter before expensive LLM validation.
-		// Only applies to the built-in LLM path — skipped when using the
-		// enterprise pairwise scorer or when no LLM validator is configured.
-		if s.crossEncoder != nil && s.pairwiseScorer == nil && !isNoop {
-			ceScore, ceErr := s.crossEncoder.ScoreContradiction(ctx, sc.bestOutA, sc.bestOutB)
-			switch {
-			case ceErr != nil:
-				// Fail-open: cross-encoder failure means proceed to LLM as fallback.
-				s.logger.Warn("conflict scorer: cross-encoder failed, falling back to LLM",
-					"error", ceErr, "decision_a", decisionID, "decision_b", cand.ID)
-			case ceScore < s.crossEncoderThreshold:
-				s.logger.Debug("conflict scorer: cross-encoder filtered out pair",
-					"score", ceScore, "threshold", s.crossEncoderThreshold,
-					"decision_a", decisionID, "decision_b", cand.ID)
-				continue
-			default:
-				s.logger.Debug("conflict scorer: cross-encoder passed pair to LLM",
-					"score", ceScore, "threshold", s.crossEncoderThreshold,
-					"decision_a", decisionID, "decision_b", cand.ID)
-			}
-		}
-
-		// Confirmation gate: classify the candidate pair as conflict or not.
-		// Priority: (1) external pairwise scorer, (2) built-in LLM validator,
-		// (3) noop with claim-level confirmation.
-		bestMethod := sc.bestMethod
-		var explanation *string
-		var category, severity, relationship, disputedQuestion *string
-
-		switch {
-		case s.pairwiseScorer != nil:
-			// External pairwise scorer (enterprise override).
-			if cache != nil && cache.checkAndMark(decisionID, cand.ID) {
-				s.logger.Debug("conflict scorer: pair already evaluated, skipping external scorer call",
-					"decision_a", decisionID, "decision_b", cand.ID)
-				continue
-			}
-			llmStart := time.Now()
-			extScore, extExpl, err := s.pairwiseScorer.ScorePair(ctx, d, cand)
-			s.metrics.llmCallDuration.Record(ctx, float64(time.Since(llmStart).Milliseconds()))
-			if err != nil {
-				result := "error"
-				if errors.Is(err, context.DeadlineExceeded) {
-					result = "timeout"
-				}
-				s.metrics.llmCalls.Add(ctx, 1, metric.WithAttributes(
-					attribute.String("result", result),
-					attribute.String("validator", "external"),
-				))
-				s.logger.Warn("conflict scorer: external pairwise scorer failed, skipping candidate",
-					"error", err, "decision_a", decisionID, "decision_b", cand.ID)
-				continue // fail-safe: don't insert unscored conflicts
+		llmStart := time.Now()
+		extScore, extExpl, err := s.pairwiseScorer.ScorePair(ctx, d, cand)
+		s.metrics.llmCallDuration.Record(ctx, float64(time.Since(llmStart).Milliseconds()))
+		if err != nil {
+			result := "error"
+			if errors.Is(err, context.DeadlineExceeded) {
+				result = "timeout"
 			}
 			s.metrics.llmCalls.Add(ctx, 1, metric.WithAttributes(
-				attribute.String("result", "success"),
+				attribute.String("result", result),
 				attribute.String("validator", "external"),
 			))
-			if extScore <= 0 {
-				s.logger.Debug("conflict scorer: external scorer classified as non-conflict",
-					"decision_a", decisionID, "decision_b", cand.ID)
-				continue
-			}
-			bestMethod = "external"
-			if extExpl != "" {
-				explanation = &extExpl
-			}
+			s.logger.Warn("conflict scorer: external pairwise scorer failed, skipping candidate",
+				"error", err, "decision_a", decisionID, "decision_b", cand.ID)
+			return validationVerdict{}, false
+		}
+		s.metrics.llmCalls.Add(ctx, 1, metric.WithAttributes(
+			attribute.String("result", "success"),
+			attribute.String("validator", "external"),
+		))
+		if extScore <= 0 {
+			s.logger.Debug("conflict scorer: external scorer classified as non-conflict",
+				"decision_a", decisionID, "decision_b", cand.ID)
+			return validationVerdict{}, false
+		}
+		v := validationVerdict{method: "external"}
+		if extExpl != "" {
+			v.explanation = &extExpl
+		}
+		return v, true
 
-		case !isNoop:
-			// Built-in LLM validation gate.
-			// Skip LLM call if this pair was already evaluated during backfill.
-			if cache != nil && cache.checkAndMark(decisionID, cand.ID) {
-				s.logger.Debug("conflict scorer: pair already evaluated, skipping LLM call",
-					"decision_a", decisionID, "decision_b", cand.ID)
-				continue
-			}
+	case !isNoop:
+		if cache != nil && cache.checkAndMark(decisionID, cand.ID) {
+			s.logger.Debug("conflict scorer: pair already evaluated, skipping LLM call",
+				"decision_a", decisionID, "decision_b", cand.ID)
+			return validationVerdict{}, false
+		}
 
-			llmStart := time.Now()
-			// A is always d and B is always cand. validatorSideDecision maps the
-			// judge's REPLACES token back through this correspondence — keep them
-			// in sync.
-			result, err := s.validator.Validate(ctx, ValidateInput{
-				OutcomeA:          sc.bestOutA,
-				OutcomeB:          sc.bestOutB,
-				TypeA:             d.DecisionType,
-				TypeB:             cand.DecisionType,
-				AgentA:            d.AgentID,
-				AgentB:            cand.AgentID,
-				CreatedA:          d.ValidFrom,
-				CreatedB:          cand.ValidFrom,
-				ReasoningA:        derefString(d.Reasoning),
-				ReasoningB:        derefString(cand.Reasoning),
-				ProjectA:          derefString(d.Project),
-				ProjectB:          derefString(cand.Project),
-				TaskA:             agentContextString(d.AgentContext, "task"),
-				TaskB:             agentContextString(cand.AgentContext, "task"),
-				SessionIDA:        uuidString(d.SessionID),
-				SessionIDB:        uuidString(cand.SessionID),
-				FullOutcomeA:      d.Outcome,
-				FullOutcomeB:      cand.Outcome,
-				BranchA:           nestedContextString(d.AgentContext, "git_branch"),
-				BranchB:           nestedContextString(cand.AgentContext, "git_branch"),
-				TicketRefsA:       ticketRefsA,
-				TicketRefsB:       ticketRefsB,
-				TopicSimilarity:   sc.topicSim,
-				PrecedentLinked:   isPrecedentLinked(d, cand),
-				OutcomeSimilarity: sc.outcomeSim,
-			})
-			s.metrics.llmCallDuration.Record(ctx, float64(time.Since(llmStart).Milliseconds()))
-			if err != nil {
-				llmResult := "error"
-				if errors.Is(err, context.DeadlineExceeded) {
-					llmResult = "timeout"
-				}
-				s.metrics.llmCalls.Add(ctx, 1, metric.WithAttributes(
-					attribute.String("result", llmResult),
-					attribute.String("validator", s.validatorLabel),
-				))
-				s.logger.Warn("conflict scorer: LLM validation failed, skipping candidate",
-					"error", err, "decision_a", decisionID, "decision_b", cand.ID)
-				continue // fail-safe: don't insert unvalidated conflicts
+		llmStart := time.Now()
+		// A is always d and B is always cand. validatorSideDecision maps the
+		// judge's REPLACES token back through this correspondence — keep them in sync.
+		result, err := s.validator.Validate(ctx, ValidateInput{
+			OutcomeA:          sc.bestOutA,
+			OutcomeB:          sc.bestOutB,
+			TypeA:             d.DecisionType,
+			TypeB:             cand.DecisionType,
+			AgentA:            d.AgentID,
+			AgentB:            cand.AgentID,
+			CreatedA:          d.ValidFrom,
+			CreatedB:          cand.ValidFrom,
+			ReasoningA:        derefString(d.Reasoning),
+			ReasoningB:        derefString(cand.Reasoning),
+			ProjectA:          derefString(d.Project),
+			ProjectB:          derefString(cand.Project),
+			TaskA:             agentContextString(d.AgentContext, "task"),
+			TaskB:             agentContextString(cand.AgentContext, "task"),
+			SessionIDA:        uuidString(d.SessionID),
+			SessionIDB:        uuidString(cand.SessionID),
+			FullOutcomeA:      d.Outcome,
+			FullOutcomeB:      cand.Outcome,
+			BranchA:           extractGitBranch(d.AgentContext),
+			BranchB:           extractGitBranch(cand.AgentContext),
+			TicketRefsA:       ticketRefsA,
+			TicketRefsB:       ticketRefsB,
+			TopicSimilarity:   sc.topicSim,
+			PrecedentLinked:   isPrecedentLinked(d, cand),
+			OutcomeSimilarity: sc.outcomeSim,
+		})
+		s.metrics.llmCallDuration.Record(ctx, float64(time.Since(llmStart).Milliseconds()))
+		if err != nil {
+			llmResult := "error"
+			if errors.Is(err, context.DeadlineExceeded) {
+				llmResult = "timeout"
 			}
 			s.metrics.llmCalls.Add(ctx, 1, metric.WithAttributes(
-				attribute.String("result", "success"),
+				attribute.String("result", llmResult),
 				attribute.String("validator", s.validatorLabel),
 			))
-			// Supersession is a lifecycle event, not a standing disagreement:
-			// the validator judged that one decision explicitly REPLACES the
-			// other (vs CONTRADICTION, where both positions are live and
-			// incompatible). Record it as a supersedes suggestion — which drives
-			// the supersedes_id link on the agent's next akashi_check (#710) and
-			// retires the stale side — instead of opening a conflict a human must
-			// triage. Without this, every "closed PR #1543 as obsolete once the
-			// work merged via #1545" trace opened a conflict against the earlier
-			// plan that proposed #1543: a dominant false-positive class in the
-			// 2026-06-23 open-conflict audit, and the mechanism behind the
-			// never_superseded=3045/3045 trace-health signal (supersessions were
-			// landing in the conflict queue instead of as supersedes links). The
-			// validator still RETURNS "supersession" so the IsConflict-based
-			// precision/recall eval is unchanged; only the scorer's handling of
-			// that verdict changes. Placed before IsConflict() (which counts
-			// supersession as actionable) so supersession never reaches insertion.
-			if result.Relationship == "supersession" {
-				s.metrics.supersessionSuppressed.Add(ctx, 1)
-				s.logger.Debug("conflict scorer: supersession recorded as supersedes suggestion, not opened as conflict",
-					"decision_a", decisionID, "decision_b", cand.ID,
-					"explanation", result.Explanation)
-				s.recordSupersedesSuggestionFromValidator(ctx, d, cand, sc.topicSim, result)
-				continue
-			}
-			if !result.IsConflict() {
-				// A contract downgrade is not the same event as an honest
-				// non-conflict verdict, but both land here. Count it separately —
-				// this branch logs at Debug, which is off at the default info
-				// level, so without the counter a parser or prompt regression that
-				// discards valid verdicts is indistinguishable from a quiet corpus.
-				if result.DowngradedBy != "" {
-					s.metrics.contractDowngraded.Add(ctx, 1,
-						metric.WithAttributes(attribute.String("contract", result.DowngradedBy)))
-					s.logger.Info("conflict scorer: verdict downgraded by parser contract",
-						"decision_a", decisionID, "decision_b", cand.ID,
-						"contract", result.DowngradedBy, "relationship", result.Relationship)
-				}
-				s.logger.Debug("conflict scorer: LLM classified as non-conflict",
-					"decision_a", decisionID, "decision_b", cand.ID,
-					"relationship", result.Relationship, "explanation", result.Explanation)
-				continue
-			}
-			bestMethod = "llm_v2"
-			relationship = &result.Relationship
-			// The disputed question is the validator's justification for a
-			// contradiction verdict and the parser rejects verdicts that cannot
-			// name one, so carrying it onto the record is what makes the
-			// conflict auditable rather than an assertion.
-			if result.SharedQuestion != "" {
-				q := result.SharedQuestion
-				disputedQuestion = &q
-			}
-			if result.Explanation != "" {
-				explanation = &result.Explanation
-			}
-			if result.Category != "" {
-				category = &result.Category
-			}
-			if result.Severity != "" {
-				severity = &result.Severity
-			}
-
-		default:
-			// Noop validator path: require claim-level confirmation.
-			// Full-outcome embeddings are stance-blind ("use Redis" and "avoid
-			// Redis" embed close together). Without an LLM, only claim-level
-			// scoring can distinguish genuine disagreement from topic overlap.
-			// This eliminates the primary source of false positives on the
-			// embedding-only path.
-			if sc.bestMethod != "claim" {
-				s.metrics.noopClaimGateFiltered.Add(ctx, 1)
-				s.logger.Debug("conflict scorer: noop claim gate filtered pair",
-					"decision_a", decisionID, "decision_b", cand.ID,
-					"method", sc.bestMethod, "significance", sc.bestSig)
-				continue
-			}
+			s.logger.Warn("conflict scorer: LLM validation failed, skipping candidate",
+				"error", err, "decision_a", decisionID, "decision_b", cand.ID)
+			return validationVerdict{}, false
 		}
-
-		// Severity fallback: when the LLM/external scorer did not provide
-		// severity, compute it from decision metadata (type tier, confidence,
-		// category). This ensures severity reflects impact independent of the
-		// significance score. See ADR-015.
-		if severity == nil {
-			computed := ComputeSeverity(SeverityInput{
-				DecisionTypeA: d.DecisionType,
-				DecisionTypeB: cand.DecisionType,
-				ConfidenceA:   d.Confidence,
-				ConfidenceB:   cand.Confidence,
-				Category:      derefString(category),
-			})
-			if computed != "" {
-				severity = &computed
-			}
-		}
-
-		kind := model.ConflictKindCrossAgent
-		if d.AgentID == cand.AgentID {
-			kind = model.ConflictKindSelfContradiction
-		}
-		// Always store full outcomes on the conflict record, even when the
-		// claim method won (claim fragments are used as OutcomeA/B in the
-		// ValidateInput for LLM comparison only).
-		// A conflict cannot exist before both decisions exist. Use the later
-		// decision's transaction_time as the earliest possible detection time
-		// for group creation (instead of now()).
-		earliestAt := d.TransactionTime
-		if cand.TransactionTime.After(earliestAt) {
-			earliestAt = cand.TransactionTime
-		}
-
-		c := model.DecisionConflict{
-			ConflictKind:       kind,
-			DecisionAID:        decisionID,
-			DecisionBID:        cand.ID,
-			OrgID:              orgID,
-			AgentA:             d.AgentID,
-			AgentB:             cand.AgentID,
-			DecisionTypeA:      d.DecisionType,
-			DecisionTypeB:      cand.DecisionType,
-			OutcomeA:           d.Outcome,
-			OutcomeB:           cand.Outcome,
-			TopicSimilarity:    ptr(sc.topicSim),
-			OutcomeDivergence:  ptr(sc.bestDiv),
-			Significance:       ptr(sc.bestSig),
-			ScoringMethod:      bestMethod,
-			Explanation:        explanation,
-			Category:           category,
-			Severity:           severity,
-			Relationship:       relationship,
-			ConfidenceWeight:   ptr(sc.confWeight),
-			TemporalDecay:      ptr(sc.decay),
-			Status:             "open",
-			ClaimTextA:         sc.claimFragA,
-			ClaimTextB:         sc.claimFragB,
-			EarliestPossibleAt: &earliestAt,
-			ProjectA:           d.Project,
-			ProjectB:           cand.Project,
-			DisputedQuestion:   disputedQuestion,
-		}
-
-		// Annotate explanation with branch context when both branches are
-		// known. This ensures the stored conflict record surfaces branch
-		// information even when viewing conflicts outside the scorer context.
-		branchA := nestedContextString(d.AgentContext, "git_branch")
-		branchB := nestedContextString(cand.AgentContext, "git_branch")
-		if branchA != "" && branchB != "" && branchA != branchB {
-			note := fmt.Sprintf(" [Branch context: Decision A on %q, Decision B on %q — consider whether this represents parallel work.]", branchA, branchB)
-			if c.Explanation != nil {
-				annotated := *c.Explanation + note
-				c.Explanation = &annotated
-			} else {
-				c.Explanation = &note
-			}
-		}
-		if note := ticketContextNote(ticketRefsA, ticketRefsB); note != "" {
-			if c.Explanation != nil {
-				annotated := *c.Explanation + note
-				c.Explanation = &annotated
-			} else {
-				c.Explanation = &note
-			}
-		}
-
-		// Topic-aware group assignment: find or create a group whose
-		// representative conflict is semantically similar to this one.
-		if d.OutcomeEmbedding != nil {
-			topicLabel := storage.TruncateOutcome(d.Outcome, 120)
-			groupID, grpErr := s.db.FindOrCreateTopicGroup(ctx,
-				orgID, d.AgentID, cand.AgentID, kind,
-				d.DecisionType, *d.OutcomeEmbedding, topicLabel,
-				c.EarliestPossibleAt,
-			)
-			if grpErr != nil {
-				s.logger.Warn("conflict scorer: topic group lookup failed, falling back",
-					"error", grpErr, "decision_a", decisionID, "decision_b", cand.ID)
-			} else {
-				c.GroupID = &groupID
-			}
-		}
-
-		// Transitive group dedup: if both decisions already participate in
-		// open or resolved conflicts within the same group, adding A↔B is
-		// redundant — the group already captures the full disagreement topology.
-		// This eliminates the N×N explosion from supersession chains where
-		// iterative refinements generate O(n²) pairwise conflicts.
-		if c.GroupID != nil {
-			alreadyGrouped, grpErr := s.db.HasGroupParticipation(ctx, orgID, *c.GroupID, decisionID, cand.ID)
-			if grpErr != nil {
-				s.logger.Warn("conflict scorer: group participation check failed",
-					"error", grpErr, "group_id", c.GroupID)
-			} else if alreadyGrouped {
-				s.metrics.transitiveGroupFiltered.Add(ctx, 1)
-				s.logger.Debug("conflict scorer: transitive group dedup suppressed pair",
-					"decision_a", decisionID, "decision_b", cand.ID,
-					"group_id", c.GroupID)
-				continue
-			}
-		}
-
-		// Precedent-aware escalation: check if this conflict contradicts the
-		// winning side of a previously resolved conflict. If so, auto-escalate
-		// to critical severity and link the reopened resolution.
-		if d.OutcomeEmbedding != nil && cand.OutcomeEmbedding != nil {
-			match, matchErr := s.db.FindReopenedResolution(ctx, orgID,
-				decisionID, cand.ID,
-				*d.OutcomeEmbedding, *cand.OutcomeEmbedding,
-				0.80, // similarity threshold
-			)
-			if matchErr != nil {
-				s.logger.Warn("conflict scorer: reopened resolution check failed",
-					"error", matchErr, "decision_a", decisionID, "decision_b", cand.ID)
-			} else if match != nil {
-				c.ReopensResolutionID = &match.ResolutionID
-				critical := "critical"
-				c.Severity = &critical
-
-				// Prepend prior-resolution context to the explanation.
-				priorNote := fmt.Sprintf("ESCALATED: contradicts prior resolution (conflict %s) where %s's approach prevailed.",
-					match.ResolutionID, match.WinningAgent)
-				if c.Explanation != nil {
-					combined := priorNote + " " + *c.Explanation
-					c.Explanation = &combined
-				} else {
-					c.Explanation = &priorNote
-				}
-
-				// Increment times_reopened on the group.
-				if c.GroupID != nil {
-					if incErr := s.db.IncrementGroupTimesReopened(ctx, *c.GroupID, orgID); incErr != nil {
-						s.logger.Warn("conflict scorer: increment times_reopened failed",
-							"error", incErr, "group_id", c.GroupID)
-					}
-				}
-
-				s.logger.Warn("conflict scorer: precedent reopened",
-					"decision_a", decisionID, "decision_b", cand.ID,
-					"prior_resolution", match.ResolutionID,
-					"winning_agent", match.WinningAgent,
-				)
-			}
-		}
-
-		conflictID, err := s.db.InsertScoredConflict(ctx, c)
-		if err != nil {
-			s.logger.Warn("conflict scorer: insert failed", "decision_a", decisionID, "decision_b", cand.ID, "error", err)
-			continue
-		}
-		s.metrics.detected.Add(ctx, 1, metric.WithAttributes(
-			attribute.String("scoring_method", bestMethod),
-			attribute.String("relationship", derefOrUnknown(relationship)),
-			attribute.String("conflict_kind", string(kind)),
-			attribute.String("severity", derefOrUnknown(c.Severity)),
+		s.metrics.llmCalls.Add(ctx, 1, metric.WithAttributes(
+			attribute.String("result", "success"),
+			attribute.String("validator", s.validatorLabel),
 		))
-		s.metrics.significanceDist.Record(ctx, sc.bestSig)
-		inserted++
-
-		notifyPayload := `{"source":"scorer","org_id":"` + orgID.String() + `"}`
-		if c.ReopensResolutionID != nil {
-			notifyPayload = `{"source":"scorer","org_id":"` + orgID.String() +
-				`","event":"conflict_reopened","conflict_id":"` + conflictID.String() +
-				`","reopens_resolution_id":"` + c.ReopensResolutionID.String() + `"}`
+		if result.Relationship == "supersession" {
+			s.metrics.supersessionSuppressed.Add(ctx, 1)
+			s.logger.Debug("conflict scorer: supersession recorded as supersedes suggestion, not opened as conflict",
+				"decision_a", decisionID, "decision_b", cand.ID,
+				"explanation", result.Explanation)
+			s.recordSupersedesSuggestionFromValidator(ctx, d, cand, sc.topicSim, result)
+			return validationVerdict{}, false
 		}
-		if err := s.db.Notify(ctx, storage.ChannelConflicts, notifyPayload); err != nil {
-			s.logger.Debug("conflict scorer: notify failed", "error", err)
+		if !result.IsConflict() {
+			if result.DowngradedBy != "" {
+				s.metrics.contractDowngraded.Add(ctx, 1,
+					metric.WithAttributes(attribute.String("contract", result.DowngradedBy)))
+				s.logger.Info("conflict scorer: verdict downgraded by parser contract",
+					"decision_a", decisionID, "decision_b", cand.ID,
+					"contract", result.DowngradedBy, "relationship", result.Relationship)
+			}
+			s.logger.Debug("conflict scorer: LLM classified as non-conflict",
+				"decision_a", decisionID, "decision_b", cand.ID,
+				"relationship", result.Relationship, "explanation", result.Explanation)
+			return validationVerdict{}, false
+		}
+
+		v := validationVerdict{
+			method:       "llm_v2",
+			relationship: &result.Relationship,
+		}
+		if result.SharedQuestion != "" {
+			q := result.SharedQuestion
+			v.disputedQuestion = &q
+		}
+		if result.Explanation != "" {
+			v.explanation = &result.Explanation
+		}
+		if result.Category != "" {
+			v.category = &result.Category
+		}
+		if result.Severity != "" {
+			v.severity = &result.Severity
+		}
+		return v, true
+
+	default:
+		if sc.bestMethod != "claim" {
+			s.metrics.noopClaimGateFiltered.Add(ctx, 1)
+			s.logger.Debug("conflict scorer: noop claim gate filtered pair",
+				"decision_a", decisionID, "decision_b", cand.ID,
+				"method", sc.bestMethod, "significance", sc.bestSig)
+			return validationVerdict{}, false
+		}
+		return validationVerdict{method: sc.bestMethod}, true
+	}
+}
+
+// persistConflictVerdict enriches, groups, deduplicates, checks precedent
+// reopening, inserts, and notifies for a confirmed conflict verdict.
+func (s *Scorer) persistConflictVerdict(
+	ctx context.Context,
+	d model.Decision,
+	sc candidateScore,
+	verdict validationVerdict,
+	ticketRefsA, ticketRefsB []string,
+	orgID uuid.UUID,
+) bool {
+	cand := sc.cand
+	decisionID := d.ID
+
+	severity := verdict.severity
+	if severity == nil {
+		computed := ComputeSeverity(SeverityInput{
+			DecisionTypeA: d.DecisionType,
+			DecisionTypeB: cand.DecisionType,
+			ConfidenceA:   d.Confidence,
+			ConfidenceB:   cand.Confidence,
+			Category:      derefString(verdict.category),
+		})
+		if computed != "" {
+			severity = &computed
 		}
 	}
 
-	// Reached on every path out of the loop above: the loop contains no return
-	// and its only early exit is the `break` in the early-exit branch.
-	s.flushSuppressionSamples(ctx, orgID, suppressionSamples)
-
-	s.metrics.candidatesExamined.Record(ctx, float64(examined))
-	if inserted > 0 {
-		s.logger.Info("conflict scorer: scored conflicts", "decision_id", decisionID, "inserted", inserted)
+	kind := model.ConflictKindCrossAgent
+	if d.AgentID == cand.AgentID {
+		kind = model.ConflictKindSelfContradiction
+	}
+	earliestAt := d.TransactionTime
+	if cand.TransactionTime.After(earliestAt) {
+		earliestAt = cand.TransactionTime
 	}
 
-	// Mark this decision as scored so the next backfill skips it.
-	if err := s.db.MarkDecisionConflictScored(ctx, decisionID, orgID); err != nil {
-		s.logger.Warn("conflict scorer: mark scored failed", "decision_id", decisionID, "error", err)
+	c := model.DecisionConflict{
+		ConflictKind:       kind,
+		DecisionAID:        decisionID,
+		DecisionBID:        cand.ID,
+		OrgID:              orgID,
+		AgentA:             d.AgentID,
+		AgentB:             cand.AgentID,
+		DecisionTypeA:      d.DecisionType,
+		DecisionTypeB:      cand.DecisionType,
+		OutcomeA:           d.Outcome,
+		OutcomeB:           cand.Outcome,
+		TopicSimilarity:    ptr(sc.topicSim),
+		OutcomeDivergence:  ptr(sc.bestDiv),
+		Significance:       ptr(sc.bestSig),
+		ScoringMethod:      verdict.method,
+		Explanation:        verdict.explanation,
+		Category:           verdict.category,
+		Severity:           severity,
+		Relationship:       verdict.relationship,
+		ConfidenceWeight:   ptr(sc.confWeight),
+		TemporalDecay:      ptr(sc.decay),
+		Status:             "open",
+		ClaimTextA:         sc.claimFragA,
+		ClaimTextB:         sc.claimFragB,
+		EarliestPossibleAt: &earliestAt,
+		ProjectA:           d.Project,
+		ProjectB:           cand.Project,
+		DisputedQuestion:   verdict.disputedQuestion,
 	}
+
+	branchA := extractGitBranch(d.AgentContext)
+	branchB := extractGitBranch(cand.AgentContext)
+	if branchA != "" && branchB != "" && branchA != branchB {
+		note := fmt.Sprintf(" [Branch context: Decision A on %q, Decision B on %q — consider whether this represents parallel work.]", branchA, branchB)
+		appendConflictExplanation(&c, note)
+	}
+	if note := ticketContextNote(ticketRefsA, ticketRefsB); note != "" {
+		appendConflictExplanation(&c, note)
+	}
+
+	if d.Embedding != nil {
+		topicLabel := storage.TruncateOutcome(d.Outcome, 120)
+		groupID, grpErr := s.db.FindOrCreateTopicGroup(ctx,
+			orgID, d.AgentID, cand.AgentID, kind,
+			d.DecisionType, *d.Embedding, topicLabel,
+			c.EarliestPossibleAt,
+		)
+		if grpErr != nil {
+			s.logger.Warn("conflict scorer: topic group lookup failed, falling back",
+				"error", grpErr, "decision_a", decisionID, "decision_b", cand.ID)
+		} else {
+			c.GroupID = &groupID
+		}
+	}
+
+	if c.GroupID != nil {
+		alreadyGrouped, grpErr := s.db.HasGroupParticipation(ctx, orgID, *c.GroupID, decisionID, cand.ID)
+		if grpErr != nil {
+			s.logger.Warn("conflict scorer: group participation check failed",
+				"error", grpErr, "group_id", c.GroupID)
+		} else if alreadyGrouped {
+			s.metrics.transitiveGroupFiltered.Add(ctx, 1)
+			s.logger.Debug("conflict scorer: transitive group dedup suppressed pair",
+				"decision_a", decisionID, "decision_b", cand.ID,
+				"group_id", c.GroupID)
+			return false
+		}
+	}
+
+	if d.OutcomeEmbedding != nil && cand.OutcomeEmbedding != nil {
+		s.checkAndEscalateReopenedResolution(ctx, &c, d, cand, orgID)
+	}
+
+	conflictID, err := s.db.InsertScoredConflict(ctx, c)
+	if err != nil {
+		s.logger.Warn("conflict scorer: insert failed", "decision_a", decisionID, "decision_b", cand.ID, "error", err)
+		return false
+	}
+	s.metrics.detected.Add(ctx, 1, metric.WithAttributes(
+		attribute.String("scoring_method", verdict.method),
+		attribute.String("relationship", derefOrUnknown(verdict.relationship)),
+		attribute.String("conflict_kind", string(kind)),
+		attribute.String("severity", derefOrUnknown(c.Severity)),
+	))
+	s.metrics.significanceDist.Record(ctx, sc.bestSig)
+
+	notifyPayload := `{"source":"scorer","org_id":"` + orgID.String() + `"}`
+	if c.ReopensResolutionID != nil {
+		notifyPayload = `{"source":"scorer","org_id":"` + orgID.String() +
+			`","event":"conflict_reopened","conflict_id":"` + conflictID.String() +
+			`","reopens_resolution_id":"` + c.ReopensResolutionID.String() + `"}`
+	}
+	if err := s.db.Notify(ctx, storage.ChannelConflicts, notifyPayload); err != nil {
+		s.logger.Debug("conflict scorer: notify failed", "error", err)
+	}
+	return true
+}
+
+func appendConflictExplanation(c *model.DecisionConflict, note string) {
+	if c.Explanation != nil {
+		annotated := *c.Explanation + note
+		c.Explanation = &annotated
+	} else {
+		c.Explanation = &note
+	}
+}
+
+func (s *Scorer) checkAndEscalateReopenedResolution(ctx context.Context, c *model.DecisionConflict, d, cand model.Decision, orgID uuid.UUID) {
+	match, matchErr := s.db.FindReopenedResolution(ctx, orgID,
+		d.ID, cand.ID,
+		*d.OutcomeEmbedding, *cand.OutcomeEmbedding,
+		0.80,
+	)
+	if matchErr != nil {
+		s.logger.Warn("conflict scorer: reopened resolution check failed",
+			"error", matchErr, "decision_a", d.ID, "decision_b", cand.ID)
+		return
+	}
+	if match == nil {
+		return
+	}
+	c.ReopensResolutionID = &match.ResolutionID
+	critical := "critical"
+	c.Severity = &critical
+
+	priorNote := fmt.Sprintf("ESCALATED: contradicts prior resolution (conflict %s) where %s's approach prevailed.",
+		match.ResolutionID, match.WinningAgent)
+	if c.Explanation != nil {
+		combined := priorNote + " " + *c.Explanation
+		c.Explanation = &combined
+	} else {
+		c.Explanation = &priorNote
+	}
+
+	if c.GroupID != nil {
+		if incErr := s.db.IncrementGroupTimesReopened(ctx, *c.GroupID, orgID); incErr != nil {
+			s.logger.Warn("conflict scorer: increment times_reopened failed",
+				"error", incErr, "group_id", c.GroupID)
+		}
+	}
+
+	s.logger.Warn("conflict scorer: precedent reopened",
+		"decision_a", d.ID, "decision_b", cand.ID,
+		"prior_resolution", match.ResolutionID,
+		"winning_agent", match.WinningAgent,
+	)
 }
 
 // bestClaimConflict finds the most significant claim-level conflict between
@@ -1452,18 +1411,21 @@ func (s *Scorer) ClearUnvalidatedConflicts(ctx context.Context) (int, error) {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	// Gold-labelled pairs are excluded from every bulk clear. They are the
-	// only ground truth the detector is measured against, nothing in this repo
-	// can regenerate them, and a cascade delete would take them silently — the
-	// mutation-audit row counts scored_conflicts, not labels, so a partial loss
-	// leaves no trace and simply skews the next corpus-projected precision.
+	// Exclude current scoring methods (llm_v2, binding_v1, external) so exact
+	// binding conflicts and external enterprise detections are never wiped on
+	// restart. Also exclude gold-labelled rows and rows referenced by
+	// conflict_resolutions (whose RESTRICT FK raises SQLSTATE 23001 on delete).
 	tag, err := tx.Exec(ctx,
 		`DELETE FROM scored_conflicts
-		 WHERE scoring_method NOT IN ('llm_v2')
+		 WHERE scoring_method NOT IN ('llm_v2', 'binding_v1', 'external')
 		   AND status = 'open'
 		   AND NOT EXISTS (
 		       SELECT 1 FROM conflict_gold_labels g
 		       WHERE g.scored_conflict_id = scored_conflicts.id
+		   )
+		   AND NOT EXISTS (
+		       SELECT 1 FROM conflict_resolutions cr
+		       WHERE cr.conflict_id = scored_conflicts.id
 		   )`)
 	if err != nil {
 		return 0, fmt.Errorf("conflicts: clear unvalidated: %w", err)
@@ -1471,6 +1433,14 @@ func (s *Scorer) ClearUnvalidatedConflicts(ctx context.Context) (int, error) {
 	n := int(tag.RowsAffected())
 
 	if n > 0 {
+		if _, err := tx.Exec(ctx,
+			`DELETE FROM conflict_groups cg
+			 WHERE NOT EXISTS (
+			     SELECT 1 FROM scored_conflicts sc
+			     WHERE sc.group_id = cg.id
+			 )`); err != nil {
+			return 0, fmt.Errorf("conflicts: prune orphaned groups after clear unvalidated: %w", err)
+		}
 		if err := storage.InsertMutationAuditTx(ctx, tx, storage.MutationAuditEntry{
 			ActorAgentID: "system",
 			ActorRole:    "platform_admin",
@@ -1537,6 +1507,10 @@ func (s *Scorer) ClearAllConflicts(ctx context.Context) (int, error) {
 		   AND NOT EXISTS (
 		       SELECT 1 FROM conflict_gold_labels g
 		       WHERE g.scored_conflict_id = scored_conflicts.id
+		   )
+		   AND NOT EXISTS (
+		       SELECT 1 FROM conflict_resolutions cr
+		       WHERE cr.conflict_id = scored_conflicts.id
 		   )`)
 	if err != nil {
 		return 0, fmt.Errorf("conflicts: clear all: %w", err)
@@ -1544,6 +1518,14 @@ func (s *Scorer) ClearAllConflicts(ctx context.Context) (int, error) {
 	n := int(tag.RowsAffected())
 
 	if n > 0 {
+		if _, err := tx.Exec(ctx,
+			`DELETE FROM conflict_groups cg
+			 WHERE NOT EXISTS (
+			     SELECT 1 FROM scored_conflicts sc
+			     WHERE sc.group_id = cg.id
+			 )`); err != nil {
+			return 0, fmt.Errorf("conflicts: prune orphaned groups after clear all: %w", err)
+		}
 		if err := storage.InsertMutationAuditTx(ctx, tx, storage.MutationAuditEntry{
 			ActorAgentID: "system",
 			ActorRole:    "platform_admin",

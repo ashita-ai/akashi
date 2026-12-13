@@ -20,7 +20,16 @@ import {
 } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { formatDate, truncate } from "@/lib/utils";
-import { ArrowUpDown, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, FileText } from "lucide-react";
+import {
+  AlertTriangle,
+  ArrowUpDown,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  ChevronUp,
+  FileText,
+  RefreshCw,
+} from "lucide-react";
 
 type SortField = "valid_from" | "agent_id" | "decision_type" | "outcome" | "confidence" | "completeness_score" | "project";
 type SortDir = "asc" | "desc";
@@ -51,7 +60,7 @@ const ALL = "__all__";
 export default function Decisions() {
   const [searchParams, setSearchParams] = useSearchParams();
 
-  const page = Math.max(0, parseInt(searchParams.get("page") ?? "0", 10));
+  const page = Math.max(1, Number.parseInt(searchParams.get("page") ?? "1", 10) || 1);
   const agentFilter = searchParams.get("agent") ?? "";
   const typeFilter = searchParams.get("type") ?? "";
   const projectFilter = searchParams.get("project") ?? "";
@@ -59,7 +68,7 @@ export default function Decisions() {
   const defaultDir: SortDir = sortField === "valid_from" ? "desc" : "asc";
   const sortDir = (searchParams.get("dir") ?? defaultDir) as SortDir;
 
-  const { data, isPending } = useQuery({
+  const { data, isPending, isError, error, refetch } = useQuery({
     queryKey: ["decisions", page, agentFilter, typeFilter, projectFilter, sortField, sortDir],
     queryFn: () =>
       queryDecisions({
@@ -71,7 +80,7 @@ export default function Decisions() {
         order_by: sortField,
         order_dir: sortDir,
         limit: PAGE_SIZE,
-        offset: page * PAGE_SIZE,
+        offset: (page - 1) * PAGE_SIZE,
       }),
   });
 
@@ -113,11 +122,12 @@ export default function Decisions() {
   }
 
   function goToPage(p: number) {
+    const nextPage = Math.max(1, p);
     const params: Record<string, string> = { ...sortParams() };
     if (agentFilter) params.agent = agentFilter;
     if (typeFilter) params.type = typeFilter;
     if (projectFilter) params.project = projectFilter;
-    if (p > 0) params.page = String(p);
+    if (nextPage > 1) params.page = String(nextPage);
     setSearchParams(params);
   }
 
@@ -225,6 +235,30 @@ export default function Decisions() {
           {Array.from({ length: 10 }).map((_, i) => (
             <Skeleton key={i} className="h-10 w-full" />
           ))}
+        </div>
+      ) : isError ? (
+        <div role="alert" className="flex flex-col items-center py-14 text-center">
+          <div className="relative mb-4">
+            <div className="absolute inset-0 rounded-full blur-xl bg-destructive/10" />
+            <AlertTriangle className="relative h-10 w-10 text-destructive/60" />
+          </div>
+          <p className="text-sm font-medium text-foreground">
+            Failed to load decisions
+          </p>
+          <p className="text-xs text-muted-foreground mt-1 max-w-md">
+            {error instanceof Error
+              ? error.message
+              : "An unexpected error occurred while fetching decisions."}
+          </p>
+          <Button
+            variant="outline"
+            size="sm"
+            className="mt-4"
+            onClick={() => refetch()}
+          >
+            <RefreshCw className="h-3.5 w-3.5 mr-1.5" />
+            Retry
+          </Button>
         </div>
       ) : !data?.decisions?.length ? (
         <div className="flex flex-col items-center py-14 text-center">
@@ -348,15 +382,15 @@ export default function Decisions() {
           {/* Pagination */}
           <div className="flex items-center justify-between">
             <p className="text-sm text-muted-foreground">
-              Showing {page * PAGE_SIZE + 1}{"\u2013"}
-              {Math.min((page + 1) * PAGE_SIZE, data.total)} of{" "}
+              Showing {(page - 1) * PAGE_SIZE + 1}{"\u2013"}
+              {Math.min(page * PAGE_SIZE, data.total)} of{" "}
               {data.total.toLocaleString()}
             </p>
             <div className="flex gap-2">
               <Button
                 variant="outline"
                 size="sm"
-                disabled={page === 0}
+                disabled={page <= 1}
                 onClick={() => goToPage(page - 1)}
               >
                 <ChevronLeft className="h-4 w-4" />
@@ -365,7 +399,7 @@ export default function Decisions() {
               <Button
                 variant="outline"
                 size="sm"
-                disabled={page >= totalPages - 1}
+                disabled={page >= totalPages}
                 onClick={() => goToPage(page + 1)}
               >
                 Next

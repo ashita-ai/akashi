@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/ashita-ai/akashi/internal/service/quality"
 )
 
 // Secret wraps a sensitive string value. Its String and GoString methods
@@ -84,12 +86,14 @@ type Config struct {
 	// Conflict LLM validation.
 	ConflictLLMModel              string        // Text generation model for conflict validation (e.g. "qwen3.5:9b" for Ollama).
 	ConflictOpenAIModel           string        // OpenAI model for conflict validation (default: "gpt-4o-mini"). Judge capability dominates precision: on the blind gold set, gpt-4o projects to 27% queue precision vs 8% for gpt-4o-mini.
+	ConflictScreenModel           string        // Optional stage-1 screening model for ADR-017's two-stage cascade (default: "" = disabled). When set (e.g. "gpt-5-mini"), screens candidates before confirming with AKASHI_CONFLICT_OPENAI_MODEL.
 	ConflictLLMTimeout            time.Duration // Per-call deadline for one conflict-validation request (default: 15s). Reasoning models exceed this; a timeout is fail-safe (candidate skipped), so too low a value silently drops detections.
 	ConflictLLMThreads            int           // CPU threads Ollama may use per inference call (default: floor(NumCPU/3), min 1). 0 = let Ollama decide.
 	ConflictCandidateLimit        int           // Max candidates retrieved from Qdrant per decision for conflict scoring (default: 20).
 	ConflictBackfillWorkers       int           // Parallel workers for conflict scoring backfill (default: 4).
 	ConflictBackfillBatchSize     int           // Decisions per conflict-scoring backfill batch (default: 500).
 	ConflictDecayLambda           float64       // Temporal decay rate for conflict significance (default: 0.01, 0 disables).
+	ConflictMaxGap                time.Duration // Max allowed |valid_from_a - valid_from_b| for pre-LLM conflict candidate pairs per ADR-017 Decision 5 (default: 0 = disabled; e.g. 72h).
 	ConflictClaimTopicSimFloor    float64       // Min cosine similarity for two claims to be "about the same thing" (default: 0.60).
 	ConflictClaimDivFloor         float64       // Min outcome divergence for claims to count as disagreeing (default: 0.15).
 	ConflictDecisionTopicSimFloor float64       // Min decision-level topic similarity to activate claim-level scoring (default: 0.70).
@@ -160,6 +164,8 @@ type Config struct {
 	// to agents for each decision type. Scoring is always uniform. Example:
 	//   {"security":{"min_evidence":3,"alternatives_expected":true,"max_confidence_no_evidence":0.70}}
 	CompletenessProfilesJSON string
+	// CompletenessProfiles is the parsed and validated form of CompletenessProfilesJSON.
+	CompletenessProfiles map[string]quality.CompletenessProfile
 
 	// Standard decision types override.
 	// Comma-separated list of types considered "standard" for suggestion tips.
@@ -212,12 +218,62 @@ type Config struct {
 	// AssessmentPromptLimit bounds the number of pending decisions surfaced
 	// to a single MCP/HTTP call. Default 10; AKASHI_ASSESSMENT_PROMPT_LIMIT.
 	AssessmentPromptLimit int
+
+	// Unexported flags tracking whether model-profile-derived fields were
+	// explicitly set by environment variables, so runtime provider auto-detection
+	// can update defaults without clobbering explicit operator overrides.
+	embeddingModelProfileExplicit bool
+	claimTopicSimFloorExplicit    bool
+	claimDivFloorExplicit         bool
+	decisionTopicSimFloorExplicit bool
 }
 
-// Load reads configuration from environment variables with sensible defaults.
-// Returns an error if any environment variable contains an unparseable value.
-// Missing variables use sensible defaults; only malformed values are rejected.
+// EmbeddingModelProfileExplicit reports whether AKASHI_EMBEDDING_MODEL_PROFILE
+// was explicitly set in the environment rather than auto-detected.
+func (c Config) EmbeddingModelProfileExplicit() bool {
+	return c.embeddingModelProfileExplicit
+}
+
+// ApplyEmbeddingModelProfile updates EmbeddingModelProfile and refreshes any
+// model-dependent conflict scoring floor thresholds that were not explicitly
+// overridden via environment variables.
+func (c *Config) ApplyEmbeddingModelProfile(modelName string) {
+	if modelName == "" {
+		return
+	}
+	c.EmbeddingModelProfile = modelName
+	defaults := conflictProfileDefaults(c.ConflictProfile, modelName)
+	if !c.claimTopicSimFloorExplicit {
+		c.ConflictClaimTopicSimFloor = defaults.claimTopicSimFloor
+	}
+	if !c.claimDivFloorExplicit {
+		c.ConflictClaimDivFloor = defaults.claimDivFloor
+	}
+	if !c.decisionTopicSimFloorExplicit {
+		c.ConflictDecisionTopicSimFloor = defaults.decisionTopicSimFloor
+	}
+}
+
+// Load reads configuration from environment variables with sensible defaults
+// and validates the resulting Config.
+// Returns an error if any environment variable contains an unparseable value
+// or fails validation.
 func Load() (Config, error) {
+	cfg, err := LoadUnvalidated()
+	if err != nil {
+		return Config{}, err
+	}
+	if err := cfg.Validate(); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+// LoadUnvalidated reads and parses configuration from environment variables
+// without calling Validate(). Callers that apply programmatic option overrides
+// (such as akashi.WithPort / akashi.WithDatabaseURL) should use LoadUnvalidated,
+// apply overrides, and then call cfg.Validate().
+func LoadUnvalidated() (Config, error) {
 	var errs []error
 	cfg := Config{
 		DatabaseURL:              envStr("DATABASE_URL", "postgres://akashi:akashi@localhost:6432/akashi?sslmode=disable"),
@@ -237,6 +293,7 @@ func Load() (Config, error) {
 		QdrantCollection:         envStr("QDRANT_COLLECTION", "akashi_decisions"),
 		ConflictLLMModel:         envStr("AKASHI_CONFLICT_LLM_MODEL", ""),
 		ConflictOpenAIModel:      envStr("AKASHI_CONFLICT_OPENAI_MODEL", "gpt-4o-mini"),
+		ConflictScreenModel:      envStr("AKASHI_CONFLICT_SCREEN_MODEL", ""),
 		CrossEncoderURL:          envStr("AKASHI_CONFLICT_CROSS_ENCODER_URL", ""),
 		NLIURL:                   envStr("AKASHI_CONFLICT_NLI_URL", ""),
 		WALDir:                   envStr("AKASHI_WAL_DIR", "./data/wal"),
@@ -292,13 +349,15 @@ func Load() (Config, error) {
 	// Resolve embedding model profile for threshold selection. Explicit override
 	// takes priority; otherwise auto-detect from provider config.
 	cfg.EmbeddingModelProfile = envStr("AKASHI_EMBEDDING_MODEL_PROFILE", "")
-	if cfg.EmbeddingModelProfile == "" {
+	if cfg.EmbeddingModelProfile != "" {
+		cfg.embeddingModelProfileExplicit = true
+	} else {
 		switch cfg.EmbeddingProvider {
 		case "ollama":
 			cfg.EmbeddingModelProfile = cfg.OllamaModel
 		case "openai":
 			cfg.EmbeddingModelProfile = cfg.EmbeddingModel
-		default: // "auto" — ollama is tried first
+		default: // "auto" — ollama is tried first; refined after provider auto-detection in akashi.New
 			cfg.EmbeddingModelProfile = cfg.OllamaModel
 		}
 	}
@@ -307,8 +366,11 @@ func Load() (Config, error) {
 
 	cfg.ConflictSignificanceThreshold, errs = collectFloat64(errs, "AKASHI_CONFLICT_SIGNIFICANCE_THRESHOLD", profileDefaults.significanceThreshold)
 	cfg.ConflictDecayLambda, errs = collectFloat64(errs, "AKASHI_CONFLICT_DECAY_LAMBDA", profileDefaults.decayLambda)
+	cfg.claimTopicSimFloorExplicit = os.Getenv("AKASHI_CONFLICT_CLAIM_TOPIC_SIM_FLOOR") != ""
 	cfg.ConflictClaimTopicSimFloor, errs = collectFloat64(errs, "AKASHI_CONFLICT_CLAIM_TOPIC_SIM_FLOOR", profileDefaults.claimTopicSimFloor)
+	cfg.claimDivFloorExplicit = os.Getenv("AKASHI_CONFLICT_CLAIM_DIV_FLOOR") != ""
 	cfg.ConflictClaimDivFloor, errs = collectFloat64(errs, "AKASHI_CONFLICT_CLAIM_DIV_FLOOR", profileDefaults.claimDivFloor)
+	cfg.decisionTopicSimFloorExplicit = os.Getenv("AKASHI_CONFLICT_DECISION_TOPIC_SIM_FLOOR") != ""
 	cfg.ConflictDecisionTopicSimFloor, errs = collectFloat64(errs, "AKASHI_CONFLICT_DECISION_TOPIC_SIM_FLOOR", profileDefaults.decisionTopicSimFloor)
 	cfg.ConflictEarlyExitFloor, errs = collectFloat64(errs, "AKASHI_CONFLICT_EARLY_EXIT_FLOOR", profileDefaults.earlyExitFloor)
 	cfg.ConflictOutcomeSimFloor, errs = collectFloat64(errs, "AKASHI_CONFLICT_OUTCOME_SIM_FLOOR", profileDefaults.outcomeSimFloor)
@@ -321,6 +383,15 @@ func Load() (Config, error) {
 	var minCompletenessF64 float64
 	minCompletenessF64, errs = collectFloat64(errs, "AKASHI_MIN_COMPLETENESS", 0.0)
 	cfg.MinCompleteness = float32(minCompletenessF64)
+
+	if cfg.CompletenessProfilesJSON != "" {
+		parsedProfiles, err := quality.ParseCompletenessProfiles(cfg.CompletenessProfilesJSON)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("config: AKASHI_COMPLETENESS_PROFILES: %w", err))
+		} else {
+			cfg.CompletenessProfiles = parsedProfiles
+		}
+	}
 
 	byTypeJSON := envStr("AKASHI_MIN_COMPLETENESS_BY_TYPE", "")
 	if byTypeJSON != "" {
@@ -354,6 +425,7 @@ func Load() (Config, error) {
 	cfg.ConflictRefreshInterval, errs = collectDuration(errs, "AKASHI_CONFLICT_REFRESH_INTERVAL", 30*time.Second)
 	cfg.ConflictBackfillInterval, errs = collectDuration(errs, "AKASHI_CONFLICT_BACKFILL_INTERVAL", 5*time.Minute)
 	cfg.ConflictBackfillWindow, errs = collectDuration(errs, "AKASHI_CONFLICT_BACKFILL_WINDOW", 0)
+	cfg.ConflictMaxGap, errs = collectDuration(errs, "AKASHI_CONFLICT_MAX_GAP", 0)
 	cfg.ConflictLLMTimeout, errs = collectDuration(errs, "AKASHI_CONFLICT_LLM_TIMEOUT", 15*time.Second)
 	cfg.IntegrityProofInterval, errs = collectDuration(errs, "AKASHI_INTEGRITY_PROOF_INTERVAL", 5*time.Minute)
 	cfg.IntegrityAuditInterval, errs = collectDuration(errs, "AKASHI_INTEGRITY_AUDIT_INTERVAL", 15*time.Minute)
@@ -393,9 +465,6 @@ func Load() (Config, error) {
 		cfg.WALDir = ""
 	}
 
-	if err := cfg.Validate(); err != nil {
-		return Config{}, err
-	}
 	return cfg, nil
 }
 
@@ -510,6 +579,9 @@ func (c Config) Validate() error {
 	if c.ConflictBackfillWindow < 0 {
 		errs = append(errs, errors.New("config: AKASHI_CONFLICT_BACKFILL_WINDOW must not be negative (0 = unbounded)"))
 	}
+	if c.ConflictMaxGap < 0 {
+		errs = append(errs, errors.New("config: AKASHI_CONFLICT_MAX_GAP must be >= 0 (0 disables)"))
+	}
 	// A non-positive batch size would make FindEmbeddedDecisionIDs fall back to its
 	// own default of 1000, so the drain would silently run at a size the operator
 	// never chose and never terminate on the short-batch check.
@@ -557,6 +629,11 @@ func (c Config) Validate() error {
 	}
 	if c.ConflictSuppressionSampleRate < 0 || c.ConflictSuppressionSampleRate > 1 {
 		errs = append(errs, errors.New("config: AKASHI_CONFLICT_SUPPRESSION_SAMPLE_RATE must be between 0.0 and 1.0 (0 disables sampling)"))
+	}
+	if c.CompletenessProfilesJSON != "" {
+		if _, err := quality.ParseCompletenessProfiles(c.CompletenessProfilesJSON); err != nil {
+			errs = append(errs, fmt.Errorf("config: AKASHI_COMPLETENESS_PROFILES: %w", err))
+		}
 	}
 	if c.MinCompleteness < 0 || c.MinCompleteness > 1 {
 		errs = append(errs, errors.New("config: AKASHI_MIN_COMPLETENESS must be between 0.0 and 1.0"))
@@ -692,13 +769,13 @@ func envDuration(key string, fallback time.Duration) (time.Duration, error) {
 // envStrSlice reads a comma-separated env var into a string slice.
 // Returns fallback if the env var is empty or unset.
 
-// defaultAssessmentWindows returns the built-in per-type windows used when
+// DefaultAssessmentWindows returns the built-in per-type windows used when
 // no AKASHI_ASSESSMENT_WINDOW_* override is supplied for a type. Values are
 // drawn from the May 2026 field assessment: assessment loops are only useful
 // for decision types that carry forward constraints worth revisiting.
 //
 // Types not in this map default to 0 (assessment prompting disabled).
-func defaultAssessmentWindows() map[string]time.Duration {
+func DefaultAssessmentWindows() map[string]time.Duration {
 	return map[string]time.Duration{
 		"architecture": 7 * 24 * time.Hour,
 		"security":     7 * 24 * time.Hour,
@@ -713,7 +790,7 @@ func defaultAssessmentWindows() map[string]time.Duration {
 // override value of "0" disables a previously-enabled type; a positive
 // duration enables a type that defaulted to disabled.
 func loadAssessmentWindows(errs []error) (map[string]time.Duration, []error) {
-	windows := defaultAssessmentWindows()
+	windows := DefaultAssessmentWindows()
 	const prefix = "AKASHI_ASSESSMENT_WINDOW_"
 	for _, kv := range os.Environ() {
 		eq := strings.IndexByte(kv, '=')

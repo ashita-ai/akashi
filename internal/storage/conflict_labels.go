@@ -4,6 +4,7 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/google/uuid"
@@ -11,7 +12,7 @@ import (
 )
 
 // UpsertConflictLabel inserts or updates a ground truth label for a scored conflict.
-// Returns pgx.ErrNoRows if the scored_conflict_id does not exist or belongs to a different org.
+// Returns ErrNotFound if the scored_conflict_id does not exist or belongs to a different org.
 func (db *DB) UpsertConflictLabel(ctx context.Context, cl ConflictLabel) error {
 	tag, err := db.pool.Exec(ctx, `
 		INSERT INTO conflict_labels (scored_conflict_id, org_id, label, labeled_by, labeled_at, notes)
@@ -29,7 +30,7 @@ func (db *DB) UpsertConflictLabel(ctx context.Context, cl ConflictLabel) error {
 		return fmt.Errorf("storage: upsert conflict label: %w", err)
 	}
 	if tag.RowsAffected() == 0 {
-		return pgx.ErrNoRows
+		return fmt.Errorf("storage: conflict %s: %w", cl.ScoredConflictID, ErrNotFound)
 	}
 	return nil
 }
@@ -43,6 +44,9 @@ func (db *DB) GetConflictLabel(ctx context.Context, conflictID, orgID uuid.UUID)
 		WHERE scored_conflict_id = $1 AND org_id = $2`, conflictID, orgID).
 		Scan(&cl.ScoredConflictID, &cl.OrgID, &cl.Label, &cl.LabeledBy, &cl.LabeledAt, &cl.Notes)
 	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return cl, fmt.Errorf("storage: conflict label %s: %w", conflictID, ErrNotFound)
+		}
 		return cl, fmt.Errorf("storage: get conflict label: %w", err)
 	}
 	return cl, nil
@@ -104,7 +108,7 @@ func (db *DB) DeleteConflictLabel(ctx context.Context, conflictID, orgID uuid.UU
 		return fmt.Errorf("storage: delete conflict label: %w", err)
 	}
 	if tag.RowsAffected() == 0 {
-		return pgx.ErrNoRows
+		return fmt.Errorf("storage: conflict label %s: %w", conflictID, ErrNotFound)
 	}
 	return nil
 }

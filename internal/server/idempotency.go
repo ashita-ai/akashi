@@ -176,11 +176,16 @@ func (h *Handlers) clearIdempotentWrite(r *http.Request, orgID uuid.UUID, idem *
 	if idem == nil {
 		return
 	}
-	if err := h.db.ClearInProgressIdempotency(r.Context(), orgID, idem.agentID, idem.endpoint, idem.key); err != nil {
+	// Use a detached background context so a client disconnect or request
+	// timeout does not leave the idempotency key stuck in_progress.
+	clearCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := h.db.ClearInProgressIdempotency(clearCtx, orgID, idem.agentID, idem.endpoint, idem.key); err != nil {
 		h.logger.Error("failed to clear idempotency record",
 			"error", err,
 			"endpoint", idem.endpoint,
 			"agent_id", idem.agentID,
+			"request_id", RequestIDFromContext(r.Context()),
 		)
 	}
 }

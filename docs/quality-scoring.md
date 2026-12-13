@@ -50,11 +50,13 @@ will get evidence nudges because evidence matters for security decisions.
 | `security` | shown (min 2 items) | shown | if > 0.75 without evidence |
 | _any other type_ | shown (min 1 item) | shown | never |
 
-> **`AKASHI_COMPLETENESS_PROFILES` is currently inert.** The variable is parsed at startup
-> into `config.CompletenessProfilesJSON` and then never read: the only caller of
-> `quality.ProfileFor` passes `nil` overrides (`internal/mcp/tools.go`). Setting it changes
-> nothing today. Tracked in [#765](https://github.com/ashita-ai/akashi/issues/765) — either
-> wire it through or delete it. Until then, the table above is the whole story.
+> **`AKASHI_COMPLETENESS_PROFILES` startup validation.** The variable is parsed and
+> validated at startup into `config.CompletenessProfiles` via
+> `quality.ParseCompletenessProfiles` (rejecting invalid JSON, unknown fields, negative
+> `min_evidence`, or `max_confidence_no_evidence` outside `[0.0, 1.0]`). Wiring the parsed
+> map into `internal/mcp/tools.go` tip generation is tracked in
+> [#765](https://github.com/ashita-ai/akashi/issues/765). Until that call site is wired,
+> the built-in defaults in the table above remain active for MCP tips.
 
 #### 2. Per-type health thresholds
 

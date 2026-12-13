@@ -483,6 +483,9 @@ export default function Dashboard() {
   }, [decisionList]);
 
   const os = health?.outcome_signals;
+  const conflictMetrics = health?.conflicts;
+  const openConflictGroups = conflictMetrics?.open_groups ?? conflictMetrics?.open ?? 0;
+  const openConflictIndividual = conflictMetrics?.open_individual;
   const stabilityPct =
     os && os.decisions_total > 0
       ? ((os.decisions_total - os.revised_within_48h) / os.decisions_total) * 100
@@ -560,10 +563,14 @@ export default function Dashboard() {
                 <Skeleton className="h-8 w-12" />
               ) : (
                 <div className="text-3xl font-semibold tabular-nums tracking-tight">
-                  {traceHealth.data?.conflicts?.open ?? 0}
+                  {openConflictGroups.toLocaleString()}
                 </div>
               )}
-              <p className="text-[11px] text-muted-foreground mt-1">need attention</p>
+              <p className="text-[11px] text-muted-foreground mt-1">
+                {openConflictIndividual != null && openConflictIndividual !== openConflictGroups
+                  ? `${openConflictIndividual.toLocaleString()} pair${openConflictIndividual !== 1 ? "s" : ""} across groups`
+                  : "need attention"}
+              </p>
             </CardContent>
           </Card>
         </Link>
@@ -917,7 +924,7 @@ export default function Dashboard() {
               <p className="text-sm text-muted-foreground py-4 text-center">No agent pair conflicts.</p>
             ) : (
               <div className="space-y-2">
-                {analytics.by_agent_pair
+                {[...analytics.by_agent_pair]
                   .sort((a, b) => b.count - a.count)
                   .slice(0, 5)
                   .map((pair) => (

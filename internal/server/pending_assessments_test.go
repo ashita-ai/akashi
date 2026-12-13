@@ -41,7 +41,7 @@ func TestPendingAssessment_Endpoint_DefaultsToCallerAgent(t *testing.T) {
 	// Default scope: only the caller's own decision should appear.
 	resp, err := authedRequest("GET", testSrv.URL+"/v1/decisions/pending-assessment", agentToken, nil)
 	require.NoError(t, err)
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 
 	body := decodePendingResponse(t, resp.Body)
@@ -71,7 +71,7 @@ func TestPendingAssessment_Endpoint_AssessedAreHidden(t *testing.T) {
 
 	resp, err := authedRequest("GET", testSrv.URL+"/v1/decisions/pending-assessment", agentToken, nil)
 	require.NoError(t, err)
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 
 	body := decodePendingResponse(t, resp.Body)
@@ -94,7 +94,7 @@ func TestPendingAssessment_Endpoint_NormalizesDecisionType(t *testing.T) {
 		testSrv.URL+"/v1/decisions/pending-assessment?decision_type=%20Architecture%20",
 		agentToken, nil)
 	require.NoError(t, err)
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 
 	body := decodePendingResponse(t, resp.Body)
@@ -114,7 +114,7 @@ func TestPendingAssessment_Endpoint_OptedOutType(t *testing.T) {
 		testSrv.URL+"/v1/decisions/pending-assessment?decision_type=code_review",
 		agentToken, nil)
 	require.NoError(t, err)
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 
 	body := decodePendingResponse(t, resp.Body)
@@ -137,7 +137,7 @@ func TestPendingAssessment_Endpoint_AgentIDStar_AdminSeesAll(t *testing.T) {
 		testSrv.URL+"/v1/decisions/pending-assessment?agent_id=*",
 		adminToken, nil)
 	require.NoError(t, err)
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 
 	body := decodePendingResponse(t, resp.Body)

@@ -1,10 +1,12 @@
 package quality
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/ashita-ai/akashi/internal/model"
 )
@@ -811,4 +813,248 @@ func TestAdjustConfidence_JustBelowThresholds(t *testing.T) {
 	// 0.799 < 0.8 → rule 3 does not fire (short reasoning).
 	adj = AdjustConfidence(0.799, 1, 1, 10)
 	assert.False(t, adj.WasAdjusted)
+}
+
+// ---------------------------------------------------------------------------
+// ParseCompletenessProfiles tests (Issue #765)
+// ---------------------------------------------------------------------------
+
+func TestParseCompletenessProfiles_EmptyAndNull(t *testing.T) {
+	for _, raw := range []string{"", "   ", "\t\n", "null"} {
+		m, err := ParseCompletenessProfiles(raw)
+		require.NoError(t, err, "input %q", raw)
+		assert.Nil(t, m, "input %q should return nil map", raw)
+	}
+}
+
+func TestParseCompletenessProfiles_ValidAndNormalized(t *testing.T) {
+	raw := `{
+		"Security": {"min_evidence": 3, "alternatives_expected": true, "max_confidence_no_evidence": 0.70},
+		"  ARCHITECTURE  ": {"min_evidence": 4},
+		"custom_type": {"min_evidence": 0, "alternatives_expected": false, "max_confidence_no_evidence": 0.0}
+	}`
+	m, err := ParseCompletenessProfiles(raw)
+	require.NoError(t, err)
+	require.Len(t, m, 3)
+
+	// Full override on known type.
+	assert.Equal(t, CompletenessProfile{
+		MinEvidence:             3,
+		AlternativesExpected:    true,
+		MaxConfidenceNoEvidence: 0.70,
+	}, m["security"])
+
+	// Partial override on known type inherits built-in defaults for omitted fields.
+	assert.Equal(t, CompletenessProfile{
+		MinEvidence:             4,
+		AlternativesExpected:    DefaultProfiles["architecture"].AlternativesExpected,
+		MaxConfidenceNoEvidence: DefaultProfiles["architecture"].MaxConfidenceNoEvidence,
+	}, m["architecture"])
+
+	// Explicit zeros are preserved (not overwritten by DefaultProfile).
+	assert.Equal(t, CompletenessProfile{
+		MinEvidence:             0,
+		AlternativesExpected:    false,
+		MaxConfidenceNoEvidence: 0.0,
+	}, m["custom_type"])
+
+	// Partial override on unknown type inherits DefaultProfile for omitted fields.
+	m2, err := ParseCompletenessProfiles(`{"brand_new": {"min_evidence": 2}}`)
+	require.NoError(t, err)
+	assert.Equal(t, CompletenessProfile{
+		MinEvidence:             2,
+		AlternativesExpected:    DefaultProfile.AlternativesExpected,
+		MaxConfidenceNoEvidence: DefaultProfile.MaxConfidenceNoEvidence,
+	}, m2["brand_new"])
+}
+
+func TestParseCompletenessProfiles_RejectsInvalid(t *testing.T) {
+	tests := []struct {
+		name    string
+		raw     string
+		errPart string
+	}{
+		{"invalid JSON", `{not json}`, "invalid completeness profiles JSON"},
+		{"trailing garbage", `{"security":{}} trailing`, "trailing data"},
+		{"unknown field", `{"security":{"min_evidnce":2}}`, "unknown field"},
+		{"empty key", `{"": {"min_evidence": 1}}`, "empty decision_type key"},
+		{"whitespace key", `{"   ": {"min_evidence": 1}}`, "empty decision_type key"},
+		{"duplicate normalized key", `{"security": {"min_evidence": 1}, "Security": {"min_evidence": 2}}`, "duplicate decision_type key"},
+		{"negative min_evidence", `{"security": {"min_evidence": -1}}`, "min_evidence"},
+		{"max_confidence below 0", `{"security": {"max_confidence_no_evidence": -0.01}}`, "out of range"},
+		{"max_confidence above 1", `{"security": {"max_confidence_no_evidence": 1.01}}`, "out of range"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m, err := ParseCompletenessProfiles(tt.raw)
+			require.Error(t, err)
+			assert.Nil(t, m)
+			assert.Contains(t, err.Error(), tt.errPart)
+		})
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Exact Gain Helper tests (Issue #766)
+// Every gain helper MUST match Score(after) - Score(before) to float precision.
+// ---------------------------------------------------------------------------
+
+func TestReasoningMaxGain_MatchesScore(t *testing.T) {
+	before := model.TraceDecision{}
+	after := model.TraceDecision{Reasoning: strPtr(repeat('r', 101))}
+	want := Score(after, false) - Score(before, false)
+	assert.InDelta(t, float64(want), float64(ReasoningMaxGain()), 1e-6)
+	assert.InDelta(t, 0.30, float64(ReasoningMaxGain()), 1e-6)
+}
+
+func TestReasoningGain_MatchesScoreDelta(t *testing.T) {
+	fullReasoning := repeat('r', 101)
+	tests := []struct {
+		name      string
+		reasoning string
+	}{
+		{"empty", ""},
+		{"whitespace only", "          "},
+		{"boundary 20 chars", repeat('r', 20)},
+		{"tier 1 lower 21 chars", repeat('r', 21)},
+		{"tier 1 upper 50 chars", repeat('r', 50)},
+		{"tier 2 lower 51 chars", repeat('r', 51)},
+		{"tier 2 upper 100 chars", repeat('r', 100)},
+		{"max tier 101 chars", repeat('r', 101)},
+		{"well above max 250 chars", repeat('r', 250)},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := tt.reasoning
+			before := model.TraceDecision{Reasoning: &r}
+			after := model.TraceDecision{Reasoning: &fullReasoning}
+			want := Score(after, false) - Score(before, false)
+			got := ReasoningGain(tt.reasoning)
+			assert.InDelta(t, float64(want), float64(got), 1e-6,
+				"ReasoningGain(%d chars) must match Score(after)-Score(before)", len(tt.reasoning))
+		})
+	}
+}
+
+func TestAlternativesGain_MatchesScoreDelta(t *testing.T) {
+	makeAlts := func(n int) []model.TraceAlternative {
+		alts := make([]model.TraceAlternative, n)
+		for i := range n {
+			alts[i] = model.TraceAlternative{
+				Label:           "alt",
+				RejectionReason: strPtr("rejected because it fails latency SLO under peak load"),
+			}
+		}
+		return alts
+	}
+
+	for current := 0; current <= 4; current++ {
+		for target := current; target <= 4; target++ {
+			t.Run(
+				fmt.Sprintf("from_%d_to_%d", current, target),
+				func(t *testing.T) {
+					before := model.TraceDecision{Alternatives: makeAlts(current)}
+					after := model.TraceDecision{Alternatives: makeAlts(target)}
+					want := Score(after, false) - Score(before, false)
+					got := AlternativesGain(current, target)
+					assert.InDelta(t, float64(want), float64(got), 1e-6)
+				},
+			)
+		}
+	}
+
+	// Regression check for issue #766: 0 -> 3 is +0.20 (+20%), NOT 3*5 = +15%.
+	assert.InDelta(t, 0.20, float64(AlternativesGain(0, 3)), 1e-6)
+	// Decreasing target returns 0, never negative.
+	assert.Equal(t, float32(0), AlternativesGain(3, 1))
+	// Exported CountSubstantiveRejections matches Score behavior.
+	assert.Equal(t, 2, CountSubstantiveRejections(makeAlts(2)))
+}
+
+func TestEvidenceGain_MatchesScoreDelta(t *testing.T) {
+	makeEv := func(n int) []model.TraceEvidence {
+		ev := make([]model.TraceEvidence, n)
+		for i := range n {
+			ev[i] = model.TraceEvidence{SourceType: "document", Content: "fact"}
+		}
+		return ev
+	}
+
+	for current := 0; current <= 3; current++ {
+		for target := current; target <= 3; target++ {
+			t.Run(
+				fmt.Sprintf("from_%d_to_%d", current, target),
+				func(t *testing.T) {
+					before := model.TraceDecision{Evidence: makeEv(current)}
+					after := model.TraceDecision{Evidence: makeEv(target)}
+					want := Score(after, false) - Score(before, false)
+					got := EvidenceGain(current, target)
+					assert.InDelta(t, float64(want), float64(got), 1e-6)
+				},
+			)
+		}
+	}
+
+	assert.Equal(t, float32(0), EvidenceGain(2, 1))
+}
+
+func TestConfidenceGain_MatchesScoreDelta(t *testing.T) {
+	tests := []struct {
+		name       string
+		confidence float32
+	}{
+		{"zero", 0.0},
+		{"one", 1.0},
+		{"edge low 0.01", 0.01},
+		{"boundary 0.05", 0.05},
+		{"mid 0.06", 0.06},
+		{"mid 0.50", 0.50},
+		{"mid 0.94", 0.94},
+		{"boundary 0.95", 0.95},
+		{"edge high 0.99", 0.99},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			before := model.TraceDecision{Confidence: tt.confidence}
+			after := model.TraceDecision{Confidence: 0.70}
+			want := Score(after, false) - Score(before, false)
+			got := ConfidenceGain(tt.confidence)
+			assert.InDelta(t, float64(want), float64(got), 1e-6)
+		})
+	}
+}
+
+func TestOutcomeGain_MatchesScoreDelta(t *testing.T) {
+	concise := repeat('o', 50)
+	tests := []struct {
+		name    string
+		outcome string
+	}{
+		{"empty", ""},
+		{"too short 20", repeat('o', 20)},
+		{"concise 21", repeat('o', 21)},
+		{"concise 300", repeat('o', 300)},
+		{"medium penalty 301", repeat('o', 301)},
+		{"medium penalty 500", repeat('o', 500)},
+		{"heavy penalty 501", repeat('o', 501)},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			before := model.TraceDecision{Outcome: tt.outcome}
+			after := model.TraceDecision{Outcome: concise}
+			want := Score(after, false) - Score(before, false)
+			got := OutcomeGain(tt.outcome)
+			assert.InDelta(t, float64(want), float64(got), 1e-6)
+		})
+	}
+}
+
+func TestPrecedentGain_MatchesScoreDelta(t *testing.T) {
+	d := model.TraceDecision{}
+	assert.InDelta(t, float64(Score(d, true)-Score(d, false)), float64(PrecedentGain(false)), 1e-6)
+	assert.InDelta(t, float64(Score(d, true)-Score(d, true)), float64(PrecedentGain(true)), 1e-6)
 }

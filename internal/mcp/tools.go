@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	mcplib "github.com/mark3labs/mcp-go/mcp"
@@ -846,12 +847,36 @@ func parseTraceConfidence(request mcplib.CallToolRequest) (float32, error) {
 	return float32(f), nil
 }
 
+// parsedTraceArgs holds validated, parsed arguments for handleTrace.
+type parsedTraceArgs struct {
+	agentID         string
+	originalAgentID string
+	agentIDEnriched bool
+	decisionType    string
+	outcome         string
+	confidence      float32
+	reasoning       string
+	reasoningPtr    *string
+	evidence        []model.TraceEvidence
+	alternatives    []model.TraceAlternative
+	bindings        []model.TraceBinding
+	precedentRef    *uuid.UUID
+	precedentReason *string
+	supersedesID    *uuid.UUID
+	idemKey         string
+	task            string
+	parseWarnings   []string
+}
+
 func (s *Server) handleTrace(ctx context.Context, request mcplib.CallToolRequest) (toolResult *mcplib.CallToolResult, err error) {
 	orgID := ctxutil.OrgIDFromContext(ctx)
 	claims := ctxutil.ClaimsFromContext(ctx)
 
 	if claims == nil {
 		return errorResult("authentication required"), nil
+	}
+	if !model.RoleAtLeast(claims.Role, model.RoleAgent) {
+		return errorResult("insufficient permissions: agent role or higher required"), nil
 	}
 
 	// Notify the IDE hook gate of every trace outcome — success clears any
@@ -860,7 +885,7 @@ func (s *Server) handleTrace(ctx context.Context, request mcplib.CallToolRequest
 	// Use the JWT-claimed identity (pre-enrichment) to match how the IDE
 	// hook script scopes its own per-agent state.
 	defer func() {
-		if s.onTraceComplete == nil || claims == nil || claims.AgentID == "" {
+		if s.onTraceComplete == nil || claims.AgentID == "" {
 			return
 		}
 		if toolResult != nil && toolResult.IsError {
@@ -870,186 +895,269 @@ func (s *Server) handleTrace(ctx context.Context, request mcplib.CallToolRequest
 		}
 	}()
 
-	agentID := request.GetString("agent_id", "")
+	args, errRes := s.parseTraceArgs(ctx, claims, request)
+	if errRes != nil {
+		return errRes, nil
+	}
+
+	// Verify the agent exists within the org, auto-registering if the caller
+	// is admin+ and the agent is new (reduces friction for first-time traces).
+	autoRegAudit := &storage.MutationAuditEntry{
+		OrgID:        orgID,
+		ActorAgentID: claims.AgentID,
+		ActorRole:    string(claims.Role),
+		Endpoint:     "mcp/akashi_trace",
+	}
+	if _, err := s.decisionSvc.ResolveOrCreateAgent(ctx, orgID, args.agentID, claims.Role, autoRegAudit); err != nil {
+		return errorResult(err.Error()), nil
+	}
+
+	sessionID, agentContext, errRes := s.buildTraceContext(ctx, orgID, claims, request, args)
+	if errRes != nil {
+		return errRes, nil
+	}
+
+	replay, idemOwned, errRes := s.beginTraceIdempotency(ctx, orgID, args, agentContext)
+	if errRes != nil {
+		return errRes, nil
+	}
+	if replay != nil {
+		return replay, nil
+	}
+
+	// Build audit metadata so the trace includes an atomic audit record.
+	// This closes issue #63: MCP traces previously had no audit trail.
+	auditMeta := &ctxutil.AuditMeta{
+		RequestID:    uuid.New().String(),
+		OrgID:        orgID,
+		ActorAgentID: claims.AgentID,
+		ActorRole:    string(claims.Role),
+		HTTPMethod:   "MCP",
+		Endpoint:     "akashi_trace",
+	}
+
+	result, err := s.decisionSvc.Trace(ctx, orgID, decisions.TraceInput{
+		AgentID:         args.agentID,
+		SessionID:       sessionID,
+		AgentContext:    agentContext,
+		APIKeyID:        claims.APIKeyID,
+		AuditMeta:       auditMeta,
+		PrecedentRef:    args.precedentRef,
+		PrecedentReason: args.precedentReason,
+		SupersedesID:    args.supersedesID,
+		Decision: model.TraceDecision{
+			DecisionType: args.decisionType,
+			Outcome:      args.outcome,
+			Confidence:   args.confidence,
+			Reasoning:    args.reasoningPtr,
+			Alternatives: args.alternatives,
+			Bindings:     args.bindings,
+			Evidence:     args.evidence,
+		},
+	})
+	if err != nil {
+		if idemOwned {
+			_ = s.db.ClearInProgressIdempotency(ctx, orgID, args.agentID, "MCP:akashi_trace", args.idemKey)
+		}
+		// Surface a structured message for completeness-gate rejections (#715)
+		// so the agent can fix the trace and retry rather than guessing at why
+		// the server refused it.
+		if rej := decisions.AsCompletenessRejection(err); rej != nil {
+			return errorResult(fmt.Sprintf(
+				"decision rejected by completeness gate: score %.2f for decision_type=%q is below the configured minimum of %.2f — add reasoning, alternatives with rejection reasons, evidence, or a precedent_ref before retrying",
+				rej.Score, rej.DecisionType, rej.Threshold,
+			)), nil
+		}
+		return errorResult(fmt.Sprintf("failed to record decision: %v", err)), nil
+	}
+
+	resultData := s.formatTraceResponse(ctx, args, agentContext, result)
+	if idemOwned {
+		s.completeTraceIdempotency(ctx, orgID, args.agentID, args.idemKey, resultData)
+	}
+
+	return &mcplib.CallToolResult{
+		Content: []mcplib.Content{
+			mcplib.TextContent{Type: "text", Text: string(resultData)},
+		},
+	}, nil
+}
+
+// parseTraceArgs extracts and validates all tool arguments for akashi_trace.
+func (s *Server) parseTraceArgs(ctx context.Context, claims *auth.Claims, request mcplib.CallToolRequest) (parsedTraceArgs, *mcplib.CallToolResult) {
+	var args parsedTraceArgs
+
 	// Normalize decision_type for validation and hash computation. The service
 	// layer performs canonical normalization, but we normalize here too so the
 	// idempotency hash matches regardless of casing.
-	decisionType := strings.ToLower(strings.TrimSpace(request.GetString("decision_type", "")))
-	outcome := request.GetString("outcome", "")
+	args.decisionType = strings.ToLower(strings.TrimSpace(request.GetString("decision_type", "")))
+	args.outcome = request.GetString("outcome", "")
+	args.reasoning = request.GetString("reasoning", "")
+	args.idemKey = request.GetString("idempotency_key", "")
+	args.task = request.GetString("task", "")
+
 	confidence, confErr := parseTraceConfidence(request)
 	if confErr != nil {
-		return errorResult(confErr.Error()), nil
+		return args, errorResult(confErr.Error())
 	}
-	reasoning := request.GetString("reasoning", "")
+	args.confidence = confidence
 
 	// Default agent_id to the caller's authenticated identity.
-	if agentID == "" {
-		if claims != nil {
-			agentID = claims.AgentID
-		} else {
-			return errorResult("agent_id is required"), nil
-		}
+	args.agentID = request.GetString("agent_id", "")
+	if args.agentID == "" {
+		args.agentID = claims.AgentID
 	}
 
 	// Enrich generic agent IDs (e.g., "admin" from JWT) with the MCP tool
 	// name so decisions are attributable to the actual client, not the JWT
 	// default. The original ID is preserved in agent_context for auditability.
-	var agentIDEnriched bool
-	var originalAgentID string
 	if toolName := mcpToolName(ctx); toolName != "" {
-		originalAgentID = agentID
-		agentID, agentIDEnriched = deriveAgentID(agentID, toolName)
+		args.originalAgentID = args.agentID
+		args.agentID, args.agentIDEnriched = deriveAgentID(args.agentID, toolName)
 	}
 
-	if decisionType == "" || outcome == "" {
-		return errorResult("decision_type and outcome are required"), nil
+	if args.decisionType == "" || args.outcome == "" {
+		return args, errorResult("decision_type and outcome are required")
 	}
-
-	// Validate agent_id format (same as HTTP handler).
-	if err := model.ValidateAgentID(agentID); err != nil {
-		return errorResult(fmt.Sprintf("invalid agent_id: %v", err)), nil
+	if err := model.ValidateAgentID(args.agentID); err != nil {
+		return args, errorResult(fmt.Sprintf("invalid agent_id: %v", err))
 	}
-
-	// Per-field length limits and source_uri scheme validation.
-	// Validated here (before evidence/alternatives parsing) so that the raw
-	// string values can be checked before JSON unmarshalling allocates slices.
-	if len(decisionType) > model.MaxDecisionTypeLen {
-		return errorResult(fmt.Sprintf("decision_type exceeds maximum length of %d characters", model.MaxDecisionTypeLen)), nil
+	if len(args.decisionType) > model.MaxDecisionTypeLen {
+		return args, errorResult(fmt.Sprintf("decision_type exceeds maximum length of %d characters", model.MaxDecisionTypeLen))
 	}
-	if len(outcome) > model.MaxOutcomeLen {
-		return errorResult(fmt.Sprintf("outcome exceeds maximum length of %d bytes", model.MaxOutcomeLen)), nil
+	if len(args.outcome) > model.MaxOutcomeLen {
+		return args, errorResult(fmt.Sprintf("outcome exceeds maximum length of %d bytes", model.MaxOutcomeLen))
 	}
-	if len(reasoning) > model.MaxReasoningLen {
-		return errorResult(fmt.Sprintf("reasoning exceeds maximum length of %d bytes", model.MaxReasoningLen)), nil
+	if len(args.reasoning) > model.MaxReasoningLen {
+		return args, errorResult(fmt.Sprintf("reasoning exceeds maximum length of %d bytes", model.MaxReasoningLen))
 	}
 
 	// Non-admin callers can only trace for their own agent_id.
-	if claims != nil && !model.RoleAtLeast(claims.Role, model.RoleAdmin) && agentID != claims.AgentID {
-		return errorResult("agents can only record decisions for their own agent_id"), nil
+	if !model.RoleAtLeast(claims.Role, model.RoleAdmin) && args.agentID != claims.AgentID {
+		return args, errorResult("agents can only record decisions for their own agent_id")
 	}
 
-	// Verify the agent exists within the org, auto-registering if the caller
-	// is admin+ and the agent is new (reduces friction for first-time traces).
-	callerRole := model.AgentRole("")
-	actorID := ""
-	if claims != nil {
-		callerRole = claims.Role
-		actorID = claims.AgentID
-	}
-	autoRegAudit := &storage.MutationAuditEntry{
-		OrgID:        orgID,
-		ActorAgentID: actorID,
-		ActorRole:    string(callerRole),
-		Endpoint:     "mcp/akashi_trace",
-	}
-	if _, err := s.decisionSvc.ResolveOrCreateAgent(ctx, orgID, agentID, callerRole, autoRegAudit); err != nil {
-		return errorResult(err.Error()), nil
+	if args.reasoning != "" {
+		r := args.reasoning
+		args.reasoningPtr = &r
 	}
 
-	var reasoningPtr *string
-	if reasoning != "" {
-		reasoningPtr = &reasoning
+	// Parse evidence JSON + convenience parameters.
+	if errRes := s.parseTraceEvidence(request, &args); errRes != nil {
+		return args, errRes
 	}
 
-	// Parse evidence JSON if provided. Invalid JSON is logged and ignored rather
-	// than failing the trace — a trace without evidence is better than no trace.
-	var evidence []model.TraceEvidence
-	if ev := request.GetString("evidence", ""); ev != "" {
-		if parseErr := json.Unmarshal([]byte(ev), &evidence); parseErr != nil {
-			s.logger.Warn("akashi_trace: ignoring unparseable evidence JSON",
-				"error", parseErr, "agent_id", agentID)
-			evidence = nil
+	// Parse alternatives JSON if provided. Malformed JSON produces a warning
+	// rather than failing the trace, so the caller sees what was dropped.
+	if alt := request.GetString("alternatives", ""); alt != "" {
+		if parseErr := json.Unmarshal([]byte(alt), &args.alternatives); parseErr != nil {
+			s.logger.Warn("akashi_trace: ignoring unparseable alternatives JSON",
+				"error", parseErr, "agent_id", args.agentID)
+			args.alternatives = nil
+			args.parseWarnings = append(args.parseWarnings,
+				fmt.Sprintf("ignored malformed alternatives JSON (expected JSON array of {label, rejection_reason}): %v", parseErr))
 		}
 	}
 
-	// Validate source_uri on each evidence item. Invalid URIs are rejected
-	// rather than silently dropped — callers should know their URIs are unsafe.
-	for i, ev := range evidence {
+	// Parse bindings. Malformed bindings are rejected rather than silently dropped.
+	if raw := request.GetString("bindings", ""); raw != "" {
+		if parseErr := json.Unmarshal([]byte(raw), &args.bindings); parseErr != nil {
+			return args, mcplib.NewToolResultError(fmt.Sprintf(
+				"bindings must be a JSON array of {\"parameter\":..., \"value\":...} objects: %v", parseErr))
+		}
+	}
+
+	// Parse precedent_ref, precedent_reason, and supersedes_id.
+	if errRes := s.parseTraceLinkage(request, &args); errRes != nil {
+		return args, errRes
+	}
+
+	return args, nil
+}
+
+// parseTraceEvidence parses evidence JSON and convenience parameters, validates
+// source_uris, and enforces MaxEvidenceCount.
+func (s *Server) parseTraceEvidence(request mcplib.CallToolRequest, args *parsedTraceArgs) *mcplib.CallToolResult {
+	if ev := request.GetString("evidence", ""); ev != "" {
+		if parseErr := json.Unmarshal([]byte(ev), &args.evidence); parseErr != nil {
+			s.logger.Warn("akashi_trace: ignoring unparseable evidence JSON",
+				"error", parseErr, "agent_id", args.agentID)
+			args.evidence = nil
+			args.parseWarnings = append(args.parseWarnings,
+				fmt.Sprintf("ignored malformed evidence JSON (expected JSON array of {source_type, content}): %v", parseErr))
+		}
+	}
+
+	for i, ev := range args.evidence {
 		if ev.SourceURI != nil {
 			if err := model.ValidateSourceURI(*ev.SourceURI); err != nil {
-				return errorResult(fmt.Sprintf("evidence[%d].source_uri: %v", i, err)), nil
+				return errorResult(fmt.Sprintf("evidence[%d].source_uri: %v", i, err))
 			}
 		}
 	}
 
-	// Append convenience evidence from the simpler parameters. These are
-	// easier for agents to provide than constructing raw JSON.
 	convEvidence := parseConvenienceEvidence(
 		request.GetString("evidence_files", ""),
 		request.GetString("evidence_snippets", ""),
 		request.GetString("evidence_urls", ""),
 	)
-	evidence = append(evidence, convEvidence...)
-
-	// Parse alternatives JSON if provided. Same lenient approach as evidence:
-	// log and continue rather than rejecting the whole trace.
-	var alternatives []model.TraceAlternative
-	if alt := request.GetString("alternatives", ""); alt != "" {
-		if parseErr := json.Unmarshal([]byte(alt), &alternatives); parseErr != nil {
-			s.logger.Warn("akashi_trace: ignoring unparseable alternatives JSON",
-				"error", parseErr, "agent_id", agentID)
-			alternatives = nil
-		}
+	args.evidence = append(args.evidence, convEvidence...)
+	if len(args.evidence) > model.MaxEvidenceCount {
+		args.evidence = args.evidence[:model.MaxEvidenceCount]
 	}
+	return nil
+}
 
-	// Parse bindings. Unlike alternatives and evidence, a malformed binding is
-	// refused rather than dropped: the whole value of a binding is that a
-	// detection built on it is certain, and silently discarding one produces a
-	// decision that looks like it declared a parameter and did not — which
-	// shows up later as a conflict that should have fired and didn't.
-	var bindings []model.TraceBinding
-	if raw := request.GetString("bindings", ""); raw != "" {
-		if parseErr := json.Unmarshal([]byte(raw), &bindings); parseErr != nil {
-			return mcplib.NewToolResultError(fmt.Sprintf(
-				"bindings must be a JSON array of {\"parameter\":..., \"value\":...} objects: %v", parseErr)), nil
-		}
-	}
-
-	// Parse precedent_ref UUID if provided. Invalid format is logged and ignored —
-	// a trace without a precedent link is better than a failed trace.
-	var precedentRef *uuid.UUID
+// parseTraceLinkage parses precedent_ref, precedent_reason, and supersedes_id.
+func (s *Server) parseTraceLinkage(request mcplib.CallToolRequest, args *parsedTraceArgs) *mcplib.CallToolResult {
 	if pr := request.GetString("precedent_ref", ""); pr != "" {
 		if id, parseErr := uuid.Parse(pr); parseErr == nil {
-			precedentRef = &id
+			args.precedentRef = &id
 		} else {
 			s.logger.Warn("akashi_trace: ignoring invalid precedent_ref UUID",
-				"value", pr, "error", parseErr, "agent_id", agentID)
+				"value", pr, "error", parseErr, "agent_id", args.agentID)
+			args.parseWarnings = append(args.parseWarnings,
+				fmt.Sprintf("ignored invalid precedent_ref UUID %q: %v", pr, parseErr))
 		}
 	}
 
-	// Parse precedent_reason: only meaningful when precedent_ref is set.
-	var precedentReason *string
-	if pr := request.GetString("precedent_reason", ""); pr != "" && precedentRef != nil {
-		reason := pr
-		if len(reason) > model.MaxPrecedentReasonLen {
-			reason = reason[:model.MaxPrecedentReasonLen]
-		}
-		precedentReason = &reason
+	if pr := request.GetString("precedent_reason", ""); pr != "" && args.precedentRef != nil {
+		reason := truncateRunes(pr, model.MaxPrecedentReasonLen)
+		args.precedentReason = &reason
 	}
 
-	// Parse supersedes_id: marks a prior decision as replaced by this one.
-	// Unlike precedent_ref (advisory), supersedes_id has destructive side effects
-	// (invalidates a decision, auto-resolves conflicts), so we reject on bad input
-	// rather than silently dropping it.
-	var supersedesID *uuid.UUID
 	if sid := request.GetString("supersedes_id", ""); sid != "" {
 		id, parseErr := uuid.Parse(sid)
 		if parseErr != nil {
-			return errorResult(fmt.Sprintf("supersedes_id is not a valid UUID: %s", sid)), nil
+			return errorResult(fmt.Sprintf("supersedes_id is not a valid UUID: %s", sid))
 		}
 		if id == uuid.Nil {
-			return errorResult("supersedes_id must be a valid non-nil UUID"), nil
+			return errorResult("supersedes_id must be a valid non-nil UUID")
 		}
-		supersedesID = &id
+		args.supersedesID = &id
 	}
-	if supersedesID != nil && precedentRef != nil && *supersedesID == *precedentRef {
-		return errorResult("supersedes_id and precedent_ref cannot reference the same decision"), nil
+	if args.supersedesID != nil && args.precedentRef != nil && *args.supersedesID == *args.precedentRef {
+		return errorResult("supersedes_id and precedent_ref cannot reference the same decision")
 	}
+	return nil
+}
 
-	// Build agent_context with server/client namespace split.
-	// "server" contains values the server extracted or verified (MCP session,
-	// client info, roots, API key prefix). "client" contains self-reported
-	// values from tool parameters (model, task).
+// truncateRunes truncates s to at most maxRunes Unicode code points without
+// splitting multi-byte UTF-8 characters.
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	if utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	runes := []rune(s)
+	return string(runes[:maxRunes])
+}
+
+// buildTraceContext assembles the server/client namespaced agent_context and
+// resolves/validates the canonical project name.
+func (s *Server) buildTraceContext(ctx context.Context, orgID uuid.UUID, claims *auth.Claims, request mcplib.CallToolRequest, args parsedTraceArgs) (*uuid.UUID, map[string]any, *mcplib.CallToolResult) {
 	var sessionID *uuid.UUID
 	serverCtx := map[string]any{}
 	clientCtx := map[string]any{}
@@ -1082,10 +1190,7 @@ func (s *Server) handleTrace(ctx context.Context, request mcplib.CallToolRequest
 		}
 	}
 
-	// Fallback inference when MCP roots didn't yield a project: try the
-	// client-supplied cwd (server runs git) then repo_url (server parses).
-	// These are still server-verified — we run git ourselves — but don't
-	// require the MCP roots handshake, which many clients don't implement.
+	// Fallback inference when MCP roots didn't yield a project.
 	if _, hasProject := serverCtx["project"]; !hasProject {
 		if cwd := request.GetString("cwd", ""); cwd != "" {
 			if project := gitRepoName(cwd); project != "" {
@@ -1106,14 +1211,11 @@ func (s *Server) handleTrace(ctx context.Context, request mcplib.CallToolRequest
 		}
 	}
 
-	// Record the original agent_id when it was enriched from the tool name,
-	// so the audit trail preserves the mapping from JWT default to derived ID.
-	if agentIDEnriched {
-		serverCtx["original_agent_id"] = originalAgentID
+	if args.agentIDEnriched {
+		serverCtx["original_agent_id"] = args.originalAgentID
 	}
 
-	// API key prefix for server-verified attribution.
-	if claims != nil && claims.APIKeyID != nil {
+	if claims.APIKeyID != nil {
 		key, keyErr := s.db.GetAPIKeyByID(ctx, orgID, *claims.APIKeyID)
 		if keyErr == nil && key.Prefix != "" {
 			serverCtx["api_key_prefix"] = key.Prefix
@@ -1124,8 +1226,8 @@ func (s *Server) handleTrace(ctx context.Context, request mcplib.CallToolRequest
 	if m := request.GetString("model", ""); m != "" {
 		clientCtx["model"] = m
 	}
-	if t := request.GetString("task", ""); t != "" {
-		clientCtx["task"] = t
+	if args.task != "" {
+		clientCtx["task"] = args.task
 	}
 	if r := request.GetString("project", ""); r != "" {
 		clientCtx["project"] = r
@@ -1134,9 +1236,7 @@ func (s *Server) handleTrace(ctx context.Context, request mcplib.CallToolRequest
 		clientCtx["git_branch"] = gb
 	}
 
-	// Server-inferred model from MCP tool name. Only set when the agent
-	// hasn't explicitly provided a model, so explicit values always win
-	// (generated column extraction: client > server > flat).
+	// Server-inferred model from MCP tool name (fallback when client omitted model).
 	if _, hasClientModel := clientCtx["model"]; !hasClientModel {
 		if toolName, _ := serverCtx["tool"].(string); toolName != "" {
 			if inferred := inferModelFromToolName(toolName); inferred != "" {
@@ -1146,136 +1246,14 @@ func (s *Server) handleTrace(ctx context.Context, request mcplib.CallToolRequest
 	}
 
 	// Operator from JWT claims: use the agent's display name if distinct from agent_id.
-	if claims != nil {
-		agent, agentErr := s.db.GetAgentByAgentID(ctx, orgID, claims.AgentID)
-		if agentErr == nil && agent.Name != "" && agent.Name != agent.AgentID {
-			clientCtx["operator"] = agent.Name
-		}
+	if agent, agentErr := s.db.GetAgentByAgentID(ctx, orgID, claims.AgentID); agentErr == nil && agent.Name != "" && agent.Name != agent.AgentID {
+		clientCtx["operator"] = agent.Name
 	}
 
-	// Normalize project: prefer server-inferred (from MCP roots + git remote)
-	// over client self-report (which may be a workspace name, not the repo).
-	serverProject, _ := serverCtx["project"].(string)
-	clientProject, _ := clientCtx["project"].(string)
-	if serverProject != "" && clientProject != "" && serverProject != clientProject {
-		s.logger.Info("project normalized from server inference",
-			"original", clientProject,
-			"canonical", serverProject,
-		)
-		clientCtx["project_submitted"] = clientProject
-		clientCtx["project"] = serverProject
-
-		// Auto-create alias so future traces with the same workspace name
-		// get normalized even when MCP roots are unavailable.
-		//
-		// Chain guard (both directions):
-		//   1. Don't create A→B if B is itself an alias source (B→C exists).
-		//      Otherwise B resolves to C but A resolves to B (stale).
-		//   2. Don't create A→B if A is already a canonical target (X→A exists).
-		//      Otherwise X resolves to A but A now points to B (broken chain).
-		canonicalIsAlias := false
-		if existing, err := s.db.ResolveProjectAlias(ctx, orgID, serverProject); err == nil && existing != "" {
-			canonicalIsAlias = true
-		}
-		aliasIsTarget := false
-		if isTarget, err := s.db.IsAliasTarget(ctx, orgID, clientProject); err == nil && isTarget {
-			aliasIsTarget = true
-		}
-		switch {
-		case canonicalIsAlias:
-			s.logger.Debug("skipping alias creation: canonical is itself an alias",
-				"alias", clientProject, "canonical", serverProject)
-		case aliasIsTarget:
-			s.logger.Debug("skipping alias creation: alias name is already a canonical target",
-				"alias", clientProject, "canonical", serverProject)
-		default:
-			if err := s.db.CreateProjectAlias(ctx, orgID, clientProject, serverProject, "system:auto-alias"); err != nil {
-				s.logger.Warn("failed to auto-create project alias (non-fatal)",
-					"alias", clientProject, "canonical", serverProject, "error", err)
-			} else {
-				s.logger.Info("auto-created project alias",
-					"alias", clientProject, "canonical", serverProject)
-			}
-		}
-	} else if clientProject != "" && serverProject == "" {
-		// No server inference available — try alias lookup as fallback.
-		canonical, aliasErr := s.db.ResolveProjectAlias(ctx, orgID, clientProject)
-		if aliasErr == nil && canonical != "" {
-			s.logger.Info("project normalized from alias",
-				"original", clientProject,
-				"canonical", canonical,
-			)
-			clientCtx["project_submitted"] = clientProject
-			clientCtx["project"] = canonical
-		} else {
-			// No alias found. Validate against known projects to prevent
-			// workspace directory names (e.g. "riyadh-v1") from leaking
-			// into the project field. If the org already has projects and
-			// this name isn't one of them, reject the trace.
-			known, existsErr := s.db.ProjectExists(ctx, orgID, clientProject)
-			if existsErr != nil {
-				// DB error — fail closed rather than silently accepting
-				// an unvalidated project name.
-				s.logger.Error("project existence check failed",
-					"project", clientProject, "error", existsErr)
-				return errorResult(fmt.Sprintf(
-					"project validation failed: %v", existsErr,
-				)), nil
-			}
-			if !known {
-				hasProjects, hpErr := s.db.HasAnyProjects(ctx, orgID)
-				if hpErr != nil {
-					s.logger.Error("has-any-projects check failed", "error", hpErr)
-					return errorResult(fmt.Sprintf(
-						"project validation failed: %v", hpErr,
-					)), nil
-				}
-				if hasProjects {
-					var suffix string
-					if known, kerr := s.db.DistinctProjects(ctx, orgID); kerr == nil {
-						suffix = projectsuggest.FormatRejectionSuffix(clientProject, known)
-					} else {
-						s.logger.Warn("distinct projects lookup failed (suggestions suppressed)", "error", kerr)
-					}
-					return errorResult(fmt.Sprintf(
-						"unknown project %q: no server-side git verification available and no alias mapping exists. "+
-							"Retry this call with cwd set to your current git working directory "+
-							"(the server will run git there to find the canonical name), "+
-							"or with repo_url set to the repo's git remote URL. "+
-							"If neither is available, ensure MCP roots are configured or ask an admin to create a project alias.%s",
-						clientProject, suffix,
-					)), nil
-				}
-				// First-ever project in this org — accept it to bootstrap.
-				s.logger.Info("accepting unverified project for new org",
-					"project", clientProject, "org_id", orgID)
-			}
-		}
+	if errRes := s.resolveTraceProject(ctx, orgID, serverCtx, clientCtx); errRes != nil {
+		return nil, nil, errRes
 	}
 
-	// Reject traces with no project when the org already has projects.
-	// Project can come from server inference (MCP roots + git) or client self-report.
-	finalProject, _ := clientCtx["project"].(string)
-	if finalProject == "" {
-		if sp, _ := serverCtx["project"].(string); sp != "" {
-			finalProject = sp
-		}
-	}
-	if finalProject == "" {
-		hasProjects, hpErr := s.db.HasAnyProjects(ctx, orgID)
-		if hpErr != nil {
-			s.logger.Error("has-any-projects check failed", "error", hpErr)
-			return errorResult(fmt.Sprintf("project validation failed: %v", hpErr)), nil
-		}
-		if hasProjects {
-			return errorResult(
-				"project is required: pass project, cwd, or repo_url on the trace call, " +
-					"or configure MCP roots so the server can detect the project from git",
-			), nil
-		}
-	}
-
-	// Assemble namespaced agent_context.
 	agentContext := map[string]any{}
 	if len(serverCtx) > 0 {
 		agentContext["server"] = serverCtx
@@ -1283,135 +1261,222 @@ func (s *Server) handleTrace(ctx context.Context, request mcplib.CallToolRequest
 	if len(clientCtx) > 0 {
 		agentContext["client"] = clientCtx
 	}
+	return sessionID, agentContext, nil
+}
 
-	// Idempotency: if the caller provided an idempotency_key, check/reserve it
-	// before executing the trace. Reuses the same storage primitives as HTTP.
-	idemKey := request.GetString("idempotency_key", "")
-	var idemOwned bool // true when this request owns the in-progress reservation
-	if idemKey != "" {
-		payloadHash, hashErr := mcpTraceHash(agentID, decisionType, outcome, confidence, reasoning, evidence, alternatives, precedentRef, supersedesID)
-		if hashErr != nil {
-			return errorResult(fmt.Sprintf("failed to hash trace payload: %v", hashErr)), nil
-		}
-		lookup, beginErr := s.db.BeginIdempotency(ctx, orgID, agentID, "MCP:akashi_trace", idemKey, payloadHash)
-		switch {
-		case beginErr == nil && lookup.Completed:
-			// Replay the stored response.
-			return &mcplib.CallToolResult{
-				Content: []mcplib.Content{
-					mcplib.TextContent{Type: "text", Text: string(lookup.ResponseData)},
-				},
-			}, nil
-		case beginErr == nil:
-			idemOwned = true
-		case errors.Is(beginErr, storage.ErrIdempotencyPayloadMismatch):
-			return errorResult("idempotency key reused with different payload"), nil
-		case errors.Is(beginErr, storage.ErrIdempotencyInProgress):
-			return errorResult("request with this idempotency key is already in progress"), nil
-		default:
-			return errorResult(fmt.Sprintf("idempotency lookup failed: %v", beginErr)), nil
+// resolveTraceProject normalizes the project across server inference, alias
+// resolution, and org project validation.
+func (s *Server) resolveTraceProject(ctx context.Context, orgID uuid.UUID, serverCtx, clientCtx map[string]any) *mcplib.CallToolResult {
+	serverProject, _ := serverCtx["project"].(string)
+	clientProject, _ := clientCtx["project"].(string)
+
+	if serverProject != "" && clientProject != "" && serverProject != clientProject {
+		s.logger.Info("project normalized from server inference",
+			"original", clientProject,
+			"canonical", serverProject,
+		)
+		clientCtx["project_submitted"] = clientProject
+		clientCtx["project"] = serverProject
+		s.maybeAutoCreateProjectAlias(ctx, orgID, clientProject, serverProject)
+	} else if clientProject != "" && serverProject == "" {
+		if errRes := s.resolveOrValidateClientProject(ctx, orgID, clientProject, clientCtx); errRes != nil {
+			return errRes
 		}
 	}
 
-	// Build audit metadata so the trace includes an atomic audit record.
-	// This closes issue #63: MCP traces previously had no audit trail.
-	callerActorID := agentID
-	callerActorRole := "agent"
-	if claims != nil {
-		callerActorID = claims.AgentID
-		callerActorRole = string(claims.Role)
+	// Reject traces with no project when the org already has projects.
+	finalProject, _ := clientCtx["project"].(string)
+	if finalProject == "" {
+		finalProject, _ = serverCtx["project"].(string)
 	}
-	auditMeta := &ctxutil.AuditMeta{
-		RequestID:    uuid.New().String(),
-		OrgID:        orgID,
-		ActorAgentID: callerActorID,
-		ActorRole:    callerActorRole,
-		HTTPMethod:   "MCP",
-		Endpoint:     "akashi_trace",
+	if finalProject == "" {
+		hasProjects, hpErr := s.db.HasAnyProjects(ctx, orgID)
+		if hpErr != nil {
+			s.logger.Error("has-any-projects check failed", "error", hpErr)
+			return errorResult(fmt.Sprintf("project validation failed: %v", hpErr))
+		}
+		if hasProjects {
+			return errorResult(
+				"project is required: pass project, cwd, or repo_url on the trace call, " +
+					"or configure MCP roots so the server can detect the project from git",
+			)
+		}
+	}
+	return nil
+}
+
+// maybeAutoCreateProjectAlias creates an alias→canonical link when server
+// inference overrides a client-submitted workspace name, guarding against chains.
+func (s *Server) maybeAutoCreateProjectAlias(ctx context.Context, orgID uuid.UUID, alias, canonical string) {
+	canonicalIsAlias := false
+	if existing, err := s.db.ResolveProjectAlias(ctx, orgID, canonical); err == nil && existing != "" {
+		canonicalIsAlias = true
+	}
+	aliasIsTarget := false
+	if isTarget, err := s.db.IsAliasTarget(ctx, orgID, alias); err == nil && isTarget {
+		aliasIsTarget = true
+	}
+	switch {
+	case canonicalIsAlias:
+		s.logger.Debug("skipping alias creation: canonical is itself an alias",
+			"alias", alias, "canonical", canonical)
+	case aliasIsTarget:
+		s.logger.Debug("skipping alias creation: alias name is already a canonical target",
+			"alias", alias, "canonical", canonical)
+	default:
+		if err := s.db.CreateProjectAlias(ctx, orgID, alias, canonical, "system:auto-alias"); err != nil {
+			s.logger.Warn("failed to auto-create project alias (non-fatal)",
+				"alias", alias, "canonical", canonical, "error", err)
+		} else {
+			s.logger.Info("auto-created project alias",
+				"alias", alias, "canonical", canonical)
+		}
+	}
+}
+
+// resolveOrValidateClientProject resolves a client-submitted project via alias
+// lookup or validates it against existing org projects when no server inference
+// is available.
+func (s *Server) resolveOrValidateClientProject(ctx context.Context, orgID uuid.UUID, clientProject string, clientCtx map[string]any) *mcplib.CallToolResult {
+	canonical, aliasErr := s.db.ResolveProjectAlias(ctx, orgID, clientProject)
+	if aliasErr == nil && canonical != "" {
+		s.logger.Info("project normalized from alias",
+			"original", clientProject,
+			"canonical", canonical,
+		)
+		clientCtx["project_submitted"] = clientProject
+		clientCtx["project"] = canonical
+		return nil
 	}
 
-	// Extract API key ID from claims for per-key attribution.
-	var apiKeyID *uuid.UUID
-	if claims != nil {
-		apiKeyID = claims.APIKeyID
+	known, existsErr := s.db.ProjectExists(ctx, orgID, clientProject)
+	if existsErr != nil {
+		s.logger.Error("project existence check failed",
+			"project", clientProject, "error", existsErr)
+		return errorResult(fmt.Sprintf("project validation failed: %v", existsErr))
+	}
+	if known {
+		return nil
 	}
 
-	// Cap combined evidence at the model limit. This runs after all append
-	// operations (JSON parse, convenience params) so the cap is applied to
-	// the final evidence set.
-	if len(evidence) > model.MaxEvidenceCount {
-		evidence = evidence[:model.MaxEvidenceCount]
+	hasProjects, hpErr := s.db.HasAnyProjects(ctx, orgID)
+	if hpErr != nil {
+		s.logger.Error("has-any-projects check failed", "error", hpErr)
+		return errorResult(fmt.Sprintf("project validation failed: %v", hpErr))
+	}
+	if !hasProjects {
+		s.logger.Info("accepting unverified project for new org",
+			"project", clientProject, "org_id", orgID)
+		return nil
 	}
 
-	result, err := s.decisionSvc.Trace(ctx, orgID, decisions.TraceInput{
-		AgentID:         agentID,
-		SessionID:       sessionID,
-		AgentContext:    agentContext,
-		APIKeyID:        apiKeyID,
-		AuditMeta:       auditMeta,
-		PrecedentRef:    precedentRef,
-		PrecedentReason: precedentReason,
-		SupersedesID:    supersedesID,
-		Decision: model.TraceDecision{
-			DecisionType: decisionType,
-			Outcome:      outcome,
-			Confidence:   confidence,
-			Reasoning:    reasoningPtr,
-			Alternatives: alternatives,
-			Bindings:     bindings,
-			Evidence:     evidence,
-		},
+	var suffix string
+	if distinct, kerr := s.db.DistinctProjects(ctx, orgID); kerr == nil {
+		suffix = projectsuggest.FormatRejectionSuffix(clientProject, distinct)
+	} else {
+		s.logger.Warn("distinct projects lookup failed (suggestions suppressed)", "error", kerr)
+	}
+	return errorResult(fmt.Sprintf(
+		"unknown project %q: no server-side git verification available and no alias mapping exists. "+
+			"Retry this call with cwd set to your current git working directory "+
+			"(the server will run git there to find the canonical name), "+
+			"or with repo_url set to the repo's git remote URL. "+
+			"If neither is available, ensure MCP roots are configured or ask an admin to create a project alias.%s",
+		clientProject, suffix,
+	))
+}
+
+// beginTraceIdempotency checks or reserves the optional idempotency_key.
+func (s *Server) beginTraceIdempotency(ctx context.Context, orgID uuid.UUID, args parsedTraceArgs, agentContext map[string]any) (*mcplib.CallToolResult, bool, *mcplib.CallToolResult) {
+	if args.idemKey == "" {
+		return nil, false, nil
+	}
+	payloadHash, hashErr := mcpTraceHash(mcpTraceHashInput{
+		AgentID:         args.agentID,
+		DecisionType:    args.decisionType,
+		Outcome:         args.outcome,
+		Confidence:      args.confidence,
+		Reasoning:       args.reasoning,
+		Evidence:        args.evidence,
+		Alternatives:    args.alternatives,
+		Bindings:        args.bindings,
+		PrecedentRef:    args.precedentRef,
+		PrecedentReason: args.precedentReason,
+		SupersedesID:    args.supersedesID,
+		Project:         extractAgentContextString(agentContext, "project"),
+		Task:            args.task,
+		Model:           extractAgentContextString(agentContext, "model"),
+		GitBranch:       extractAgentContextString(agentContext, "git_branch"),
 	})
-	if err != nil {
-		if idemOwned {
-			_ = s.db.ClearInProgressIdempotency(ctx, orgID, agentID, "MCP:akashi_trace", idemKey)
+	if hashErr != nil {
+		return nil, false, errorResult(fmt.Sprintf("failed to hash trace payload: %v", hashErr))
+	}
+	lookup, beginErr := s.db.BeginIdempotency(ctx, orgID, args.agentID, "MCP:akashi_trace", args.idemKey, payloadHash)
+	switch {
+	case beginErr == nil && lookup.Completed:
+		return &mcplib.CallToolResult{
+			Content: []mcplib.Content{
+				mcplib.TextContent{Type: "text", Text: string(lookup.ResponseData)},
+			},
+		}, false, nil
+	case beginErr == nil:
+		return nil, true, nil
+	case errors.Is(beginErr, storage.ErrIdempotencyPayloadMismatch):
+		return nil, false, errorResult("idempotency key reused with different payload")
+	case errors.Is(beginErr, storage.ErrIdempotencyInProgress):
+		return nil, false, errorResult("request with this idempotency key is already in progress")
+	default:
+		return nil, false, errorResult(fmt.Sprintf("idempotency lookup failed: %v", beginErr))
+	}
+}
+
+func extractAgentContextString(agentContext map[string]any, key string) string {
+	for _, ns := range []string{"client", "server"} {
+		if sub, ok := agentContext[ns].(map[string]any); ok {
+			if v, ok := sub[key].(string); ok && v != "" {
+				return v
+			}
 		}
-		// Surface a structured message for completeness-gate rejections (#715)
-		// so the agent can fix the trace and retry rather than guessing at why
-		// the server refused it.
-		if rej := decisions.AsCompletenessRejection(err); rej != nil {
-			return errorResult(fmt.Sprintf(
-				"decision rejected by completeness gate: score %.2f for decision_type=%q is below the configured minimum of %.2f — add reasoning, alternatives with rejection reasons, evidence, or a precedent_ref before retrying",
-				rej.Score, rej.DecisionType, rej.Threshold,
-			)), nil
-		}
-		return errorResult(fmt.Sprintf("failed to record decision: %v", err)), nil
+	}
+	return ""
+}
+
+// formatTraceResponse constructs the JSON response payload for a recorded trace.
+func (s *Server) formatTraceResponse(ctx context.Context, args parsedTraceArgs, agentContext map[string]any, result decisions.TraceResult) []byte {
+	effectiveType := result.Decision.DecisionType
+	if effectiveType == "" {
+		effectiveType = args.decisionType
 	}
 
-	// Compute completeness score and missing-field hints for agent feedback.
+	// Keep reported completeness_score consistent with the exact score stored in DB.
 	completenessScore := quality.Score(model.TraceDecision{
-		DecisionType: decisionType,
-		Outcome:      outcome,
-		Confidence:   confidence,
-		Reasoning:    reasoningPtr,
-		Alternatives: alternatives,
-		Bindings:     bindings,
-		Evidence:     evidence,
-	}, precedentRef != nil)
+		DecisionType: effectiveType,
+		Outcome:      args.outcome,
+		Confidence:   args.confidence,
+		Reasoning:    args.reasoningPtr,
+		Alternatives: args.alternatives,
+		Bindings:     args.bindings,
+		Evidence:     args.evidence,
+	}, args.precedentRef != nil)
 
-	// Precedent penalty: when the agent called akashi_check, got results, but
-	// didn't cite any precedent, apply a -0.05 scoring penalty. This is a
-	// server-side incentive to build the attribution graph.
+	// Precedent nudge: when the agent called akashi_check, got results, but
+	// didn't cite any precedent, flag the missed opportunity and add a tip
+	// without mutating completeness_score out of sync with the database.
 	checkHadResults := false
-	if precedentRef == nil {
+	if args.precedentRef == nil {
 		if session := mcpserver.ClientSessionFromContext(ctx); session != nil {
 			if sid := session.SessionID(); sid != "" {
 				checkHadResults = s.checkCache.HadResults(sid)
 			}
 		}
 	}
-	if checkHadResults {
-		completenessScore -= 0.05
-		if completenessScore < 0 {
-			completenessScore = 0
-		}
-	}
 
-	hasModel := clientCtx["model"] != nil || serverCtx["model"] != nil
-	missing := computeMissingFields(decisionType, outcome, confidence, reasoningPtr, alternatives, evidence, precedentRef != nil, hasModel, request.GetString("task", "") != "", s.standardTypes)
-
-	// Precedent nudge: when the agent called akashi_check, got results, but
-	// didn't cite any precedent, flag the missed opportunity and add a tip.
+	hasModel := extractAgentContextString(agentContext, "model") != ""
+	missing := computeMissingFields(
+		effectiveType, args.outcome, args.confidence, args.reasoningPtr,
+		args.alternatives, args.evidence, args.precedentRef != nil,
+		hasModel, args.task != "", s.standardTypes, s.completenessProfiles,
+	)
 	if checkHadResults {
 		missing = append(missing, "akashi_check returned relevant precedents but you didn't cite any — pass precedent_ref to build the attribution graph")
 	}
@@ -1422,19 +1487,20 @@ func (s *Server) handleTrace(ctx context.Context, request mcplib.CallToolRequest
 		"status":             "recorded",
 		"completeness_score": fmt.Sprintf("%.0f%%", completenessScore*100),
 	}
-	// Surface decision type normalization when an alias or Levenshtein match
-	// changed the stored type from what the agent submitted.
-	if result.Decision.DecisionType != decisionType {
-		responseMap["decision_type_normalized"] = result.Decision.DecisionType
-		responseMap["original_decision_type"] = decisionType
+	if effectiveType != args.decisionType {
+		responseMap["decision_type_normalized"] = effectiveType
+		responseMap["original_decision_type"] = args.decisionType
 	}
 	if len(missing) > 0 {
 		responseMap["completeness_tips"] = missing
 	}
-	warnings := model.HighConfidenceWarnings(confidence, len(evidence), s.highConfidenceWarnThreshold)
-	// Append any warn-mode messages produced by the completeness gate (#715).
+
+	warnings := model.HighConfidenceWarnings(args.confidence, len(args.evidence), s.highConfidenceWarnThreshold)
 	if len(result.Warnings) > 0 {
 		warnings = append(warnings, result.Warnings...)
+	}
+	if len(args.parseWarnings) > 0 {
+		warnings = append(warnings, args.parseWarnings...)
 	}
 	if len(warnings) > 0 {
 		responseMap["warnings"] = warnings
@@ -1443,9 +1509,8 @@ func (s *Server) handleTrace(ctx context.Context, request mcplib.CallToolRequest
 		responseMap["precedent_ref_missed"] = true
 	}
 
-	// Surface confidence adjustment so agents know their value was deflated.
-	reasoningLen := len(strings.TrimSpace(reasoning))
-	confAdj := quality.AdjustConfidence(confidence, len(evidence), len(alternatives), reasoningLen)
+	reasoningLen := len(strings.TrimSpace(args.reasoning))
+	confAdj := quality.AdjustConfidence(args.confidence, len(args.evidence), len(args.alternatives), reasoningLen)
 	if confAdj.WasAdjusted {
 		responseMap["confidence_adjusted"] = true
 		responseMap["original_confidence"] = fmt.Sprintf("%.2f", confAdj.Original)
@@ -1454,82 +1519,76 @@ func (s *Server) handleTrace(ctx context.Context, request mcplib.CallToolRequest
 	}
 
 	resultData, _ := json.Marshal(responseMap)
+	return resultData
+}
 
-	if idemOwned {
-		if compErr := s.db.CompleteIdempotency(ctx, orgID, agentID, "MCP:akashi_trace", idemKey, 200, json.RawMessage(resultData)); compErr != nil {
-			s.logger.Error("failed to finalize MCP trace idempotency record — clearing key to unblock retries",
-				"error", compErr, "idempotency_key", idemKey, "agent_id", agentID)
-			// Clear the stuck key so retries don't get ErrIdempotencyInProgress
-			// for the duration of the abandoned TTL (#73).
-			clearCtx, clearCancel := context.WithTimeout(context.Background(), 5*time.Second)
-			if clearErr := s.db.ClearInProgressIdempotency(clearCtx, orgID, agentID, "MCP:akashi_trace", idemKey); clearErr != nil {
-				s.logger.Error("failed to clear stuck MCP idempotency key",
-					"error", clearErr, "idempotency_key", idemKey)
-			}
-			clearCancel()
+func (s *Server) completeTraceIdempotency(ctx context.Context, orgID uuid.UUID, agentID, idemKey string, resultData []byte) {
+	if compErr := s.db.CompleteIdempotency(ctx, orgID, agentID, "MCP:akashi_trace", idemKey, 200, json.RawMessage(resultData)); compErr != nil {
+		s.logger.Error("failed to finalize MCP trace idempotency record — clearing key to unblock retries",
+			"error", compErr, "idempotency_key", idemKey, "agent_id", agentID)
+		// Clear the stuck key so retries don't get ErrIdempotencyInProgress
+		// for the duration of the abandoned TTL (#73).
+		clearCtx, clearCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if clearErr := s.db.ClearInProgressIdempotency(clearCtx, orgID, agentID, "MCP:akashi_trace", idemKey); clearErr != nil {
+			s.logger.Error("failed to clear stuck MCP idempotency key",
+				"error", clearErr, "idempotency_key", idemKey)
 		}
+		clearCancel()
 	}
+}
 
-	return &mcplib.CallToolResult{
-		Content: []mcplib.Content{
-			mcplib.TextContent{Type: "text", Text: string(resultData)},
-		},
-	}, nil
+func pctGain(gain float32) int {
+	return int(math.Round(float64(gain) * 100))
 }
 
 // computeMissingFields returns actionable tips for improving trace completeness.
-// Each tip tells the agent exactly what to add next time. Tips are ordered by
-// completeness score impact (highest first) and are profile-aware: decision types
-// that don't expect alternatives or evidence won't get tips for those factors.
+// Each tip tells the agent exactly what to add next time, with exact percentage
+// gains derived from package quality so tips can never drift from Score().
+// Tips are profile-aware: decision types that don't expect alternatives or
+// evidence won't get tips for those factors.
 // hasModel is true when the model field is either explicitly provided or
 // successfully inferred from session metadata / HTTP headers; tips are only
 // surfaced when neither source produced a value.
-func computeMissingFields(decisionType, outcome string, confidence float32, reasoning *string, alternatives []model.TraceAlternative, evidence []model.TraceEvidence, hasPrecedentRef, hasModel, hasTask bool, standardTypes map[string]bool) []string {
-	profile := quality.ProfileFor(decisionType, nil)
+func computeMissingFields(decisionType, outcome string, confidence float32, reasoning *string, alternatives []model.TraceAlternative, evidence []model.TraceEvidence, hasPrecedentRef, hasModel, hasTask bool, standardTypes map[string]bool, completenessProfiles map[string]quality.CompletenessProfile) []string {
+	profile := quality.ProfileFor(decisionType, completenessProfiles)
 	var tips []string
 
-	// Reasoning: biggest single factor. Weight increases when alternatives
-	// or evidence weight is redistributed to reasoning by the profile.
-	reasoningPctLabel := "30"
-	if !profile.AlternativesExpected || profile.MinEvidence == 0 {
-		reasoningPctLabel = "up to 65"
+	// Reasoning: uniform across all decision types (up to 0.30).
+	reasoningText := ""
+	if reasoning != nil {
+		reasoningText = *reasoning
 	}
-	if reasoning == nil || len(strings.TrimSpace(*reasoning)) <= 100 {
-		if reasoning == nil || len(strings.TrimSpace(*reasoning)) <= 20 {
-			tips = append(tips, fmt.Sprintf("Add reasoning (>100 chars) explaining why you chose this over alternatives (+%s%%)", reasoningPctLabel))
+	if gain := quality.ReasoningGain(reasoningText); gain > 0 {
+		if len(strings.TrimSpace(reasoningText)) <= 20 {
+			tips = append(tips, fmt.Sprintf("Add reasoning (>100 chars) explaining why you chose this over alternatives (+%d%%)", pctGain(quality.ReasoningMaxGain())))
 		} else {
-			tips = append(tips, "Expand reasoning to >100 chars for full credit (+5-15%)")
+			tips = append(tips, fmt.Sprintf("Expand reasoning to >100 chars for full credit (+%d%%)", pctGain(gain)))
 		}
 	}
 
 	// Alternatives with substantive rejection reasons (up to 0.20).
 	// Only suggest when the profile expects alternatives.
 	if profile.AlternativesExpected {
-		substantive := 0
-		for _, alt := range alternatives {
-			if alt.RejectionReason != nil && len(strings.TrimSpace(*alt.RejectionReason)) > 20 {
-				substantive++
-			}
-		}
-		if substantive < 3 {
-			tips = append(tips, fmt.Sprintf("Add %d more rejected alternatives with rejection_reason >20 chars (+%d%%)", 3-substantive, (3-substantive)*5))
+		substantive := quality.CountSubstantiveRejections(alternatives)
+		if gain := quality.AlternativesGain(substantive, 3); gain > 0 {
+			tips = append(tips, fmt.Sprintf("Add %d more rejected alternatives with rejection_reason >20 chars (+%d%%)", 3-substantive, pctGain(gain)))
 		}
 	}
 
 	// Evidence (up to 0.15). Only suggest when the profile expects evidence.
 	if profile.MinEvidence > 0 {
-		if len(evidence) < 2 {
+		if gain := quality.EvidenceGain(len(evidence), 2); gain > 0 {
 			if len(evidence) == 0 {
-				tips = append(tips, "Add evidence for +15%: use evidence_snippets=\"fact one|||fact two\" or evidence_files=\"path/to/file\" — much easier than constructing JSON")
+				tips = append(tips, fmt.Sprintf("Add evidence for +%d%%: use evidence_snippets=\"fact one|||fact two\" or evidence_files=\"path/to/file\" — much easier than constructing JSON", pctGain(gain)))
 			} else {
-				tips = append(tips, "Add 1 more evidence item for +5%: use evidence_snippets or evidence_files to attach a second item")
+				tips = append(tips, fmt.Sprintf("Add 1 more evidence item for +%d%%: use evidence_snippets or evidence_files to attach a second item", pctGain(gain)))
 			}
 		}
 	}
 
-	// Confidence calibration nudge.
-	if confidence >= 0.95 || confidence <= 0.05 {
-		tips = append(tips, "Confidence is at an extreme — values between 0.4 and 0.8 are more informative")
+	// Confidence calibration nudge (up to 0.15).
+	if gain := quality.ConfidenceGain(confidence); gain > 0 {
+		tips = append(tips, fmt.Sprintf("Confidence is at an extreme — values between 0.4 and 0.8 are more informative (+%d%%)", pctGain(gain)))
 	}
 
 	// Profile-specific confidence penalty warning.
@@ -1547,8 +1606,8 @@ func computeMissingFields(decisionType, outcome string, confidence float32, reas
 	}
 
 	// Precedent reference (0.10).
-	if !hasPrecedentRef {
-		tips = append(tips, "Set precedent_ref to the precedent_ref_hint from akashi_check to build the attribution graph (+10%)")
+	if gain := quality.PrecedentGain(hasPrecedentRef); gain > 0 {
+		tips = append(tips, fmt.Sprintf("Set precedent_ref to the precedent_ref_hint from akashi_check to build the attribution graph (+%d%%)", pctGain(gain)))
 	}
 
 	// Model attribution (not scored, but critical for analysis).
@@ -1556,9 +1615,13 @@ func computeMissingFields(decisionType, outcome string, confidence float32, reas
 		tips = append(tips, `Pass "model" (e.g. "claude-opus-4-6") so decisions can be correlated by model capability tier`)
 	}
 
-	// Substantive outcome (0.10).
-	if len(strings.TrimSpace(outcome)) <= 20 {
-		tips = append(tips, "Make outcome more specific (>20 chars) for +10%")
+	// Substantive and concise outcome (0.10).
+	if gain := quality.OutcomeGain(outcome); gain > 0 {
+		if len(strings.TrimSpace(outcome)) <= 20 {
+			tips = append(tips, fmt.Sprintf("Make outcome more specific (>20 chars) for +%d%%", pctGain(gain)))
+		} else {
+			tips = append(tips, fmt.Sprintf("Make outcome more concise (21-300 chars) for +%d%%", pctGain(gain)))
+		}
 	}
 
 	// Task label: not a scoring factor, but useful for grouping related decisions.
@@ -1701,33 +1764,57 @@ func inferModelFromToolName(name string) string {
 	return ""
 }
 
+// mcpTraceHashInput contains all payload fields hashed for MCP trace idempotency.
+type mcpTraceHashInput struct {
+	AgentID         string
+	DecisionType    string
+	Outcome         string
+	Confidence      float32
+	Reasoning       string
+	Evidence        []model.TraceEvidence
+	Alternatives    []model.TraceAlternative
+	Bindings        []model.TraceBinding
+	PrecedentRef    *uuid.UUID
+	PrecedentReason *string
+	SupersedesID    *uuid.UUID
+	Project         string
+	Task            string
+	Model           string
+	GitBranch       string
+}
+
 // mcpTraceHash computes a deterministic SHA-256 hash of the trace parameters
-// used for idempotency payload comparison. precedentRef and supersedesID are
-// included so that the same outcome recorded with different linkage is treated
-// as a distinct payload (rather than a replay of the original). This is
-// especially important for supersedesID, which has write side effects
-// (invalidating a decision, auto-resolving conflicts).
-func mcpTraceHash(agentID, decisionType, outcome string, confidence float32, reasoning string, evidence []model.TraceEvidence, alternatives []model.TraceAlternative, precedentRef *uuid.UUID, supersedesID *uuid.UUID) (string, error) {
+// used for idempotency payload comparison. All semantic and contextual fields
+// (bindings, project, task, model, git_branch, precedent_ref, precedent_reason,
+// supersedes_id) are included so reusing a key with different metadata or
+// linkage is properly detected as a payload mismatch.
+func mcpTraceHash(in mcpTraceHashInput) (string, error) {
 	var prStr *string
-	if precedentRef != nil {
-		s := precedentRef.String()
+	if in.PrecedentRef != nil {
+		s := in.PrecedentRef.String()
 		prStr = &s
 	}
 	var ssStr *string
-	if supersedesID != nil {
-		s := supersedesID.String()
+	if in.SupersedesID != nil {
+		s := in.SupersedesID.String()
 		ssStr = &s
 	}
 	b, err := json.Marshal(map[string]any{
-		"agent_id":      agentID,
-		"decision_type": decisionType,
-		"outcome":       outcome,
-		"confidence":    confidence,
-		"reasoning":     reasoning,
-		"evidence":      evidence,
-		"alternatives":  alternatives,
-		"precedent_ref": prStr,
-		"supersedes_id": ssStr,
+		"agent_id":         in.AgentID,
+		"decision_type":    in.DecisionType,
+		"outcome":          in.Outcome,
+		"confidence":       in.Confidence,
+		"reasoning":        in.Reasoning,
+		"evidence":         in.Evidence,
+		"alternatives":     in.Alternatives,
+		"bindings":         in.Bindings,
+		"precedent_ref":    prStr,
+		"precedent_reason": in.PrecedentReason,
+		"supersedes_id":    ssStr,
+		"project":          in.Project,
+		"task":             in.Task,
+		"model":            in.Model,
+		"git_branch":       in.GitBranch,
 	})
 	if err != nil {
 		return "", err
@@ -1878,74 +1965,47 @@ func (s *Server) handleConflicts(ctx context.Context, request mcplib.CallToolReq
 	} else if statusFilter != "all" {
 		groupFilters.Status = &statusFilter
 	}
-	if dt := request.GetString("decision_type", ""); dt != "" {
+	if dt := strings.ToLower(strings.TrimSpace(request.GetString("decision_type", ""))); dt != "" {
 		groupFilters.DecisionType = &dt
 	}
 	if aid := request.GetString("agent_id", ""); aid != "" {
 		groupFilters.AgentID = &aid
 	}
-
-	// Use the category/severity/project filters from the request to post-filter
-	// on the representative conflict — they are not group-level columns.
-	severityFilter := request.GetString("severity", "")
-	categoryFilter := request.GetString("category", "")
-	projectFilter := s.resolveProjectFilter(ctx, request)
+	if sev := strings.ToLower(strings.TrimSpace(request.GetString("severity", ""))); sev != "" {
+		groupFilters.Severity = &sev
+	}
+	if cat := strings.ToLower(strings.TrimSpace(request.GetString("category", ""))); cat != "" {
+		groupFilters.Category = &cat
+	}
+	if projectFilter := s.resolveProjectFilter(ctx, request); projectFilter != nil {
+		groupFilters.Project = projectFilter
+	}
 
 	groups, err := s.db.ListConflictGroups(ctx, orgID, groupFilters, limit, 0)
 	if err != nil {
 		return errorResult(fmt.Sprintf("list conflict groups failed: %v", err)), nil
 	}
 
-	// Post-filter by severity/category/project on the representative conflict.
-	if severityFilter != "" || categoryFilter != "" || projectFilter != nil {
-		var filtered []model.ConflictGroup
-		for _, g := range groups {
-			if g.Representative == nil {
-				continue
-			}
-			if severityFilter != "" && (g.Representative.Severity == nil || *g.Representative.Severity != severityFilter) {
-				continue
-			}
-			if categoryFilter != "" && (g.Representative.Category == nil || *g.Representative.Category != categoryFilter) {
-				continue
-			}
-			if projectFilter != nil {
-				pa := g.Representative.ProjectA
-				pb := g.Representative.ProjectB
-				if (pa == nil || *pa != *projectFilter) && (pb == nil || *pb != *projectFilter) {
-					continue
-				}
-			}
-			filtered = append(filtered, g)
-		}
-		groups = filtered
-	}
-
-	// Access filtering: keep groups whose representative conflict passes the authz check.
-	// This mirrors the pattern in handleConflicts for individual pairs.
-	if claims != nil && len(groups) > 0 {
-		// Extract representative conflicts for the authz filter.
-		reps := make([]model.DecisionConflict, 0, len(groups))
-		for _, g := range groups {
-			if g.Representative != nil {
-				reps = append(reps, *g.Representative)
-			}
-		}
-		allowed, err := authz.FilterConflicts(ctx, s.db, claims, reps, s.grantCache)
+	// Access filtering: when authz is active (granted != nil), keep only groups
+	// with a non-nil representative whose participating agents are all accessible.
+	if len(groups) > 0 {
+		granted, err := authz.LoadGrantedSet(ctx, s.db, claims, s.grantCache)
 		if err != nil {
 			return errorResult(fmt.Sprintf("authorization check failed: %v", err)), nil
 		}
-		allowedIDs := make(map[string]bool, len(allowed))
-		for _, c := range allowed {
-			allowedIDs[c.ID.String()] = true
-		}
-		var accessible []model.ConflictGroup
-		for _, g := range groups {
-			if g.Representative == nil || allowedIDs[g.Representative.ID.String()] {
-				accessible = append(accessible, g)
+		if granted != nil {
+			accessible := make([]model.ConflictGroup, 0, len(groups))
+			for _, g := range groups {
+				if g.Representative == nil {
+					continue
+				}
+				if granted[g.AgentA] && granted[g.AgentB] &&
+					granted[g.Representative.AgentA] && granted[g.Representative.AgentB] {
+					accessible = append(accessible, g)
+				}
 			}
+			groups = accessible
 		}
-		groups = accessible
 	}
 
 	if groups == nil {
@@ -1977,6 +2037,9 @@ func (s *Server) handleAssess(ctx context.Context, request mcplib.CallToolReques
 
 	if claims == nil {
 		return errorResult("authentication required"), nil
+	}
+	if !model.RoleAtLeast(claims.Role, model.RoleAgent) {
+		return errorResult("insufficient permissions: agent role or higher required"), nil
 	}
 
 	decisionIDStr := request.GetString("decision_id", "")
@@ -2016,6 +2079,20 @@ func (s *Server) handleAssess(ctx context.Context, request mcplib.CallToolReques
 			return errorResult("decision not found"), nil
 		}
 		return errorResult(fmt.Sprintf("failed to save assessment: %v", err)), nil
+	}
+
+	// Recompute and persist decisions.outcome_score so aggregate calibration
+	// and search re-scoring reflect this assessment immediately. Non-fatal on
+	// failure since the assessment row is already committed.
+	if summary, sumErr := s.db.GetAssessmentSummary(ctx, orgID, decisionID); sumErr != nil {
+		s.logger.Warn("mcp: akashi_assess: failed to get assessment summary for outcome_score update",
+			"decision_id", decisionID, "error", sumErr)
+	} else {
+		score := quality.ComputeOutcomeScore(summary)
+		if updErr := s.db.UpdateOutcomeScore(ctx, orgID, decisionID, score); updErr != nil {
+			s.logger.Warn("mcp: akashi_assess: failed to update outcome_score",
+				"decision_id", decisionID, "error", updErr)
+		}
 	}
 
 	// Return compact confirmation.
@@ -2140,6 +2217,9 @@ func (s *Server) handleResolve(ctx context.Context, request mcplib.CallToolReque
 	if claims == nil {
 		return errorResult("authentication required"), nil
 	}
+	if !model.RoleAtLeast(claims.Role, model.RoleAgent) {
+		return errorResult("insufficient permissions: agent role or higher required"), nil
+	}
 
 	// Parse and validate conflict_id.
 	conflictIDStr := request.GetString("conflict_id", "")
@@ -2192,11 +2272,9 @@ func (s *Server) handleResolve(ctx context.Context, request mcplib.CallToolReque
 	rawFPLabel := request.GetString("false_positive_label", "")
 	resolutionLabel := storage.ComputeResolutionLabel(status, winningDecisionID, &rawFPLabel)
 
-	// Attempt single-conflict resolution first. UpdateConflictStatusWithAudit
-	// uses SELECT ... FOR UPDATE inside its transaction, so there is no
-	// read-then-write race. If the ID doesn't match a scored_conflict, fall
-	// back to group resolution.
-	singleResult, singleErr := s.resolveSingleConflict(ctx, conflictID, orgID, status, resolvedBy, actorRole, resolutionNote, winningDecisionID, resolutionLabel)
+	// Attempt single-conflict resolution first. If the ID doesn't match a
+	// scored_conflict, fall back to group resolution.
+	singleResult, singleErr := s.resolveSingleConflict(ctx, claims, conflictID, orgID, status, resolvedBy, actorRole, resolutionNote, winningDecisionID, resolutionLabel)
 	if singleErr != nil {
 		return nil, singleErr
 	}
@@ -2205,7 +2283,7 @@ func (s *Server) handleResolve(ctx context.Context, request mcplib.CallToolReque
 	}
 
 	// Not a scored_conflict ID — try resolving as a conflict_group ID.
-	return s.resolveGroup(ctx, conflictID, orgID, status, resolvedBy, actorRole, resolutionNote, winningDecisionID, resolutionLabel)
+	return s.resolveGroup(ctx, claims, conflictID, orgID, status, resolvedBy, actorRole, resolutionNote, winningDecisionID, resolutionLabel)
 }
 
 func (s *Server) handleReconcile(ctx context.Context, request mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
@@ -2213,6 +2291,9 @@ func (s *Server) handleReconcile(ctx context.Context, request mcplib.CallToolReq
 	claims := ctxutil.ClaimsFromContext(ctx)
 	if claims == nil {
 		return errorResult("authentication required"), nil
+	}
+	if !model.RoleAtLeast(claims.Role, model.RoleAgent) {
+		return errorResult("insufficient permissions: agent role or higher required"), nil
 	}
 
 	conflictIDStr := request.GetString("conflict_id", "")
@@ -2240,12 +2321,35 @@ func (s *Server) handleReconcile(ctx context.Context, request mcplib.CallToolReq
 		reasoningPtr = &reasoning
 	}
 
+	// Accept either a scored_conflicts.id or a conflict_groups.id (resolving a
+	// group ID to its newest open representative conflict).
 	conflict, err := s.db.GetConflict(ctx, conflictID, orgID)
-	if err != nil {
+	if err != nil && !errors.Is(err, storage.ErrNotFound) {
 		return errorResult(fmt.Sprintf("failed to get conflict: %v", err)), nil
 	}
 	if conflict == nil {
-		return errorResult("conflict not found"), nil
+		openStatus := "open"
+		groupConflicts, gErr := s.db.ListConflicts(ctx, orgID, storage.ConflictFilters{
+			GroupID: &conflictID,
+			Status:  &openStatus,
+		}, 1, 0)
+		if gErr != nil {
+			return errorResult(fmt.Sprintf("failed to look up conflict group: %v", gErr)), nil
+		}
+		if len(groupConflicts) == 0 {
+			return errorResult("conflict not found"), nil
+		}
+		c := groupConflicts[0]
+		conflict = &c
+		conflictID = conflict.ID
+	}
+
+	allowed, err := s.canAccessConflict(ctx, claims, conflict)
+	if err != nil {
+		return errorResult(fmt.Sprintf("authorization check failed: %v", err)), nil
+	}
+	if !allowed {
+		return errorResult("insufficient permissions: no access to agents involved in this conflict"), nil
 	}
 
 	supersedesIDs := []uuid.UUID{conflict.DecisionAID, conflict.DecisionBID}
@@ -2265,6 +2369,15 @@ func (s *Server) handleReconcile(ctx context.Context, request mcplib.CallToolReq
 	}
 	if _, err := s.decisionSvc.ResolveOrCreateAgent(ctx, orgID, resolvedBy, claims.Role, autoRegAudit); err != nil {
 		return errorResult(err.Error()), nil
+	}
+
+	// Inherit project onto the reconciliation decision when both conflicting
+	// decisions share a project or when only one side has a project.
+	var agentContext map[string]any
+	if proj := inheritConflictProject(conflict); proj != "" {
+		agentContext = map[string]any{
+			"server": map[string]any{"project": proj},
+		}
 	}
 
 	auditMeta := &ctxutil.AuditMeta{
@@ -2290,16 +2403,18 @@ func (s *Server) handleReconcile(ctx context.Context, request mcplib.CallToolReq
 
 	note := "Resolved by reconciliation trace"
 	result, err := s.decisionSvc.AdjudicateConflictWithTrace(ctx, orgID, decisions.TraceInput{
-		AgentID: resolvedBy,
+		AgentID:      resolvedBy,
+		AgentContext: agentContext,
 		Decision: model.TraceDecision{
 			DecisionType: decisionType,
 			Outcome:      outcome,
-			Confidence:   1.0,
+			Confidence:   0.9,
 			Reasoning:    reasoningPtr,
 		},
-		SupersedesIDs: supersedesIDs,
-		APIKeyID:      claims.APIKeyID,
-		AuditMeta:     auditMeta,
+		SupersedesIDs:          supersedesIDs,
+		APIKeyID:               claims.APIKeyID,
+		AuditMeta:              auditMeta,
+		BypassCompletenessGate: true,
 	}, storage.AdjudicateConflictInTraceParams{
 		ConflictID:    conflictID,
 		ResolvedBy:    resolvedBy,
@@ -2309,11 +2424,9 @@ func (s *Server) handleReconcile(ctx context.Context, request mcplib.CallToolReq
 		Relationship:  "reconciles",
 	})
 	if err != nil {
-		if rej := decisions.AsCompletenessRejection(err); rej != nil {
-			return errorResult(fmt.Sprintf(
-				"decision rejected by completeness gate: score %.2f for decision_type=%q is below the configured minimum of %.2f — add reasoning, alternatives with rejection reasons, evidence, or a precedent_ref before retrying",
-				rej.Score, rej.DecisionType, rej.Threshold,
-			)), nil
+		if errors.Is(err, storage.ErrRevisedDecisions) ||
+			(errors.Is(err, storage.ErrNotFound) && strings.Contains(err.Error(), "superseded decision")) {
+			return errorResult("cannot reconcile conflict: one or both conflicting decisions have already been superseded"), nil
 		}
 		if errors.Is(err, storage.ErrNotFound) {
 			return errorResult("conflict not found"), nil
@@ -2340,18 +2453,72 @@ func (s *Server) handleReconcile(ctx context.Context, request mcplib.CallToolReq
 	}, nil
 }
 
+func (s *Server) canAccessConflict(ctx context.Context, claims *auth.Claims, conflict *model.DecisionConflict) (bool, error) {
+	if conflict == nil {
+		return false, nil
+	}
+	allowed, err := authz.FilterConflicts(ctx, s.db, claims, []model.DecisionConflict{*conflict}, s.grantCache)
+	if err != nil {
+		return false, err
+	}
+	return len(allowed) == 1, nil
+}
+
+// inheritConflictProject returns the shared project of two conflicting decisions,
+// or the single non-empty project when only one side specifies a project.
+// Returns "" when neither side has a project or when they belong to different projects.
+func inheritConflictProject(c *model.DecisionConflict) string {
+	if c == nil {
+		return ""
+	}
+	pa, pb := "", ""
+	if c.ProjectA != nil {
+		pa = strings.TrimSpace(*c.ProjectA)
+	}
+	if c.ProjectB != nil {
+		pb = strings.TrimSpace(*c.ProjectB)
+	}
+	switch {
+	case pa != "" && pb != "":
+		if pa == pb {
+			return pa
+		}
+		return ""
+	case pa != "":
+		return pa
+	default:
+		return pb
+	}
+}
+
 // resolveSingleConflict attempts to resolve the given ID as a scored_conflict.
 // Returns (nil, nil) if the ID doesn't match any scored_conflict, signaling
-// the caller to try group resolution instead. This avoids a read-then-write
-// race — UpdateConflictStatusWithAudit uses SELECT ... FOR UPDATE internally.
+// the caller to try group resolution instead.
 func (s *Server) resolveSingleConflict(
 	ctx context.Context,
+	claims *auth.Claims,
 	conflictID, orgID uuid.UUID,
 	status, resolvedBy, actorRole string,
 	resolutionNote *string,
 	winningDecisionID *uuid.UUID,
 	resolutionLabel *string,
 ) (*mcplib.CallToolResult, error) {
+	conflict, getErr := s.db.GetConflict(ctx, conflictID, orgID)
+	if getErr != nil && !errors.Is(getErr, storage.ErrNotFound) {
+		return errorResult(fmt.Sprintf("failed to get conflict: %v", getErr)), nil
+	}
+	if conflict == nil {
+		// Not a scored_conflict — return nil to signal fallback to group path.
+		return nil, nil
+	}
+	allowed, authErr := s.canAccessConflict(ctx, claims, conflict)
+	if authErr != nil {
+		return errorResult(fmt.Sprintf("authorization check failed: %v", authErr)), nil
+	}
+	if !allowed {
+		return errorResult("insufficient permissions: no access to agents involved in this conflict"), nil
+	}
+
 	audit := storage.MutationAuditEntry{
 		OrgID:        orgID,
 		ActorAgentID: resolvedBy,
@@ -2378,44 +2545,41 @@ func (s *Server) resolveSingleConflict(
 	// Post-resolution: auto-assess conflict outcome and cascade to group.
 	var cascaded int
 	if status == "resolved" && winningDecisionID != nil {
-		conflict, cErr := s.db.GetConflict(ctx, conflictID, orgID)
-		if cErr == nil && conflict != nil {
-			// Auto-assess: winner is correct, loser is incorrect.
-			if s.autoAssessor != nil {
-				loserID := conflict.DecisionAID
-				if loserID == *winningDecisionID {
-					loserID = conflict.DecisionBID
-				}
-				s.autoAssessor.OnConflictResolved(ctx, orgID, *winningDecisionID, loserID)
+		// Auto-assess: winner is correct, loser is incorrect.
+		if s.autoAssessor != nil {
+			loserID := conflict.DecisionAID
+			if loserID == *winningDecisionID {
+				loserID = conflict.DecisionBID
 			}
+			s.autoAssessor.OnConflictResolved(ctx, orgID, *winningDecisionID, loserID)
+		}
 
-			// Cascade resolution to other conflicts in the same group.
-			if conflict.GroupID != nil {
-				cascadeAudit := storage.MutationAuditEntry{
-					OrgID:        orgID,
-					ActorAgentID: resolvedBy,
-					ActorRole:    actorRole,
-					Endpoint:     "mcp/akashi_resolve",
-					Operation:    "conflict_cascade_resolved",
-					ResourceType: "conflict",
-					ResourceID:   conflictID.String(),
-					Metadata:     map[string]any{"trigger_conflict_id": conflictID.String(), "winning_decision_id": winningDecisionID.String()},
-				}
-				var cascadeErr error
-				cascaded, cascadeErr = s.db.CascadeResolveByOutcome(ctx, orgID, *conflict.GroupID, *winningDecisionID, conflictID, cascadeSimilarityThreshold, cascadeAudit)
-				if cascadeErr != nil {
-					s.logger.Warn("mcp: resolution cascade failed",
-						"trigger_conflict_id", conflictID,
-						"group_id", conflict.GroupID,
-						"error", cascadeErr,
-					)
-				} else if cascaded > 0 {
-					s.logger.Info("mcp: resolution cascade resolved conflicts",
-						"trigger_conflict_id", conflictID,
-						"group_id", conflict.GroupID,
-						"cascade_resolved", cascaded,
-					)
-				}
+		// Cascade resolution to other conflicts in the same group.
+		if conflict.GroupID != nil {
+			cascadeAudit := storage.MutationAuditEntry{
+				OrgID:        orgID,
+				ActorAgentID: resolvedBy,
+				ActorRole:    actorRole,
+				Endpoint:     "mcp/akashi_resolve",
+				Operation:    "conflict_cascade_resolved",
+				ResourceType: "conflict",
+				ResourceID:   conflictID.String(),
+				Metadata:     map[string]any{"trigger_conflict_id": conflictID.String(), "winning_decision_id": winningDecisionID.String()},
+			}
+			var cascadeErr error
+			cascaded, cascadeErr = s.db.CascadeResolveByOutcome(ctx, orgID, *conflict.GroupID, *winningDecisionID, conflictID, cascadeSimilarityThreshold, cascadeAudit)
+			if cascadeErr != nil {
+				s.logger.Warn("mcp: resolution cascade failed",
+					"trigger_conflict_id", conflictID,
+					"group_id", conflict.GroupID,
+					"error", cascadeErr,
+				)
+			} else if cascaded > 0 {
+				s.logger.Info("mcp: resolution cascade resolved conflicts",
+					"trigger_conflict_id", conflictID,
+					"group_id", conflict.GroupID,
+					"cascade_resolved", cascaded,
+				)
 			}
 		}
 	}
@@ -2441,12 +2605,32 @@ func (s *Server) resolveSingleConflict(
 // transaction with one audit entry.
 func (s *Server) resolveGroup(
 	ctx context.Context,
+	claims *auth.Claims,
 	groupID, orgID uuid.UUID,
 	status, resolvedBy, actorRole string,
 	resolutionNote *string,
 	winningDecisionID *uuid.UUID,
 	resolutionLabel *string,
 ) (*mcplib.CallToolResult, error) {
+	// Non-admin callers must have access to the agents participating in this group.
+	if !model.RoleAtLeast(claims.Role, model.RoleAdmin) {
+		members, listErr := s.db.ListConflicts(ctx, orgID, storage.ConflictFilters{
+			GroupID: &groupID,
+		}, 1, 0)
+		if listErr != nil {
+			return errorResult(fmt.Sprintf("failed to inspect conflict group: %v", listErr)), nil
+		}
+		if len(members) == 0 {
+			return errorResult("conflict not found (no scored_conflict or conflict_group matches this ID)"), nil
+		}
+		allowed, authErr := s.canAccessConflict(ctx, claims, &members[0])
+		if authErr != nil {
+			return errorResult(fmt.Sprintf("authorization check failed: %v", authErr)), nil
+		}
+		if !allowed {
+			return errorResult("insufficient permissions: no access to agents involved in this conflict group"), nil
+		}
+	}
 	// Convert winning_decision_id → winning agent. The storage method resolves
 	// per-conflict winners atomically via SQL CASE on agent_a/agent_b, which is
 	// correct because a group is defined by a fixed (agent_a, agent_b) pair.
@@ -2518,6 +2702,10 @@ func (s *Server) resolveGroup(
 
 func (s *Server) handleStats(ctx context.Context, _ mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
 	orgID := ctxutil.OrgIDFromContext(ctx)
+	claims := ctxutil.ClaimsFromContext(ctx)
+	if claims == nil {
+		return errorResult("authentication required"), nil
+	}
 
 	svc := tracehealth.New(s.db)
 	metrics, err := svc.Compute(ctx, orgID, nil, nil)

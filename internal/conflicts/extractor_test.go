@@ -2,6 +2,7 @@ package conflicts
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -73,6 +74,21 @@ func TestConflictRelevantCategory(t *testing.T) {
 	assert.True(t, ConflictRelevantCategory(nil), "nil (regex-extracted) should be relevant")
 	assert.True(t, ConflictRelevantCategory(&finding))
 	assert.True(t, ConflictRelevantCategory(&assessment))
-	assert.False(t, ConflictRelevantCategory(&recommendation))
+	assert.True(t, ConflictRelevantCategory(&recommendation), "recommendation claims should participate in conflict scoring")
 	assert.False(t, ConflictRelevantCategory(&status))
+}
+
+func TestNewOpenAIExtractor_WithExtractorTimeout(t *testing.T) {
+	def := NewOpenAIExtractor("key", "")
+	assert.Equal(t, "gpt-4o-mini", def.model)
+	assert.Equal(t, perCallTimeout, def.timeout)
+	assert.Equal(t, perCallTimeout+5*time.Second, def.httpClient.Timeout)
+
+	custom := NewOpenAIExtractor("key", "gpt-5-mini", WithExtractorTimeout(45*time.Second))
+	assert.Equal(t, "gpt-5-mini", custom.model)
+	assert.Equal(t, 45*time.Second, custom.timeout)
+	assert.Equal(t, 50*time.Second, custom.httpClient.Timeout)
+
+	ignored := NewOpenAIExtractor("key", "gpt-5-mini", WithExtractorTimeout(0), WithExtractorTimeout(-5*time.Second))
+	assert.Equal(t, perCallTimeout, ignored.timeout)
 }

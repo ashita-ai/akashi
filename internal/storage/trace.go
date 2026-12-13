@@ -368,7 +368,7 @@ func (db *DB) createTraceInTx(ctx context.Context, tx pgx.Tx, params CreateTrace
 	// 4. Create evidence via COPY.
 	if len(params.Evidence) > 0 {
 		columns := []string{"id", "decision_id", "org_id", "source_type", "source_uri", "content",
-			"relevance_score", "embedding", "metadata", "created_at"}
+			"relevance_score", "embedding", "metadata", "metrics", "created_at"}
 		rows := make([][]any, len(params.Evidence))
 		for i, ev := range params.Evidence {
 			id := ev.ID
@@ -384,7 +384,7 @@ func (db *DB) createTraceInTx(ctx context.Context, tx pgx.Tx, params CreateTrace
 				meta = map[string]any{}
 			}
 			rows[i] = []any{id, d.ID, params.OrgID, string(ev.SourceType), ev.SourceURI, ev.Content,
-				ev.RelevanceScore, ev.Embedding, meta, createdAt}
+				ev.RelevanceScore, ev.Embedding, meta, ev.Metrics, createdAt}
 		}
 		copyCtx, copyCancel := context.WithTimeout(ctx, 30*time.Second)
 		_, err := tx.CopyFrom(copyCtx, pgx.Identifier{"evidence"}, columns, pgx.CopyFromRows(rows))

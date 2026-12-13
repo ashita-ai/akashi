@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -73,6 +74,12 @@ func AsCompletenessRejection(err error) *CompletenessRejection {
 	return nil
 }
 
+const (
+	defaultScoreTimeout    = 5 * time.Minute
+	defaultMaxAsyncWorkers = 8
+	maxEmbedBatchSize      = 64
+)
+
 type mutationAuditWriter interface {
 	InsertMutationAudit(context.Context, storage.MutationAuditEntry) error
 }
@@ -116,7 +123,11 @@ type Service struct {
 	standardTypes    map[string]bool          // nil = use quality.DefaultStandardDecisionTypes.
 	autoAssessor     AutoAssessor             // nil = skip auto-assessment.
 	completenessGate quality.CompletenessGate // zero value = gate disabled.
+	scoreTimeout     time.Duration            // 0 = defaultScoreTimeout (5m).
 
+	// asyncSem bounds concurrent postTraceAsync claim-extraction + conflict-scoring
+	// goroutines so trace bursts don't saturate DB/LLM connection pools.
+	asyncSem chan struct{}
 	// asyncWg tracks in-flight post-trace goroutines (claim generation,
 	// conflict scoring) so Shutdown can wait for them before closing the DB.
 	asyncWg sync.WaitGroup
@@ -150,6 +161,45 @@ func (s *Service) SetAutoAssessor(a AutoAssessor) { s.autoAssessor = a }
 // disable. Safe to call before Run(); reading the gate is not synchronized
 // because it's expected to be set once at startup, never reconfigured.
 func (s *Service) SetCompletenessGate(g quality.CompletenessGate) { s.completenessGate = g }
+
+// SetStandardTypes configures the canonical decision types used for
+// Levenshtein typo auto-aliasing (AKASHI_STANDARD_DECISION_TYPES). Passing
+// nil or an empty slice restores quality.DefaultStandardDecisionTypes.
+func (s *Service) SetStandardTypes(types []string) {
+	if len(types) == 0 {
+		s.standardTypes = nil
+		return
+	}
+	built := quality.BuildStandardTypes(types)
+	if len(built) == 0 {
+		s.standardTypes = nil
+		return
+	}
+	s.standardTypes = built
+}
+
+// SetScoreTimeout configures the per-decision timeout for asynchronous
+// conflict scoring in postTraceAsync. Non-positive values are ignored.
+func (s *Service) SetScoreTimeout(d time.Duration) {
+	if d > 0 {
+		s.scoreTimeout = d
+	}
+}
+
+func (s *Service) effectiveScoreTimeout() time.Duration {
+	if s.scoreTimeout > 0 {
+		return s.scoreTimeout
+	}
+	return defaultScoreTimeout
+}
+
+func (s *Service) isNoopEmbedder() bool {
+	if s.embedder == nil {
+		return true
+	}
+	_, isNoop := s.embedder.(*embedding.NoopProvider)
+	return isNoop
+}
 
 // AssessConflictResolution delegates to the auto-assessor to record outcome
 // assessments for conflict winners and losers. No-op when auto-assessor is nil.
@@ -273,6 +323,8 @@ func New(db storage.Store, embedder embedding.Provider, searcher search.Searcher
 		embeddingSkips:          embSkips,
 		completenessGateRejects: gateRejects,
 		completenessGateWarns:   gateWarns,
+		scoreTimeout:            defaultScoreTimeout,
+		asyncSem:                make(chan struct{}, defaultMaxAsyncWorkers),
 		shutdownCtx:             shutdownCtx,
 		shutdownStop:            shutdownStop,
 	}
@@ -296,6 +348,11 @@ type TraceInput struct {
 	// record inside the same transaction. This closes the gap where mutations
 	// could commit without an audit trail.
 	AuditMeta *ctxutil.AuditMeta
+
+	// BypassCompletenessGate skips the completeness ingest gate when true.
+	// Used by internal/synthesis flows (such as akashi_reconcile) whose tool
+	// surface intentionally omits fields like alternatives/evidence.
+	BypassCompletenessGate bool
 }
 
 // TraceResult is the outcome of recording a decision.
@@ -442,33 +499,35 @@ func (s *Service) prepareTrace(ctx context.Context, orgID uuid.UUID, input Trace
 	// refuse low-completeness traces without spending embedding latency/quota,
 	// and so the gate sees what the agent submitted, not what we deflated it to.
 	// Warn mode lets the trace through and surfaces a warning via TraceResult.
-	if gateResult := s.completenessGate.Evaluate(qualityScore, input.Decision.DecisionType); gateResult.Below {
-		switch gateResult.Mode {
-		case quality.GateModeReject:
-			s.completenessGateRejects.Add(ctx, 1,
-				metric.WithAttributes(attribute.String("decision_type", input.Decision.DecisionType)),
-			)
-			s.logger.Info("trace: rejected by completeness gate",
-				"agent_id", input.AgentID,
-				"decision_type", input.Decision.DecisionType,
-				"score", qualityScore,
-				"threshold", gateResult.Threshold,
-			)
-			rej := &CompletenessRejection{
-				DecisionType: input.Decision.DecisionType,
-				Score:        qualityScore,
-				Threshold:    gateResult.Threshold,
-			}
-			if err := s.recordCompletenessRejectionAudit(ctx, orgID, input, rej); err != nil {
-				return storage.CreateTraceParams{}, nil, nil, fmt.Errorf("trace: audit completeness rejection: %w", err)
-			}
-			return storage.CreateTraceParams{}, nil, nil, rej
-		case quality.GateModeWarn:
-			s.completenessGateWarns.Add(ctx, 1,
-				metric.WithAttributes(attribute.String("decision_type", input.Decision.DecisionType)),
-			)
-			if msg := gateResult.WarningMessage(input.Decision.DecisionType); msg != "" {
-				warnings = append(warnings, msg)
+	if !input.BypassCompletenessGate {
+		if gateResult := s.completenessGate.Evaluate(qualityScore, input.Decision.DecisionType); gateResult.Below {
+			switch gateResult.Mode {
+			case quality.GateModeReject:
+				s.completenessGateRejects.Add(ctx, 1,
+					metric.WithAttributes(attribute.String("decision_type", input.Decision.DecisionType)),
+				)
+				s.logger.Info("trace: rejected by completeness gate",
+					"agent_id", input.AgentID,
+					"decision_type", input.Decision.DecisionType,
+					"score", qualityScore,
+					"threshold", gateResult.Threshold,
+				)
+				rej := &CompletenessRejection{
+					DecisionType: input.Decision.DecisionType,
+					Score:        qualityScore,
+					Threshold:    gateResult.Threshold,
+				}
+				if err := s.recordCompletenessRejectionAudit(ctx, orgID, input, rej); err != nil {
+					return storage.CreateTraceParams{}, nil, nil, fmt.Errorf("trace: audit completeness rejection: %w", err)
+				}
+				return storage.CreateTraceParams{}, nil, nil, rej
+			case quality.GateModeWarn:
+				s.completenessGateWarns.Add(ctx, 1,
+					metric.WithAttributes(attribute.String("decision_type", input.Decision.DecisionType)),
+				)
+				if msg := gateResult.WarningMessage(input.Decision.DecisionType); msg != "" {
+					warnings = append(warnings, msg)
+				}
 			}
 		}
 	}
@@ -565,38 +624,42 @@ func (s *Service) prepareTrace(ctx context.Context, orgID uuid.UUID, input Trace
 	}
 
 	// 5. Build evidence with embeddings (outside tx — may call external API).
-	// Parallelize embedding calls since each is an independent API request.
+	// Batch all non-empty evidence items into EmbedBatch chunks instead of
+	// fanning out one RPC goroutine per evidence item.
 	evs := make([]model.Evidence, len(input.Decision.Evidence))
 	if len(input.Decision.Evidence) > 0 {
-		var wg sync.WaitGroup
-		errs := make([]error, len(input.Decision.Evidence))
 		embs := make([]*pgvector.Vector, len(input.Decision.Evidence))
+		var evIndices []int
+		var evTexts []string
 		for i, e := range input.Decision.Evidence {
-			if e.Content == "" {
-				continue
+			if e.Content != "" {
+				evIndices = append(evIndices, i)
+				evTexts = append(evTexts, e.Content)
 			}
-			wg.Add(1)
-			go func(idx int, content string) {
-				defer wg.Done()
-				vec, err := s.embedder.Embed(ctx, content)
-				if err != nil {
-					s.logger.Warn("trace: evidence embedding failed", "error", err)
-					errs[idx] = err
-					return
-				}
-				if err := s.validateEmbeddingDims(vec); err != nil {
-					errs[idx] = fmt.Errorf("trace: evidence %w (check AKASHI_EMBEDDING_DIMENSIONS config)", err)
-					return
-				}
-				embs[idx] = &vec
-			}(i, e.Content)
 		}
-		wg.Wait()
-
-		// Check for dimension validation errors (hard failure).
-		for _, err := range errs {
-			if err != nil && errors.Is(err, ErrEmbeddingDimMismatch) {
-				return storage.CreateTraceParams{}, nil, nil, err
+		if len(evTexts) > 0 && !s.isNoopEmbedder() {
+			for start := 0; start < len(evTexts); start += maxEmbedBatchSize {
+				end := min(start+maxEmbedBatchSize, len(evTexts))
+				chunk := evTexts[start:end]
+				vecs, batchErr := s.embedder.EmbedBatch(ctx, chunk)
+				if batchErr != nil {
+					if !errors.Is(batchErr, embedding.ErrNoProvider) {
+						s.logger.Warn("trace: evidence batch embedding failed", "error", batchErr, "count", len(chunk))
+					}
+					continue
+				}
+				if len(vecs) != len(chunk) {
+					s.logger.Warn("trace: evidence batch embedding returned unexpected vector count",
+						"got", len(vecs), "want", len(chunk))
+				}
+				limit := min(len(vecs), len(chunk))
+				for j := range limit {
+					if err := s.validateEmbeddingDims(vecs[j]); err != nil {
+						return storage.CreateTraceParams{}, nil, nil, fmt.Errorf("trace: evidence %w (check AKASHI_EMBEDDING_DIMENSIONS config)", err)
+					}
+					vec := vecs[j]
+					embs[evIndices[start+j]] = &vec
+				}
 			}
 		}
 
@@ -744,6 +807,7 @@ func (s *Service) postTraceAsync(ctx context.Context, orgID uuid.UUID, input Tra
 
 	// Generate claim-level embeddings for fine-grained conflict detection.
 	// Must complete BEFORE conflict scoring so the scorer can use claims.
+	scoreTimeout := s.effectiveScoreTimeout()
 	if decision.Embedding != nil {
 		s.asyncWg.Add(1)
 		go func() {
@@ -753,6 +817,14 @@ func (s *Service) postTraceAsync(ctx context.Context, orgID uuid.UUID, input Tra
 					s.logger.Error("trace: claim generation panicked", "panic", rec, "decision_id", decision.ID)
 				}
 			}()
+			if s.asyncSem != nil {
+				select {
+				case s.asyncSem <- struct{}{}:
+					defer func() { <-s.asyncSem }()
+				case <-s.shutdownCtx.Done():
+					return
+				}
+			}
 			claimCtx, cancelClaims := context.WithTimeout(s.shutdownCtx, 60*time.Second)
 			defer cancelClaims()
 			if err := s.generateClaims(claimCtx, decision.ID, orgID, input.Decision.Outcome); err != nil {
@@ -769,7 +841,7 @@ func (s *Service) postTraceAsync(ctx context.Context, orgID uuid.UUID, input Tra
 			if s.conflictScorer != nil {
 				// Scoring can include local LLM validation (Ollama), which may take
 				// longer than claim generation on CPU-only machines.
-				scoreCtx, cancelScore := context.WithTimeout(s.shutdownCtx, 2*time.Minute)
+				scoreCtx, cancelScore := context.WithTimeout(s.shutdownCtx, scoreTimeout)
 				defer cancelScore()
 				s.conflictScorer.ScoreForDecision(scoreCtx, decision.ID, orgID)
 			}
@@ -784,7 +856,15 @@ func (s *Service) postTraceAsync(ctx context.Context, orgID uuid.UUID, input Tra
 					s.logger.Error("trace: conflict scorer panicked", "panic", rec, "decision_id", decision.ID, "org_id", orgID)
 				}
 			}()
-			scoreCtx, cancel := context.WithTimeout(s.shutdownCtx, 2*time.Minute)
+			if s.asyncSem != nil {
+				select {
+				case s.asyncSem <- struct{}{}:
+					defer func() { <-s.asyncSem }()
+				case <-s.shutdownCtx.Done():
+					return
+				}
+			}
+			scoreCtx, cancel := context.WithTimeout(s.shutdownCtx, scoreTimeout)
 			defer cancel()
 			s.conflictScorer.ScoreForDecision(scoreCtx, decision.ID, orgID)
 		}()
@@ -896,29 +976,34 @@ func (s *Service) Check(ctx context.Context, orgID uuid.UUID, input CheckInput) 
 		}
 	}()
 
-	// 2. List open conflicts (filtered in SQL via StatusIn).
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		conflictFilter := storage.ConflictFilters{
-			StatusIn: []string{"open"},
-		}
-		if input.DecisionType != "" {
-			dt := input.DecisionType
-			conflictFilter.DecisionType = &dt
-		}
-		if input.Project != "" {
-			p := input.Project
-			conflictFilter.Project = &p
-		}
-		listed, err := s.db.ListConflicts(ctx, orgID, conflictFilter, input.Limit, 0)
-		if err != nil {
-			conflictErr = err
-			s.logger.Warn("check: list conflicts", "error", err)
-			return
-		}
-		conflicts = listed
-	}()
+	// 2. List open conflicts. When input.Query == "", we fetch project/type-scoped
+	// open conflicts concurrently. When input.Query != "", we scope conflicts to
+	// the returned decisions after lookup #1 finishes so unrelated project conflicts
+	// do not pollute query-scoped checks and trigger false action_needed flags.
+	if input.Query == "" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			conflictFilter := storage.ConflictFilters{
+				StatusIn: []string{"open"},
+			}
+			if input.DecisionType != "" {
+				dt := input.DecisionType
+				conflictFilter.DecisionType = &dt
+			}
+			if input.Project != "" {
+				p := input.Project
+				conflictFilter.Project = &p
+			}
+			listed, err := s.db.ListConflicts(ctx, orgID, conflictFilter, input.Limit, 0)
+			if err != nil {
+				conflictErr = err
+				s.logger.Warn("check: list conflicts", "error", err)
+				return
+			}
+			conflicts = listed
+		}()
+	}
 
 	// 3. Fetch prior resolutions (only when decision type is specified).
 	if input.DecisionType != "" {
@@ -938,6 +1023,18 @@ func (s *Service) Check(ctx context.Context, orgID uuid.UUID, input CheckInput) 
 
 	if searchErr != nil {
 		return model.CheckResponse{}, searchErr
+	}
+
+	// 2b. For query-scoped checks, fetch only open conflicts involving the
+	// decisions matched by the query.
+	if input.Query != "" && len(decisions) > 0 {
+		listed, err := s.listConflictsForDecisions(ctx, orgID, decisions, input)
+		if err != nil {
+			conflictErr = err
+			s.logger.Warn("check: list query-scoped conflicts", "error", err)
+		} else {
+			conflicts = listed
+		}
 	}
 
 	// 4. Fetch detector-inferred supersedes suggestions for the returned
@@ -970,13 +1067,105 @@ func (s *Service) Check(ctx context.Context, orgID uuid.UUID, input CheckInput) 
 	return resp, nil
 }
 
+// listConflictsForDecisions fetches open conflicts involving any of the given
+// decisions, applying optional decision_type and project filters, deduplicating
+// conflicts that involve two matched decisions, sorting by detected_at DESC,
+// and capping at input.Limit.
+func (s *Service) listConflictsForDecisions(ctx context.Context, orgID uuid.UUID, decs []model.Decision, input CheckInput) ([]model.DecisionConflict, error) {
+	ids := make([]uuid.UUID, 0, len(decs))
+	idSet := make(map[uuid.UUID]bool, len(decs))
+	for _, d := range decs {
+		if d.ID != uuid.Nil && !idSet[d.ID] {
+			ids = append(ids, d.ID)
+			idSet[d.ID] = true
+		}
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+
+	seen := make(map[uuid.UUID]bool)
+	var collected []model.DecisionConflict
+	addIfMatching := func(c model.DecisionConflict) {
+		if c.Status != "open" {
+			return
+		}
+		if !idSet[c.DecisionAID] && !idSet[c.DecisionBID] {
+			return
+		}
+		if input.DecisionType != "" &&
+			!strings.EqualFold(c.DecisionType, input.DecisionType) &&
+			!strings.EqualFold(c.DecisionTypeA, input.DecisionType) &&
+			!strings.EqualFold(c.DecisionTypeB, input.DecisionType) {
+			return
+		}
+		if input.Project != "" {
+			matchA := c.ProjectA != nil && *c.ProjectA == input.Project
+			matchB := c.ProjectB != nil && *c.ProjectB == input.Project
+			if !matchA && !matchB {
+				return
+			}
+		}
+		if c.ID != uuid.Nil {
+			if seen[c.ID] {
+				return
+			}
+			seen[c.ID] = true
+		}
+		collected = append(collected, c)
+	}
+
+	if byDecision, supported, err := s.listConflictsByDecisionIDsBatch(ctx, orgID, ids, input.Limit); supported {
+		if err != nil {
+			return nil, err
+		}
+		for _, id := range ids {
+			for _, c := range byDecision[id] {
+				addIfMatching(c)
+			}
+		}
+	} else {
+		baseFilter := storage.ConflictFilters{
+			StatusIn: []string{"open"},
+		}
+		if input.DecisionType != "" {
+			dt := input.DecisionType
+			baseFilter.DecisionType = &dt
+		}
+		if input.Project != "" {
+			p := input.Project
+			baseFilter.Project = &p
+		}
+		for _, id := range ids {
+			decID := id
+			filter := baseFilter
+			filter.DecisionID = &decID
+			listed, err := s.db.ListConflicts(ctx, orgID, filter, input.Limit, 0)
+			if err != nil {
+				return nil, err
+			}
+			for _, c := range listed {
+				addIfMatching(c)
+			}
+		}
+	}
+
+	sort.Slice(collected, func(i, j int) bool {
+		return collected[i].DetectedAt.After(collected[j].DetectedAt)
+	})
+	if input.Limit > 0 && len(collected) > input.Limit {
+		collected = collected[:input.Limit]
+	}
+	return collected, nil
+}
+
 // Search performs semantic or text-based search over decisions.
 // Fallback chain: Qdrant (semantic) → ILIKE text search (keyword).
 // When semantic is true and Qdrant is healthy, it queries Qdrant and hydrates
 // results from Postgres. On any Qdrant failure or empty result set, it falls
 // through to text search.
 func (s *Service) Search(ctx context.Context, orgID uuid.UUID, query string, semantic bool, filters model.QueryFilters, limit int) ([]model.SearchResult, error) {
-	if semantic && s.searcher != nil {
+	if semantic && s.searcher != nil && !s.isNoopEmbedder() {
 		if err := s.searcher.Healthy(ctx); err == nil {
 			embStart := time.Now()
 			queryEmb, err := s.embedder.Embed(ctx, query)

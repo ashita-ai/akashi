@@ -209,8 +209,17 @@ func (p *OllamaProvider) embedBatchConcurrent(ctx context.Context, texts []strin
 		wg.Add(1)
 		go func(idx int, t string) {
 			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
+			if err := ctx.Err(); err != nil {
+				errs[idx] = fmt.Errorf("ollama: batch item %d: %w", idx, err)
+				return
+			}
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				errs[idx] = fmt.Errorf("ollama: batch item %d: %w", idx, ctx.Err())
+				return
+			}
 
 			vec, err := p.Embed(ctx, t)
 			if err != nil {

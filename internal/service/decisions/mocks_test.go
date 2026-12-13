@@ -2440,7 +2440,7 @@ func (n *nthCallWrongDimsEmbedder) Embed(_ context.Context, _ string) (pgvector.
 func (n *nthCallWrongDimsEmbedder) EmbedBatch(_ context.Context, texts []string) ([]pgvector.Vector, error) {
 	vecs := make([]pgvector.Vector, len(texts))
 	for i := range texts {
-		v := make([]float32, n.dims)
+		v := make([]float32, n.wrongDims)
 		v[0] = 1.0
 		vecs[i] = pgvector.NewVector(v)
 	}

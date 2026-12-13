@@ -2389,9 +2389,9 @@ func TestIsComplementaryWorkflowPair_PrecedentChain(t *testing.T) {
 		expected bool
 	}{
 		{
-			name: "cand cites d via precedent_ref → filtered",
+			name: "same agent: cand cites d via precedent_ref → filtered",
 			d: model.Decision{
-				ID: idA, DecisionType: "architecture", AgentID: "planner",
+				ID: idA, DecisionType: "architecture", AgentID: "coder",
 				Outcome: "use REST", ValidFrom: now,
 			},
 			cand: model.Decision{
@@ -2402,17 +2402,30 @@ func TestIsComplementaryWorkflowPair_PrecedentChain(t *testing.T) {
 			expected: true,
 		},
 		{
-			name: "d cites cand via precedent_ref → filtered",
+			name: "same agent: d cites cand via precedent_ref → filtered",
 			d: model.Decision{
 				ID: idA, DecisionType: "architecture", AgentID: "coder",
 				Outcome: "use gRPC", ValidFrom: now.Add(time.Hour),
 				PrecedentRef: &idB,
 			},
 			cand: model.Decision{
-				ID: idB, DecisionType: "architecture", AgentID: "planner",
+				ID: idB, DecisionType: "architecture", AgentID: "coder",
 				Outcome: "use REST", ValidFrom: now,
 			},
 			expected: true,
+		},
+		{
+			name: "cross agent: cand cites d via precedent_ref → NOT filtered here (left to isCrossAgentPrecedentRefinement)",
+			d: model.Decision{
+				ID: idA, DecisionType: "architecture", AgentID: "planner",
+				Outcome: "use REST", ValidFrom: now,
+			},
+			cand: model.Decision{
+				ID: idB, DecisionType: "architecture", AgentID: "coder",
+				Outcome: "use gRPC", ValidFrom: now.Add(time.Hour),
+				PrecedentRef: &idA,
+			},
+			expected: false,
 		},
 		{
 			name: "no precedent_ref link → NOT filtered",
@@ -2442,7 +2455,7 @@ func TestIsComplementaryWorkflowPair_PrecedentChain(t *testing.T) {
 		{
 			name: "precedent-linked with supersession keyword 'switched' → NOT filtered (#452)",
 			d: model.Decision{
-				ID: idA, DecisionType: "architecture", AgentID: "planner",
+				ID: idA, DecisionType: "architecture", AgentID: "coder",
 				Outcome: "Chose Python for Mimir", ValidFrom: now,
 			},
 			cand: model.Decision{
@@ -2455,7 +2468,7 @@ func TestIsComplementaryWorkflowPair_PrecedentChain(t *testing.T) {
 		{
 			name: "precedent-linked with supersession keyword 'replaced' → NOT filtered (#452)",
 			d: model.Decision{
-				ID: idA, DecisionType: "architecture", AgentID: "planner",
+				ID: idA, DecisionType: "architecture", AgentID: "coder",
 				Outcome: "Use dual database approach", ValidFrom: now,
 			},
 			cand: model.Decision{
@@ -2499,15 +2512,15 @@ func TestIsComplementaryWorkflowPair_PrecedentChain(t *testing.T) {
 				PrecedentRef: &idB,
 			},
 			cand: model.Decision{
-				ID: idB, DecisionType: "architecture", AgentID: "planner",
+				ID: idB, DecisionType: "architecture", AgentID: "coder",
 				Outcome: "Use gRPC for all services", ValidFrom: now,
 			},
 			expected: false,
 		},
 		{
-			name: "precedent-linked refinement without supersession keywords → filtered",
+			name: "same-agent precedent-linked refinement without supersession keywords → filtered",
 			d: model.Decision{
-				ID: idA, DecisionType: "architecture", AgentID: "planner",
+				ID: idA, DecisionType: "architecture", AgentID: "coder",
 				Outcome: "Use PostgreSQL with connection pooling", ValidFrom: now,
 			},
 			cand: model.Decision{
@@ -2598,8 +2611,10 @@ func TestIsPrecedentLinked(t *testing.T) {
 
 func TestIsDirectionalWorkflowPair(t *testing.T) {
 	// Exhaustive check of all expected review→implementation combinations.
+	// ADR-019: "architecture" is excluded from implTypes because
+	// architecture × code_review is the #1 contradiction cell (4.62x lift).
 	reviewTypes := []string{"code_review", "assessment", "investigation", "review", "analysis", "audit"}
-	implTypes := []string{"architecture", "bug_fix", "fix", "implementation", "refactor"}
+	implTypes := []string{"bug_fix", "fix", "implementation", "refactor"}
 
 	for _, rt := range reviewTypes {
 		for _, it := range implTypes {
@@ -2609,6 +2624,9 @@ func TestIsDirectionalWorkflowPair(t *testing.T) {
 			assert.False(t, isDirectionalWorkflowPair(it, rt),
 				"expected %s → %s (reverse) to NOT be a workflow pair", it, rt)
 		}
+		// ADR-019: review → architecture must never be suppressed.
+		assert.False(t, isDirectionalWorkflowPair(rt, "architecture"),
+			"ADR-019: expected %s → architecture to NOT be a workflow pair", rt)
 	}
 
 	// Same-category pairs should not match.

@@ -73,9 +73,9 @@ export interface Decision {
   precedent_ref: string | null;
   session_id?: string | null;
   project?: string | null;
-  agent_context?: Record<string, unknown>;
-  tool?: string;
-  model?: string;
+  agent_context?: Record<string, unknown> | null;
+  tool?: string | null;
+  model?: string | null;
   valid_from: string;
   valid_to: string | null;
   transaction_time: string;
@@ -206,6 +206,8 @@ export interface DecisionConflict {
   decided_at_a: string;
   decided_at_b: string;
   detected_at: string;
+  scoring_method?: string;
+  disputed_question?: string | null;
   explanation: string | null;
   category: ConflictCategory | null;
   severity: ConflictSeverity | null;
@@ -374,11 +376,16 @@ export interface TraceHealthEvidence {
 }
 
 export interface TraceHealthConflicts {
-  total: number;
-  open: number;
+  total_groups?: number;
+  open_groups?: number;
+  total_individual?: number;
+  open_individual?: number;
   resolved: number;
   false_positive: number;
   resolved_pct: number;
+  // Legacy fallback fields for older server responses.
+  total?: number;
+  open?: number;
 }
 
 // Session view

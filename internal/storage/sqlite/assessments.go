@@ -15,7 +15,21 @@ import (
 )
 
 // CreateAssessment records an outcome assessment for a decision.
+// Returns storage.ErrNotFound if the decision does not exist in orgID or has been superseded.
 func (l *LiteDB) CreateAssessment(ctx context.Context, orgID uuid.UUID, a model.DecisionAssessment) (model.DecisionAssessment, error) {
+	// Verify the decision belongs to the org and is active before inserting,
+	// matching PostgreSQL CreateAssessment semantics.
+	var exists bool
+	if err := l.db.QueryRowContext(ctx,
+		`SELECT EXISTS(SELECT 1 FROM decisions WHERE id = ? AND org_id = ? AND valid_to IS NULL)`,
+		uuidStr(a.DecisionID), uuidStr(orgID),
+	).Scan(&exists); err != nil {
+		return model.DecisionAssessment{}, fmt.Errorf("sqlite: assess: verify decision: %w", err)
+	}
+	if !exists {
+		return model.DecisionAssessment{}, storage.ErrNotFound
+	}
+
 	if a.ID == uuid.Nil {
 		a.ID = uuid.New()
 	}

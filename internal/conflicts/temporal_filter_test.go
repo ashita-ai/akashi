@@ -1,12 +1,19 @@
+//go:build !lite
+
 package conflicts
 
 import (
+	"context"
+	"io"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/pgvector/pgvector-go"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/ashita-ai/akashi/internal/model"
 )
@@ -226,7 +233,7 @@ func TestIsTemporalReassessment(t *testing.T) {
 			expected: true,
 		},
 		{
-			name: "both projects nil → suppressed when types match (same null scope)",
+			name: "both projects nil → NOT suppressed (requires non-empty equal project)",
 			d: model.Decision{
 				ID:           declID,
 				DecisionType: "assessment",
@@ -237,7 +244,7 @@ func TestIsTemporalReassessment(t *testing.T) {
 				DecisionType: "assessment",
 				ValidFrom:    now.Add(-30 * 24 * time.Hour),
 			},
-			expected: true,
+			expected: false,
 		},
 		{
 			name: "reverse temporal order (cand newer than d) → still suppressed",
@@ -347,4 +354,73 @@ func TestFormatPrompt_TemporalReassessmentHint(t *testing.T) {
 			t.Fatalf("hint missing for case-insensitive review-type match; prompt:\n%s", prompt)
 		}
 	})
+}
+
+func TestWithMaxGap_BuilderAndPrefilter(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	scorer := NewScorer(nil, logger, 0.3, NoopValidator{}, 1, 0)
+	assert.Equal(t, time.Duration(0), scorer.maxGap, "default maxGap must be 0 (disabled)")
+
+	scorer.WithMaxGap(14 * 24 * time.Hour)
+	assert.Equal(t, 14*24*time.Hour, scorer.maxGap)
+
+	scorer.WithMaxGap(-time.Hour)
+	assert.Equal(t, 14*24*time.Hour, scorer.maxGap, "negative maxGap must be ignored")
+
+	scorer.WithMaxGap(0)
+	assert.Equal(t, time.Duration(0), scorer.maxGap, "0 disables maxGap")
+
+	now := time.Date(2026, 8, 12, 12, 0, 0, 0, time.UTC)
+	window := 7 * 24 * time.Hour
+
+	assert.False(t, exceedsMaxGap(now, now.Add(-30*24*time.Hour), 0), "disabled when maxGap == 0")
+	assert.False(t, exceedsMaxGap(now, now.Add(-3*24*time.Hour), window), "within window")
+	assert.False(t, exceedsMaxGap(now, now.Add(-window), window), "exact boundary is inclusive")
+	assert.True(t, exceedsMaxGap(now, now.Add(-window-time.Second), window), "exceeds window (past)")
+	assert.True(t, exceedsMaxGap(now, now.Add(window+time.Second), window), "exceeds window (future)")
+
+	// Verify scoreAndRankCandidates skips pairs exceeding maxGap before scoring.
+	scorer.WithMaxGap(window)
+	embTopic := pgvector.NewVector([]float32{1, 0, 0, 0})
+	embOutA := pgvector.NewVector([]float32{1, 0, 0, 0})
+	embOutB := pgvector.NewVector([]float32{0, 1, 0, 0})
+
+	d := model.Decision{
+		ID:               uuid.New(),
+		AgentID:          "agent-a",
+		DecisionType:     "architecture",
+		Outcome:          "Use Redis",
+		Confidence:       0.9,
+		ValidFrom:        now,
+		Embedding:        &embTopic,
+		OutcomeEmbedding: &embOutA,
+	}
+	recentID := uuid.New()
+	staleID := uuid.New()
+	candidates := []model.Decision{
+		{
+			ID:               recentID,
+			AgentID:          "agent-b",
+			DecisionType:     "architecture",
+			Outcome:          "Use Memcached",
+			Confidence:       0.9,
+			ValidFrom:        now.Add(-2 * 24 * time.Hour),
+			Embedding:        &embTopic,
+			OutcomeEmbedding: &embOutB,
+		},
+		{
+			ID:               staleID,
+			AgentID:          "agent-c",
+			DecisionType:     "architecture",
+			Outcome:          "Use DynamoDB",
+			Confidence:       0.9,
+			ValidFrom:        now.Add(-30 * 24 * time.Hour),
+			Embedding:        &embTopic,
+			OutcomeEmbedding: &embOutB,
+		},
+	}
+
+	ranked, _ := scorer.scoreAndRankCandidates(context.Background(), d, uuid.New(), candidates, nil, nil, nil)
+	require.Len(t, ranked, 1)
+	assert.Equal(t, recentID, ranked[0].cand.ID, "pair exceeding maxGap must be skipped")
 }

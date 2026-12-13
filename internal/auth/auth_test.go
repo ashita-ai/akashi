@@ -1,6 +1,7 @@
 package auth_test
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
@@ -112,6 +113,7 @@ func TestValidateToken_WrongIssuer(t *testing.T) {
 
 	_, err := mgr.ValidateToken(token)
 	require.Error(t, err)
+	assert.ErrorIs(t, err, jwt.ErrTokenInvalidIssuer)
 	assert.Contains(t, err.Error(), "invalid issuer")
 }
 
@@ -135,7 +137,8 @@ func TestValidateToken_EmptyIssuer(t *testing.T) {
 
 	_, err := mgr.ValidateToken(token)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "invalid issuer")
+	assert.ErrorIs(t, err, jwt.ErrTokenRequiredClaimMissing)
+	assert.Contains(t, err.Error(), "iss")
 }
 
 func TestValidateToken_WrongAudience(t *testing.T) {
@@ -506,4 +509,84 @@ func TestValidateToken_MalformedSubject(t *testing.T) {
 	_, err := mgr.ValidateToken(token)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "invalid subject")
+}
+
+func TestValidateToken_MissingExpiration(t *testing.T) {
+	mgr, privKey := newTestJWTManagerWithKey(t)
+
+	now := time.Now().UTC()
+	// Token with valid issuer, audience, and subject, but no ExpiresAt claim.
+	token := forgeToken(t, privKey, &auth.Claims{
+		RegisteredClaims: jwt.RegisteredClaims{
+			Subject:  uuid.New().String(),
+			Issuer:   "akashi",
+			Audience: jwt.ClaimStrings{"akashi"},
+			IssuedAt: jwt.NewNumericDate(now),
+			ID:       uuid.New().String(),
+		},
+		AgentID: "test-agent",
+		Role:    model.RoleAgent,
+	})
+
+	_, err := mgr.ValidateToken(token)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, jwt.ErrTokenRequiredClaimMissing)
+	assert.Contains(t, err.Error(), "exp")
+}
+
+func TestValidateToken_WrongSigningAlgorithm(t *testing.T) {
+	mgr, _ := newTestJWTManagerWithKey(t)
+
+	now := time.Now().UTC()
+	token := jwt.NewWithClaims(jwt.SigningMethodHS256, &auth.Claims{
+		RegisteredClaims: jwt.RegisteredClaims{
+			Subject:   uuid.New().String(),
+			Issuer:    "akashi",
+			Audience:  jwt.ClaimStrings{"akashi"},
+			IssuedAt:  jwt.NewNumericDate(now),
+			ExpiresAt: jwt.NewNumericDate(now.Add(time.Hour)),
+			ID:        uuid.New().String(),
+		},
+		AgentID: "test-agent",
+		Role:    model.RoleAgent,
+	})
+	signed, err := token.SignedString([]byte("hmac-secret"))
+	require.NoError(t, err)
+
+	_, err = mgr.ValidateToken(signed)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "unexpected signing method")
+}
+
+func TestClaims_ActorID(t *testing.T) {
+	c := &auth.Claims{
+		RegisteredClaims: jwt.RegisteredClaims{Subject: "sub-uuid"},
+		AgentID:          "agent-1",
+	}
+	assert.Equal(t, "agent-1", c.ActorID())
+
+	cNoAgent := &auth.Claims{
+		RegisteredClaims: jwt.RegisteredClaims{Subject: "sub-uuid"},
+	}
+	assert.Equal(t, "sub-uuid", cNoAgent.ActorID())
+}
+
+func TestVerifyAPIKeyContext(t *testing.T) {
+	hash, err := auth.HashAPIKey("ctx-secret-key")
+	require.NoError(t, err)
+
+	valid, err := auth.VerifyAPIKeyContext(context.Background(), "ctx-secret-key", hash)
+	require.NoError(t, err)
+	assert.True(t, valid)
+
+	valid, err = auth.VerifyAPIKeyContext(context.Background(), "wrong-key", hash)
+	require.NoError(t, err)
+	assert.False(t, valid)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	valid, err = auth.VerifyAPIKeyContext(ctx, "ctx-secret-key", hash)
+	require.Error(t, err)
+	assert.False(t, valid)
+	assert.ErrorIs(t, err, context.Canceled)
 }

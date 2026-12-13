@@ -172,10 +172,61 @@ func (db *DB) HasAccess(ctx context.Context, orgID uuid.UUID, granteeID uuid.UUI
 	return exists, nil
 }
 
+// HasWildcardAccess reports whether the grantee holds an active wildcard grant
+// (resource_id IS NULL) for the given resourceType and permission within orgID.
+func (db *DB) HasWildcardAccess(ctx context.Context, orgID, granteeID uuid.UUID, resourceType, permission string) (bool, error) {
+	var exists bool
+	err := db.pool.QueryRow(ctx,
+		`SELECT EXISTS(
+			SELECT 1 FROM access_grants
+			WHERE org_id = $1
+			  AND grantee_id = $2
+			  AND resource_type = $3
+			  AND resource_id IS NULL
+			  AND permission = $4
+			  AND (expires_at IS NULL OR expires_at > now())
+		)`,
+		orgID, granteeID, resourceType, permission,
+	).Scan(&exists)
+	if err != nil {
+		return false, fmt.Errorf("storage: check wildcard access: %w", err)
+	}
+	return exists, nil
+}
+
 // ListGrantedAgentIDs returns the set of agent_ids that the grantee has been
 // granted read access to (via agent_traces grants) within the given org.
-// The caller's own agent_id is always included.
+// If the grantee holds an active wildcard grant (resource_id IS NULL), all
+// agent_ids in the org are included. The caller's own agent_id is always included.
 func (db *DB) ListGrantedAgentIDs(ctx context.Context, orgID uuid.UUID, granteeID uuid.UUID, selfAgentID string) (map[string]bool, error) {
+	wildcard, err := db.HasWildcardAccess(ctx, orgID, granteeID, "agent_traces", "read")
+	if err != nil {
+		return nil, err
+	}
+
+	granted := map[string]bool{selfAgentID: true}
+	if wildcard {
+		rows, err := db.pool.Query(ctx,
+			`SELECT agent_id FROM agents WHERE org_id = $1
+			 UNION
+			 SELECT DISTINCT agent_id FROM decisions WHERE org_id = $1`,
+			orgID,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("storage: list wildcard granted agent ids: %w", err)
+		}
+		defer rows.Close()
+
+		for rows.Next() {
+			var agentID string
+			if err := rows.Scan(&agentID); err != nil {
+				return nil, fmt.Errorf("storage: scan wildcard granted agent id: %w", err)
+			}
+			granted[agentID] = true
+		}
+		return granted, rows.Err()
+	}
+
 	rows, err := db.pool.Query(ctx,
 		`SELECT DISTINCT resource_id FROM access_grants
 		 WHERE org_id = $1 AND grantee_id = $2
@@ -189,7 +240,6 @@ func (db *DB) ListGrantedAgentIDs(ctx context.Context, orgID uuid.UUID, granteeI
 	}
 	defer rows.Close()
 
-	granted := map[string]bool{selfAgentID: true}
 	for rows.Next() {
 		var agentID string
 		if err := rows.Scan(&agentID); err != nil {

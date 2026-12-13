@@ -102,6 +102,11 @@ func (h *Handlers) HandlePurge(w http.ResponseWriter, r *http.Request) {
 			"before is required")
 		return
 	}
+	if req.Before.After(time.Now().UTC()) {
+		writeError(w, r, http.StatusBadRequest, model.ErrCodeInvalidInput,
+			"before must not be in the future")
+		return
+	}
 
 	if req.DryRun {
 		counts, err := h.db.CountEligibleDecisions(r.Context(), orgID, req.Before, req.DecisionType, req.AgentID)

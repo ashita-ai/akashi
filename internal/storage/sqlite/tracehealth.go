@@ -119,9 +119,14 @@ func (l *LiteDB) GetConflictStatusCounts(ctx context.Context, orgID uuid.UUID, f
 		     COUNT(DISTINCT cg.id),
 		     COALESCE(SUM(CASE WHEN EXISTS (
 		         SELECT 1 FROM scored_conflicts sc2
-		         WHERE sc2.group_id = cg.id AND sc2.status = 'open'
+		         WHERE sc2.group_id = cg.id AND sc2.org_id = cg.org_id AND sc2.status = 'open'
 		     ) THEN 1 ELSE 0 END), 0)
-		 FROM conflict_groups cg WHERE cg.org_id = ?`
+		 FROM conflict_groups cg
+		 WHERE cg.org_id = ?
+		   AND EXISTS (
+		       SELECT 1 FROM scored_conflicts sc
+		       WHERE sc.group_id = cg.id AND sc.org_id = cg.org_id
+		   )`
 	gArgs := []any{uuidStr(orgID)}
 	if from != nil {
 		gq += " AND cg.last_detected_at >= ?"
@@ -150,7 +155,7 @@ func (l *LiteDB) GetFalsePositiveRate(ctx context.Context, orgID uuid.UUID) (sto
 		 FROM scored_conflicts
 		 WHERE org_id = ?
 		   AND status IN ('resolved', 'false_positive')
-		   AND resolved_at >= datetime('now', '-30 days')`,
+		   AND datetime(resolved_at) >= datetime('now', '-30 days')`,
 		uuidStr(orgID),
 	).Scan(&r.Resolved, &r.FalsePositive)
 	if err != nil {
@@ -200,7 +205,7 @@ func (l *LiteDB) GetOutcomeSignalsSummary(ctx context.Context, orgID uuid.UUID, 
 		         WHERE (sc.decision_a_id = d.id OR sc.decision_b_id = d.id)
 		           AND sc.status = 'resolved' AND sc.winning_decision_id IS NULL
 		     ) THEN 1 ELSE 0 END), 0)
-		 FROM decisions d WHERE d.org_id = ? AND d.valid_to IS NULL`
+		 FROM decisions d WHERE d.org_id = ?`
 	args := []any{uuidStr(orgID)}
 	if from != nil {
 		q += " AND d.valid_from >= ?"
@@ -231,11 +236,11 @@ func (l *LiteDB) GetConfidenceCalibration(ctx context.Context, orgID uuid.UUID, 
 	timeFilter := ""
 	args := []any{uuidStr(orgID)}
 	if from != nil {
-		args = append(args, from.Format(time.RFC3339Nano))
+		args = append(args, from.UTC().Format(time.RFC3339Nano))
 		timeFilter += " AND d.valid_from >= ?"
 	}
 	if to != nil {
-		args = append(args, to.Format(time.RFC3339Nano))
+		args = append(args, to.UTC().Format(time.RFC3339Nano))
 		timeFilter += " AND d.valid_from < ?"
 	}
 
@@ -263,7 +268,7 @@ func (l *LiteDB) GetConfidenceCalibration(ctx context.Context, orgID uuid.UUID, 
 		              AND (julianday(sup.valid_from) - julianday(d.valid_from)) * 24.0 < 48
 		        ) THEN 1 ELSE 0 END AS revised
 		    FROM decisions d
-		    WHERE d.org_id = ? AND d.valid_to IS NULL` + timeFilter + //nolint:gosec // G202: timeFilter contains only parameterized time-range clauses
+		    WHERE d.org_id = ?` + timeFilter + //nolint:gosec // G202: timeFilter contains only parameterized time-range clauses
 		`) sub
 		GROUP BY tier
 		ORDER BY tier`
@@ -317,7 +322,7 @@ func (l *LiteDB) GetConfidenceCalibration(ctx context.Context, orgID uuid.UUID, 
 		    COALESCE(SUM(CASE WHEN d.outcome_score IS NOT NULL THEN 1 ELSE 0 END), 0),
 		    AVG(CASE WHEN d.outcome_score IS NOT NULL THEN d.outcome_score END)
 		FROM decisions d
-		WHERE d.org_id = ? AND d.valid_to IS NULL` + timeFilter + //nolint:gosec // G202: timeFilter contains only parameterized time-range clauses
+		WHERE d.org_id = ?` + timeFilter + //nolint:gosec // G202: timeFilter contains only parameterized time-range clauses
 		` GROUP BY d.agent_id
 		ORDER BY AVG(d.confidence) DESC`
 	agentRows, err := l.db.QueryContext(ctx, agentQuery, args...)
@@ -495,7 +500,7 @@ func (l *LiteDB) GetHighConfOutcomeSignals(ctx context.Context, orgID uuid.UUID,
 	         COALESCE(SUM(CASE WHEN d.outcome_score IS NOT NULL THEN 1 ELSE 0 END), 0),
 	         COALESCE(AVG(CASE WHEN d.outcome_score IS NOT NULL THEN d.outcome_score END), 0)
 	     FROM decisions d
-	     WHERE d.org_id = ? AND d.valid_to IS NULL AND d.confidence >= 0.85`
+	     WHERE d.org_id = ? AND d.confidence >= 0.85`
 	args := []any{uuidStr(orgID)}
 	if from != nil {
 		q += " AND d.valid_from >= ?"
@@ -559,11 +564,11 @@ func (l *LiteDB) GetDecisionTypeDistribution(ctx context.Context, orgID uuid.UUI
 		 WHERE org_id = ? AND valid_to IS NULL`
 	args := []any{uuidStr(orgID)}
 	if from != nil {
-		args = append(args, from.Format(time.RFC3339Nano))
+		args = append(args, from.UTC().Format(time.RFC3339Nano))
 		q += " AND valid_from >= ?"
 	}
 	if to != nil {
-		args = append(args, to.Format(time.RFC3339Nano))
+		args = append(args, to.UTC().Format(time.RFC3339Nano))
 		q += " AND valid_from < ?"
 	}
 	q += ` GROUP BY decision_type ORDER BY COUNT(*) DESC`

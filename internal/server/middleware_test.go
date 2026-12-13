@@ -530,11 +530,25 @@ func TestClientIP(t *testing.T) {
 			want:       "203.0.113.50",
 		},
 		{
-			name:       "XFF uses leftmost IP from chain",
+			name:       "XFF uses rightmost non-empty IP from chain",
 			remoteAddr: "10.0.0.1:8080",
 			xff:        "203.0.113.50, 70.41.3.18, 150.172.238.178",
 			trustProxy: true,
-			want:       "203.0.113.50",
+			want:       "150.172.238.178",
+		},
+		{
+			name:       "XFF ignores trailing blank entries",
+			remoteAddr: "10.0.0.1:8080",
+			xff:        "203.0.113.50, 150.172.238.178,  , ",
+			trustProxy: true,
+			want:       "150.172.238.178",
+		},
+		{
+			name:       "whitespace-only XFF falls back to RemoteAddr",
+			remoteAddr: "10.0.0.1:8080",
+			xff:        "  ,  ",
+			trustProxy: true,
+			want:       "10.0.0.1",
 		},
 		{
 			name:       "XFF trims whitespace",
@@ -1500,7 +1514,7 @@ func TestAuthMiddleware_PathFiltering(t *testing.T) {
 	handler := authMiddleware(jwtMgr, nil, inner)
 
 	t.Run("unauthenticated paths pass through", func(t *testing.T) {
-		paths := []string{"/health", "/", "/assets/main.js", "/config", "/auth/token"}
+		paths := []string{"/health", "/", "/assets/main.js", "/config", "/auth/token", "/mcp/info", "/mcpserver"}
 		for _, p := range paths {
 			rec := httptest.NewRecorder()
 			req := httptest.NewRequest("GET", p, nil)
@@ -1510,7 +1524,7 @@ func TestAuthMiddleware_PathFiltering(t *testing.T) {
 	})
 
 	t.Run("authenticated paths reject missing auth header", func(t *testing.T) {
-		paths := []string{"/v1/agents", "/v1/decisions/recent", "/mcp"}
+		paths := []string{"/v1/agents", "/v1/decisions/recent", "/mcp", "/mcp/sse"}
 		for _, p := range paths {
 			rec := httptest.NewRecorder()
 			req := httptest.NewRequest("GET", p, nil)

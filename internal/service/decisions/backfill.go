@@ -59,11 +59,12 @@ type backfillSpec struct {
 	label string
 }
 
-// backfillBatch probes the embedding provider, finds records needing backfill,
-// embeds them in a single batch, and writes each vector back. Shared by
+// backfillBatch checks if a real embedding provider is configured, finds records
+// needing backfill, embeds them in bounded chunks (at most maxEmbedBatchSize
+// items per EmbedBatch call), and writes each vector back. Shared by
 // BackfillEmbeddings and BackfillOutcomeEmbeddings.
 func (s *Service) backfillBatch(ctx context.Context, batchSize int, spec backfillSpec) (int, error) {
-	if _, err := s.embedder.Embed(ctx, "probe"); errors.Is(err, embedding.ErrNoProvider) {
+	if s.isNoopEmbedder() {
 		return 0, nil
 	}
 
@@ -75,27 +76,38 @@ func (s *Service) backfillBatch(ctx context.Context, batchSize int, spec backfil
 		return 0, nil
 	}
 
-	texts := make([]string, len(decs))
-	for i, d := range decs {
-		texts[i] = spec.text(d)
-	}
-
-	vecs, err := s.embedder.EmbedBatch(ctx, texts)
-	if err != nil {
-		return 0, fmt.Errorf("%s: embed batch: %w", spec.label, err)
-	}
-
 	var backfilled int
-	for i, d := range decs {
-		if err := s.validateEmbeddingDims(vecs[i]); err != nil {
-			s.logger.Warn(spec.label+": dimension mismatch, skipping", "decision_id", d.ID, "error", err)
-			continue
+	for start := 0; start < len(decs); start += maxEmbedBatchSize {
+		end := min(start+maxEmbedBatchSize, len(decs))
+		chunk := decs[start:end]
+
+		texts := make([]string, len(chunk))
+		for i, d := range chunk {
+			texts[i] = spec.text(d)
 		}
-		if err := spec.write(ctx, d.ID, d.OrgID, vecs[i]); err != nil {
-			s.logger.Warn(spec.label+": update failed", "decision_id", d.ID, "error", err)
-			continue
+
+		vecs, err := s.embedder.EmbedBatch(ctx, texts)
+		if err != nil {
+			if errors.Is(err, embedding.ErrNoProvider) {
+				return backfilled, nil
+			}
+			return backfilled, fmt.Errorf("%s: embed batch: %w", spec.label, err)
 		}
-		backfilled++
+		if len(vecs) != len(chunk) {
+			return backfilled, fmt.Errorf("%s: embed batch returned %d vectors for %d inputs", spec.label, len(vecs), len(chunk))
+		}
+
+		for i, d := range chunk {
+			if err := s.validateEmbeddingDims(vecs[i]); err != nil {
+				s.logger.Warn(spec.label+": dimension mismatch, skipping", "decision_id", d.ID, "error", err)
+				continue
+			}
+			if err := spec.write(ctx, d.ID, d.OrgID, vecs[i]); err != nil {
+				s.logger.Warn(spec.label+": update failed", "decision_id", d.ID, "error", err)
+				continue
+			}
+			backfilled++
+		}
 	}
 
 	if backfilled > 0 {
@@ -107,7 +119,7 @@ func (s *Service) backfillBatch(ctx context.Context, batchSize int, spec backfil
 // BackfillClaims generates sentence-level claim embeddings for decisions that
 // have embeddings but no claims yet. Returns the number of decisions processed.
 func (s *Service) BackfillClaims(ctx context.Context, batchSize int) (int, error) {
-	if _, err := s.embedder.Embed(ctx, "probe"); errors.Is(err, embedding.ErrNoProvider) {
+	if s.isNoopEmbedder() {
 		return 0, nil
 	}
 
@@ -151,7 +163,7 @@ func (s *Service) BackfillClaims(ctx context.Context, batchSize int) (int, error
 // scoring. On failure, increments the attempt counter for longer backoff.
 // Returns the number of decisions successfully retried.
 func (s *Service) RetryFailedClaimEmbeddings(ctx context.Context, batchSize, maxAttempts int) (int, error) {
-	if _, err := s.embedder.Embed(ctx, "probe"); errors.Is(err, embedding.ErrNoProvider) {
+	if s.isNoopEmbedder() {
 		return 0, nil
 	}
 

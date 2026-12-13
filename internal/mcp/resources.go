@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/google/uuid"
 	mcplib "github.com/mark3labs/mcp-go/mcp"
+	mcpserver "github.com/mark3labs/mcp-go/server"
 
 	"github.com/ashita-ai/akashi/internal/authz"
 	"github.com/ashita-ai/akashi/internal/ctxutil"
@@ -51,18 +53,42 @@ func (s *Server) registerResources() {
 func (s *Server) handleSessionCurrent(ctx context.Context, request mcplib.ReadResourceRequest) ([]mcplib.ResourceContents, error) {
 	orgID := ctxutil.OrgIDFromContext(ctx)
 	claims := ctxutil.ClaimsFromContext(ctx)
-
-	decisions, _, err := s.db.QueryDecisions(ctx, orgID, model.QueryRequest{
-		OrderBy:  "valid_from",
-		OrderDir: "desc",
-		Limit:    10,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("mcp: session current: %w", err)
+	if claims == nil {
+		return nil, fmt.Errorf("mcp: authentication required")
 	}
 
-	// Apply access filtering.
-	if claims != nil {
+	var decisions []model.Decision
+	var err error
+
+	// Filter by the current MCP session ID when available, falling back
+	// gracefully to recent accessible decisions if none exist for this session.
+	if session := mcpserver.ClientSessionFromContext(ctx); session != nil {
+		if sid, parseErr := uuid.Parse(session.SessionID()); parseErr == nil {
+			decisions, _, err = s.db.QueryDecisions(ctx, orgID, model.QueryRequest{
+				Filters:  model.QueryFilters{SessionID: &sid},
+				OrderBy:  "valid_from",
+				OrderDir: "desc",
+				Limit:    10,
+			})
+			if err != nil {
+				return nil, fmt.Errorf("mcp: session current: %w", err)
+			}
+			decisions, err = authz.FilterDecisions(ctx, s.db, claims, decisions, s.grantCache)
+			if err != nil {
+				return nil, fmt.Errorf("mcp: session current: access filter: %w", err)
+			}
+		}
+	}
+
+	if len(decisions) == 0 {
+		decisions, _, err = s.db.QueryDecisions(ctx, orgID, model.QueryRequest{
+			OrderBy:  "valid_from",
+			OrderDir: "desc",
+			Limit:    10,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("mcp: session current: %w", err)
+		}
 		decisions, err = authz.FilterDecisions(ctx, s.db, claims, decisions, s.grantCache)
 		if err != nil {
 			return nil, fmt.Errorf("mcp: session current: access filter: %w", err)
@@ -86,6 +112,9 @@ func (s *Server) handleSessionCurrent(ctx context.Context, request mcplib.ReadRe
 func (s *Server) handleDecisionsRecent(ctx context.Context, request mcplib.ReadResourceRequest) ([]mcplib.ResourceContents, error) {
 	orgID := ctxutil.OrgIDFromContext(ctx)
 	claims := ctxutil.ClaimsFromContext(ctx)
+	if claims == nil {
+		return nil, fmt.Errorf("mcp: authentication required")
+	}
 
 	decisions, _, err := s.db.QueryDecisions(ctx, orgID, model.QueryRequest{
 		OrderBy:  "valid_from",
@@ -97,12 +126,9 @@ func (s *Server) handleDecisionsRecent(ctx context.Context, request mcplib.ReadR
 		return nil, fmt.Errorf("mcp: recent decisions: %w", err)
 	}
 
-	// Apply access filtering.
-	if claims != nil {
-		decisions, err = authz.FilterDecisions(ctx, s.db, claims, decisions, s.grantCache)
-		if err != nil {
-			return nil, fmt.Errorf("mcp: recent decisions: access filter: %w", err)
-		}
+	decisions, err = authz.FilterDecisions(ctx, s.db, claims, decisions, s.grantCache)
+	if err != nil {
+		return nil, fmt.Errorf("mcp: recent decisions: access filter: %w", err)
 	}
 
 	data, err := json.MarshalIndent(decisions, "", "  ")
@@ -122,6 +148,9 @@ func (s *Server) handleDecisionsRecent(ctx context.Context, request mcplib.ReadR
 func (s *Server) handleAgentHistory(ctx context.Context, request mcplib.ReadResourceRequest) ([]mcplib.ResourceContents, error) {
 	orgID := ctxutil.OrgIDFromContext(ctx)
 	claims := ctxutil.ClaimsFromContext(ctx)
+	if claims == nil {
+		return nil, fmt.Errorf("mcp: authentication required")
+	}
 
 	// Extract agent_id from URI: akashi://agent/{id}/history
 	uri := request.Params.URI
@@ -135,14 +164,12 @@ func (s *Server) handleAgentHistory(ctx context.Context, request mcplib.ReadReso
 	}
 
 	// Check access before querying.
-	if claims != nil {
-		ok, err := authz.CanAccessAgent(ctx, s.db, claims, agentID)
-		if err != nil {
-			return nil, fmt.Errorf("mcp: agent history: access check: %w", err)
-		}
-		if !ok {
-			return nil, fmt.Errorf("mcp: no access to agent %q", agentID)
-		}
+	ok, err := authz.CanAccessAgent(ctx, s.db, claims, agentID)
+	if err != nil {
+		return nil, fmt.Errorf("mcp: agent history: access check: %w", err)
+	}
+	if !ok {
+		return nil, fmt.Errorf("mcp: no access to agent %q", agentID)
 	}
 
 	decisions, _, err := s.db.GetDecisionsByAgent(ctx, orgID, agentID, 20, 0, nil, nil)

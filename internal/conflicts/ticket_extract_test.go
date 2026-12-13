@@ -1,3 +1,5 @@
+//go:build !lite
+
 package conflicts
 
 import (
@@ -27,7 +29,14 @@ func TestMatchTicketRef(t *testing.T) {
 		{"three-letter prefix accepted", "ENG-42 ship it", "ENG-42"},
 		{"ten-letter prefix accepted", "PROJECTABC-1 ok", "PROJECTABC-1"},
 		{"two-letter prefix rejected", "PR-7 only", ""},
-		{"http-2 admitted (4-letter prefix passes 3-letter floor — known limitation)", "HTTP-2 spec", "HTTP-2"},
+		{"technical acronym HTTP-2 rejected by deny list", "HTTP-2 spec", ""},
+		{"technical acronym SHA-256 rejected", "Compute SHA-256 digest", ""},
+		{"technical acronym UTF-8 rejected", "Encode as UTF-8", ""},
+		{"technical acronym GPT-5 rejected", "Switch judge to GPT-5", ""},
+		{"technical acronym ADR-017 rejected", "Per ADR-017 Decision 3", ""},
+		{"technical acronym RFC-7234 rejected", "Follow RFC-7234 caching", ""},
+		{"technical acronym EAST-2 rejected", "Deploy in us-east-2", ""},
+		{"technical acronym skipped to find real ticket", "Update SHA-256 digest for ARD-958", "ARD-958"},
 		{"single-digit ticket admitted", "ARD-1 first ticket", "ARD-1"},
 		{"adjacent word boundary required (no match when embedded in word)", "noARD-958boundary", ""},
 		{"eleven-letter prefix rejected", "ABCDEFGHIJK-1 too long", ""},
@@ -310,6 +319,47 @@ func TestIsSameAgentSameTicketRefinement(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			assert.Equal(t, tt.expected, isSameAgentSameTicketRefinement(tt.d, tt.cand))
+		})
+	}
+}
+
+func TestExtractWorkItemRefs_GuardsAgainstCSSHexColorsAndAcronyms(t *testing.T) {
+	tests := []struct {
+		name    string
+		outcome string
+		want    []string
+	}{
+		{
+			name:    "real PR refs preserved",
+			outcome: "Merged #42 and #1724 after reviewing PR #1539",
+			want:    []string{"PR-1539", "PR-42", "PR-1724"},
+		},
+		{
+			name:    "6-digit numeric CSS hex colors ignored",
+			outcome: "Updated theme colors #123456 and #000000 and #999999",
+			want:    nil,
+		},
+		{
+			name:    "CSS property 3-digit hex color ignored",
+			outcome: "Set color: #333 and background: #555 with border:#000",
+			want:    nil,
+		},
+		{
+			name:    "explicit PR label with 6 digits still extracted",
+			outcome: "Reviewed PR #123456 on upstream repo",
+			want:    []string{"PR-123456"},
+		},
+		{
+			name:    "technical acronyms excluded alongside real tickets",
+			outcome: "ADR-017 GPT-5 SHA-256 UTF-8 TLS-13 work for ARD-958 in #1724",
+			want:    []string{"ARD-958", "PR-1724"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := extractWorkItemRefs(model.Decision{Outcome: tc.outcome})
+			assert.ElementsMatch(t, tc.want, got)
 		})
 	}
 }

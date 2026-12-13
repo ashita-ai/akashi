@@ -37,11 +37,13 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -81,14 +83,17 @@ func run() int {
 		return 1
 	}
 
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
 	// Benchmark mode runs locally — no server or auth required.
 	if *mode == "benchmark" {
-		return runBenchmarkMode(*save)
+		return runBenchmarkMode(ctx, *save)
 	}
 
 	// Gold mode talks to the database directly, not the server.
 	if *mode == "gold" {
-		return runGoldMode(*goldLimit, *goldConc, *goldModel, *goldTimeout, *goldClasses, *save, cal)
+		return runGoldMode(ctx, *goldLimit, *goldConc, *goldModel, *goldTimeout, *goldClasses, *save, cal)
 	}
 
 	baseURL := os.Getenv("AKASHI_URL")
@@ -106,7 +111,7 @@ func run() int {
 		return 1
 	}
 
-	token, err := authenticate(baseURL, agentID, apiKey)
+	token, err := authenticate(ctx, baseURL, agentID, apiKey)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "auth failed: %v\n", err)
 		return 1
@@ -116,19 +121,19 @@ func run() int {
 
 	switch *mode {
 	case "validator":
-		return runValidatorEval(baseURL, token, *save, *costRatio, *prevalence)
+		return runValidatorEval(ctx, baseURL, token, *save, *costRatio, *prevalence)
 	case "scorer":
-		return runScorerEval(baseURL, token, *save)
+		return runScorerEval(ctx, baseURL, token, *save)
 	default:
 		fmt.Fprintf(os.Stderr, "unknown mode: %s (use 'validator', 'scorer', 'benchmark', or 'gold')\n", *mode)
 		return 1
 	}
 }
 
-func runValidatorEval(baseURL, token string, save bool, costRatio, prevalence float64) int {
+func runValidatorEval(ctx context.Context, baseURL, token string, save bool, costRatio, prevalence float64) int {
 	fmt.Fprintf(os.Stderr, "running validator eval dataset (%d pairs)...\n", len(conflicts.DefaultEvalDataset()))
 
-	metrics, results, err := callValidatorEval(baseURL, token)
+	metrics, results, err := callValidatorEval(ctx, baseURL, token)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "eval failed: %v\n", err)
 		return 1
@@ -166,10 +171,10 @@ type scorerEvalResult struct {
 	Message        string  `json:"message,omitempty"`
 }
 
-func runScorerEval(baseURL, token string, save bool) int {
+func runScorerEval(ctx context.Context, baseURL, token string, save bool) int {
 	fmt.Fprintln(os.Stderr, "running scorer precision eval from ground truth labels...")
 
-	result, err := callScorerEval(baseURL, token)
+	result, err := callScorerEval(ctx, baseURL, token)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "eval failed: %v\n", err)
 		return 1
@@ -216,13 +221,20 @@ func saveResults(mode string, data any) error {
 	return nil
 }
 
-func authenticate(baseURL, agentID, apiKey string) (string, error) {
+func authenticate(ctx context.Context, baseURL, agentID, apiKey string) (string, error) {
 	authURL, err := url.JoinPath(baseURL, "/auth/token")
 	if err != nil {
 		return "", fmt.Errorf("build auth URL: %w", err)
 	}
 	body, _ := json.Marshal(map[string]string{"agent_id": agentID, "api_key": apiKey})
-	resp, err := http.Post(authURL, "application/json", bytes.NewReader(body)) //nolint:gosec // URL is operator-provided via AKASHI_URL env var
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, authURL, bytes.NewReader(body)) //nolint:gosec // URL is operator-provided via AKASHI_URL env var
+	if err != nil {
+		return "", fmt.Errorf("create request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	client := &http.Client{Timeout: 30 * time.Second}
+	resp, err := client.Do(req) //nolint:gosec // req uses operator-provided URL via AKASHI_URL env var
 	if err != nil {
 		return "", fmt.Errorf("request: %w", err)
 	}
@@ -252,12 +264,12 @@ type validatorEvalResponse struct {
 	Results []conflicts.EvalResult `json:"results"`
 }
 
-func callValidatorEval(baseURL, token string) (conflicts.EvalMetrics, []conflicts.EvalResult, error) {
+func callValidatorEval(ctx context.Context, baseURL, token string) (conflicts.EvalMetrics, []conflicts.EvalResult, error) {
 	evalURL, err := url.JoinPath(baseURL, "/v1/admin/conflicts/eval")
 	if err != nil {
 		return conflicts.EvalMetrics{}, nil, fmt.Errorf("build eval URL: %w", err)
 	}
-	req, err := http.NewRequest("POST", evalURL, bytes.NewReader([]byte("{}"))) //nolint:gosec // URL is operator-provided via AKASHI_URL env var
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, evalURL, bytes.NewReader([]byte("{}"))) //nolint:gosec // URL is operator-provided via AKASHI_URL env var
 	if err != nil {
 		return conflicts.EvalMetrics{}, nil, fmt.Errorf("create request: %w", err)
 	}
@@ -285,7 +297,7 @@ func callValidatorEval(baseURL, token string) (conflicts.EvalMetrics, []conflict
 	return envelope.Data.Metrics, envelope.Data.Results, nil
 }
 
-func runBenchmarkMode(save bool) int {
+func runBenchmarkMode(parentCtx context.Context, save bool) int {
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
 	provider, err := newBenchmarkProvider(logger)
@@ -297,7 +309,7 @@ func runBenchmarkMode(save bool) int {
 	modelName := embedding.ProviderModelName(provider)
 	fmt.Fprintf(os.Stderr, "benchmarking model: %s (%d dimensions)\n", modelName, provider.Dimensions())
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	ctx, cancel := context.WithTimeout(parentCtx, 10*time.Minute)
 	defer cancel()
 
 	result, err := conflicts.RunBenchmark(ctx, conflicts.BenchmarkConfig{
@@ -404,12 +416,12 @@ func newBenchmarkProvider(logger *slog.Logger) (embedding.Provider, error) {
 	}
 }
 
-func callScorerEval(baseURL, token string) (scorerEvalResult, error) {
+func callScorerEval(ctx context.Context, baseURL, token string) (scorerEvalResult, error) {
 	evalURL, err := url.JoinPath(baseURL, "/v1/admin/scorer-eval")
 	if err != nil {
 		return scorerEvalResult{}, fmt.Errorf("build eval URL: %w", err)
 	}
-	req, err := http.NewRequest("POST", evalURL, bytes.NewReader([]byte("{}"))) //nolint:gosec // URL is operator-provided via AKASHI_URL env var
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, evalURL, bytes.NewReader([]byte("{}"))) //nolint:gosec // URL is operator-provided via AKASHI_URL env var
 	if err != nil {
 		return scorerEvalResult{}, fmt.Errorf("create request: %w", err)
 	}
@@ -447,7 +459,11 @@ func callScorerEval(baseURL, token string) (scorerEvalResult, error) {
 // cannot falsify that prompt.
 //
 // Requires AKASHI_DB_DSN (direct database access) and OPENAI_API_KEY.
-func runGoldMode(limit, conc int, model string, timeout time.Duration, classes string, save bool, cal *conflicts.LabelCalibration) int {
+func runGoldMode(ctx context.Context, limit, conc int, model string, timeout time.Duration, classes string, save bool, cal *conflicts.LabelCalibration) int {
+	if conc <= 0 {
+		fmt.Fprintf(os.Stderr, "--gold-conc must be positive (got %d)\n", conc)
+		return 1
+	}
 	dsn := os.Getenv("AKASHI_DB_DSN")
 	if dsn == "" {
 		fmt.Fprintln(os.Stderr, "gold mode requires AKASHI_DB_DSN")
@@ -463,7 +479,6 @@ func runGoldMode(limit, conc int, model string, timeout time.Duration, classes s
 		orgID = "00000000-0000-0000-0000-000000000000"
 	}
 
-	ctx := context.Background()
 	pool, err := pgxpool.New(ctx, dsn)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "open db:", err)
@@ -524,9 +539,20 @@ func runGoldMode(limit, conc int, model string, timeout time.Duration, classes s
 		wg.Add(1)
 		go func(i int, p conflicts.EvalPair) {
 			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
 			er := conflicts.EvalResult{Label: p.Label, ExpectedRelationship: p.ExpectedRelationship}
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				er.Error = ctx.Err().Error()
+				results[i] = er
+				return
+			}
+			if ctx.Err() != nil {
+				er.Error = ctx.Err().Error()
+				results[i] = er
+				return
+			}
 			res, err := v.Validate(ctx, p.Input)
 			if err != nil {
 				er.Error = err.Error()

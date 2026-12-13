@@ -44,12 +44,14 @@ func (db *DB) CreateBindingsBatch(ctx context.Context, bindings []model.Binding)
 // ConflictingBinding is one prior decision that bound the same parameter to a
 // different value.
 type ConflictingBinding struct {
-	Parameter       string
-	Value           string
-	OtherDecisionID uuid.UUID
-	OtherValue      string
-	OtherAgentID    string
-	OtherProject    *string
+	Parameter         string
+	Value             string
+	OtherDecisionID   uuid.UUID
+	OtherValue        string
+	OtherAgentID      string
+	OtherProject      *string
+	OtherDecisionType string
+	OtherOutcome      string
 }
 
 // FindConflictingBindings returns prior decisions that bind any of this
@@ -96,10 +98,10 @@ func (db *DB) FindConflictingBindings(
 		     SELECT unnest($3::text[]) AS parameter_key,
 		            unnest($4::text[]) AS value_key
 		 )
-		 SELECT b.parameter, mine.value_key, b.decision_id, b.value, d.agent_id, d.project
+		 SELECT b.parameter, mine.value_key, b.decision_id, b.value, d.agent_id, d.project, d.decision_type, d.outcome
 		 FROM decision_bindings b
 		 JOIN mine ON mine.parameter_key = b.parameter_key
-		 JOIN decisions d ON d.id = b.decision_id
+		 JOIN decisions d ON d.id = b.decision_id AND d.org_id = b.org_id
 		 WHERE b.org_id = $2
 		   AND b.decision_id <> $1
 		   AND b.value_key <> mine.value_key
@@ -107,7 +109,8 @@ func (db *DB) FindConflictingBindings(
 		   AND d.project IS NOT DISTINCT FROM (
 		       SELECT project FROM decisions WHERE id = $1 AND org_id = $2
 		   )
-		 ORDER BY d.created_at DESC`,
+		 ORDER BY d.created_at DESC
+		 LIMIT 100`,
 		decisionID, orgID, paramKeys, valueKeys)
 	if err != nil {
 		return nil, fmt.Errorf("storage: find conflicting bindings: %w", err)
@@ -118,7 +121,7 @@ func (db *DB) FindConflictingBindings(
 	for rows.Next() {
 		var c ConflictingBinding
 		var myValueKey string
-		if err := rows.Scan(&c.Parameter, &myValueKey, &c.OtherDecisionID, &c.OtherValue, &c.OtherAgentID, &c.OtherProject); err != nil {
+		if err := rows.Scan(&c.Parameter, &myValueKey, &c.OtherDecisionID, &c.OtherValue, &c.OtherAgentID, &c.OtherProject, &c.OtherDecisionType, &c.OtherOutcome); err != nil {
 			return nil, fmt.Errorf("storage: scan conflicting binding: %w", err)
 		}
 		c.Value = myValueKey

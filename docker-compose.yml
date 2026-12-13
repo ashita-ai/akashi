@@ -64,10 +64,15 @@ services:
       # means a 726-pair review queue on a corpus of this size.
       AKASHI_CONFLICT_LLM_MODEL: ${AKASHI_CONFLICT_LLM_MODEL:-}
       AKASHI_CONFLICT_OPENAI_MODEL: ${AKASHI_CONFLICT_OPENAI_MODEL:-gpt-4o-mini}
+      # Optional stage-1 screening model for ADR-017's two-stage cascade (empty = disabled).
+      AKASHI_CONFLICT_SCREEN_MODEL: ${AKASHI_CONFLICT_SCREEN_MODEL:-}
       # Reasoning models need far more than the 15s default: a gpt-5 run at 15s
       # failed 159 of 200 calls, and validation timeout is fail-safe — it presents
       # as a silent drop in detections, not an error. Change both together.
       AKASHI_CONFLICT_LLM_TIMEOUT: ${AKASHI_CONFLICT_LLM_TIMEOUT:-15s}
+      # Max allowed |valid_from_a - valid_from_b| for pre-LLM conflict candidate pairs
+      # per ADR-017 Decision 5 (0 = disabled; e.g. 72h).
+      AKASHI_CONFLICT_MAX_GAP: ${AKASHI_CONFLICT_MAX_GAP:-0}
       # One-shot: clears open, non-gold-labelled conflicts and re-scores every
       # decision pair. Resolved/false_positive rows are preserved. Unset after use.
       AKASHI_FORCE_CONFLICT_RESCORE: ${AKASHI_FORCE_CONFLICT_RESCORE:-false}

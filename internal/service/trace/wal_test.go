@@ -974,22 +974,25 @@ func TestWAL_CleanupSegmentsWithUnreadableSegment(t *testing.T) {
 	events := testEvents(250)
 	maxLSN, err := w.Write(events)
 	require.NoError(t, err)
+	require.NoError(t, w.Close())
 
 	segs := listWALFiles(t, cfg.Dir)
 	require.GreaterOrEqual(t, len(segs), 2)
 
-	// Corrupt the first segment so readSegment returns an error — cleanupSegments
-	// should skip it with "continue" and not return an error.
+	// Corrupt the first segment before reopening so startup scan cannot cache
+	// its max LSN and cleanupSegments must inspect and skip it without error.
 	require.NoError(t, os.WriteFile(segs[0], []byte("corrupt"), 0o600))
 
-	err = w.cleanupSegments(maxLSN)
+	w2, err := NewWAL(testLogger(), cfg)
+	require.NoError(t, err)
+	defer closeWAL(t, w2)
+
+	err = w2.cleanupSegments(maxLSN)
 	require.NoError(t, err, "cleanupSegments should skip unreadable segments without error")
 
 	// The corrupted segment should still exist (it was skipped).
 	_, err = os.Stat(segs[0])
 	assert.NoError(t, err, "unreadable segment should not be deleted")
-
-	closeWAL(t, w)
 }
 
 func TestWAL_CleanupSegmentsRemoveError(t *testing.T) {
@@ -1265,6 +1268,186 @@ func TestWAL_FullSyncRecoverable(t *testing.T) {
 	assert.Equal(t, maxLSN, recoveredLSN)
 
 	closeWAL(t, w)
+}
+
+// Regression test: CheckpointLSN must NEVER unlink the active write segment.
+// Previously, cleanupSegments deleted every segment with highLSN <= flushedLSN
+// including w.current, silently losing all post-checkpoint writes until rotation.
+func TestWAL_CheckpointDoesNotDeleteActiveSegment(t *testing.T) {
+	cfg := testWALConfig(t)
+	w, err := NewWAL(testLogger(), cfg)
+	require.NoError(t, err)
+
+	batch1 := testEvents(5)
+	lsn1, err := w.Write(batch1)
+	require.NoError(t, err)
+
+	activePath := w.currentPath
+	require.NotEmpty(t, activePath)
+
+	// Checkpoint all written events. The active segment must remain on disk.
+	require.NoError(t, w.CheckpointLSN(lsn1))
+	_, statErr := os.Stat(activePath)
+	require.NoError(t, statErr, "active segment must NOT be deleted by CheckpointLSN")
+
+	// Write more events to the same active segment, then crash (close without checkpoint).
+	batch2 := testEvents(4)
+	lsn2, err := w.Write(batch2)
+	require.NoError(t, err)
+	assert.Greater(t, lsn2, lsn1)
+	require.NoError(t, w.Close())
+
+	// Reopen and recover: all batch2 events must survive!
+	w2, err := NewWAL(testLogger(), cfg)
+	require.NoError(t, err)
+	defer closeWAL(t, w2)
+
+	recovered, recoveredLSN, err := w2.Recover()
+	require.NoError(t, err)
+	require.Len(t, recovered, len(batch2), "post-checkpoint events written to active segment must survive crash")
+	assert.Equal(t, lsn2, recoveredLSN)
+	for i, ev := range batch2 {
+		assert.Equal(t, ev.ID, recovered[i].ID, "event %d ID mismatch", i)
+	}
+}
+
+// Regression test: after crash recovery (no prior checkpoint), nextLSN must
+// advance past all recovered LSNs and FlushedLSN so post-recovery writes are
+// never assigned LSNs <= FlushedLSN and silently dropped on a subsequent crash.
+func TestWAL_RecoveryAdvancesNextLSN(t *testing.T) {
+	cfg := testWALConfig(t)
+
+	// Phase 1: write batch1 and crash without checkpointing.
+	w1, err := NewWAL(testLogger(), cfg)
+	require.NoError(t, err)
+	batch1 := testEvents(5)
+	lsn1, err := w1.Write(batch1)
+	require.NoError(t, err)
+	require.NoError(t, w1.Close())
+
+	// Phase 2: restart, recover batch1, checkpoint it, write batch2, crash again.
+	w2, err := NewWAL(testLogger(), cfg)
+	require.NoError(t, err)
+
+	recovered1, maxRecoveredLSN, err := w2.Recover()
+	require.NoError(t, err)
+	require.Len(t, recovered1, len(batch1))
+	require.Equal(t, lsn1, maxRecoveredLSN)
+
+	require.NoError(t, w2.CheckpointLSN(maxRecoveredLSN))
+
+	batch2 := testEvents(4)
+	lsn2, err := w2.Write(batch2)
+	require.NoError(t, err)
+	assert.Greater(t, lsn2, maxRecoveredLSN, "post-recovery writes must receive LSNs strictly greater than FlushedLSN")
+	require.NoError(t, w2.Close())
+
+	// Phase 3: restart and recover — batch2 must survive!
+	w3, err := NewWAL(testLogger(), cfg)
+	require.NoError(t, err)
+	defer closeWAL(t, w3)
+
+	recovered2, recoveredLSN2, err := w3.Recover()
+	require.NoError(t, err)
+	require.Len(t, recovered2, len(batch2), "post-recovery events must survive a second crash")
+	assert.Equal(t, lsn2, recoveredLSN2)
+	for i, ev := range batch2 {
+		assert.Equal(t, ev.ID, recovered2[i].ID, "batch2 event %d ID mismatch", i)
+	}
+}
+
+func TestWAL_CloseIdempotent(t *testing.T) {
+	for _, mode := range []string{"none", "batch"} {
+		t.Run(mode, func(t *testing.T) {
+			cfg := testWALConfig(t)
+			cfg.SyncMode = mode
+			cfg.SyncInterval = 5 * time.Millisecond
+
+			w, err := NewWAL(testLogger(), cfg)
+			require.NoError(t, err)
+
+			_, err = w.Write(testEvents(2))
+			require.NoError(t, err)
+
+			require.NoError(t, w.Close())
+			require.NoError(t, w.Close(), "second Close must be a no-op")
+			require.NoError(t, w.Close(), "third Close must be a no-op")
+
+			// Writing after Close must return an error, not panic on nil w.current.
+			_, err = w.Write(testEvents(1))
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "no active segment")
+		})
+	}
+}
+
+func TestWAL_WritePreMarshalNoPhantomRecords(t *testing.T) {
+	cfg := testWALConfig(t)
+	w, err := NewWAL(testLogger(), cfg)
+	require.NoError(t, err)
+
+	good := testEvents(2)
+	huge := testEvents(1)[0]
+	bigStr := make([]byte, walMaxPayload+1)
+	for i := range bigStr {
+		bigStr[i] = 'a'
+	}
+	huge.Payload = map[string]any{"blob": string(bigStr)}
+
+	_, err = w.Write([]model.AgentEvent{good[0], good[1], huge})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "payload too large")
+	require.NoError(t, w.Close())
+
+	// Neither of the preceding valid events should have been partially written.
+	w2, err := NewWAL(testLogger(), cfg)
+	require.NoError(t, err)
+	defer closeWAL(t, w2)
+
+	recovered, _, err := w2.Recover()
+	require.NoError(t, err)
+	assert.Empty(t, recovered, "failed batch write must not leave phantom partial records")
+}
+
+func TestWAL_ConcurrentWriteAndCheckpoint(t *testing.T) {
+	cfg := testWALConfig(t)
+	cfg.MaxSegmentRecs = minSegmentRecords
+
+	w, err := NewWAL(testLogger(), cfg)
+	require.NoError(t, err)
+	defer closeWAL(t, w)
+
+	var wg sync.WaitGroup
+	lsnCh := make(chan uint64, 64)
+
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 10 {
+				lsn, writeErr := w.Write(testEvents(15))
+				if assert.NoError(t, writeErr) {
+					lsnCh <- lsn
+				}
+			}
+		}()
+	}
+
+	cpDone := make(chan struct{})
+	go func() {
+		defer close(cpDone)
+		var highest uint64
+		for lsn := range lsnCh {
+			if lsn > highest {
+				highest = lsn
+				assert.NoError(t, w.CheckpointLSN(highest))
+			}
+		}
+	}()
+
+	wg.Wait()
+	close(lsnCh)
+	<-cpDone
 }
 
 // --- helpers ---

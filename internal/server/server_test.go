@@ -493,7 +493,7 @@ func TestTraceConvenience(t *testing.T) {
 
 func TestQueryEndpoint(t *testing.T) {
 	// Create a decision first via trace.
-	_, err := authedRequest("POST", testSrv.URL+"/v1/trace", agentToken,
+	traceResp, err := authedRequest("POST", testSrv.URL+"/v1/trace", agentToken,
 		model.TraceRequest{
 			AgentID: "test-agent",
 			Decision: model.TraceDecision{
@@ -504,6 +504,7 @@ func TestQueryEndpoint(t *testing.T) {
 			Context: map[string]any{"project": "test-project"},
 		})
 	require.NoError(t, err)
+	_ = traceResp.Body.Close()
 
 	// Query it.
 	dType := "query_test"
@@ -914,7 +915,7 @@ func TestMCPPrompts(t *testing.T) {
 
 func TestCheckEndpoint(t *testing.T) {
 	// First, create a decision via /v1/trace so we have precedent.
-	_, err := authedRequest("POST", testSrv.URL+"/v1/trace", agentToken,
+	traceResp, err := authedRequest("POST", testSrv.URL+"/v1/trace", agentToken,
 		model.TraceRequest{
 			AgentID: "test-agent",
 			Decision: model.TraceDecision{
@@ -925,6 +926,7 @@ func TestCheckEndpoint(t *testing.T) {
 			Context: map[string]any{"project": "test-project"},
 		})
 	require.NoError(t, err)
+	_ = traceResp.Body.Close()
 
 	// Check for precedents on "security" type — should find one.
 	resp, err := authedRequest("POST", testSrv.URL+"/v1/check", agentToken,
@@ -1178,7 +1180,7 @@ func TestAccessGrantEnforcement(t *testing.T) {
 	readerToken := getToken(testSrv.URL, "reader-agent", "reader-key")
 
 	// First, ensure test-agent has at least one decision.
-	_, err := authedRequest("POST", testSrv.URL+"/v1/trace", agentToken,
+	traceResp, err := authedRequest("POST", testSrv.URL+"/v1/trace", agentToken,
 		model.TraceRequest{
 			AgentID: "test-agent",
 			Decision: model.TraceDecision{
@@ -1189,6 +1191,7 @@ func TestAccessGrantEnforcement(t *testing.T) {
 			Context: map[string]any{"project": "test-project"},
 		})
 	require.NoError(t, err)
+	_ = traceResp.Body.Close()
 
 	t.Run("reader cannot see other agent history", func(t *testing.T) {
 		resp, err := authedRequest("GET", testSrv.URL+"/v1/agents/test-agent/history", readerToken, nil)
@@ -2331,7 +2334,7 @@ func TestHandleTemporalQuery_ZeroAsOf(t *testing.T) {
 
 func TestHandleQuery_PaginationResponse(t *testing.T) {
 	// Ensure there is at least one decision.
-	_, err := authedRequest("POST", testSrv.URL+"/v1/trace", agentToken,
+	traceResp, err := authedRequest("POST", testSrv.URL+"/v1/trace", agentToken,
 		model.TraceRequest{
 			AgentID: "test-agent",
 			Decision: model.TraceDecision{
@@ -2342,6 +2345,7 @@ func TestHandleQuery_PaginationResponse(t *testing.T) {
 			Context: map[string]any{"project": "test-project"},
 		})
 	require.NoError(t, err)
+	_ = traceResp.Body.Close()
 
 	dt := "pagination_test"
 	resp, err := authedRequest("POST", testSrv.URL+"/v1/query", agentToken,
@@ -2395,7 +2399,7 @@ func TestHandleCreateRun_Valid(t *testing.T) {
 
 func TestHandleTemporalQuery_Valid(t *testing.T) {
 	// First, create a decision so there is at least one result.
-	_, err := authedRequest("POST", testSrv.URL+"/v1/trace", agentToken,
+	traceResp, err := authedRequest("POST", testSrv.URL+"/v1/trace", agentToken,
 		model.TraceRequest{
 			AgentID: "test-agent",
 			Decision: model.TraceDecision{
@@ -2406,6 +2410,7 @@ func TestHandleTemporalQuery_Valid(t *testing.T) {
 			Context: map[string]any{"project": "test-project"},
 		})
 	require.NoError(t, err)
+	_ = traceResp.Body.Close()
 
 	// Query with AsOf set to now — includes all decisions committed before this moment.
 	// The trace above may still be in the buffer, but prior test runs create enough
@@ -2440,7 +2445,7 @@ func TestHandleTemporalQuery_Valid(t *testing.T) {
 
 func TestHandleSearch_ValidQuery(t *testing.T) {
 	// Ensure there is a decision to find.
-	_, err := authedRequest("POST", testSrv.URL+"/v1/trace", agentToken,
+	traceResp, err := authedRequest("POST", testSrv.URL+"/v1/trace", agentToken,
 		model.TraceRequest{
 			AgentID: "test-agent",
 			Decision: model.TraceDecision{
@@ -2451,6 +2456,7 @@ func TestHandleSearch_ValidQuery(t *testing.T) {
 			Context: map[string]any{"project": "test-project"},
 		})
 	require.NoError(t, err)
+	_ = traceResp.Body.Close()
 
 	resp, err := authedRequest("POST", testSrv.URL+"/v1/search", agentToken,
 		model.SearchRequest{
@@ -5172,12 +5178,12 @@ func TestHandleMCPInfo_HappyPath(t *testing.T) {
 	assert.NotEmpty(t, result.Data.Auth.Note)
 }
 
-func TestHandleMCPInfo_UnauthenticatedReturns401(t *testing.T) {
-	// /mcp/info is under the /mcp authenticated prefix.
+func TestHandleMCPInfo_UnauthenticatedReturns200(t *testing.T) {
+	// /mcp/info is a public discovery endpoint exempt from /mcp auth.
 	resp, err := http.Get(testSrv.URL + "/mcp/info")
 	require.NoError(t, err)
 	defer func() { _ = resp.Body.Close() }()
-	assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
 }
 
 func TestHandleMCPInfo_ResponseStructure(t *testing.T) {

@@ -117,17 +117,9 @@ func (h *Handlers) HandleTrace(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Build agent context concurrently with the idempotency check — they're independent.
-	// agentContext may call GetAPIKeyByID (DB round trip); idempotency calls BeginIdempotency.
-	var agentContext map[string]any
-	var projectErr string
-	var ctxWg sync.WaitGroup
-	ctxWg.Add(1)
-	go func() {
-		defer ctxWg.Done()
-		agentContext, projectErr = h.buildTraceAgentContext(r, orgID, claims, req, resolvedAgent)
-	}()
-
+	// Check idempotency BEFORE building agent context so duplicate/replayed
+	// writes skip redundant DB lookups and no background goroutine can race
+	// with request teardown on early return.
 	idemPayload := struct {
 		Request       model.TraceRequest `json:"request"`
 		SessionHeader string             `json:"session_header,omitempty"`
@@ -142,7 +134,7 @@ func (h *Handlers) HandleTrace(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctxWg.Wait()
+	agentContext, projectErr := h.buildTraceAgentContext(r, orgID, claims, req, resolvedAgent)
 
 	if agentContext == nil {
 		h.clearIdempotentWrite(r, orgID, idem)
@@ -612,14 +604,15 @@ func (h *Handlers) HandleCheck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Record after request validation so a malformed body can't open the gate.
-	if claims != nil {
-		h.hookChecks.Record(claims.AgentID)
-	}
-
 	if req.DecisionType == "" {
 		writeError(w, r, http.StatusBadRequest, model.ErrCodeInvalidInput, "decision_type is required")
 		return
+	}
+
+	// Record after request validation so a malformed or empty-type body cannot
+	// open the PreToolUse hook gate.
+	if claims != nil {
+		h.hookChecks.Record(claims.AgentID)
 	}
 
 	// Preload the RBAC grant set concurrently with the check queries.
@@ -629,6 +622,7 @@ func (h *Handlers) HandleCheck(w http.ResponseWriter, r *http.Request) {
 	var grantErr error
 	var grantWg sync.WaitGroup
 	grantWg.Add(1)
+	defer grantWg.Wait()
 	go func() {
 		defer grantWg.Done()
 		granted, grantErr = authz.LoadGrantedSet(r.Context(), h.db, claims, h.grantCache)
@@ -652,23 +646,37 @@ func (h *Handlers) HandleCheck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Apply RBAC filtering with the preloaded grant set (no further DB calls).
+	// Apply RBAC filtering with the preloaded grant set across decisions,
+	// conflicts, prior resolutions, and supersedes suggestions.
 	if granted != nil {
-		filtered := make([]model.Decision, 0, len(resp.Decisions))
-		for _, d := range resp.Decisions {
-			if granted[d.AgentID] {
-				filtered = append(filtered, d)
+		var extraAgents map[uuid.UUID]string
+		if len(resp.SupersedesSuggestions) > 0 {
+			known := make(map[uuid.UUID]struct{}, len(resp.Decisions))
+			for _, d := range resp.Decisions {
+				known[d.ID] = struct{}{}
+			}
+			var missingIDs []uuid.UUID
+			seenMissing := make(map[uuid.UUID]struct{})
+			for _, sug := range resp.SupersedesSuggestions {
+				for _, id := range []uuid.UUID{sug.SupersedingID, sug.SupersededID} {
+					if _, ok := known[id]; !ok {
+						if _, dup := seenMissing[id]; !dup {
+							seenMissing[id] = struct{}{}
+							missingIDs = append(missingIDs, id)
+						}
+					}
+				}
+			}
+			if len(missingIDs) > 0 {
+				if byID, fetchErr := h.db.GetDecisionsByIDs(r.Context(), orgID, missingIDs); fetchErr == nil {
+					extraAgents = make(map[uuid.UUID]string, len(byID))
+					for id, d := range byID {
+						extraAgents[id] = d.AgentID
+					}
+				}
 			}
 		}
-		resp.Decisions = filtered
-
-		filteredConflicts := make([]model.DecisionConflict, 0, len(resp.Conflicts))
-		for _, c := range resp.Conflicts {
-			if granted[c.AgentA] && granted[c.AgentB] {
-				filteredConflicts = append(filteredConflicts, c)
-			}
-		}
-		resp.Conflicts = filteredConflicts
+		filterCheckResponseByGrants(&resp, granted, extraAgents)
 	}
 	resp.HasPrecedent = len(resp.Decisions) > 0
 
@@ -863,10 +871,15 @@ func (h *Handlers) HandleEraseDecision(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// maxTimelineRangeDays caps the GET /v1/decisions/timeline date range to
+// prevent OOM or expensive bucket generation from unbounded ranges (e.g. 1970-2030).
+const maxTimelineRangeDays = 366
+
 // HandleDecisionTimeline handles GET /v1/decisions/timeline.
 // Returns decisions aggregated into time buckets for an executive summary view.
 // Query params: granularity (day|week), agent_id, project, from, to.
 func (h *Handlers) HandleDecisionTimeline(w http.ResponseWriter, r *http.Request) {
+	claims := ClaimsFromContext(r.Context())
 	orgID := OrgIDFromContext(r.Context())
 
 	granularity := r.URL.Query().Get("granularity")
@@ -897,6 +910,17 @@ func (h *Handlers) HandleDecisionTimeline(w http.ResponseWriter, r *http.Request
 		to = *toParam
 	}
 
+	if !from.Before(to) {
+		writeError(w, r, http.StatusBadRequest, model.ErrCodeInvalidInput,
+			"from must be before to")
+		return
+	}
+	if to.Sub(from) > time.Duration(maxTimelineRangeDays)*24*time.Hour {
+		writeError(w, r, http.StatusBadRequest, model.ErrCodeInvalidInput,
+			"time range must not exceed 366 days")
+		return
+	}
+
 	var agentID *string
 	if v := r.URL.Query().Get("agent_id"); v != "" {
 		agentID = &v
@@ -904,6 +928,33 @@ func (h *Handlers) HandleDecisionTimeline(w http.ResponseWriter, r *http.Request
 	var project *string
 	if v := r.URL.Query().Get("project"); v != "" {
 		project = &v
+	}
+
+	// Enforce grant-based authorization for non-admin callers.
+	granted, authErr := authz.LoadGrantedSet(r.Context(), h.db, claims, h.grantCache)
+	if authErr != nil {
+		h.writeInternalError(w, r, "authorization check failed", authErr)
+		return
+	}
+	var allowedAgents []string
+	if granted != nil {
+		if agentID != nil && !granted[*agentID] {
+			writeError(w, r, http.StatusForbidden, model.ErrCodeForbidden,
+				"no access to this agent's timeline")
+			return
+		}
+		if len(granted) == 0 {
+			writeJSON(w, r, http.StatusOK, model.TimelineResponse{
+				Granularity: granularity,
+				Buckets:     []model.TimelineBucket{},
+				Projects:    []string{},
+			})
+			return
+		}
+		allowedAgents = make([]string, 0, len(granted))
+		for id := range granted {
+			allowedAgents = append(allowedAgents, id)
+		}
 	}
 
 	topN := 5
@@ -918,7 +969,7 @@ func (h *Handlers) HandleDecisionTimeline(w http.ResponseWriter, r *http.Request
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		buckets, buckErr = h.db.GetDecisionTimeline(r.Context(), orgID, granularity, agentID, project, from, to, topN)
+		buckets, buckErr = h.db.GetDecisionTimelineScoped(r.Context(), orgID, granularity, agentID, project, from, to, topN, allowedAgents)
 	}()
 	go func() {
 		defer wg.Done()
@@ -933,6 +984,10 @@ func (h *Handlers) HandleDecisionTimeline(w http.ResponseWriter, r *http.Request
 	if projErr != nil {
 		h.writeInternalError(w, r, "failed to list projects", projErr)
 		return
+	}
+
+	if granted != nil {
+		buckets = filterTimelineBucketsByAccess(buckets, granted)
 	}
 
 	writeJSON(w, r, http.StatusOK, model.TimelineResponse{
@@ -994,6 +1049,27 @@ func (h *Handlers) HandleGetDecisionLineage(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
+	// Check access to the target decision itself before querying lineage.
+	// Return 404 when unauthorized to avoid a 200-vs-404 existence oracle.
+	target, err := h.db.GetDecision(r.Context(), orgID, id, storage.GetDecisionOpts{})
+	if err != nil {
+		if isNotFoundError(err) {
+			writeError(w, r, http.StatusNotFound, model.ErrCodeNotFound, "decision not found")
+			return
+		}
+		h.writeInternalError(w, r, "failed to get decision", err)
+		return
+	}
+	ok, err := canAccessAgent(r.Context(), h.db, claims, target.AgentID)
+	if err != nil {
+		h.writeInternalError(w, r, "authorization check failed", err)
+		return
+	}
+	if !ok {
+		writeError(w, r, http.StatusNotFound, model.ErrCodeNotFound, "decision not found")
+		return
+	}
+
 	lineage, err := h.db.GetDecisionLineage(r.Context(), id, orgID, 20)
 	if err != nil {
 		if isNotFoundError(err) {
@@ -1011,6 +1087,92 @@ func (h *Handlers) HandleGetDecisionLineage(w http.ResponseWriter, r *http.Reque
 	}
 
 	writeJSON(w, r, http.StatusOK, lineage)
+}
+
+// filterCheckResponseByGrants filters all agent-scoped slices on a CheckResponse
+// against the caller's preloaded grant set. extraDecisionAgents optionally maps
+// decision IDs not present in resp.Decisions (e.g. SupersededIDs) to their
+// owning agent_id; suggestions referencing decisions whose owner is unknown or
+// ungranted are dropped (fail-closed).
+func filterCheckResponseByGrants(resp *model.CheckResponse, granted map[string]bool, extraDecisionAgents map[uuid.UUID]string) {
+	if granted == nil {
+		return
+	}
+
+	allowedDecisionIDs := make(map[uuid.UUID]bool, len(resp.Decisions))
+	filtered := make([]model.Decision, 0, len(resp.Decisions))
+	for _, d := range resp.Decisions {
+		if granted[d.AgentID] {
+			filtered = append(filtered, d)
+			allowedDecisionIDs[d.ID] = true
+		}
+	}
+	resp.Decisions = filtered
+
+	filteredConflicts := make([]model.DecisionConflict, 0, len(resp.Conflicts))
+	for _, c := range resp.Conflicts {
+		if granted[c.AgentA] && granted[c.AgentB] {
+			filteredConflicts = append(filteredConflicts, c)
+		}
+	}
+	resp.Conflicts = filteredConflicts
+
+	if len(resp.PriorResolutions) > 0 {
+		filteredResolutions := make([]model.ConflictResolution, 0, len(resp.PriorResolutions))
+		for _, pr := range resp.PriorResolutions {
+			if granted[pr.WinningAgent] && granted[pr.LosingAgent] {
+				filteredResolutions = append(filteredResolutions, pr)
+			}
+		}
+		resp.PriorResolutions = filteredResolutions
+	}
+
+	if len(resp.SupersedesSuggestions) > 0 {
+		for id, agentID := range extraDecisionAgents {
+			if granted[agentID] {
+				allowedDecisionIDs[id] = true
+			}
+		}
+		filteredSuggestions := make([]model.SupersedesSuggestion, 0, len(resp.SupersedesSuggestions))
+		for _, sug := range resp.SupersedesSuggestions {
+			if allowedDecisionIDs[sug.SupersedingID] && allowedDecisionIDs[sug.SupersededID] {
+				filteredSuggestions = append(filteredSuggestions, sug)
+			}
+		}
+		resp.SupersedesSuggestions = filteredSuggestions
+	}
+}
+
+// filterTimelineBucketsByAccess strips decisions and agent counts belonging to
+// ungranted agents from timeline buckets.
+func filterTimelineBucketsByAccess(buckets []model.TimelineBucket, granted map[string]bool) []model.TimelineBucket {
+	out := make([]model.TimelineBucket, len(buckets))
+	for i, b := range buckets {
+		filteredTop := make([]model.TimelineDecision, 0, len(b.TopDecisions))
+		for _, td := range b.TopDecisions {
+			if granted[td.AgentID] {
+				filteredTop = append(filteredTop, td)
+			}
+		}
+		b.TopDecisions = filteredTop
+
+		if b.Agents != nil {
+			filteredAgents := make(map[string]int, len(b.Agents))
+			total := 0
+			for aid, cnt := range b.Agents {
+				if granted[aid] {
+					filteredAgents[aid] = cnt
+					total += cnt
+				}
+			}
+			if len(filteredAgents) < len(b.Agents) {
+				b.DecisionCount = total
+			}
+			b.Agents = filteredAgents
+		}
+		out[i] = b
+	}
+	return out
 }
 
 // HandlePatchDecision handles PATCH /v1/decisions/{id} (admin-only).
