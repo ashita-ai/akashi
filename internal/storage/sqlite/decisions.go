@@ -474,7 +474,7 @@ const decisionCols = `id, run_id, agent_id, org_id, decision_type, outcome, conf
 
 // QueryDecisions returns filtered, paginated decisions.
 func (l *LiteDB) QueryDecisions(ctx context.Context, orgID uuid.UUID, req model.QueryRequest) ([]model.Decision, int, error) {
-	where, args := buildDecisionWhere(orgID, req.Filters, req.TraceID, true)
+	where, whereArgs := buildDecisionWhere(orgID, req.Filters, req.TraceID, true)
 
 	// Order.
 	orderCol := "valid_from"
@@ -499,17 +499,26 @@ func (l *LiteDB) QueryDecisions(ctx context.Context, orgID uuid.UUID, req model.
 	// rows in a single query, eliminating a separate COUNT(*) table scan.
 	q := fmt.Sprintf("SELECT %s, COUNT(*) OVER() FROM decisions %s ORDER BY %s %s LIMIT ? OFFSET ?", //nolint:gosec // G201: interpolated values are sanitized constants
 		decisionCols, where, orderCol, orderDir)
-	args = append(args, limit, offset)
+	args := append(append([]any(nil), whereArgs...), limit, offset)
 
 	rows, err := l.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, 0, fmt.Errorf("sqlite: query decisions: %w", err)
 	}
-	defer rows.Close() //nolint:errcheck
 
 	decisions, total, err := scanDecisionRowsWithTotal(rows)
+	_ = rows.Close()
 	if err != nil {
 		return nil, 0, err
+	}
+
+	// COUNT(*) OVER() returns no rows (so total == 0) when offset >= total.
+	// Run a lightweight fallback COUNT(*) only for empty non-zero-offset pages.
+	if len(decisions) == 0 && offset > 0 {
+		countQ := "SELECT COUNT(*) FROM decisions " + where
+		if err := l.db.QueryRowContext(ctx, countQ, whereArgs...).Scan(&total); err != nil {
+			return nil, 0, fmt.Errorf("sqlite: count decisions fallback: %w", err)
+		}
 	}
 
 	// Load alternatives and evidence if requested.

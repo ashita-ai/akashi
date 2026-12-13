@@ -22,7 +22,7 @@ func (db *DB) CreateBindingsBatch(ctx context.Context, bindings []model.Binding)
 	if len(bindings) == 0 {
 		return nil
 	}
-	columns := []string{"id", "decision_id", "org_id", "parameter", "parameter_key", "value", "value_key", "created_at"}
+	columns := []string{"id", "decision_id", "org_id", "parameter", "parameter_key", "value", "value_key", "provenance", "created_at"}
 	rows := make([][]any, len(bindings))
 	now := time.Now().UTC()
 	for i, b := range bindings {
@@ -33,7 +33,11 @@ func (db *DB) CreateBindingsBatch(ctx context.Context, bindings []model.Binding)
 		if id == uuid.Nil {
 			id = uuid.New()
 		}
-		rows[i] = []any{id, b.DecisionID, b.OrgID, b.Parameter, b.ParameterKey, b.Value, b.ValueKey, now}
+		prov := b.Provenance
+		if prov == "" {
+			prov = model.BindingProvenanceDeclared
+		}
+		rows[i] = []any{id, b.DecisionID, b.OrgID, b.Parameter, b.ParameterKey, b.Value, b.ValueKey, prov, now}
 	}
 	if _, err := db.pool.CopyFrom(ctx, pgx.Identifier{"decision_bindings"}, columns, pgx.CopyFromRows(rows)); err != nil {
 		return fmt.Errorf("storage: copy decision bindings: %w", err)
@@ -48,6 +52,7 @@ type ConflictingBinding struct {
 	Value             string
 	OtherDecisionID   uuid.UUID
 	OtherValue        string
+	OtherProvenance   string
 	OtherAgentID      string
 	OtherProject      *string
 	OtherDecisionType string
@@ -98,7 +103,7 @@ func (db *DB) FindConflictingBindings(
 		     SELECT unnest($3::text[]) AS parameter_key,
 		            unnest($4::text[]) AS value_key
 		 )
-		 SELECT b.parameter, mine.value_key, b.decision_id, b.value, d.agent_id, d.project, d.decision_type, d.outcome
+		 SELECT b.parameter, mine.value_key, b.decision_id, b.value, b.provenance, d.agent_id, d.project, d.decision_type, d.outcome
 		 FROM decision_bindings b
 		 JOIN mine ON mine.parameter_key = b.parameter_key
 		 JOIN decisions d ON d.id = b.decision_id AND d.org_id = b.org_id
@@ -121,7 +126,7 @@ func (db *DB) FindConflictingBindings(
 	for rows.Next() {
 		var c ConflictingBinding
 		var myValueKey string
-		if err := rows.Scan(&c.Parameter, &myValueKey, &c.OtherDecisionID, &c.OtherValue, &c.OtherAgentID, &c.OtherProject, &c.OtherDecisionType, &c.OtherOutcome); err != nil {
+		if err := rows.Scan(&c.Parameter, &myValueKey, &c.OtherDecisionID, &c.OtherValue, &c.OtherProvenance, &c.OtherAgentID, &c.OtherProject, &c.OtherDecisionType, &c.OtherOutcome); err != nil {
 			return nil, fmt.Errorf("storage: scan conflicting binding: %w", err)
 		}
 		c.Value = myValueKey
@@ -136,7 +141,7 @@ func (db *DB) FindConflictingBindings(
 // GetBindingsByDecision returns a decision's bindings.
 func (db *DB) GetBindingsByDecision(ctx context.Context, decisionID, orgID uuid.UUID) ([]model.Binding, error) {
 	rows, err := db.pool.Query(ctx,
-		`SELECT id, decision_id, org_id, parameter, parameter_key, value, value_key
+		`SELECT id, decision_id, org_id, parameter, parameter_key, value, value_key, provenance
 		 FROM decision_bindings
 		 WHERE decision_id = $1 AND org_id = $2
 		 ORDER BY parameter_key`, decisionID, orgID)
@@ -148,7 +153,7 @@ func (db *DB) GetBindingsByDecision(ctx context.Context, decisionID, orgID uuid.
 	var out []model.Binding
 	for rows.Next() {
 		var b model.Binding
-		if err := rows.Scan(&b.ID, &b.DecisionID, &b.OrgID, &b.Parameter, &b.ParameterKey, &b.Value, &b.ValueKey); err != nil {
+		if err := rows.Scan(&b.ID, &b.DecisionID, &b.OrgID, &b.Parameter, &b.ParameterKey, &b.Value, &b.ValueKey, &b.Provenance); err != nil {
 			return nil, fmt.Errorf("storage: scan binding: %w", err)
 		}
 		out = append(out, b)

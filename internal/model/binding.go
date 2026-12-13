@@ -30,7 +30,20 @@ type Binding struct {
 	// Populated by Canonicalize; callers do not supply them.
 	ParameterKey string `json:"parameter_key,omitempty"`
 	ValueKey     string `json:"value_key,omitempty"`
+
+	// Provenance records where the binding came from: "declared" (supplied by
+	// the tracing agent) or "extracted" (inferred from decision text).
+	// Empty defaults to BindingProvenanceDeclared in Canonicalize.
+	Provenance string `json:"provenance,omitempty"`
 }
+
+const (
+	// BindingProvenanceDeclared marks a binding explicitly supplied by the
+	// tracing agent.
+	BindingProvenanceDeclared = "declared"
+	// BindingProvenanceExtracted marks a binding inferred from decision prose.
+	BindingProvenanceExtracted = "extracted"
+)
 
 const (
 	maxBindingParameterLen = 200
@@ -79,6 +92,14 @@ func (b *Binding) Canonicalize() error {
 	}
 	if len(b.Value) > maxBindingValueLen {
 		return fmt.Errorf("binding: value for %q exceeds %d characters", b.Parameter, maxBindingValueLen)
+	}
+
+	if b.Provenance == "" {
+		b.Provenance = BindingProvenanceDeclared
+	}
+	if b.Provenance != BindingProvenanceDeclared && b.Provenance != BindingProvenanceExtracted {
+		return fmt.Errorf("binding: invalid provenance %q (must be %q or %q)",
+			b.Provenance, BindingProvenanceDeclared, BindingProvenanceExtracted)
 	}
 
 	b.ParameterKey = canonicalParameterKey(b.Parameter)
@@ -156,4 +177,73 @@ func CanonicalizeBindings(bindings []Binding) ([]Binding, error) {
 		out = append(out, b)
 	}
 	return out, nil
+}
+
+// MergeAndDeduplicateBindings combines agent-declared bindings with
+// LLM-extracted bindings per issue #772:
+//
+//   - All declared bindings keep Provenance = BindingProvenanceDeclared and are
+//     preserved untouched (including any intra-decision duplicates, so
+//     CanonicalizeBindings still hard-fails on caller bugs).
+//   - Any extracted binding that fails Canonicalize is silently dropped so
+//     extractor noise never fails a trace.
+//   - If an extracted binding collapses to the same canonical ParameterKey as
+//     any declared binding, declared wins and the extracted binding is dropped.
+//   - If two or more extracted bindings collapse to the same canonical
+//     ParameterKey, ALL extracted bindings for that key are dropped (extractor
+//     self-contradiction is not evidence).
+//   - The merged slice is capped at MaxBindingsPerDecision without ever
+//     dropping declared bindings.
+func MergeAndDeduplicateBindings(declared, extracted []Binding) []Binding {
+	out := make([]Binding, 0, len(declared)+len(extracted))
+	declaredKeys := make(map[string]struct{}, len(declared))
+
+	for i := range declared {
+		b := declared[i]
+		b.Provenance = BindingProvenanceDeclared
+		key := b.ParameterKey
+		if key == "" {
+			key = canonicalParameterKey(b.Parameter)
+		}
+		if key != "" {
+			declaredKeys[key] = struct{}{}
+		}
+		out = append(out, b)
+	}
+
+	if len(extracted) > 0 && len(out) < MaxBindingsPerDecision {
+		validExtracted := make([]Binding, 0, len(extracted))
+		extractedCounts := make(map[string]int, len(extracted))
+
+		for i := range extracted {
+			b := extracted[i]
+			if b.Provenance == "" {
+				b.Provenance = BindingProvenanceExtracted
+			}
+			if err := b.Canonicalize(); err != nil {
+				continue
+			}
+			b.Provenance = BindingProvenanceExtracted
+			if _, exists := declaredKeys[b.ParameterKey]; exists {
+				continue
+			}
+			extractedCounts[b.ParameterKey]++
+			validExtracted = append(validExtracted, b)
+		}
+
+		for i := range validExtracted {
+			if len(out) >= MaxBindingsPerDecision {
+				break
+			}
+			if extractedCounts[validExtracted[i].ParameterKey] != 1 {
+				continue
+			}
+			out = append(out, validExtracted[i])
+		}
+	}
+
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }

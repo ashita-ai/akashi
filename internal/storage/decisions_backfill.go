@@ -1,0 +1,607 @@
+//go:build !lite
+
+package storage
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/pgvector/pgvector-go"
+
+	"github.com/ashita-ai/akashi/internal/model"
+	"github.com/ashita-ai/akashi/internal/search"
+)
+
+// FindUnembeddedDecisions returns active decisions that have no embedding vector,
+// ordered newest-first so recent decisions become searchable and conflict-scorable
+// immediately even while draining a large outage backlog.
+// SECURITY: Intentionally global — background backfill across all orgs. Each
+// returned row includes OrgID for downstream scoping (BackfillEmbedding).
+func (db *DB) FindUnembeddedDecisions(ctx context.Context, limit int) ([]UnembeddedDecision, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := db.pool.Query(ctx,
+		`SELECT d.id, d.org_id, d.decision_type, d.outcome, d.reasoning
+		 FROM decisions d
+		 WHERE d.embedding IS NULL AND d.valid_to IS NULL
+		   AND NOT EXISTS (
+		       SELECT 1 FROM decision_erasures de
+		       WHERE de.decision_id = d.id AND de.org_id = d.org_id
+		   )
+		 ORDER BY d.valid_from DESC
+		 LIMIT $1`, limit)
+	if err != nil {
+		return nil, fmt.Errorf("storage: find unembedded decisions: %w", err)
+	}
+	defer rows.Close()
+
+	var results []UnembeddedDecision
+	for rows.Next() {
+		var d UnembeddedDecision
+		if err := rows.Scan(&d.ID, &d.OrgID, &d.DecisionType, &d.Outcome, &d.Reasoning); err != nil {
+			return nil, fmt.Errorf("storage: scan unembedded decision: %w", err)
+		}
+		results = append(results, d)
+	}
+	return results, rows.Err()
+}
+
+// EmbeddingBackfillItem pairs a decision with the embedding vector to persist
+// during batched backfill writes.
+type EmbeddingBackfillItem struct {
+	DecisionID uuid.UUID
+	OrgID      uuid.UUID
+	Embedding  pgvector.Vector
+}
+
+// BackfillEmbedding updates a decision's embedding and queues a search outbox
+// entry so the outbox worker syncs it to Qdrant. Both writes are atomic.
+func (db *DB) BackfillEmbedding(ctx context.Context, id, orgID uuid.UUID, emb pgvector.Vector) error {
+	return db.WithTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx,
+			`UPDATE decisions SET embedding = $1 WHERE id = $2 AND org_id = $3 AND valid_to IS NULL`,
+			emb, id, orgID)
+		if err != nil {
+			return fmt.Errorf("storage: update embedding: %w", err)
+		}
+		if tag.RowsAffected() == 0 {
+			return nil // Decision was revised or deleted — skip silently.
+		}
+
+		if err := queueSearchOutbox(ctx, tx, id, orgID, "upsert"); err != nil {
+			return fmt.Errorf("storage: queue backfill outbox: %w", err)
+		}
+		return nil
+	})
+}
+
+// BackfillEmbeddingsBatch updates embeddings for a batch of active decisions
+// and queues search_outbox upsert entries for every updated decision inside a
+// single transaction. Decisions revised or deleted concurrently are skipped
+// silently. Returns the number of decisions updated.
+func (db *DB) BackfillEmbeddingsBatch(ctx context.Context, items []EmbeddingBackfillItem) (int, error) {
+	if len(items) == 0 {
+		return 0, nil
+	}
+
+	ids := make([]uuid.UUID, len(items))
+	orgIDs := make([]uuid.UUID, len(items))
+	embeddings := make([]pgvector.Vector, len(items))
+	for i, item := range items {
+		ids[i] = item.DecisionID
+		orgIDs[i] = item.OrgID
+		embeddings[i] = item.Embedding
+	}
+
+	var updated int
+	err := db.WithTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		rows, err := tx.Query(ctx,
+			`UPDATE decisions d
+			 SET embedding = u.emb
+			 FROM unnest($1::uuid[], $2::uuid[], $3::vector[]) AS u(id, org_id, emb)
+			 WHERE d.id = u.id AND d.org_id = u.org_id AND d.valid_to IS NULL
+			 RETURNING d.id, d.org_id`,
+			ids, orgIDs, embeddings,
+		)
+		if err != nil {
+			return fmt.Errorf("storage: batch update embeddings: %w", err)
+		}
+
+		var updatedIDs []uuid.UUID
+		var updatedOrgIDs []uuid.UUID
+		for rows.Next() {
+			var id, orgID uuid.UUID
+			if err := rows.Scan(&id, &orgID); err != nil {
+				rows.Close()
+				return fmt.Errorf("storage: scan updated embedding row: %w", err)
+			}
+			updatedIDs = append(updatedIDs, id)
+			updatedOrgIDs = append(updatedOrgIDs, orgID)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("storage: iterate updated embedding rows: %w", err)
+		}
+
+		updated = len(updatedIDs)
+		if updated == 0 {
+			return nil
+		}
+
+		_, err = tx.Exec(ctx,
+			`INSERT INTO search_outbox (decision_id, org_id, operation)
+			 SELECT DISTINCT u.id, u.org_id, 'upsert'
+			 FROM unnest($1::uuid[], $2::uuid[]) AS u(id, org_id)
+			 ON CONFLICT (decision_id, operation) DO UPDATE SET created_at = now(), attempts = 0, locked_until = NULL`,
+			updatedIDs, updatedOrgIDs,
+		)
+		if err != nil {
+			return fmt.Errorf("storage: queue batch backfill outbox: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return updated, nil
+}
+
+// FindDecisionsMissingOutcomeEmbedding returns active decisions that have
+// embedding but no outcome_embedding (for backfilling Option B), ordered newest-first.
+// SECURITY: Intentionally global — background backfill across all orgs. Each
+// returned row includes OrgID for downstream scoping (BackfillOutcomeEmbedding).
+func (db *DB) FindDecisionsMissingOutcomeEmbedding(ctx context.Context, limit int) ([]UnembeddedDecision, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := db.pool.Query(ctx,
+		`SELECT d.id, d.org_id, d.decision_type, d.outcome, d.reasoning
+		 FROM decisions d
+		 WHERE d.embedding IS NOT NULL AND d.outcome_embedding IS NULL AND d.valid_to IS NULL
+		   AND NOT EXISTS (
+		       SELECT 1 FROM decision_erasures de
+		       WHERE de.decision_id = d.id AND de.org_id = d.org_id
+		   )
+		 ORDER BY d.valid_from DESC
+		 LIMIT $1`, limit)
+	if err != nil {
+		return nil, fmt.Errorf("storage: find decisions missing outcome embedding: %w", err)
+	}
+	defer rows.Close()
+
+	var results []UnembeddedDecision
+	for rows.Next() {
+		var d UnembeddedDecision
+		if err := rows.Scan(&d.ID, &d.OrgID, &d.DecisionType, &d.Outcome, &d.Reasoning); err != nil {
+			return nil, fmt.Errorf("storage: scan decision: %w", err)
+		}
+		results = append(results, d)
+	}
+	return results, rows.Err()
+}
+
+// BackfillOutcomeEmbedding updates a decision's outcome_embedding. Unlike
+// BackfillEmbedding, this does not queue an outbox entry — outcome_embedding
+// is used only for semantic conflict detection, not for Qdrant vector search.
+func (db *DB) BackfillOutcomeEmbedding(ctx context.Context, id, orgID uuid.UUID, emb pgvector.Vector) error {
+	tag, err := db.pool.Exec(ctx,
+		`UPDATE decisions SET outcome_embedding = $1 WHERE id = $2 AND org_id = $3 AND valid_to IS NULL`,
+		emb, id, orgID)
+	if err != nil {
+		return fmt.Errorf("storage: update outcome embedding: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return nil // Decision was revised or deleted — skip silently.
+	}
+	return nil
+}
+
+// BackfillOutcomeEmbeddingsBatch updates outcome_embedding for a batch of
+// active decisions inside a single transaction. Unlike BackfillEmbeddingsBatch,
+// this does not queue search_outbox entries because outcome_embedding is used
+// only for semantic conflict detection. Returns the number of rows updated.
+func (db *DB) BackfillOutcomeEmbeddingsBatch(ctx context.Context, items []EmbeddingBackfillItem) (int, error) {
+	if len(items) == 0 {
+		return 0, nil
+	}
+
+	ids := make([]uuid.UUID, len(items))
+	orgIDs := make([]uuid.UUID, len(items))
+	embeddings := make([]pgvector.Vector, len(items))
+	for i, item := range items {
+		ids[i] = item.DecisionID
+		orgIDs[i] = item.OrgID
+		embeddings[i] = item.Embedding
+	}
+
+	var updated int
+	err := db.WithTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx,
+			`UPDATE decisions d
+			 SET outcome_embedding = u.emb
+			 FROM unnest($1::uuid[], $2::uuid[], $3::vector[]) AS u(id, org_id, emb)
+			 WHERE d.id = u.id AND d.org_id = u.org_id AND d.valid_to IS NULL`,
+			ids, orgIDs, embeddings,
+		)
+		if err != nil {
+			return fmt.Errorf("storage: batch update outcome embeddings: %w", err)
+		}
+		updated = int(tag.RowsAffected())
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return updated, nil
+}
+
+// PgCandidateFinder implements search.CandidateFinder using a Postgres sequential scan.
+// This is the "no-Qdrant" fallback: acceptable for small deployments (<100k decisions)
+// where latency from a sequential scan is tolerable. At scale, use QdrantIndex instead.
+//
+// Once Postgres HNSW indexes are dropped (migration 049), this performs a full sequential
+// scan for each ANN call — suitable only when Qdrant is unavailable and the dataset is small.
+type PgCandidateFinder struct {
+	db *DB
+}
+
+// NewPgCandidateFinder returns a CandidateFinder backed by Postgres sequential scan.
+func NewPgCandidateFinder(db *DB) *PgCandidateFinder {
+	return &PgCandidateFinder{db: db}
+}
+
+// FindSimilar returns the top-limit decisions ordered by cosine distance to embedding,
+// scoped to the org. excludeID is filtered in SQL. project scoping is strict: a non-nil
+// project matches only decisions with that exact project value; a nil project matches only
+// decisions with no project set. This mirrors the Qdrant path and prevents cross-project
+// conflict contamination.
+func (f *PgCandidateFinder) FindSimilar(ctx context.Context, orgID uuid.UUID, embedding []float32, excludeID uuid.UUID, projects []string, limit int) ([]search.Result, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	emb := pgvector.NewVector(embedding)
+
+	var q string
+	var args []any
+	switch len(projects) {
+	case 0:
+		q = `SELECT id, 1 - (embedding <=> $3) AS score
+		     FROM decisions
+		     WHERE org_id = $1 AND id != $2 AND embedding IS NOT NULL AND outcome_embedding IS NOT NULL AND valid_to IS NULL
+		       AND project IS NULL
+		     ORDER BY embedding <=> $3
+		     LIMIT $4`
+		args = []any{orgID, excludeID, emb, limit}
+	case 1:
+		q = `SELECT id, 1 - (embedding <=> $3) AS score
+		     FROM decisions
+		     WHERE org_id = $1 AND id != $2 AND embedding IS NOT NULL AND outcome_embedding IS NOT NULL AND valid_to IS NULL
+		       AND project = $5
+		     ORDER BY embedding <=> $3
+		     LIMIT $4`
+		args = []any{orgID, excludeID, emb, limit, projects[0]}
+	default:
+		q = `SELECT id, 1 - (embedding <=> $3) AS score
+		     FROM decisions
+		     WHERE org_id = $1 AND id != $2 AND embedding IS NOT NULL AND outcome_embedding IS NOT NULL AND valid_to IS NULL
+		       AND project = ANY($5)
+		     ORDER BY embedding <=> $3
+		     LIMIT $4`
+		args = []any{orgID, excludeID, emb, limit, projects}
+	}
+
+	rows, err := f.db.pool.Query(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("storage: pg candidate finder: %w", err)
+	}
+	defer rows.Close()
+
+	var results []search.Result
+	for rows.Next() {
+		var id uuid.UUID
+		var score float32
+		if err := rows.Scan(&id, &score); err != nil {
+			return nil, fmt.Errorf("storage: scan candidate: %w", err)
+		}
+		results = append(results, search.Result{DecisionID: id, Score: score})
+	}
+	return results, rows.Err()
+}
+
+// GetDecisionEmbeddings returns (embedding, outcome_embedding) pairs for a batch of decisions.
+// Used by consensus scoring to prepare Qdrant queries and pairwise cosine comparisons.
+// Only decisions with both embeddings populated are included in the result.
+func (db *DB) GetDecisionEmbeddings(ctx context.Context, ids []uuid.UUID, orgID uuid.UUID) (map[uuid.UUID][2]pgvector.Vector, error) {
+	if len(ids) == 0 {
+		return map[uuid.UUID][2]pgvector.Vector{}, nil
+	}
+
+	rows, err := db.pool.Query(ctx,
+		`SELECT id, embedding, outcome_embedding
+		 FROM decisions
+		 WHERE id = ANY($1) AND org_id = $2 AND valid_to IS NULL
+		   AND embedding IS NOT NULL AND outcome_embedding IS NOT NULL`,
+		ids, orgID)
+	if err != nil {
+		return nil, fmt.Errorf("storage: get decision embeddings: %w", err)
+	}
+	defer rows.Close()
+
+	result := make(map[uuid.UUID][2]pgvector.Vector, len(ids))
+	for rows.Next() {
+		var id uuid.UUID
+		var emb, outcomeEmb pgvector.Vector
+		if err := rows.Scan(&id, &emb, &outcomeEmb); err != nil {
+			return nil, fmt.Errorf("storage: scan decision embeddings: %w", err)
+		}
+		result[id] = [2]pgvector.Vector{emb, outcomeEmb}
+	}
+	return result, rows.Err()
+}
+
+// GetConflictCount returns the number of open conflicts involving a decision.
+func (db *DB) GetConflictCount(ctx context.Context, decisionID, orgID uuid.UUID) (int, error) {
+	var count int
+	err := db.pool.QueryRow(ctx,
+		`SELECT COUNT(*)
+		 FROM scored_conflicts
+		 WHERE org_id = $2
+		   AND status = 'open'
+		   AND (decision_a_id = $1 OR decision_b_id = $1)`,
+		decisionID, orgID,
+	).Scan(&count)
+	if err != nil {
+		return 0, fmt.Errorf("storage: conflict count: %w", err)
+	}
+	return count, nil
+}
+
+// GetConflictCountsBatch returns conflict counts for a batch of decisions.
+// A conflict is counted if there is an open entry in scored_conflicts.
+// Decisions with no conflicts are absent from the returned map.
+func (db *DB) GetConflictCountsBatch(ctx context.Context, ids []uuid.UUID, orgID uuid.UUID) (map[uuid.UUID]int, error) {
+	if len(ids) == 0 {
+		return map[uuid.UUID]int{}, nil
+	}
+
+	rows, err := db.pool.Query(ctx, `
+		WITH batch AS (SELECT unnest($1::uuid[]) AS id)
+		SELECT b.id, COUNT(*) AS conflict_count
+		FROM batch b
+		JOIN scored_conflicts sc
+		     ON (sc.decision_a_id = b.id OR sc.decision_b_id = b.id)
+		     AND sc.org_id = $2
+		     AND sc.status = 'open'
+		GROUP BY b.id`, ids, orgID)
+	if err != nil {
+		return nil, fmt.Errorf("storage: conflict counts batch: %w", err)
+	}
+	defer rows.Close()
+
+	result := make(map[uuid.UUID]int, len(ids))
+	for rows.Next() {
+		var id uuid.UUID
+		var count int
+		if err := rows.Scan(&id, &count); err != nil {
+			return nil, fmt.Errorf("storage: scan conflict count: %w", err)
+		}
+		result[id] = count
+	}
+	return result, rows.Err()
+}
+
+// FindEmbeddedDecisionIDs returns IDs of current decisions that have both
+// embedding and outcome_embedding populated but have NOT yet been scored for
+// conflicts (conflict_scored_at IS NULL). Used by conflict scoring backfill
+// so that server restarts only score new decisions, not the entire corpus.
+// SECURITY: Intentionally global — background backfill across all orgs. Each
+// returned row includes OrgID for downstream scoping (ScoreForDecision).
+func (db *DB) FindEmbeddedDecisionIDs(ctx context.Context, limit int) ([]DecisionRef, error) {
+	return db.FindEmbeddedDecisionIDsSince(ctx, limit, time.Time{})
+}
+
+// FindEmbeddedDecisionIDsSince is FindEmbeddedDecisionIDs bounded to decisions
+// with valid_from at or after since. A zero since is unbounded.
+//
+// The window exists because scoring the whole corpus and scoring the actionable
+// part of it are very different amounts of work for nearly the same value. A
+// forced rescore resets every decision's scored mark, and re-judging months-old
+// pairs costs a full LLM call each to surface disputes that were settled in
+// practice long ago. Decisions outside the window keep conflict_scored_at NULL
+// rather than being marked scored: they are genuinely unscored, and widening or
+// removing the window later picks them up with no further bookkeeping.
+//
+// SECURITY: Intentionally global — background backfill across all orgs. Each
+// returned row includes OrgID for downstream scoping (ScoreForDecision).
+func (db *DB) FindEmbeddedDecisionIDsSince(ctx context.Context, limit int, since time.Time) ([]DecisionRef, error) {
+	if limit <= 0 {
+		limit = 1000
+	}
+	var sinceArg any
+	if !since.IsZero() {
+		sinceArg = since
+	}
+	rows, err := db.pool.Query(ctx,
+		`SELECT id, org_id FROM decisions
+		 WHERE valid_to IS NULL
+		   AND embedding IS NOT NULL
+		   AND outcome_embedding IS NOT NULL
+		   AND conflict_scored_at IS NULL
+		   AND ($2::timestamptz IS NULL OR valid_from >= $2)
+		 ORDER BY valid_from ASC
+		 LIMIT $1`, limit, sinceArg)
+	if err != nil {
+		return nil, fmt.Errorf("storage: find embedded decision IDs: %w", err)
+	}
+	defer rows.Close()
+
+	var refs []DecisionRef
+	for rows.Next() {
+		var r DecisionRef
+		if err := rows.Scan(&r.ID, &r.OrgID); err != nil {
+			return nil, fmt.Errorf("storage: scan embedded decision ref: %w", err)
+		}
+		refs = append(refs, r)
+	}
+	return refs, rows.Err()
+}
+
+// MarkDecisionConflictScored sets conflict_scored_at to now() for a decision.
+// Called after ScoreForDecision completes so the decision won't be re-processed
+// on subsequent backfill runs.
+func (db *DB) MarkDecisionConflictScored(ctx context.Context, id, orgID uuid.UUID) error {
+	_, err := db.pool.Exec(ctx,
+		`UPDATE decisions SET conflict_scored_at = now() WHERE id = $1 AND org_id = $2`, id, orgID)
+	if err != nil {
+		return fmt.Errorf("storage: mark decision conflict scored: %w", err)
+	}
+	return nil
+}
+
+// CountUnscoredDecisions returns the number of decisions that have embeddings
+// but have not yet been conflict-scored. Used by the OpenTelemetry observable
+// gauge callback to report backfill progress.
+// SECURITY: Intentionally global — aggregate metric with no tenant data exposed.
+func (db *DB) CountUnscoredDecisions(ctx context.Context) (int64, error) {
+	var count int64
+	err := db.pool.QueryRow(ctx,
+		`SELECT count(*) FROM decisions
+		 WHERE valid_to IS NULL
+		   AND embedding IS NOT NULL
+		   AND outcome_embedding IS NOT NULL
+		   AND conflict_scored_at IS NULL`).Scan(&count)
+	if err != nil {
+		return 0, fmt.Errorf("storage: count unscored decisions: %w", err)
+	}
+	return count, nil
+}
+
+// ResetConflictScoredAt clears conflict_scored_at for all decisions, forcing
+// the next backfill to re-score everything. Used when transitioning from
+// embedding-only to LLM-validated scoring so all pairs get re-evaluated.
+// SECURITY: Intentionally global — this is a one-time migration operation on
+// startup that transitions ALL orgs from embedding-only to LLM-validated
+// scoring. Scoping per-org would require iterating ListOrganizationIDs and
+// yield the same result since the condition is server-wide (HasLLMValidator).
+func (db *DB) ResetConflictScoredAt(ctx context.Context) (int64, error) {
+	tag, err := db.pool.Exec(ctx,
+		`UPDATE decisions SET conflict_scored_at = NULL WHERE conflict_scored_at IS NOT NULL`)
+	if err != nil {
+		return 0, fmt.Errorf("storage: reset conflict scored_at: %w", err)
+	}
+	return tag.RowsAffected(), nil
+}
+
+// CountUnvalidatedConflicts returns the number of open scored_conflicts that were
+// not scored by the current LLM classifier (llm_v2), exact binding detector
+// (binding_v1, binding_extracted_v1), or external scorers, and are not protected
+// by gold labels or referenced by conflict_resolutions.
+// Used to decide whether to clear old conflicts at startup when transitioning
+// to LLM validation. Matches ClearUnvalidatedConflicts's predicate 1:1 so it
+// returns 0 once all eligible open conflicts are validated or protected,
+// ensuring subsequent restarts skip the migration cleanly.
+// SECURITY: Intentionally global — startup check that determines whether the
+// LLM migration path should fire. A non-zero count anywhere triggers the
+// migration for all orgs.
+func (db *DB) CountUnvalidatedConflicts(ctx context.Context) (int, error) {
+	var count int
+	err := db.pool.QueryRow(ctx,
+		`SELECT COUNT(*) FROM scored_conflicts
+		 WHERE status = 'open'
+		   AND scoring_method NOT IN ('llm_v2', 'binding_v1', 'binding_extracted_v1', 'external')
+		   AND NOT EXISTS (
+		       SELECT 1 FROM conflict_gold_labels g
+		       WHERE g.scored_conflict_id = scored_conflicts.id
+		   )
+		   AND NOT EXISTS (
+		       SELECT 1 FROM conflict_resolutions cr
+		       WHERE cr.conflict_id = scored_conflicts.id
+		   )`).Scan(&count)
+	if err != nil {
+		return 0, fmt.Errorf("storage: count unvalidated conflicts: %w", err)
+	}
+	return count, nil
+}
+
+// GetDecisionForScoring returns a decision with embedding, outcome_embedding,
+// session_id, agent_context, and repo for conflict scoring. The additional fields
+// provide project, task, and session context to the LLM validator.
+func (db *DB) GetDecisionForScoring(ctx context.Context, id, orgID uuid.UUID) (model.Decision, error) {
+	var d model.Decision
+	err := db.pool.QueryRow(ctx,
+		`SELECT id, run_id, agent_id, org_id, decision_type, outcome, confidence, reasoning,
+		 valid_from, embedding, outcome_embedding, session_id, agent_context, project, transaction_time,
+		 precedent_ref, supersedes_id
+		 FROM decisions WHERE id = $1 AND org_id = $2 AND valid_to IS NULL`,
+		id, orgID,
+	).Scan(
+		&d.ID, &d.RunID, &d.AgentID, &d.OrgID, &d.DecisionType, &d.Outcome, &d.Confidence, &d.Reasoning,
+		&d.ValidFrom, &d.Embedding, &d.OutcomeEmbedding, &d.SessionID, &d.AgentContext, &d.Project, &d.TransactionTime,
+		&d.PrecedentRef, &d.SupersedesID,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return model.Decision{}, fmt.Errorf("storage: decision %s: %w", id, ErrNotFound)
+		}
+		return model.Decision{}, fmt.Errorf("storage: get decision for scoring: %w", err)
+	}
+	return d, nil
+}
+
+// FindRecentDecisionsInProject returns active decisions in the same org and
+// project (with NULL matching only NULL via IS NOT DISTINCT FROM) created at or
+// after since, excluding excludeDecisionID. Selects the same scoring columns as
+// GetDecisionForScoring so the conflict scorer can merge recent Postgres
+// decisions alongside Qdrant results to close the ~1s Qdrant outbox lag.
+func (db *DB) FindRecentDecisionsInProject(
+	ctx context.Context,
+	orgID, excludeDecisionID uuid.UUID,
+	project *string,
+	since time.Time,
+	limit int,
+) ([]model.Decision, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+
+	rows, err := db.pool.Query(ctx,
+		`SELECT id, run_id, agent_id, org_id, decision_type, outcome, confidence, reasoning,
+		        valid_from, embedding, outcome_embedding, session_id, agent_context, project, transaction_time,
+		        precedent_ref, supersedes_id
+		 FROM decisions
+		 WHERE org_id = $1
+		   AND id <> $2
+		   AND valid_to IS NULL
+		   AND project IS NOT DISTINCT FROM $3::text
+		   AND created_at >= $4
+		 ORDER BY created_at DESC
+		 LIMIT $5`,
+		orgID, excludeDecisionID, project, since, limit,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("storage: find recent decisions in project: %w", err)
+	}
+	defer rows.Close()
+
+	var out []model.Decision
+	for rows.Next() {
+		var d model.Decision
+		if err := rows.Scan(
+			&d.ID, &d.RunID, &d.AgentID, &d.OrgID, &d.DecisionType, &d.Outcome, &d.Confidence, &d.Reasoning,
+			&d.ValidFrom, &d.Embedding, &d.OutcomeEmbedding, &d.SessionID, &d.AgentContext, &d.Project, &d.TransactionTime,
+			&d.PrecedentRef, &d.SupersedesID,
+		); err != nil {
+			return nil, fmt.Errorf("storage: scan recent decision in project: %w", err)
+		}
+		out = append(out, d)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("storage: iterate recent decisions in project: %w", err)
+	}
+	return out, nil
+}

@@ -69,8 +69,52 @@ func TestFindConflictingBindings_DifferentValueConflicts(t *testing.T) {
 	require.Len(t, got, 1)
 	assert.Equal(t, first.ID, got[0].OtherDecisionID)
 	assert.Equal(t, "true", got[0].OtherValue)
+	assert.Equal(t, model.BindingProvenanceDeclared, got[0].OtherProvenance)
 	assert.Equal(t, "architecture", got[0].OtherDecisionType)
 	assert.Equal(t, "run index creation at startup", got[0].OtherOutcome)
+}
+
+func TestBindings_ProvenanceRoundTripAndExtractedConflictMethod(t *testing.T) {
+	ctx := context.Background()
+	proj := "binding-prov-" + uuid.New().String()[:8]
+	param := "worker.concurrency." + uuid.New().String()[:8]
+
+	first := bindingDecision(t, ctx, "planner", "set worker concurrency to 4", &proj,
+		[]model.Binding{{Parameter: param, Value: "4", Provenance: model.BindingProvenanceExtracted}})
+	second := bindingDecision(t, ctx, "reviewer", "set worker concurrency to 16", &proj,
+		[]model.Binding{{Parameter: param, Value: "16", Provenance: model.BindingProvenanceDeclared}})
+
+	stored, err := testDB.GetBindingsByDecision(ctx, first.ID, uuid.Nil)
+	require.NoError(t, err)
+	require.Len(t, stored, 1)
+	assert.Equal(t, model.BindingProvenanceExtracted, stored[0].Provenance)
+
+	got, err := testDB.FindConflictingBindings(ctx, second.ID, uuid.Nil, second.Bindings)
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	assert.Equal(t, first.ID, got[0].OtherDecisionID)
+	assert.Equal(t, model.BindingProvenanceExtracted, got[0].OtherProvenance)
+
+	// Migration 112 widens scored_conflicts_scoring_method_check to allow binding_extracted_v1.
+	rel := "contradiction"
+	q := "the value of " + param
+	_, err = testDB.InsertScoredConflict(ctx, model.DecisionConflict{
+		ConflictKind:     model.ConflictKindCrossAgent,
+		DecisionAID:      second.ID,
+		DecisionBID:      first.ID,
+		OrgID:            uuid.Nil,
+		AgentA:           "reviewer",
+		AgentB:           "planner",
+		DecisionTypeA:    "architecture",
+		DecisionTypeB:    "architecture",
+		OutcomeA:         second.Outcome,
+		OutcomeB:         first.Outcome,
+		ScoringMethod:    "binding_extracted_v1",
+		Relationship:     &rel,
+		Status:           "open",
+		DisputedQuestion: &q,
+	})
+	require.NoError(t, err)
 }
 
 // Agreement is not conflict. Two agents independently setting a parameter the

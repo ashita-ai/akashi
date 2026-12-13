@@ -75,12 +75,14 @@ func TestConflictingBinding_HasDecisionTypeAndOutcome(t *testing.T) {
 		Value:             "5m",
 		OtherDecisionID:   uuid.New(),
 		OtherValue:        "10m",
+		OtherProvenance:   "extracted",
 		OtherAgentID:      "agent-b",
 		OtherDecisionType: "architecture",
 		OtherOutcome:      "set cache ttl to 10m",
 	}
 	assert.Equal(t, "architecture", cb.OtherDecisionType)
 	assert.Equal(t, "set cache ttl to 10m", cb.OtherOutcome)
+	assert.Equal(t, "extracted", cb.OtherProvenance)
 }
 
 func TestTruncateOutcome_RuneSafe(t *testing.T) {

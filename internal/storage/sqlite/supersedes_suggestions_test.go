@@ -2,6 +2,7 @@ package sqlite_test
 
 import (
 	"context"
+	"database/sql"
 	"testing"
 	"time"
 
@@ -350,4 +351,103 @@ func TestInsertSupersedesSuggestion_RefusesInverseLink(t *testing.T) {
 	fromA, err := db.ListSupersedesSuggestionsForDecisions(ctx, orgID, []uuid.UUID{a.ID})
 	require.NoError(t, err)
 	assert.Empty(t, fromA, "the contradicting inverse link must not have been written")
+}
+
+func TestListPendingSupersedesSuggestions_JoinsMetadataAndScopesOrg(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	require.NoError(t, db.EnsureDefaultOrg(ctx))
+	orgID := uuid.Nil
+	otherOrgID := uuid.New()
+	_, err := db.RawDB().ExecContext(ctx,
+		`INSERT INTO organizations (id, name, slug, plan) VALUES (?, 'Other Org', 'other-org', 'oss')`,
+		otherOrgID.String(),
+	)
+	require.NoError(t, err)
+
+	oldA := createTestDecision(t, db, orgID, "agent-old", "use polling")
+	newA := createTestDecision(t, db, orgID, "agent-new", "use webhooks")
+	otherOld := createTestDecision(t, db, otherOrgID, "other-agent", "other old")
+	otherNew := createTestDecision(t, db, otherOrgID, "other-agent", "other new")
+
+	conf := float32(0.88)
+	mustInsertSuggestion(t, db, ctx, storage.SupersedesSuggestionInsert{
+		OrgID: orgID, SupersedingID: newA.ID, SupersededID: oldA.ID,
+		SuggestedBy: "detector:llm_supersession", Confidence: &conf, Reason: "replaces polling with webhooks",
+	})
+	mustInsertSuggestion(t, db, ctx, storage.SupersedesSuggestionInsert{
+		OrgID: otherOrgID, SupersedingID: otherNew.ID, SupersededID: otherOld.ID,
+		SuggestedBy: "detector:llm_supersession",
+	})
+
+	pending, err := db.ListPendingSupersedesSuggestions(ctx, orgID, 20)
+	require.NoError(t, err)
+	require.Len(t, pending, 1, "must stay strictly org-scoped")
+	got := pending[0]
+	assert.Equal(t, newA.ID, got.SupersedingID)
+	assert.Equal(t, oldA.ID, got.SupersededID)
+	assert.Equal(t, "use webhooks", got.SupersedingOutcome)
+	assert.Equal(t, "agent-new", got.SupersedingAgentID)
+	assert.Equal(t, "test-type", got.SupersedingDecisionType)
+	assert.Equal(t, "use polling", got.SupersededOutcome)
+	assert.Equal(t, "agent-old", got.SupersededAgentID)
+	assert.Equal(t, "test-type", got.SupersededDecisionType)
+}
+
+func TestConfirmAndDismissSupersedesSuggestion(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	require.NoError(t, db.EnsureDefaultOrg(ctx))
+	orgID := uuid.Nil
+	otherOrgID := uuid.New()
+
+	a := createTestDecision(t, db, orgID, "agent", "v1")
+	b := createTestDecision(t, db, orgID, "agent", "v2")
+	c := createTestDecision(t, db, orgID, "agent", "v3")
+
+	mustInsertSuggestion(t, db, ctx, storage.SupersedesSuggestionInsert{
+		OrgID: orgID, SupersedingID: b.ID, SupersededID: a.ID,
+		SuggestedBy: "detector:llm_supersession",
+	})
+	mustInsertSuggestion(t, db, ctx, storage.SupersedesSuggestionInsert{
+		OrgID: orgID, SupersedingID: c.ID, SupersededID: b.ID,
+		SuggestedBy: "detector:llm_supersession",
+	})
+
+	// Cross-org confirm and dismiss must fail with ErrNotFound.
+	err := db.ConfirmSupersedesSuggestion(ctx, otherOrgID, b.ID, a.ID)
+	assert.ErrorIs(t, err, storage.ErrNotFound)
+	err = db.DismissSupersedesSuggestion(ctx, otherOrgID, c.ID, b.ID)
+	assert.ErrorIs(t, err, storage.ErrNotFound)
+
+	// Dismiss (c -> b).
+	require.NoError(t, db.DismissSupersedesSuggestion(ctx, orgID, c.ID, b.ID))
+	// Second dismiss returns ErrNotFound.
+	assert.ErrorIs(t, db.DismissSupersedesSuggestion(ctx, orgID, c.ID, b.ID), storage.ErrNotFound)
+
+	// Confirm (b -> a).
+	require.NoError(t, db.ConfirmSupersedesSuggestion(ctx, orgID, b.ID, a.ID))
+
+	// Pending list is now empty.
+	pending, err := db.ListPendingSupersedesSuggestions(ctx, orgID, 20)
+	require.NoError(t, err)
+	assert.Empty(t, pending)
+
+	// Confirmed row cannot be dismissed or confirmed again.
+	assert.ErrorIs(t, db.DismissSupersedesSuggestion(ctx, orgID, b.ID, a.ID), storage.ErrNotFound)
+	assert.ErrorIs(t, db.ConfirmSupersedesSuggestion(ctx, orgID, b.ID, a.ID), storage.ErrNotFound)
+
+	// Superseded decision a is now invalidated (valid_to IS NOT NULL) and b links to a.
+	var validTo sql.NullString
+	require.NoError(t, db.RawDB().QueryRowContext(ctx,
+		`SELECT valid_to FROM decisions WHERE id = ?`, a.ID.String(),
+	).Scan(&validTo))
+	assert.True(t, validTo.Valid, "superseded decision should be soft-invalidated on confirm")
+
+	var supersedesID sql.NullString
+	require.NoError(t, db.RawDB().QueryRowContext(ctx,
+		`SELECT supersedes_id FROM decisions WHERE id = ?`, b.ID.String(),
+	).Scan(&supersedesID))
+	assert.True(t, supersedesID.Valid)
+	assert.Equal(t, a.ID.String(), supersedesID.String)
 }

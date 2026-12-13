@@ -134,6 +134,155 @@ func (l *LiteDB) ListSupersedesSuggestionsForDecisions(ctx context.Context, orgI
 	return out, nil
 }
 
+// ListPendingSupersedesSuggestions returns pending ('suggested') supersedes
+// suggestions for an org, joined with both active decisions (valid_to IS NULL)
+// for display metadata. Mirrors the Postgres implementation.
+func (l *LiteDB) ListPendingSupersedesSuggestions(ctx context.Context, orgID uuid.UUID, limit int) ([]model.SupersedesSuggestion, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 500 {
+		limit = 500
+	}
+
+	rows, err := l.db.QueryContext(ctx,
+		`SELECT ds.superseding_id, ds.superseded_id, ds.suggested_by,
+		        ds.suggested_confidence, ds.suggested_reason, ds.recorded_at,
+		        d_new.outcome, d_new.agent_id, d_new.decision_type,
+		        d_old.outcome, d_old.agent_id, d_old.decision_type
+		 FROM decision_supersedes ds
+		 JOIN decisions d_new ON d_new.id = ds.superseding_id AND d_new.org_id = ds.org_id
+		 JOIN decisions d_old ON d_old.id = ds.superseded_id AND d_old.org_id = ds.org_id
+		 WHERE ds.org_id = ?
+		   AND ds.relationship = 'suggested'
+		   AND d_new.valid_to IS NULL
+		   AND d_old.valid_to IS NULL
+		 ORDER BY ds.recorded_at DESC
+		 LIMIT ?`,
+		uuidStr(orgID), limit,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: list pending supersedes suggestions: %w", err)
+	}
+	defer rows.Close() //nolint:errcheck
+
+	var out []model.SupersedesSuggestion
+	for rows.Next() {
+		var (
+			supID, subID, suggestedBy, recordedAt string
+			conf                                  sql.NullFloat64
+			reason                                sql.NullString
+			s                                     model.SupersedesSuggestion
+		)
+		if err := rows.Scan(
+			&supID, &subID, &suggestedBy, &conf, &reason, &recordedAt,
+			&s.SupersedingOutcome, &s.SupersedingAgentID, &s.SupersedingDecisionType,
+			&s.SupersededOutcome, &s.SupersededAgentID, &s.SupersededDecisionType,
+		); err != nil {
+			return nil, fmt.Errorf("sqlite: scan pending supersedes suggestion: %w", err)
+		}
+		s.SupersedingID = parseUUID(supID)
+		s.SupersededID = parseUUID(subID)
+		s.SuggestedBy = suggestedBy
+		s.RecordedAt = parseTime(recordedAt)
+		if conf.Valid {
+			f := float32(conf.Float64)
+			s.Confidence = &f
+		}
+		if reason.Valid {
+			s.Reason = reason.String
+		}
+		out = append(out, s)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("sqlite: iterate pending supersedes suggestions: %w", err)
+	}
+	return out, nil
+}
+
+// ConfirmSupersedesSuggestion promotes a pending ('suggested') supersedes link
+// to confirmed 'supersedes' in a single org-scoped transaction. Mirrors the
+// Postgres implementation.
+func (l *LiteDB) ConfirmSupersedesSuggestion(ctx context.Context, orgID, supersedingID, supersededID uuid.UUID) error {
+	tx, err := l.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("sqlite: begin confirm supersedes tx: %w", err)
+	}
+	defer tx.Rollback() //nolint:errcheck
+
+	res, err := tx.ExecContext(ctx,
+		`UPDATE decision_supersedes
+		 SET relationship = 'supersedes',
+		     is_primary = 0,
+		     suggested_by = NULL,
+		     suggested_confidence = NULL,
+		     suggested_reason = NULL
+		 WHERE org_id = ?
+		   AND superseding_id = ?
+		   AND superseded_id = ?
+		   AND relationship = 'suggested'`,
+		uuidStr(orgID), uuidStr(supersedingID), uuidStr(supersededID),
+	)
+	if err != nil {
+		return fmt.Errorf("sqlite: confirm supersedes suggestion: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("sqlite: confirm rows affected: %w", err)
+	}
+	if n == 0 {
+		return fmt.Errorf("sqlite: supersedes suggestion (%s -> %s): %w", supersedingID, supersededID, storage.ErrNotFound)
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE decisions
+		 SET supersedes_id = ?
+		 WHERE id = ? AND org_id = ? AND supersedes_id IS NULL`,
+		uuidStr(supersededID), uuidStr(supersedingID), uuidStr(orgID),
+	); err != nil {
+		return fmt.Errorf("sqlite: set supersedes_id on confirm: %w", err)
+	}
+
+	now := timeStr(time.Now().UTC())
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE decisions
+		 SET valid_to = ?
+		 WHERE id = ? AND org_id = ? AND valid_to IS NULL`,
+		now, uuidStr(supersededID), uuidStr(orgID),
+	); err != nil {
+		return fmt.Errorf("sqlite: invalidate superseded decision on confirm: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("sqlite: commit confirm supersedes tx: %w", err)
+	}
+	return nil
+}
+
+// DismissSupersedesSuggestion deletes a pending ('suggested') supersedes link
+// scoped to orgID. Confirmed rows are never deleted.
+func (l *LiteDB) DismissSupersedesSuggestion(ctx context.Context, orgID, supersedingID, supersededID uuid.UUID) error {
+	res, err := l.db.ExecContext(ctx,
+		`DELETE FROM decision_supersedes
+		 WHERE org_id = ?
+		   AND superseding_id = ?
+		   AND superseded_id = ?
+		   AND relationship = 'suggested'`,
+		uuidStr(orgID), uuidStr(supersedingID), uuidStr(supersededID),
+	)
+	if err != nil {
+		return fmt.Errorf("sqlite: dismiss supersedes suggestion: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("sqlite: dismiss rows affected: %w", err)
+	}
+	if n == 0 {
+		return fmt.Errorf("sqlite: supersedes suggestion (%s -> %s): %w", supersedingID, supersededID, storage.ErrNotFound)
+	}
+	return nil
+}
+
 // DeleteOldSupersedesSuggestions removes suggested rows older than cutoff.
 // Mirrors the Postgres semantics: confirmed rows are untouched.
 func (l *LiteDB) DeleteOldSupersedesSuggestions(ctx context.Context, before time.Time) (int64, error) {

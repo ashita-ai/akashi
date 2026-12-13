@@ -1582,3 +1582,43 @@ func TestLoad_ConflictMaxGap_RejectsInvalidAndNegative(t *testing.T) {
 		}
 	})
 }
+
+func TestLoad_ConflictBindingExtraction_Defaults(t *testing.T) {
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() failed: %v", err)
+	}
+	if cfg.ConflictBindingExtraction {
+		t.Fatal("expected default ConflictBindingExtraction to be false")
+	}
+	if cfg.ConflictBindingModel != "" {
+		t.Fatalf("expected default ConflictBindingModel to be empty, got %q", cfg.ConflictBindingModel)
+	}
+}
+
+func TestLoad_ConflictBindingExtraction_Overrides(t *testing.T) {
+	t.Setenv("AKASHI_CONFLICT_BINDING_EXTRACTION", "true")
+	t.Setenv("AKASHI_CONFLICT_BINDING_MODEL", "gpt-4.1-mini")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() failed: %v", err)
+	}
+	if !cfg.ConflictBindingExtraction {
+		t.Fatal("expected ConflictBindingExtraction to be true")
+	}
+	if cfg.ConflictBindingModel != "gpt-4.1-mini" {
+		t.Fatalf("expected ConflictBindingModel %q, got %q", "gpt-4.1-mini", cfg.ConflictBindingModel)
+	}
+}
+
+func TestLoad_ConflictBindingExtraction_InvalidBool(t *testing.T) {
+	t.Setenv("AKASHI_CONFLICT_BINDING_EXTRACTION", "not-a-bool")
+	_, err := Load()
+	if err == nil {
+		t.Fatal("expected Load() to fail on invalid AKASHI_CONFLICT_BINDING_EXTRACTION")
+	}
+	if !contains(err.Error(), "AKASHI_CONFLICT_BINDING_EXTRACTION") {
+		t.Fatalf("error should mention AKASHI_CONFLICT_BINDING_EXTRACTION, got: %s", err.Error())
+	}
+}
