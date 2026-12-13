@@ -73,6 +73,8 @@ type Server struct {
 	completenessProfiles        map[string]quality.CompletenessProfile // optional per-type tip profile overrides (AKASHI_COMPLETENESS_PROFILES)
 	autoAssessor                *autoassess.Assessor                   // optional auto-assessor for conflict resolution signals
 	pendingAssessor             *pendingassess.Service                 // optional outcome-assessment prompt source (issue #716)
+	allowLocalGit               bool                                   // default false: remote HTTP servers never probe local filesystem with client cwd/roots
+	gitExec                     gitCommandRunner                       // test hook; nil uses exec.CommandContext("git", ...)
 }
 
 // SetCheckNotify registers a callback that fires whenever akashi_check is called.
@@ -109,6 +111,15 @@ func (s *Server) SetPendingAssessor(p *pendingassess.Service) {
 // use quality.DefaultProfiles.
 func (s *Server) SetCompletenessProfiles(profiles map[string]quality.CompletenessProfile) {
 	s.completenessProfiles = profiles
+}
+
+// SetAllowLocalGit controls whether the MCP server may execute local git
+// commands against client-supplied cwd paths and file:// MCP roots. Defaults
+// to false so remote multi-tenant HTTP servers never probe their own host
+// filesystem using untrusted client paths. Local stdio servers (cmd/akashi-local)
+// should enable this with SetAllowLocalGit(true).
+func (s *Server) SetAllowLocalGit(allow bool) {
+	s.allowLocalGit = allow
 }
 
 // New creates and configures a new MCP server with all resources, tools, and prompts.

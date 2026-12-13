@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -1112,4 +1113,125 @@ func TestPromptsAndInstructions_Updated(t *testing.T) {
 	txt := prompt.Messages[0].Content.(mcplib.TextContent).Text
 	assert.Contains(t, txt, "akashi_pending_assessments")
 	assert.NotContains(t, txt, "quality score bonus", "stale quality bonus claim must be removed")
+}
+
+// ---------------------------------------------------------------------------
+// 7. Remote cwd git probing hardening (allowLocalGit default false)
+// ---------------------------------------------------------------------------
+
+func TestSanitizeLocalGitDir(t *testing.T) {
+	tests := []struct {
+		name   string
+		raw    string
+		wantOK bool
+		want   string
+	}{
+		{"valid absolute path", "/Users/dev/repo", true, "/Users/dev/repo"},
+		{"cleans trailing slash and dotdot", "/Users/dev/other/../repo/", true, "/Users/dev/repo"},
+		{"empty rejected", "", false, ""},
+		{"relative path rejected", "relative/repo", false, ""},
+		{"dot rejected", ".", false, ""},
+		{"dotdot rejected", "../repo", false, ""},
+		{"root path rejected", "/", false, ""},
+		{"nul byte rejected", "/Users/dev/repo\x00evil", false, ""},
+		{"leading dash rejected", "-upload-pack=/bin/sh", false, ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := sanitizeLocalGitDir(tt.raw)
+			assert.Equal(t, tt.wantOK, ok)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestServer_AllowLocalGitDefaultFalse_NeverExecutesGit(t *testing.T) {
+	ms := newMCPMockStore()
+	ms.agents["agent-remote"] = model.Agent{AgentID: "agent-remote", Role: model.RoleAgent}
+	srv, _ := newUnitMCPServer(ms)
+
+	var gitCalls atomic.Int32
+	srv.gitExec = func(_ context.Context, args ...string) ([]byte, error) {
+		gitCalls.Add(1)
+		t.Errorf("unexpected git execution with allowLocalGit=false: args=%v", args)
+		return nil, fmt.Errorf("git disabled")
+	}
+
+	// Real git repo on disk + cached MCP root pointing to it: remote server must NEVER probe it.
+	gitDir := makeGitRepo(t, "git@github.com:org/local-secret-repo.git")
+	sid := uuid.New().String()
+	srv.rootsCache.Set(sid, []mcplib.Root{{URI: "file://" + gitDir}})
+	ctx := withSession(unitClaimsCtx("agent-remote", model.RoleAgent), sid)
+
+	// resolveProjectFilter with only cwd + roots -> returns nil, 0 git calls.
+	got := srv.resolveProjectFilter(ctx, mcplib.CallToolRequest{
+		Params: mcplib.CallToolParams{Arguments: map[string]any{"cwd": gitDir}},
+	})
+	assert.Nil(t, got, "remote server must ignore cwd and file:// roots git probing")
+	assert.Equal(t, int32(0), gitCalls.Load())
+
+	// resolveProjectFilter with cwd + repo_url -> safely parses repo_url, 0 git calls.
+	got = srv.resolveProjectFilter(ctx, mcplib.CallToolRequest{
+		Params: mcplib.CallToolParams{Arguments: map[string]any{
+			"cwd":      gitDir,
+			"repo_url": "https://github.com/org/from-repo-url.git",
+		}},
+	})
+	require.NotNil(t, got)
+	assert.Equal(t, "from-repo-url", *got)
+	assert.Equal(t, int32(0), gitCalls.Load())
+
+	// handleTrace with cwd + cached roots + repo_url -> records roots URI & parses repo_url,
+	// never invokes git for project or branch.
+	res, err := srv.handleTrace(ctx, mcplib.CallToolRequest{
+		Params: mcplib.CallToolParams{Arguments: map[string]any{
+			"decision_type": "architecture",
+			"outcome":       "remote trace should never shell out to git",
+			"confidence":    0.7,
+			"cwd":           gitDir,
+			"repo_url":      "git@github.com:org/from-repo-url.git",
+		}},
+	})
+	require.NoError(t, err)
+	require.False(t, res.IsError, toolResultText(t, res))
+	assert.Equal(t, int32(0), gitCalls.Load(), "handleTrace must never execute git when allowLocalGit=false")
+
+	serverCtx, _ := ms.lastTraceParams.AgentContext["server"].(map[string]any)
+	require.NotNil(t, serverCtx)
+	assert.Equal(t, "from-repo-url", serverCtx["project"])
+	assert.NotContains(t, serverCtx, "git_branch", "remote server must not probe local git branch")
+	assert.Equal(t, []string{"file://" + gitDir}, serverCtx["roots"], "roots URIs should still be recorded as passive metadata")
+}
+
+func TestServer_AllowLocalGitEnabled_ProbesValidCwdAndRejectsUnsafePaths(t *testing.T) {
+	ms := newMCPMockStore()
+	ms.agents["agent-local"] = model.Agent{AgentID: "agent-local", Role: model.RoleAgent}
+	srv, _ := newUnitMCPServer(ms)
+	srv.SetAllowLocalGit(true)
+
+	ctx := unitClaimsCtx("agent-local", model.RoleAgent)
+
+	// Invalid cwd inputs must never reach git even when allowLocalGit=true.
+	var invalidCalls atomic.Int32
+	srv.gitExec = func(_ context.Context, args ...string) ([]byte, error) {
+		invalidCalls.Add(1)
+		return nil, fmt.Errorf("should not run for invalid cwd: %v", args)
+	}
+	for _, badCwd := range []string{".", "../repo", "relative/dir", "/", "/tmp/evil\x00path", "-c"} {
+		got := srv.resolveProjectFilter(ctx, mcplib.CallToolRequest{
+			Params: mcplib.CallToolParams{Arguments: map[string]any{"cwd": badCwd}},
+		})
+		assert.Nil(t, got, "invalid cwd %q should be rejected", badCwd)
+	}
+	assert.Equal(t, int32(0), invalidCalls.Load(), "invalid cwd paths must be rejected before spawning git")
+
+	// Valid absolute git repo path succeeds when allowLocalGit=true.
+	srv.gitExec = nil // restore real git runner
+	gitDir := makeGitRepo(t, "git@github.com:org/local-repo.git")
+	got := srv.resolveProjectFilter(ctx, mcplib.CallToolRequest{
+		Params: mcplib.CallToolParams{Arguments: map[string]any{"cwd": gitDir}},
+	})
+	require.NotNil(t, got)
+	assert.Equal(t, "local-repo", *got)
 }

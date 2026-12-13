@@ -2,6 +2,7 @@ package decisions
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -470,4 +471,219 @@ func TestConsensusScoresBatch_EmptyIDsSkipsHealthyRPC(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, res)
 	assert.Equal(t, int32(0), srch.healthyCalls.Load(), "empty ids should skip Qdrant Healthy() RPC")
+}
+
+// ---------------------------------------------------------------------------
+// 8. Backfill fallback when storage backend does not support batch writes
+// ---------------------------------------------------------------------------
+
+func TestBackfillOutcomeEmbeddings_FallbackPerRow(t *testing.T) {
+	t.Parallel()
+	decs := []storage.UnembeddedDecision{
+		{ID: uuid.New(), OrgID: uuid.Nil, DecisionType: "arch", Outcome: "one"},
+		{ID: uuid.New(), OrgID: uuid.Nil, DecisionType: "arch", Outcome: "two"},
+		{ID: uuid.New(), OrgID: uuid.Nil, DecisionType: "arch", Outcome: "three"},
+	}
+	// backfillBatchStore intentionally does not implement batchOutcomeEmbeddingBackfiller.
+	ms := &backfillBatchStore{findUnembedded: decs}
+	emb := &batchCountingEmbedder{dims: 3}
+	svc := New(ms, emb, nil, testLogger(), nil)
+
+	n, err := svc.BackfillOutcomeEmbeddings(context.Background(), 10)
+	require.NoError(t, err)
+	assert.Equal(t, 3, n)
+	assert.Equal(t, 3, ms.backfillCalls, "fallback store should invoke per-row BackfillOutcomeEmbedding")
+}
+
+// ---------------------------------------------------------------------------
+// 9. Automatic write-time binding extraction hook (Issue #772)
+// ---------------------------------------------------------------------------
+
+type stubBindingExtractor struct {
+	bindings      []model.Binding
+	err           error
+	calls         atomic.Int32
+	lastOutcome   string
+	lastReasoning string
+	hasDeadline   bool
+	deadlineUntil time.Duration
+}
+
+func (e *stubBindingExtractor) ExtractBindings(ctx context.Context, outcome, reasoning string) ([]model.Binding, error) {
+	e.calls.Add(1)
+	e.lastOutcome = outcome
+	e.lastReasoning = reasoning
+	if dl, ok := ctx.Deadline(); ok {
+		e.hasDeadline = true
+		e.deadlineUntil = time.Until(dl)
+	}
+	if e.err != nil {
+		return nil, e.err
+	}
+	return e.bindings, nil
+}
+
+func TestPrepareTrace_BindingExtraction(t *testing.T) {
+	t.Parallel()
+
+	newSvc := func(be BindingExtractor) *Service {
+		ms := &traceStore{
+			traceRun:      model.AgentRun{ID: uuid.New()},
+			traceDecision: model.Decision{ID: uuid.New()},
+		}
+		svc := New(ms, embedding.NewNoopProvider(3), nil, testLogger(), nil)
+		if be != nil {
+			svc.SetBindingExtractor(be)
+		}
+		return svc
+	}
+
+	t.Run("nil extractor keeps declared behavior unchanged", func(t *testing.T) {
+		t.Parallel()
+		svc := newSvc(nil)
+		params, _, _, err := svc.prepareTrace(context.Background(), uuid.Nil, TraceInput{
+			AgentID: "agent-1",
+			Decision: model.TraceDecision{
+				DecisionType: "architecture",
+				Outcome:      "set cache TTL to 5m",
+				Confidence:   0.8,
+				Bindings:     []model.TraceBinding{{Parameter: "cache_ttl", Value: "5m"}},
+			},
+		})
+		require.NoError(t, err)
+		require.Len(t, params.Bindings, 1)
+		assert.Equal(t, "cache.ttl", params.Bindings[0].ParameterKey)
+		assert.Equal(t, "5m", params.Bindings[0].ValueKey)
+		assert.Equal(t, model.BindingProvenanceDeclared, params.Bindings[0].Provenance)
+	})
+
+	t.Run("extractor derives bindings from prose with extracted provenance and bounded timeout", func(t *testing.T) {
+		t.Parallel()
+		ext := &stubBindingExtractor{
+			bindings: []model.Binding{
+				{Parameter: "cache_ttl", Value: "5m"},
+				{Parameter: "max_connections", Value: "64"},
+			},
+		}
+		svc := newSvc(ext)
+		reasoning := "Measured p99 under 64 connections with 5m TTL."
+		params, _, _, err := svc.prepareTrace(context.Background(), uuid.Nil, TraceInput{
+			AgentID: "agent-1",
+			Decision: model.TraceDecision{
+				DecisionType: "architecture",
+				Outcome:      "Set cache TTL to 5m and max connections to 64",
+				Reasoning:    &reasoning,
+				Confidence:   0.8,
+			},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, int32(1), ext.calls.Load())
+		assert.Equal(t, "Set cache TTL to 5m and max connections to 64", ext.lastOutcome)
+		assert.Equal(t, reasoning, ext.lastReasoning)
+		assert.True(t, ext.hasDeadline, "extraction context must carry a bounded timeout")
+		assert.Greater(t, ext.deadlineUntil, 5*time.Second)
+		assert.LessOrEqual(t, ext.deadlineUntil, defaultBindingExtractTimeout+time.Second)
+
+		require.Len(t, params.Bindings, 2)
+		assert.Equal(t, "cache.ttl", params.Bindings[0].ParameterKey)
+		assert.Equal(t, model.BindingProvenanceExtracted, params.Bindings[0].Provenance)
+		assert.Equal(t, "max.connections", params.Bindings[1].ParameterKey)
+		assert.Equal(t, model.BindingProvenanceExtracted, params.Bindings[1].Provenance)
+	})
+
+	t.Run("declared wins over extracted on same canonical key", func(t *testing.T) {
+		t.Parallel()
+		ext := &stubBindingExtractor{
+			bindings: []model.Binding{
+				{Parameter: "cache.ttl", Value: "10m"}, // collides with declared cache_ttl
+				{Parameter: "retry_limit", Value: "3"}, // distinct key, kept
+			},
+		}
+		svc := newSvc(ext)
+		params, _, _, err := svc.prepareTrace(context.Background(), uuid.Nil, TraceInput{
+			AgentID: "agent-1",
+			Decision: model.TraceDecision{
+				DecisionType: "architecture",
+				Outcome:      "Set cache TTL to 5m with 3 retries",
+				Confidence:   0.8,
+				Bindings:     []model.TraceBinding{{Parameter: "cache_ttl", Value: "5m"}},
+			},
+		})
+		require.NoError(t, err)
+		require.Len(t, params.Bindings, 2)
+		assert.Equal(t, "cache.ttl", params.Bindings[0].ParameterKey)
+		assert.Equal(t, "5m", params.Bindings[0].Value)
+		assert.Equal(t, model.BindingProvenanceDeclared, params.Bindings[0].Provenance)
+		assert.Equal(t, "retry.limit", params.Bindings[1].ParameterKey)
+		assert.Equal(t, "3", params.Bindings[1].Value)
+		assert.Equal(t, model.BindingProvenanceExtracted, params.Bindings[1].Provenance)
+	})
+
+	t.Run("duplicate declared bindings still hard fail trace", func(t *testing.T) {
+		t.Parallel()
+		ext := &stubBindingExtractor{
+			bindings: []model.Binding{{Parameter: "other_key", Value: "1"}},
+		}
+		svc := newSvc(ext)
+		_, _, _, err := svc.prepareTrace(context.Background(), uuid.Nil, TraceInput{
+			AgentID: "agent-1",
+			Decision: model.TraceDecision{
+				DecisionType: "architecture",
+				Outcome:      "conflicting declared bindings",
+				Confidence:   0.8,
+				Bindings: []model.TraceBinding{
+					{Parameter: "cache_ttl", Value: "5m"},
+					{Parameter: "cache-ttl", Value: "10m"},
+				},
+			},
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "bound twice")
+	})
+
+	t.Run("conflicting extracted bindings on same key are both dropped", func(t *testing.T) {
+		t.Parallel()
+		ext := &stubBindingExtractor{
+			bindings: []model.Binding{
+				{Parameter: "pool_size", Value: "10"},
+				{Parameter: "pool-size", Value: "20"},
+				{Parameter: "log_level", Value: "info"},
+			},
+		}
+		svc := newSvc(ext)
+		params, _, _, err := svc.prepareTrace(context.Background(), uuid.Nil, TraceInput{
+			AgentID: "agent-1",
+			Decision: model.TraceDecision{
+				DecisionType: "architecture",
+				Outcome:      "ambiguous pool size, info logging",
+				Confidence:   0.8,
+			},
+		})
+		require.NoError(t, err)
+		require.Len(t, params.Bindings, 1)
+		assert.Equal(t, "log.level", params.Bindings[0].ParameterKey)
+		assert.Equal(t, model.BindingProvenanceExtracted, params.Bindings[0].Provenance)
+	})
+
+	t.Run("extractor error is non-fatal and keeps declared bindings", func(t *testing.T) {
+		t.Parallel()
+		ext := &stubBindingExtractor{
+			err: errors.New("llm timeout"),
+		}
+		svc := newSvc(ext)
+		params, _, _, err := svc.prepareTrace(context.Background(), uuid.Nil, TraceInput{
+			AgentID: "agent-1",
+			Decision: model.TraceDecision{
+				DecisionType: "architecture",
+				Outcome:      "use Postgres with 5m cache TTL",
+				Confidence:   0.8,
+				Bindings:     []model.TraceBinding{{Parameter: "cache_ttl", Value: "5m"}},
+			},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, int32(1), ext.calls.Load())
+		require.Len(t, params.Bindings, 1)
+		assert.Equal(t, "cache.ttl", params.Bindings[0].ParameterKey)
+		assert.Equal(t, model.BindingProvenanceDeclared, params.Bindings[0].Provenance)
+	})
 }
