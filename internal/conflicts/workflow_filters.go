@@ -25,22 +25,19 @@ import (
 //     newer one's outcome contains keywords indicating it built on the older
 //     one ("implemented", "fixed", "resolved", "completed", "addressed").
 //
-//  3. Precedent chain: one decision cites the other via precedent_ref,
-//     meaning the agent explicitly linked them. However, precedent links can
-//     represent supersession (reversal) rather than refinement. When the later
-//     decision's outcome contains supersession keywords, the pair is passed
-//     through to LLM validation instead of being suppressed. See issue #452.
+//  3. Same-agent precedent chain: the same agent cites their own prior
+//     decision via precedent_ref, meaning they explicitly linked the pair.
+//     Cross-agent precedent links are intentionally left to
+//     isCrossAgentPrecedentRefinement, which enforces stricter guards (shared
+//     ticket + same project). When the later decision's outcome contains
+//     supersession keywords, the pair is passed through to LLM validation
+//     instead of being suppressed. See issue #452.
 func isComplementaryWorkflowPair(d, cand model.Decision) bool {
-	// Heuristic 3: Precedent chain. If either decision cites the other,
-	// they are linked by design. But linked decisions can still conflict
-	// (supersession). Check the later decision's outcome for reversal signals;
-	// if found, let the LLM decide instead of suppressing.
-	if isPrecedentLinked(d, cand) {
-		later := cand
-		if cand.ValidFrom.Before(d.ValidFrom) {
-			later = d
-		}
-		if containsSupersessionKeyword(later.Outcome) {
+	// Heuristic 3: Same-agent precedent chain. Cross-agent precedent links
+	// fall through to isCrossAgentPrecedentRefinement so that filter is not
+	// shadowed and can enforce its shared-ticket / same-project guards.
+	if d.AgentID == cand.AgentID && isPrecedentLinked(d, cand) {
+		if laterHasSupersessionKeyword(d, cand) {
 			return false // probable supersession — let LLM validate
 		}
 		return true // probable refinement — suppress
@@ -99,14 +96,10 @@ func isCoordinatedChange(d, cand model.Decision) bool {
 		return true
 	}
 
-	// For pr_number and branch checks, require same project. PR numbers and
-	// branch names are repo-scoped, not globally unique — pr_number "42" in
-	// repo-alpha is unrelated to pr_number "42" in repo-beta. When both
-	// projects are nil/empty we can't distinguish repos, so we require at
-	// least one non-empty project to avoid false suppression in multi-repo orgs.
-	projA := derefString(d.Project)
-	projB := derefString(cand.Project)
-	sameProject := projA == projB && (projA != "" || projB != "")
+	// For pr_number and branch checks, require same non-empty project. PR
+	// numbers and branch names are repo-scoped, not globally unique — pr_number
+	// "42" in repo-alpha is unrelated to pr_number "42" in repo-beta.
+	sameProject := hasSameProject(d.Project, cand.Project)
 
 	// Same PR number + same project → definitively coordinated.
 	prA := nestedContextString(d.AgentContext, "pr_number")
@@ -115,13 +108,13 @@ func isCoordinatedChange(d, cand model.Decision) bool {
 		return true
 	}
 
-	// Same branch + same project + temporal proximity → likely coordinated.
-	// 24h window accommodates multi-session work on a single branch
-	// while excluding branch reuse across separate PRs (which typically
-	// spans days/weeks with a merge in between).
-	branchA := nestedContextString(d.AgentContext, "branch")
-	branchB := nestedContextString(cand.AgentContext, "branch")
-	if branchA != "" && branchA == branchB && sameProject {
+	// Same feature branch + same project + temporal proximity → likely coordinated.
+	// Checks "git_branch" first with fallback to legacy "branch". Default
+	// branches (main, master, develop, HEAD) are excluded because unrelated
+	// work routinely lands on them within 24h.
+	branchA := extractGitBranch(d.AgentContext)
+	branchB := extractGitBranch(cand.AgentContext)
+	if branchA != "" && !isDefaultBranch(branchA) && branchA == branchB && sameProject {
 		const coordinationWindow = 24 * time.Hour
 		timeDelta := d.ValidFrom.Sub(cand.ValidFrom).Abs()
 		if timeDelta <= coordinationWindow {
@@ -158,11 +151,7 @@ func isSameAgentSameTicketRefinement(d, cand model.Decision) bool {
 	if isPrecedentLinked(d, cand) {
 		return false
 	}
-	later := d
-	if cand.ValidFrom.After(d.ValidFrom) {
-		later = cand
-	}
-	if containsSupersessionKeyword(later.Outcome) {
+	if laterHasSupersessionKeyword(d, cand) {
 		return false
 	}
 	refA := extractTicketRef(d)

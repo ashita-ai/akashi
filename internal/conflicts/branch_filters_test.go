@@ -1,3 +1,5 @@
+//go:build !lite
+
 package conflicts
 
 import (
@@ -178,6 +180,8 @@ func TestIsCrossBranchMechanical(t *testing.T) {
 
 func TestIsSameBranchSelfCorrection(t *testing.T) {
 	now := time.Now()
+	proj := "akashi"
+	otherProj := "other-repo"
 	tests := []struct {
 		name     string
 		d        model.Decision
@@ -185,7 +189,27 @@ func TestIsSameBranchSelfCorrection(t *testing.T) {
 		expected bool
 	}{
 		{
-			name: "same agent, same branch → self-correction",
+			name: "same agent, same feature branch, same project → self-correction",
+			d: model.Decision{
+				AgentID: "admin",
+				Project: &proj,
+				AgentContext: map[string]any{
+					"client": map[string]any{"git_branch": "feature/rate-limiting"},
+				},
+				ValidFrom: now,
+			},
+			cand: model.Decision{
+				AgentID: "admin",
+				Project: &proj,
+				AgentContext: map[string]any{
+					"client": map[string]any{"git_branch": "feature/rate-limiting"},
+				},
+				ValidFrom: now.Add(time.Hour),
+			},
+			expected: true,
+		},
+		{
+			name: "same agent, same feature branch, both nil project → NOT self-correction",
 			d: model.Decision{
 				AgentID: "admin",
 				AgentContext: map[string]any{
@@ -200,12 +224,13 @@ func TestIsSameBranchSelfCorrection(t *testing.T) {
 				},
 				ValidFrom: now.Add(time.Hour),
 			},
-			expected: true,
+			expected: false,
 		},
 		{
-			name: "same agent, different branches → not self-correction",
+			name: "same agent, same feature branch, different projects → NOT self-correction",
 			d: model.Decision{
 				AgentID: "admin",
+				Project: &proj,
 				AgentContext: map[string]any{
 					"client": map[string]any{"git_branch": "feature/rate-limiting"},
 				},
@@ -213,6 +238,67 @@ func TestIsSameBranchSelfCorrection(t *testing.T) {
 			},
 			cand: model.Decision{
 				AgentID: "admin",
+				Project: &otherProj,
+				AgentContext: map[string]any{
+					"client": map[string]any{"git_branch": "feature/rate-limiting"},
+				},
+				ValidFrom: now.Add(time.Hour),
+			},
+			expected: false,
+		},
+		{
+			name: "same agent, default branch main, same project → NOT self-correction",
+			d: model.Decision{
+				AgentID: "admin",
+				Project: &proj,
+				AgentContext: map[string]any{
+					"client": map[string]any{"git_branch": "main"},
+				},
+				ValidFrom: now,
+			},
+			cand: model.Decision{
+				AgentID: "admin",
+				Project: &proj,
+				AgentContext: map[string]any{
+					"client": map[string]any{"git_branch": "main"},
+				},
+				ValidFrom: now.Add(time.Hour),
+			},
+			expected: false,
+		},
+		{
+			name: "same agent, default branch master/develop/HEAD → NOT self-correction",
+			d: model.Decision{
+				AgentID: "admin",
+				Project: &proj,
+				AgentContext: map[string]any{
+					"client": map[string]any{"git_branch": "HEAD"},
+				},
+				ValidFrom: now,
+			},
+			cand: model.Decision{
+				AgentID: "admin",
+				Project: &proj,
+				AgentContext: map[string]any{
+					"client": map[string]any{"git_branch": "HEAD"},
+				},
+				ValidFrom: now.Add(time.Hour),
+			},
+			expected: false,
+		},
+		{
+			name: "same agent, different branches → not self-correction",
+			d: model.Decision{
+				AgentID: "admin",
+				Project: &proj,
+				AgentContext: map[string]any{
+					"client": map[string]any{"git_branch": "feature/rate-limiting"},
+				},
+				ValidFrom: now,
+			},
+			cand: model.Decision{
+				AgentID: "admin",
+				Project: &proj,
 				AgentContext: map[string]any{
 					"client": map[string]any{"git_branch": "feature/caching"},
 				},
@@ -224,6 +310,7 @@ func TestIsSameBranchSelfCorrection(t *testing.T) {
 			name: "different agents, same branch → not self-correction",
 			d: model.Decision{
 				AgentID: "admin",
+				Project: &proj,
 				AgentContext: map[string]any{
 					"client": map[string]any{"git_branch": "feature/rate-limiting"},
 				},
@@ -231,6 +318,7 @@ func TestIsSameBranchSelfCorrection(t *testing.T) {
 			},
 			cand: model.Decision{
 				AgentID: "reviewer",
+				Project: &proj,
 				AgentContext: map[string]any{
 					"client": map[string]any{"git_branch": "feature/rate-limiting"},
 				},
@@ -242,11 +330,13 @@ func TestIsSameBranchSelfCorrection(t *testing.T) {
 			name: "same agent, no branch → not self-correction",
 			d: model.Decision{
 				AgentID:      "admin",
+				Project:      &proj,
 				AgentContext: map[string]any{},
 				ValidFrom:    now,
 			},
 			cand: model.Decision{
 				AgentID:      "admin",
+				Project:      &proj,
 				AgentContext: map[string]any{},
 				ValidFrom:    now.Add(time.Hour),
 			},
@@ -256,6 +346,7 @@ func TestIsSameBranchSelfCorrection(t *testing.T) {
 			name: "same agent, one branch missing → not self-correction",
 			d: model.Decision{
 				AgentID: "admin",
+				Project: &proj,
 				AgentContext: map[string]any{
 					"client": map[string]any{"git_branch": "feature/rate-limiting"},
 				},
@@ -263,6 +354,7 @@ func TestIsSameBranchSelfCorrection(t *testing.T) {
 			},
 			cand: model.Decision{
 				AgentID:      "admin",
+				Project:      &proj,
 				AgentContext: map[string]any{},
 				ValidFrom:    now.Add(time.Hour),
 			},

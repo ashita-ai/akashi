@@ -27,7 +27,7 @@ func isTemporalReassessment(d, cand model.Decision) bool {
 	if !reviewTypes[strings.ToLower(cand.DecisionType)] {
 		return false
 	}
-	if derefString(d.Project) != derefString(cand.Project) {
+	if !hasSameProject(d.Project, cand.Project) {
 		return false
 	}
 	if isPrecedentLinked(d, cand) {

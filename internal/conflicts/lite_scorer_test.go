@@ -929,3 +929,31 @@ func TestLiteScorer_DecisionSupersedesEdgeExcluded(t *testing.T) {
 	require.NoError(t, db.QueryRow("SELECT COUNT(*) FROM scored_conflicts").Scan(&count))
 	assert.Equal(t, 0, count, "decision_supersedes join-table targets must be excluded even without direct supersedes_id")
 }
+
+func TestLiteScorer_SuggestedSupersedesEdgeNotExcluded(t *testing.T) {
+	db := openTestDB(t)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	scorer := NewLiteScorer(db, logger)
+	ctx := context.Background()
+	orgID := uuid.New()
+
+	a := uuid.New()
+	b := uuid.New()
+	insertTestDecision(t, db, a, orgID, "agent-a", "architecture",
+		"Use PostgreSQL for persistent storage with connection pooling and read replicas")
+	insertTestDecision(t, db, b, orgID, "agent-b", "architecture",
+		"Use MongoDB for persistent storage with sharding and replica sets")
+
+	// Unconfirmed 'suggested' supersedes edges must NOT hide conflicts.
+	insertSupersedesEdge(t, db, b, a, orgID, "suggested", false)
+
+	chain, err := queryRevisionChainIDs(ctx, db, b, orgID)
+	require.NoError(t, err)
+	assert.Empty(t, chain, "suggested supersedes edge must not be treated as part of the revision chain")
+
+	scorer.ScoreForDecision(ctx, b, orgID)
+
+	var count int
+	require.NoError(t, db.QueryRow("SELECT COUNT(*) FROM scored_conflicts").Scan(&count))
+	assert.Equal(t, 1, count, "unconfirmed 'suggested' decision_supersedes edge must not suppress conflict detection")
+}

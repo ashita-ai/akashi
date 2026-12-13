@@ -133,12 +133,85 @@ func decisionContainsDataLossKeyword(d model.Decision) bool {
 }
 
 // implementationTypes are decision types that represent fix/implementation work.
+// "architecture" is deliberately excluded per ADR-019: architecture × code_review
+// is the #1 contradiction cell in the gold corpus (4.62x lift).
 var implementationTypes = map[string]bool{
-	"architecture":   true,
 	"bug_fix":        true,
 	"fix":            true,
 	"implementation": true,
 	"refactor":       true,
+}
+
+// nestedContextString extracts a string value from the agent_context JSONB map,
+// checking namespaced locations in priority order: client.<key>, server.<key>,
+// then flat <key>. This mirrors the SQL COALESCE used by generated attribution
+// columns (migration 048) and handles both namespaced (MCP/HTTP handler) and
+// legacy flat agent_context layouts.
+func nestedContextString(ctx map[string]any, key string) string {
+	if ctx == nil {
+		return ""
+	}
+	// Check client namespace first (self-reported values like commit_sha, pr_number).
+	if client, ok := ctx["client"].(map[string]any); ok {
+		if s, ok := client[key].(string); ok && s != "" {
+			return s
+		}
+	}
+	// Check server namespace (server-extracted values).
+	if server, ok := ctx["server"].(map[string]any); ok {
+		if s, ok := server[key].(string); ok && s != "" {
+			return s
+		}
+	}
+	// Fall back to flat key (legacy layout).
+	if s, ok := ctx[key].(string); ok {
+		return s
+	}
+	return ""
+}
+
+// extractGitBranch returns the git branch from agent_context, preferring the
+// standard "git_branch" key and falling back to the legacy "branch" key.
+func extractGitBranch(ctx map[string]any) string {
+	if b := nestedContextString(ctx, "git_branch"); b != "" {
+		return b
+	}
+	return nestedContextString(ctx, "branch")
+}
+
+// isDefaultBranch reports whether branch is a shared/default integration branch
+// (main, master, develop, HEAD) where co-location does not prove coordinated
+// single-PR work or same-branch self-correction.
+func isDefaultBranch(branch string) bool {
+	switch strings.ToLower(strings.TrimSpace(branch)) {
+	case "main", "master", "develop", "head":
+		return true
+	default:
+		return false
+	}
+}
+
+// hasSameProject reports whether both decisions carry a non-empty, identical
+// project name. Untagged (nil/empty) projects return false so decisions from
+// unknown repos never silently suppress each other.
+func hasSameProject(a, b *string) bool {
+	pa := derefString(a)
+	pb := derefString(b)
+	return pa != "" && pa == pb
+}
+
+// laterHasSupersessionKeyword checks the temporally later decision's outcome
+// for supersession/reversal vocabulary. When timestamps are equal, both sides
+// are checked so tie-breaking is symmetric (order-independent) and never
+// suppresses a declared reversal.
+func laterHasSupersessionKeyword(d, cand model.Decision) bool {
+	if cand.ValidFrom.After(d.ValidFrom) {
+		return containsSupersessionKeyword(cand.Outcome)
+	}
+	if d.ValidFrom.After(cand.ValidFrom) {
+		return containsSupersessionKeyword(d.Outcome)
+	}
+	return containsSupersessionKeyword(d.Outcome) || containsSupersessionKeyword(cand.Outcome)
 }
 
 // operationalTypes are decision types that represent execution actions against

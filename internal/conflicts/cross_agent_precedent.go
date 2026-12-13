@@ -42,11 +42,7 @@ func isCrossAgentPrecedentRefinement(d, cand model.Decision) bool {
 	if derefString(d.Project) != derefString(cand.Project) {
 		return false
 	}
-	later := d
-	if cand.ValidFrom.After(d.ValidFrom) {
-		later = cand
-	}
-	if containsSupersessionKeyword(later.Outcome) {
+	if laterHasSupersessionKeyword(d, cand) {
 		return false
 	}
 	refA := extractTicketRef(d)

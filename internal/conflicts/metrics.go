@@ -29,6 +29,7 @@ type Metrics struct {
 	noopClaimGateFiltered          metric.Int64Counter
 	transitiveGroupFiltered        metric.Int64Counter
 	fpPatternFiltered              metric.Int64Counter
+	maxGapFiltered                 metric.Int64Counter
 	temporalReassessmentFiltered   metric.Int64Counter
 	supersedesCandidateFiltered    metric.Int64Counter
 	crossAgentPrecedentFiltered    metric.Int64Counter
@@ -77,6 +78,8 @@ func validatorTypeLabel(v Validator) string {
 		return "ollama"
 	case *OpenAIValidator:
 		return "openai"
+	case *CascadingValidator:
+		return "cascade"
 	default:
 		return "custom"
 	}
@@ -196,11 +199,19 @@ func (s *Scorer) registerMetrics() {
 	}
 
 	s.metrics.fpPatternFiltered, err = meter.Int64Counter("akashi.conflicts.fp_pattern_filtered",
-		metric.WithDescription("Candidate pairs where significance threshold was doubled due to high historical FP rate for type pair"),
+		metric.WithDescription("Candidate pairs skipped due to doubled significance threshold from high historical FP rate for type pair"),
 	)
 	if err != nil {
 		s.logger.Warn("conflicts: failed to create akashi.conflicts.fp_pattern_filtered metric", "error", err)
 		s.metrics.fpPatternFiltered, _ = meter.Int64Counter("akashi.conflicts.fp_pattern_filtered.fallback")
+	}
+
+	s.metrics.maxGapFiltered, err = meter.Int64Counter("akashi.conflicts.max_gap_filtered",
+		metric.WithDescription("Candidate pairs skipped because |ValidFrom_A - ValidFrom_B| exceeded the configured ConflictMaxGap temporal window (ADR-017 Decision 5)"),
+	)
+	if err != nil {
+		s.logger.Warn("conflicts: failed to create akashi.conflicts.max_gap_filtered metric", "error", err)
+		s.metrics.maxGapFiltered, _ = meter.Int64Counter("akashi.conflicts.max_gap_filtered.fallback")
 	}
 
 	s.metrics.temporalReassessmentFiltered, err = meter.Int64Counter("akashi.conflicts.temporal_reassessment_filtered",

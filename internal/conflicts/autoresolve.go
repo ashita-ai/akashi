@@ -22,8 +22,8 @@ const (
 
 // ClassifyTier determines the auto-resolution tier for a conflict.
 func ClassifyTier(c model.DecisionConflict) Tier {
-	// P0: conflict that has been previously resolved (reopened).
-	if c.ResolvedBy != nil {
+	// P0: conflict that reopens a prior resolution.
+	if c.ReopensResolutionID != nil {
 		return TierP0
 	}
 
@@ -60,18 +60,19 @@ func ShouldAutoResolve(c model.DecisionConflict, policy model.ConflictResolution
 	case TierP1:
 		return false // Requires human resolution.
 	case TierP2, TierP3:
-		// Check severity against policy.
-		if c.Severity != nil {
-			sev := *c.Severity
-			// Severity must be at or below max.
-			if model.SeverityRank(sev) > model.SeverityRank(policy.AutoResolveMaxSeverity) {
+		// Never auto-resolve unscored/nil-severity conflicts.
+		if c.Severity == nil || *c.Severity == "" {
+			return false
+		}
+		sev := *c.Severity
+		// Severity must be at or below max.
+		if model.SeverityRank(sev) > model.SeverityRank(policy.AutoResolveMaxSeverity) {
+			return false
+		}
+		// Check never-resolve list.
+		for _, never := range policy.NeverAutoResolveSeverities {
+			if sev == never {
 				return false
-			}
-			// Check never-resolve list.
-			for _, never := range policy.NeverAutoResolveSeverities {
-				if sev == never {
-					return false
-				}
 			}
 		}
 		return true
