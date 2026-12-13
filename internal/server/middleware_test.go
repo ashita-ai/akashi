@@ -1636,11 +1636,13 @@ func TestHandleSubscribe_WithBroker(t *testing.T) {
 	}
 
 	// Use a context with cancel to simulate client disconnect.
+	// Admin role receives all org events (non-admin subscribers are filtered
+	// per-event by agent grants, tested in broker_test.go).
 	ctx, cancel := context.WithCancel(context.Background())
 	claims := &auth.Claims{
-		AgentID: "test-agent",
+		AgentID: "test-admin",
 		OrgID:   orgID,
-		Role:    model.RoleReader,
+		Role:    model.RoleAdmin,
 	}
 	ctx = ctxutil.WithClaims(ctx, claims)
 

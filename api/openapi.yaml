@@ -1764,6 +1764,114 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
 
+  /v1/supersedes-suggestions:
+    get:
+      operationId: listSupersedesSuggestions
+      tags: [Query]
+      summary: List pending supersedes suggestions
+      description: |
+        Returns pending detector-inferred supersedes suggestions for the caller's
+        organization, joined with display metadata from both the superseding and
+        superseded decisions (newest first). Non-admin callers only see suggestions
+        where they have access to both involved agents.
+        Requires `reader` role or higher.
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+          description: Maximum number of suggestions to return (default 50, max 200).
+      responses:
+        "200":
+          description: Pending supersedes suggestions.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/APIResponse_SupersedesSuggestionList"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /v1/supersedes-suggestions/{decision_id}/{superseded_id}/confirm:
+    post:
+      operationId: confirmSupersedesSuggestion
+      tags: [Query]
+      summary: Confirm a pending supersedes suggestion
+      description: |
+        Promotes a pending supersedes suggestion to a confirmed `supersedes` link,
+        attaches `supersedes_id` on the superseding decision if unset, soft-invalidates
+        the superseded decision, and auto-resolves open conflicts on it.
+        Non-admin callers must have access to both involved decisions; missing,
+        inaccessible, or cross-organization suggestions return 404.
+        Requires `agent` role or higher.
+      parameters:
+        - name: decision_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: The superseding (newer) decision ID.
+        - name: superseded_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: The superseded (older) decision ID.
+      responses:
+        "200":
+          description: Supersedes suggestion confirmed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/APIResponse_SupersedesSuggestionActionResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /v1/supersedes-suggestions/{decision_id}/{superseded_id}/dismiss:
+    post:
+      operationId: dismissSupersedesSuggestion
+      tags: [Query]
+      summary: Dismiss a pending supersedes suggestion
+      description: |
+        Deletes a pending supersedes suggestion without modifying either decision.
+        Confirmed supersedes links are never deleted.
+        Non-admin callers must have access to both involved decisions; missing,
+        inaccessible, or cross-organization suggestions return 404.
+        Requires `agent` role or higher.
+      parameters:
+        - name: decision_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: The superseding (newer) decision ID.
+        - name: superseded_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: The superseded (older) decision ID.
+      responses:
+        "200":
+          description: Supersedes suggestion dismissed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/APIResponse_SupersedesSuggestionActionResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
   /v1/admin/conflicts/validate-pair:
     post:
       operationId: validateConflictPair
@@ -4732,6 +4840,38 @@ components:
         recorded_at:
           type: string
           format: date-time
+        superseding_outcome:
+          type: string
+          description: Outcome text of the superseding decision (populated by org-wide pending list).
+        superseding_agent_id:
+          type: string
+          description: Agent ID of the superseding decision (populated by org-wide pending list).
+        superseding_decision_type:
+          type: string
+          description: Decision type of the superseding decision (populated by org-wide pending list).
+        superseded_outcome:
+          type: string
+          description: Outcome text of the superseded decision (populated by org-wide pending list).
+        superseded_agent_id:
+          type: string
+          description: Agent ID of the superseded decision (populated by org-wide pending list).
+        superseded_decision_type:
+          type: string
+          description: Decision type of the superseded decision (populated by org-wide pending list).
+
+    SupersedesSuggestionActionResult:
+      type: object
+      required: [status, superseding_id, superseded_id]
+      properties:
+        status:
+          type: string
+          enum: [confirmed, dismissed]
+        superseding_id:
+          type: string
+          format: uuid
+        superseded_id:
+          type: string
+          format: uuid
 
     # ── Health schemas ───────────────────────────────────────────────
     HealthResponse:
@@ -6778,5 +6918,25 @@ components:
       properties:
         data:
           $ref: "#/components/schemas/ScorerEvalResponse"
+        meta:
+          $ref: "#/components/schemas/ResponseMeta"
+
+    APIResponse_SupersedesSuggestionList:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/SupersedesSuggestion"
+        meta:
+          $ref: "#/components/schemas/ResponseMeta"
+
+    APIResponse_SupersedesSuggestionActionResult:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          $ref: "#/components/schemas/SupersedesSuggestionActionResult"
         meta:
           $ref: "#/components/schemas/ResponseMeta"

@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
@@ -26,6 +28,10 @@ import (
 // 256 KiB is generous. This prevents unbounded reads when AKASHI_HOOKS_API_KEY
 // is configured and the endpoint is exposed beyond localhost.
 const hookMaxBodyBytes int64 = 256 << 10
+
+// maxHookAutoTraceConcurrency bounds the number of concurrent background
+// autoTraceCommit goroutines spawned by POST /hooks/post-tool-use.
+const maxHookAutoTraceConcurrency = 8
 
 // hookCheckStore tracks when each agent last called akashi_check.
 //
@@ -279,8 +285,9 @@ func (h *Handlers) HandleHookSessionStart(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	project := inferProjectFromHook(input.CWD, input.RepoURL)
-	taskLabel := suggestedTaskLabel(input.CWD)
+	localCWD := h.hookLocalCWD(r, input.CWD)
+	project := inferProjectFromHook(localCWD, input.RepoURL)
+	taskLabel := suggestedTaskLabel(localCWD)
 	recentContext := h.buildSessionContext(r.Context(), project, taskLabel)
 
 	writeHookJSON(w, hookResponse{
@@ -328,7 +335,8 @@ func (h *Handlers) HandleHookPreToolUse(w http.ResponseWriter, r *http.Request) 
 	// The empty marker is set during SessionStart and cleared on first trace.
 	// This check comes after IsRecent because project inference may spawn a
 	// git subprocess, whereas IsRecent is a pure map lookup.
-	if project := inferProjectFromHook(input.CWD, input.RepoURL); h.hookChecks.IsProjectEmpty(project) {
+	localCWD := h.hookLocalCWD(r, input.CWD)
+	if project := inferProjectFromHook(localCWD, input.RepoURL); h.hookChecks.IsProjectEmpty(project) {
 		writeHookJSON(w, hookResponse{Continue: true, SuppressOutput: true})
 		return
 	}
@@ -351,19 +359,21 @@ func (h *Handlers) HandleHookPostToolUse(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	localCWD := h.hookLocalCWD(r, input.CWD)
+
 	switch {
 	case isAkashiTool(input.ToolName):
 		h.hookChecks.Record(input.AgentID)
 		// If a decision was just traced, the project is no longer empty.
 		if strings.Contains(input.ToolName, "trace") {
-			if project := inferProjectFromHook(input.CWD, input.RepoURL); project != "" {
+			if project := inferProjectFromHook(localCWD, input.RepoURL); project != "" {
 				h.hookChecks.ClearProjectEmpty(project)
 			}
 		}
 		writeHookJSON(w, hookResponse{Continue: true, SuppressOutput: true})
 
 	case isBashTool(input.ToolName) && isGitCommit(input.ToolInput):
-		h.handlePostCommit(w, input)
+		h.handlePostCommit(w, input, localCWD)
 
 	default:
 		writeHookJSON(w, hookResponse{Continue: true, SuppressOutput: true})
@@ -381,8 +391,8 @@ func (h *Handlers) HandleHookPostToolUse(w http.ResponseWriter, r *http.Request)
 // so the rejection becomes visible at commit time. This catches the
 // "burned attempts then silently committed" failure mode where an agent
 // gives up on a trace and ships the commit anyway.
-func (h *Handlers) handlePostCommit(w http.ResponseWriter, input hookPostToolUseInput) {
-	commitMsg := gitCommitSubject(input.CWD)
+func (h *Handlers) handlePostCommit(w http.ResponseWriter, input hookPostToolUseInput, localCWD string) {
+	commitMsg := gitCommitSubject(localCWD)
 	if commitMsg == "" {
 		// Fallback: try parsing from the command string.
 		commitMsg = extractCommitMessage(extractCommand(input.ToolInput))
@@ -400,15 +410,16 @@ func (h *Handlers) handlePostCommit(w http.ResponseWriter, input hookPostToolUse
 	}
 
 	if h.autoTrace {
-		go h.autoTraceCommit(input, commitMsg)
-		writeHookJSON(w, hookResponse{
-			Continue: true,
-			HookSpecificOutput: &hookSpecific{
-				HookEventName: "PostToolUse",
-				Message:       traceWarning + fmt.Sprintf("[akashi] auto-traced commit: %s", truncateHook(commitMsg, 80)),
-			},
-		})
-		return
+		if h.spawnAutoTrace(input, localCWD, commitMsg) {
+			writeHookJSON(w, hookResponse{
+				Continue: true,
+				HookSpecificOutput: &hookSpecific{
+					HookEventName: "PostToolUse",
+					Message:       traceWarning + fmt.Sprintf("[akashi] auto-traced commit: %s", truncateHook(commitMsg, 80)),
+				},
+			})
+			return
+		}
 	}
 
 	writeHookJSON(w, hookResponse{
@@ -423,6 +434,56 @@ func (h *Handlers) handlePostCommit(w http.ResponseWriter, input hookPostToolUse
 	})
 }
 
+// spawnAutoTrace dispatches autoTraceCommit in a tracked, concurrency-bounded
+// goroutine. Returns false without spawning if maxHookAutoTraceConcurrency
+// background auto-traces are already running.
+func (h *Handlers) spawnAutoTrace(input hookPostToolUseInput, localCWD, commitMsg string) bool {
+	sem := h.hookSem
+	if sem != nil {
+		select {
+		case sem <- struct{}{}:
+		default:
+			if h.logger != nil {
+				h.logger.Warn("auto-trace dropped: concurrency limit reached",
+					"max_concurrent", cap(sem),
+					"commit", truncateHook(commitMsg, 60))
+			}
+			return false
+		}
+	}
+
+	run := h.autoTraceCommit
+	if h.autoTraceFn != nil {
+		run = h.autoTraceFn
+	}
+
+	h.hookWg.Add(1)
+	go func() {
+		defer h.hookWg.Done()
+		if sem != nil {
+			defer func() { <-sem }()
+		}
+		run(input, localCWD, commitMsg)
+	}()
+	return true
+}
+
+// WaitHooks waits for all in-flight background hook goroutines (such as
+// autoTraceCommit) to complete, or returns ctx.Err() if ctx expires first.
+func (h *Handlers) WaitHooks(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		h.hookWg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // autoTraceCommit records a decision for a git commit in the background.
 // Uses the default org (uuid.Nil) and "admin" agent since hook endpoints
 // are unauthenticated.
@@ -432,26 +493,26 @@ func (h *Handlers) handlePostCommit(w http.ResponseWriter, input hookPostToolUse
 //   - Task: branch name (common prefixes stripped)
 //   - Reasoning: commit message body (lines after the subject), if present
 //   - Confidence: 0.5 (mechanical auto-trace, not a judgment call)
-func (h *Handlers) autoTraceCommit(input hookPostToolUseInput, commitMsg string) {
+func (h *Handlers) autoTraceCommit(input hookPostToolUseInput, localCWD, commitMsg string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	project := inferProjectFromHook(input.CWD, input.RepoURL)
+	project := inferProjectFromHook(localCWD, input.RepoURL)
 	if project == "" {
 		h.logger.Warn("auto-trace skipped: could not detect project from cwd or repo_url",
-			"cwd", input.CWD, "repo_url_present", input.RepoURL != "")
+			"cwd", localCWD, "repo_url_present", input.RepoURL != "")
 		return
 	}
 
 	// Extract reasoning from the commit body. Fall back to generic label.
 	reasoning := "auto-traced from git commit via IDE hook"
-	if body := gitCommitBody(input.CWD); body != "" {
+	if body := gitCommitBody(localCWD); body != "" {
 		reasoning = body
 	}
 
 	// Build evidence from the changed file list.
 	var evidence []model.TraceEvidence
-	if diff := gitDiffNameOnly(input.CWD); diff != "" {
+	if diff := gitDiffNameOnly(localCWD); diff != "" {
 		sourceURI := "git:diff"
 		evidence = append(evidence, model.TraceEvidence{
 			SourceType: "tool_output",
@@ -466,7 +527,7 @@ func (h *Handlers) autoTraceCommit(input hookPostToolUseInput, commitMsg string)
 		"tool":    "ide-hook",
 		"project": project,
 	}
-	if task := gitBranchTask(input.CWD); task != "" {
+	if task := gitBranchTask(localCWD); task != "" {
 		agentCtx["task"] = task
 	}
 
@@ -512,15 +573,81 @@ func (h *Handlers) autoTraceCommit(input hookPostToolUseInput, commitMsg string)
 	}
 }
 
+// validateHookCWD validates a client-supplied working directory before passing
+// it to `git -C`. It requires a non-empty, NUL-free, absolute, clean path with
+// no parent-directory ("..") traversal segments that resolves to an existing
+// directory on disk.
+func validateHookCWD(cwd string) (string, bool) {
+	if cwd == "" || strings.ContainsRune(cwd, 0) {
+		return "", false
+	}
+	if !filepath.IsAbs(cwd) {
+		return "", false
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(cwd), "/") {
+		if seg == ".." {
+			return "", false
+		}
+	}
+	clean := filepath.Clean(cwd)
+	if !filepath.IsAbs(clean) || strings.HasPrefix(clean, "-") {
+		return "", false
+	}
+	info, err := os.Stat(clean)
+	if err != nil || !info.IsDir() {
+		return "", false
+	}
+	return clean, true
+}
+
+// isLoopbackIP reports whether host parses as a loopback IP address.
+func isLoopbackIP(host string) bool {
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// isLoopbackRemoteAddr reports whether remoteAddr refers to a loopback peer
+// (127.0.0.0/8 or ::1). Returns false for empty, malformed, or remote values.
+func isLoopbackRemoteAddr(remoteAddr string) bool {
+	if remoteAddr == "" {
+		return false
+	}
+	host := remoteAddr
+	if h, _, err := net.SplitHostPort(remoteAddr); err == nil {
+		host = h
+	}
+	return isLoopbackIP(host)
+}
+
+// hookLocalCWD returns a validated local working directory only when the hook
+// request originated from a loopback address. When hooks are exposed remotely
+// (e.g., via AKASHI_HOOKS_API_KEY or behind a proxy), this returns "" so the
+// server never runs local `git -C` on untrusted client-supplied paths and
+// instead relies on repo_url / explicit payload metadata.
+func (h *Handlers) hookLocalCWD(r *http.Request, cwd string) string {
+	if r == nil || !isLoopbackRemoteAddr(r.RemoteAddr) {
+		return ""
+	}
+	if h.trustProxy && !isLoopbackIP(clientIP(r, true)) {
+		return ""
+	}
+	clean, ok := validateHookCWD(cwd)
+	if !ok {
+		return ""
+	}
+	return clean
+}
+
 // gitDiffNameOnly returns the newline-separated list of files changed in
 // the most recent commit, or "" on any error.
 func gitDiffNameOnly(cwd string) string {
-	if cwd == "" {
+	clean, ok := validateHookCWD(cwd)
+	if !ok {
 		return ""
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "git", "-C", cwd, "diff", "--name-only", "HEAD~1").Output()
+	out, err := exec.CommandContext(ctx, "git", "-C", clean, "diff", "--name-only", "HEAD~1").Output()
 	if err != nil {
 		return ""
 	}
@@ -531,12 +658,13 @@ func gitDiffNameOnly(cwd string) string {
 // or "" on error. This is preferred over regex-parsing the command string
 // because it handles HEREDOC commits, --amend, and editor-based messages.
 func gitCommitSubject(cwd string) string {
-	if cwd == "" {
+	clean, ok := validateHookCWD(cwd)
+	if !ok {
 		return ""
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "git", "-C", cwd, "log", "-1", "--format=%s").Output()
+	out, err := exec.CommandContext(ctx, "git", "-C", clean, "log", "-1", "--format=%s").Output()
 	if err != nil {
 		return ""
 	}
@@ -546,12 +674,13 @@ func gitCommitSubject(cwd string) string {
 // gitCommitBody returns the body (lines after the subject) of the most
 // recent commit, or "" if there is no body or on error.
 func gitCommitBody(cwd string) string {
-	if cwd == "" {
+	clean, ok := validateHookCWD(cwd)
+	if !ok {
 		return ""
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "git", "-C", cwd, "log", "-1", "--format=%b").Output()
+	out, err := exec.CommandContext(ctx, "git", "-C", clean, "log", "-1", "--format=%b").Output()
 	if err != nil {
 		return ""
 	}
@@ -562,12 +691,13 @@ func gitCommitBody(cwd string) string {
 // (feature/, fix/, evanvolgas/, etc.) stripped, suitable for use as a
 // task label. Returns "" on error or detached HEAD.
 func gitBranchTask(cwd string) string {
-	if cwd == "" {
+	clean, ok := validateHookCWD(cwd)
+	if !ok {
 		return ""
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "git", "-C", cwd, "branch", "--show-current").Output()
+	out, err := exec.CommandContext(ctx, "git", "-C", clean, "branch", "--show-current").Output()
 	if err != nil {
 		return ""
 	}
@@ -820,9 +950,13 @@ func inferProjectFromHook(cwd, repoURL string) string {
 
 // gitRepoNameFromPath runs git to get the origin remote name for a path.
 func gitRepoNameFromPath(path string) string {
+	clean, ok := validateHookCWD(path)
+	if !ok {
+		return ""
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "git", "-C", path, "remote", "get-url", "origin").Output()
+	out, err := exec.CommandContext(ctx, "git", "-C", clean, "remote", "get-url", "origin").Output()
 	if err != nil {
 		return ""
 	}
