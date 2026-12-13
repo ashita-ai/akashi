@@ -137,6 +137,9 @@ func Conflict(c model.DecisionConflict, consensusNote string) map[string]any {
 	if c.Explanation != nil && *c.Explanation != "" {
 		m["explanation"] = *c.Explanation
 	}
+	if c.DisputedQuestion != nil && *c.DisputedQuestion != "" {
+		m["disputed_question"] = *c.DisputedQuestion
+	}
 	// Include brief outcome summaries so agents understand what the conflict is about.
 	m["outcome_a"] = Truncate(c.OutcomeA, MaxCompactReasoning)
 	m["outcome_b"] = Truncate(c.OutcomeB, MaxCompactReasoning)
@@ -174,13 +177,30 @@ func ConflictGroup(g model.ConflictGroup) map[string]any {
 	if g.TimesReopened > 0 {
 		m["times_reopened"] = g.TimesReopened
 	}
-	setIfPresent(m, "group_topic", g.GroupTopic)
+	if g.GroupTopic != nil && *g.GroupTopic != "" {
+		m["group_topic"] = Truncate(*g.GroupTopic, MaxCompactReasoning)
+	}
 	if g.Representative != nil {
 		r := g.Representative
+		if r.ID != uuid.Nil {
+			m["conflict_id"] = r.ID.String()
+		}
+		if r.DecisionAID != uuid.Nil {
+			m["decision_a_id"] = r.DecisionAID.String()
+		}
+		if r.DecisionBID != uuid.Nil {
+			m["decision_b_id"] = r.DecisionBID.String()
+		}
 		setIfPresent(m, "severity", r.Severity)
 		setIfPresent(m, "category", r.Category)
 		if r.Explanation != nil && *r.Explanation != "" {
 			m["explanation"] = *r.Explanation
+		}
+		if r.DisputedQuestion != nil && *r.DisputedQuestion != "" {
+			m["disputed_question"] = *r.DisputedQuestion
+		}
+		if r.ScoringMethod != "" {
+			m["scoring_method"] = r.ScoringMethod
 		}
 		m["outcome_a"] = Truncate(r.OutcomeA, MaxCompactReasoning)
 		m["outcome_b"] = Truncate(r.OutcomeB, MaxCompactReasoning)
@@ -381,6 +401,9 @@ func ActionNeeded(conflicts []model.DecisionConflict) bool {
 
 // Truncate shortens a string to maxLen runes, appending "..." if truncated.
 func Truncate(s string, maxLen int) string {
+	if maxLen < 0 {
+		maxLen = 0
+	}
 	runes := []rune(s)
 	if len(runes) <= maxLen {
 		return s

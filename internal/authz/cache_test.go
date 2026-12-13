@@ -175,6 +175,59 @@ func TestGrantCache_Invalidate_ThenReSet(t *testing.T) {
 	assert.False(t, got["old-agent"], "old data should not reappear")
 }
 
+func TestGrantCache_InvalidateOrg(t *testing.T) {
+	c := NewGrantCache(time.Minute)
+	defer c.Close()
+
+	c.Set("org1:user-a", map[string]bool{"agent-1": true})
+	c.Set("org1:user-b", map[string]bool{"agent-2": true})
+	c.Set("org1:admin", nil)
+	c.Set("org10:user-c", map[string]bool{"agent-3": true}) // prefix-similar org must NOT be cleared
+	c.Set("org2:user-d", map[string]bool{"agent-4": true})
+
+	c.InvalidateOrg("org1")
+
+	for _, cleared := range []string{"org1:user-a", "org1:user-b", "org1:admin"} {
+		got, ok := c.Get(cleared)
+		assert.False(t, ok, "entry %s should have been cleared", cleared)
+		assert.Nil(t, got)
+	}
+
+	got, ok := c.Get("org10:user-c")
+	require.True(t, ok, "org10 entry must not be affected by invalidating org1")
+	assert.True(t, got["agent-3"])
+
+	got, ok = c.Get("org2:user-d")
+	require.True(t, ok, "org2 entry must not be affected by invalidating org1")
+	assert.True(t, got["agent-4"])
+
+	// Re-populating invalidated org works cleanly.
+	c.Set("org1:user-a", map[string]bool{"agent-9": true})
+	got, ok = c.Get("org1:user-a")
+	require.True(t, ok)
+	assert.True(t, got["agent-9"])
+}
+
+func TestGrantCache_InvalidateOrg_EmptyOrMissing(t *testing.T) {
+	c := NewGrantCache(time.Minute)
+	defer c.Close()
+
+	c.Set("org1:user-a", map[string]bool{"a": true})
+	c.Set(":leading-colon", map[string]bool{"b": true})
+
+	// Empty orgID should be a safe no-op.
+	c.InvalidateOrg("")
+	_, ok := c.Get("org1:user-a")
+	assert.True(t, ok)
+	_, ok = c.Get(":leading-colon")
+	assert.True(t, ok)
+
+	// Non-existent org should be a safe no-op.
+	c.InvalidateOrg("no-such-org")
+	_, ok = c.Get("org1:user-a")
+	assert.True(t, ok)
+}
+
 func TestTagsOverlap(t *testing.T) {
 	tests := []struct {
 		name string

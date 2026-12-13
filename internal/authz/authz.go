@@ -33,7 +33,7 @@ func CanAccessAgent(ctx context.Context, db storage.Store, claims *auth.Claims, 
 		return true, nil
 	}
 
-	if claims.AgentID == targetAgentID {
+	if claims.AgentID != "" && claims.AgentID == targetAgentID {
 		return true, nil
 	}
 
@@ -48,17 +48,19 @@ func CanAccessAgent(ctx context.Context, db storage.Store, claims *auth.Claims, 
 
 	// Check tag-based access: if caller has tags, check if target shares any.
 	// Distinguish "agent not found" (skip tags) from actual DB errors (propagate).
-	caller, err := db.GetAgentByAgentID(ctx, claims.OrgID, claims.AgentID)
-	if err != nil && !errors.Is(err, storage.ErrNotFound) {
-		return false, fmt.Errorf("authz: get caller agent: %w", err)
-	}
-	if err == nil && len(caller.Tags) > 0 {
-		target, err := db.GetAgentByAgentID(ctx, claims.OrgID, targetAgentID)
+	if claims.AgentID != "" && targetAgentID != "" {
+		caller, err := db.GetAgentByAgentID(ctx, claims.OrgID, claims.AgentID)
 		if err != nil && !errors.Is(err, storage.ErrNotFound) {
-			return false, fmt.Errorf("authz: get target agent: %w", err)
+			return false, fmt.Errorf("authz: get caller agent: %w", err)
 		}
-		if err == nil && tagsOverlap(caller.Tags, target.Tags) {
-			return true, nil
+		if err == nil && len(caller.Tags) > 0 {
+			target, err := db.GetAgentByAgentID(ctx, claims.OrgID, targetAgentID)
+			if err != nil && !errors.Is(err, storage.ErrNotFound) {
+				return false, fmt.Errorf("authz: get target agent: %w", err)
+			}
+			if err == nil && tagsOverlap(caller.Tags, target.Tags) {
+				return true, nil
+			}
 		}
 	}
 
@@ -86,16 +88,17 @@ func tagsOverlap(a, b []string) bool {
 // LoadGrantedSet returns the set of agent_ids the caller can access.
 //
 // Return value semantics (used by all Filter* functions):
-//   - nil map → unrestricted access (admin+ roles). Callers MUST return
-//     unfiltered results when granted is nil.
+//   - nil map → unrestricted access (admin+ roles or wildcard read grant).
+//     Callers MUST return unfiltered results when granted is nil.
 //   - empty non-nil map → no access at all (nil claims, or a valid agent
 //     with no grants/tag overlap). Callers iterating the map will match
 //     nothing, correctly denying access to every entry.
 //   - populated map → access limited to the keys present.
 //
-// For admin+ this returns nil (meaning unrestricted). For nil claims it
-// returns an empty map (meaning deny-all). For others it merges tag-based
-// matches (agents sharing at least one tag) with per-agent grants.
+// For admin+ (or callers holding a wildcard agent_traces read grant) this
+// returns nil (meaning unrestricted). For nil claims it returns an empty map
+// (meaning deny-all). For others it merges tag-based matches (agents sharing
+// at least one tag) with per-agent grants.
 //
 // If cache is non-nil, results are cached by org_id:subject for the cache's TTL.
 func LoadGrantedSet(ctx context.Context, db storage.Store, claims *auth.Claims, cache *GrantCache) (map[string]bool, error) {
@@ -123,22 +126,41 @@ func LoadGrantedSet(ctx context.Context, db storage.Store, claims *auth.Claims, 
 		return map[string]bool{}, nil // empty set = no access
 	}
 
-	// Start with self.
-	granted := map[string]bool{claims.AgentID: true}
-
-	// Tag-based access: find agents sharing tags with caller.
-	// Distinguish "agent not found" (skip tags) from actual DB errors (propagate).
-	caller, err := db.GetAgentByAgentID(ctx, claims.OrgID, claims.AgentID)
-	if err != nil && !errors.Is(err, storage.ErrNotFound) {
-		return nil, fmt.Errorf("authz: get caller agent: %w", err)
+	// Wildcard grant check: a grant with resource_id IS NULL (or "*") on
+	// agent_traces:read grants access to every agent in the org.
+	hasWildcard, err := db.HasAccess(ctx, claims.OrgID, callerUUID, string(model.ResourceAgentTraces), "*", string(model.PermissionRead))
+	if err != nil {
+		return nil, fmt.Errorf("authz: check wildcard grant: %w", err)
 	}
-	if err == nil && len(caller.Tags) > 0 {
-		tagMatches, tagErr := db.ListAgentIDsBySharedTags(ctx, claims.OrgID, caller.Tags)
-		if tagErr != nil {
-			return nil, fmt.Errorf("authz: list agents by shared tags: %w", tagErr)
+	if hasWildcard {
+		if cache != nil {
+			cache.Set(cacheKey, nil)
 		}
-		for _, id := range tagMatches {
-			granted[id] = true
+		return nil, nil
+	}
+
+	// Start with self only when claims carry a non-empty agent_id so unattributed
+	// callers never implicitly match decisions with agent_id == "".
+	granted := map[string]bool{}
+	if claims.AgentID != "" {
+		granted[claims.AgentID] = true
+
+		// Tag-based access: find agents sharing tags with caller.
+		// Distinguish "agent not found" (skip tags) from actual DB errors (propagate).
+		caller, err := db.GetAgentByAgentID(ctx, claims.OrgID, claims.AgentID)
+		if err != nil && !errors.Is(err, storage.ErrNotFound) {
+			return nil, fmt.Errorf("authz: get caller agent: %w", err)
+		}
+		if err == nil && len(caller.Tags) > 0 {
+			tagMatches, tagErr := db.ListAgentIDsBySharedTags(ctx, claims.OrgID, caller.Tags)
+			if tagErr != nil {
+				return nil, fmt.Errorf("authz: list agents by shared tags: %w", tagErr)
+			}
+			for _, id := range tagMatches {
+				if id != "" {
+					granted[id] = true
+				}
+			}
 		}
 	}
 
@@ -147,8 +169,16 @@ func LoadGrantedSet(ctx context.Context, db storage.Store, claims *auth.Claims, 
 	if err != nil {
 		return nil, err
 	}
-	for id := range grantMatches {
-		granted[id] = true
+	if grantMatches["*"] {
+		if cache != nil {
+			cache.Set(cacheKey, nil)
+		}
+		return nil, nil
+	}
+	for id, allowed := range grantMatches {
+		if allowed && id != "" {
+			granted[id] = true
+		}
 	}
 
 	// Store in cache for future requests.
