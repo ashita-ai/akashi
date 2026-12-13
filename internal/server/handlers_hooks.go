@@ -311,7 +311,7 @@ func (h *Handlers) HandleHookPreToolUse(w http.ResponseWriter, r *http.Request) 
 	}
 
 	// Fast path: in-memory check before shelling out to git.
-	allowed := false
+	var allowed bool
 	if input.AgentID != "" {
 		allowed = h.hookChecks.IsRecent(input.AgentID)
 	} else {

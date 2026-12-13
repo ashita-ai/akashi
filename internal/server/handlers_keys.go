@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"net/http"
 	"time"
 
@@ -8,7 +9,26 @@ import (
 
 	"github.com/ashita-ai/akashi/internal/auth"
 	"github.com/ashita-ai/akashi/internal/model"
+	"github.com/ashita-ai/akashi/internal/storage"
 )
+
+// canManageAgentKeys reports whether caller is allowed to create, rotate, or
+// revoke API keys for target. Callers may always manage their own keys, and
+// platform_admin may manage any agent's keys; otherwise the caller must
+// strictly outrank target (preventing an admin from minting, rotating, or
+// revoking keys for an org_owner, platform_admin, or peer admin).
+func canManageAgentKeys(caller *auth.Claims, target model.Agent) bool {
+	if caller == nil {
+		return false
+	}
+	if caller.AgentID == target.AgentID {
+		return true
+	}
+	if caller.Role == model.RolePlatformAdmin {
+		return true
+	}
+	return model.RoleRank(caller.Role) > model.RoleRank(target.Role)
+}
 
 // HandleCreateKey handles POST /v1/keys (admin-only).
 // Mints a new API key for the specified agent and returns the raw key
@@ -36,13 +56,19 @@ func (h *Handlers) HandleCreateKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Verify the target agent exists in this org.
-	if _, err := h.db.GetAgentByAgentID(r.Context(), orgID, req.AgentID); err != nil {
+	// Verify the target agent exists in this org and caller outranks it.
+	target, err := h.db.GetAgentByAgentID(r.Context(), orgID, req.AgentID)
+	if err != nil {
 		if isNotFoundError(err) {
 			writeError(w, r, http.StatusNotFound, model.ErrCodeNotFound, "agent not found")
 			return
 		}
 		h.writeInternalError(w, r, "failed to verify agent", err)
+		return
+	}
+	if !canManageAgentKeys(claims, target) {
+		writeError(w, r, http.StatusForbidden, model.ErrCodeForbidden,
+			"cannot create api key for agent with role equal to or higher than your own")
 		return
 	}
 
@@ -115,6 +141,7 @@ func (h *Handlers) HandleListKeys(w http.ResponseWriter, r *http.Request) {
 // HandleRevokeKey handles DELETE /v1/keys/{id} (admin-only).
 // Revokes a key by setting revoked_at. The key immediately stops working.
 func (h *Handlers) HandleRevokeKey(w http.ResponseWriter, r *http.Request) {
+	claims := ClaimsFromContext(r.Context())
 	orgID := OrgIDFromContext(r.Context())
 
 	keyID, err := parsePathUUID(r, "id")
@@ -123,8 +150,37 @@ func (h *Handlers) HandleRevokeKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Fetch the key and target agent to enforce role hierarchy before revoking.
+	existingKey, err := h.db.GetAPIKeyByID(r.Context(), orgID, keyID)
+	if err != nil {
+		if isNotFoundError(err) {
+			writeError(w, r, http.StatusNotFound, model.ErrCodeNotFound, "api key not found")
+			return
+		}
+		h.writeInternalError(w, r, "failed to get api key", err)
+		return
+	}
+	target, err := h.db.GetAgentByAgentID(r.Context(), orgID, existingKey.AgentID)
+	if err != nil {
+		if isNotFoundError(err) {
+			writeError(w, r, http.StatusNotFound, model.ErrCodeNotFound, "agent not found")
+			return
+		}
+		h.writeInternalError(w, r, "failed to verify agent", err)
+		return
+	}
+	if !canManageAgentKeys(claims, target) {
+		writeError(w, r, http.StatusForbidden, model.ErrCodeForbidden,
+			"cannot revoke api key for agent with role equal to or higher than your own")
+		return
+	}
+
 	audit := h.buildAuditEntry(r, orgID, "revoke_api_key", "api_key", keyID.String(), nil, nil, nil)
 	if err := h.db.RevokeAPIKeyWithAudit(r.Context(), orgID, keyID, audit); err != nil {
+		if errors.Is(err, storage.ErrAlreadyRevoked) {
+			writeError(w, r, http.StatusConflict, model.ErrCodeConflict, "api key is already revoked")
+			return
+		}
 		if isNotFoundError(err) {
 			writeError(w, r, http.StatusNotFound, model.ErrCodeNotFound, "api key not found")
 			return
@@ -159,6 +215,23 @@ func (h *Handlers) HandleRotateKey(w http.ResponseWriter, r *http.Request) {
 		h.writeInternalError(w, r, "failed to get api key", err)
 		return
 	}
+	// Enforce role hierarchy against the key's owning agent before revealing
+	// key state or rotating.
+	target, err := h.db.GetAgentByAgentID(r.Context(), orgID, oldKey.AgentID)
+	if err != nil {
+		if isNotFoundError(err) {
+			writeError(w, r, http.StatusNotFound, model.ErrCodeNotFound, "agent not found")
+			return
+		}
+		h.writeInternalError(w, r, "failed to verify agent", err)
+		return
+	}
+	if !canManageAgentKeys(claims, target) {
+		writeError(w, r, http.StatusForbidden, model.ErrCodeForbidden,
+			"cannot rotate api key for agent with role equal to or higher than your own")
+		return
+	}
+
 	if oldKey.RevokedAt != nil {
 		writeError(w, r, http.StatusConflict, model.ErrCodeConflict, "key is already revoked")
 		return

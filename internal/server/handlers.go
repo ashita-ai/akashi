@@ -137,7 +137,7 @@ func exportPageSizeOrDefault(n int) int {
 }
 
 // HandleAuthToken handles POST /auth/token.
-// Checks managed api_keys table first, falls back to agents.api_key_hash.
+// Delegates credential verification to the shared authenticateAPIKey helper.
 func (h *Handlers) HandleAuthToken(w http.ResponseWriter, r *http.Request) {
 	var req model.AuthTokenRequest
 	if err := decodeJSON(w, r, &req, h.maxRequestBodyBytes); err != nil {
@@ -145,60 +145,14 @@ func (h *Handlers) HandleAuthToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Phase 1: check managed api_keys table.
-	var matched *model.Agent
-	var matchedKeyID *uuid.UUID
-	managedKeys, err := h.db.GetActiveAPIKeysByAgentIDGlobal(r.Context(), req.AgentID)
+	matched, matchedKeyID, err := authenticateAPIKey(
+		r.Context(),
+		h.db,
+		req.AgentID,
+		req.APIKey,
+		r.Header.Get("X-Akashi-Org-ID"),
+	)
 	if err != nil {
-		h.logger.Warn("managed key lookup failed, falling through to legacy",
-			"agent_id", req.AgentID, "error", err)
-	}
-	for _, k := range managedKeys {
-		valid, verr := auth.VerifyAPIKey(req.APIKey, k.KeyHash)
-		if verr != nil || !valid {
-			continue
-		}
-		agent, err := h.db.GetAgentByAgentID(r.Context(), k.OrgID, k.AgentID)
-		if err != nil {
-			continue
-		}
-		matched = &agent
-		kid := k.ID
-		matchedKeyID = &kid
-		break
-	}
-
-	// Phase 2: fall back to legacy agents.api_key_hash.
-	if matched == nil {
-		agents, err := h.db.GetAgentsByAgentIDGlobal(r.Context(), req.AgentID)
-		if err != nil {
-			if len(managedKeys) == 0 {
-				auth.DummyVerify()
-			}
-			writeError(w, r, http.StatusUnauthorized, model.ErrCodeUnauthorized, "invalid credentials")
-			return
-		}
-
-		verified := len(managedKeys) > 0
-		for i := range agents {
-			a := &agents[i]
-			if a.APIKeyHash == nil {
-				continue
-			}
-			valid, verr := auth.VerifyAPIKey(req.APIKey, *a.APIKeyHash)
-			verified = true
-			if verr != nil || !valid {
-				continue
-			}
-			matched = a
-			break
-		}
-		if !verified {
-			auth.DummyVerify()
-		}
-	}
-
-	if matched == nil {
 		writeError(w, r, http.StatusUnauthorized, model.ErrCodeUnauthorized, "invalid credentials")
 		return
 	}
@@ -273,8 +227,12 @@ func (h *Handlers) HandleScopedToken(w http.ResponseWriter, r *http.Request) {
 
 	target, err := h.db.GetAgentByAgentID(r.Context(), orgID, req.AsAgentID)
 	if err != nil {
-		writeError(w, r, http.StatusNotFound, model.ErrCodeNotFound,
-			"agent not found: "+req.AsAgentID)
+		if isNotFoundError(err) {
+			writeError(w, r, http.StatusNotFound, model.ErrCodeNotFound,
+				"agent not found: "+req.AsAgentID)
+			return
+		}
+		h.writeInternalError(w, r, "failed to get agent", err)
 		return
 	}
 

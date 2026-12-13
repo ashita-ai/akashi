@@ -35,8 +35,31 @@ import (
 type contextKey string
 
 const (
-	contextKeyRequestID contextKey = "request_id"
+	contextKeyRequestID          contextKey = "request_id"
+	contextKeyAuthInfo           contextKey = "auth_info"
+	contextKeyPreAuthRateLimited contextKey = "pre_auth_rate_limited"
 )
+
+// requestAuthInfo is a mutable struct injected into the request context by outer
+// observability middlewares (tracingMiddleware, loggingMiddleware) and populated
+// by authMiddleware once authentication succeeds. Because Go contexts are
+// immutable downward, this allows outer middlewares to log and trace the
+// authenticated agent_id, role, and scoped_by after next.ServeHTTP returns.
+type requestAuthInfo struct {
+	AgentID  string
+	Role     model.AgentRole
+	ScopedBy string
+}
+
+// ensureRequestAuthInfo returns the existing *requestAuthInfo from ctx or
+// attaches a fresh one to a derived context.
+func ensureRequestAuthInfo(ctx context.Context) (context.Context, *requestAuthInfo) {
+	if info, ok := ctx.Value(contextKeyAuthInfo).(*requestAuthInfo); ok && info != nil {
+		return ctx, info
+	}
+	info := &requestAuthInfo{}
+	return context.WithValue(ctx, contextKeyAuthInfo, info), info
+}
 
 // touchLastSeenReq is a request to update agent last_seen and optional API key last_used_at.
 type touchLastSeenReq struct {
@@ -45,17 +68,30 @@ type touchLastSeenReq struct {
 	apiKeyID *uuid.UUID
 }
 
-// touchLastSeenCh is a bounded channel that limits concurrent TouchLastSeen
-// goroutines. A buffer of 256 provides backpressure under sustained load
-// while accommodating normal burst patterns without dropping updates.
-var touchLastSeenCh = make(chan touchLastSeenReq, 256)
+// touchLastSeenPool manages a bounded worker pool for asynchronous TouchLastSeen
+// and TouchAPIKeyLastUsed updates. Scoped per Server instance so workers exit
+// cleanly during Server.Shutdown rather than leaking package-global goroutines.
+type touchLastSeenPool struct {
+	ch     chan touchLastSeenReq
+	wg     sync.WaitGroup
+	mu     sync.RWMutex
+	closed bool
+}
 
-// StartTouchLastSeenWorkers starts n goroutines that drain touchLastSeenCh.
-// Call this once at server startup. The workers exit when the channel is closed.
-func StartTouchLastSeenWorkers(db *storage.DB, n int) {
-	for range n {
+// newTouchLastSeenPool creates and starts a bounded worker pool draining
+// TouchLastSeen updates. Returns nil when db is nil or workers <= 0.
+func newTouchLastSeenPool(db *storage.DB, workers int) *touchLastSeenPool {
+	if db == nil || workers <= 0 {
+		return nil
+	}
+	p := &touchLastSeenPool{
+		ch: make(chan touchLastSeenReq, 256),
+	}
+	for range workers {
+		p.wg.Add(1)
 		go func() {
-			for req := range touchLastSeenCh {
+			defer p.wg.Done()
+			for req := range p.ch {
 				bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				if err := db.TouchLastSeen(bgCtx, req.orgID, req.agentID); err != nil {
 					slog.Warn("failed to update agent last_seen", "agent_id", req.agentID, "error", err)
@@ -69,6 +105,41 @@ func StartTouchLastSeenWorkers(db *storage.DB, n int) {
 			}
 		}()
 	}
+	return p
+}
+
+// Enqueue submits a touch request without blocking. Drops silently if the pool
+// is nil, already closed, or its buffer is full.
+func (p *touchLastSeenPool) Enqueue(req touchLastSeenReq) {
+	if p == nil {
+		return
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.closed {
+		return
+	}
+	select {
+	case p.ch <- req:
+	default:
+		// Channel full — drop the update silently. Under sustained load
+		// this is expected; the most recent update wins anyway.
+	}
+}
+
+// Close closes the pool channel and waits for all workers to finish draining.
+// Safe to call on nil or multiple times.
+func (p *touchLastSeenPool) Close() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	if !p.closed {
+		p.closed = true
+		close(p.ch)
+	}
+	p.mu.Unlock()
+	p.wg.Wait()
 }
 
 // RequestIDFromContext extracts the request ID from the context.
@@ -124,23 +195,37 @@ func isValidRequestID(id string) bool {
 func loggingMiddleware(logger *slog.Logger, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
+		ctx, authInfo := ensureRequestAuthInfo(r.Context())
 		wrapped := &statusWriter{ResponseWriter: w, statusCode: http.StatusOK}
-		next.ServeHTTP(wrapped, r)
+		next.ServeHTTP(wrapped, r.WithContext(ctx))
 
 		attrs := []any{
 			"method", r.Method,
 			"path", r.URL.Path,
 			"status", wrapped.statusCode,
 			"duration_ms", time.Since(start).Milliseconds(),
-			"request_id", RequestIDFromContext(r.Context()),
+			"request_id", RequestIDFromContext(ctx),
 		}
-		if tid := traceIDFromContext(r.Context()); tid != "" {
+		if tid := traceIDFromContext(ctx); tid != "" {
 			attrs = append(attrs, "trace_id", tid)
 		}
-		if claims := ClaimsFromContext(r.Context()); claims != nil {
-			attrs = append(attrs, "agent_id", claims.AgentID)
-			if claims.ScopedBy != "" {
-				attrs = append(attrs, "scoped_by", claims.ScopedBy)
+		agentID := authInfo.AgentID
+		role := authInfo.Role
+		scopedBy := authInfo.ScopedBy
+		if agentID == "" {
+			if claims := ClaimsFromContext(ctx); claims != nil {
+				agentID = claims.AgentID
+				role = claims.Role
+				scopedBy = claims.ScopedBy
+			}
+		}
+		if agentID != "" {
+			attrs = append(attrs, "agent_id", agentID)
+			if role != "" {
+				attrs = append(attrs, "role", string(role))
+			}
+			if scopedBy != "" {
+				attrs = append(attrs, "scoped_by", scopedBy)
 			}
 		}
 
@@ -150,7 +235,7 @@ func loggingMiddleware(logger *slog.Logger, next http.Handler) http.Handler {
 		} else if wrapped.statusCode >= 400 {
 			level = slog.LevelWarn
 		}
-		logger.Log(r.Context(), level, "http request", attrs...)
+		logger.Log(ctx, level, "http request", attrs...)
 	})
 }
 
@@ -229,13 +314,17 @@ func routePattern(r *http.Request) string {
 // instead of the resolved URL path to avoid unbounded OTEL cardinality.
 func tracingMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Attach mutable auth info holder so inner authMiddleware can report
+		// authenticated identity back up to this outer span/metrics layer.
+		baseCtx, authInfo := ensureRequestAuthInfo(r.Context())
+
 		// Start the span with a generic name; we update it after mux dispatch
 		// once r.Pattern is populated.
-		ctx, span := tracer.Start(r.Context(), "http.request",
+		ctx, span := tracer.Start(baseCtx, "http.request",
 			trace.WithAttributes(
 				attribute.String("http.method", r.Method),
 				attribute.String("http.url", r.URL.Path),
-				attribute.String("http.request_id", RequestIDFromContext(r.Context())),
+				attribute.String("http.request_id", RequestIDFromContext(baseCtx)),
 			),
 		)
 		defer span.End()
@@ -271,12 +360,20 @@ func tracingMiddleware(next http.Handler) http.Handler {
 			attribute.String("http.status_code", statusStr),
 		}
 
-		if claims := ClaimsFromContext(ctx); claims != nil {
+		agentID := authInfo.AgentID
+		role := authInfo.Role
+		if agentID == "" {
+			if claims := ClaimsFromContext(ctx); claims != nil {
+				agentID = claims.AgentID
+				role = claims.Role
+			}
+		}
+		if agentID != "" {
 			span.SetAttributes(
-				attribute.String("akashi.agent_id", claims.AgentID),
-				attribute.String("akashi.role", string(claims.Role)),
+				attribute.String("akashi.agent_id", agentID),
+				attribute.String("akashi.role", string(role)),
 			)
-			attrs = append(attrs, attribute.String("akashi.agent_id", claims.AgentID))
+			attrs = append(attrs, attribute.String("akashi.agent_id", agentID))
 		}
 
 		// Record metrics using pre-created instruments (no per-request allocation).
@@ -308,16 +405,23 @@ func baggageMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-// authenticatedPrefixes is the positive allowlist of path prefixes that require
-// valid credentials. Every new API prefix MUST be added here — unlisted
-// prefixes default to "no auth required", which is safe (they serve only
-// static assets and public endpoints).
-var authenticatedPrefixes = []string{"/v1/", "/mcp"}
+// pathNeedsAuth returns true if the request path requires valid credentials.
+// Public endpoints such as /mcp/info (unauthenticated MCP discovery), /health,
+// /readyz, /config, /auth/*, and SPA assets return false.
+func pathNeedsAuth(p string) bool {
+	if p == "/mcp/info" {
+		return false
+	}
+	if strings.HasPrefix(p, "/v1/") {
+		return true
+	}
+	return p == "/mcp" || strings.HasPrefix(p, "/mcp/")
+}
 
 // authMiddleware validates JWT tokens or API keys and populates context with claims.
-// Only paths under authenticatedPrefixes (/v1/, /mcp) require valid credentials.
-// All other paths (SPA static assets, /auth/token, /health, etc.) pass through
-// without authentication.
+// Only paths matching pathNeedsAuth (/v1/*, /mcp, /mcp/* excluding /mcp/info)
+// require valid credentials. All other paths (SPA static assets, /auth/token,
+// /health, /mcp/info, etc.) pass through without authentication.
 //
 // Supported authorization schemes:
 //   - Bearer <jwt>           — standard JWT (fast, Ed25519 signature check)
@@ -325,17 +429,12 @@ var authenticatedPrefixes = []string{"/v1/", "/mcp"}
 //     suitable for MCP clients and machine-to-machine integrations where token
 //     refresh is impractical)
 func authMiddleware(jwtMgr *auth.JWTManager, db *storage.DB, next http.Handler) http.Handler {
+	return authMiddlewareWithTouchPool(jwtMgr, db, nil, next)
+}
+
+func authMiddlewareWithTouchPool(jwtMgr *auth.JWTManager, db *storage.DB, touchPool *touchLastSeenPool, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Only paths under authenticated prefixes require credentials.
-		// Unlisted paths (SPA static assets, client-side routes) pass through.
-		needsAuth := false
-		for _, prefix := range authenticatedPrefixes {
-			if strings.HasPrefix(r.URL.Path, prefix) {
-				needsAuth = true
-				break
-			}
-		}
-		if !needsAuth {
+		if !pathNeedsAuth(r.URL.Path) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -381,81 +480,90 @@ func authMiddleware(jwtMgr *auth.JWTManager, db *storage.DB, next http.Handler) 
 			return
 		}
 
+		if info, ok := r.Context().Value(contextKeyAuthInfo).(*requestAuthInfo); ok && info != nil {
+			info.AgentID = claims.AgentID
+			info.Role = claims.Role
+			info.ScopedBy = claims.ScopedBy
+		}
+
 		ctx := ctxutil.WithClaims(r.Context(), claims)
 
 		// Update last_seen (agent) and last_used_at (key) asynchronously.
-		// Best-effort — uses a bounded channel to prevent unbounded goroutine
-		// growth under high request rates. Dropped updates are acceptable since
-		// last_seen is a best-effort signal, not a critical-path operation.
-		select {
-		case touchLastSeenCh <- touchLastSeenReq{orgID: claims.OrgID, agentID: claims.AgentID, apiKeyID: claims.APIKeyID}:
-		default:
-			// Channel full — drop the update silently. Under sustained load
-			// this is expected; the most recent update wins anyway.
-		}
+		// Best-effort — uses the server-owned bounded worker pool.
+		touchPool.Enqueue(touchLastSeenReq{
+			orgID:    claims.OrgID,
+			agentID:  claims.AgentID,
+			apiKeyID: claims.APIKeyID,
+		})
 
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
 
 // verifyAPIKey authenticates a request using "ApiKey agent_id:secret" credentials.
-// Checks the api_keys table first (managed keys), falls back to agents.api_key_hash
-// (legacy keys). Returns synthesized claims on success.
-//
-// For managed-format keys (ak_<prefix>_<secret>), uses a prefix index lookup to
-// load at most one key before running Argon2, avoiding O(N·hash) cost on agents
-// with many keys. Non-ak_ keys fall back to the full scan (legacy handling).
-//
-// Timing-attack resistance: every code path through this function must spend
-// at least one Argon2id hash-duration of wall time, regardless of whether the
-// agent_id exists, the key format is valid, or the credentials match. This
-// prevents attackers from using response-time differences to enumerate valid
-// key prefixes or agent IDs. The mechanism has two parts:
-//
-//  1. auth.DummyVerify() calls on early-return error paths that would otherwise
-//     skip the real Argon2 comparison (e.g., malformed credential, missing agent).
-//  2. A "verified" flag that tracks whether any real Argon2 comparison ran
-//     during the managed-key or legacy-key loops. If the function reaches the
-//     end without having called auth.VerifyAPIKey at least once, it calls
-//     auth.DummyVerify() before returning.
-//
-// DO NOT add early returns that bypass both the Argon2 loops and DummyVerify —
-// doing so reintroduces a timing oracle. See also: crypto/subtle.ConstantTimeCompare
-// for the general principle of constant-time comparison.
+// Delegates to the shared authenticateAPIKey helper and synthesizes auth.Claims.
 func verifyAPIKey(ctx context.Context, db *storage.DB, credential, orgHeader string) (*auth.Claims, error) {
 	// Parse "agent_id:api_key" — agent_ids cannot contain colons (validated on creation).
 	colonIdx := strings.IndexByte(credential, ':')
 	if colonIdx < 1 || colonIdx == len(credential)-1 {
-		auth.DummyVerify() // Timing: burn Argon2 time so format errors aren't faster than auth failures.
+		_ = auth.DummyVerifyContext(ctx) // Timing: burn Argon2 time so format errors aren't faster than auth failures.
 		return nil, fmt.Errorf("invalid api key format")
 	}
 	agentID := credential[:colonIdx]
 	apiKey := credential[colonIdx+1:]
 
+	agent, keyID, err := authenticateAPIKey(ctx, db, agentID, apiKey, orgHeader)
+	if err != nil {
+		return nil, err
+	}
+	claims := &auth.Claims{
+		AgentID:  agent.AgentID,
+		OrgID:    agent.OrgID,
+		Role:     agent.Role,
+		APIKeyID: keyID,
+	}
+	claims.Subject = agent.ID.String()
+	return claims, nil
+}
+
+// authenticateAPIKey is the single shared credential verifier used by both
+// POST /auth/token (HandleAuthToken) and ApiKey header auth (verifyAPIKey).
+//
+// Checks the managed api_keys table first (using prefix index lookup for ak_
+// keys via GetAPIKeysByPrefixAndAgent so multi-org keys never collide on LIMIT 1),
+// then falls back to legacy agents.api_key_hash. Uses VerifyAPIKeyContext /
+// DummyVerifyContext so Argon2id calls respect the concurrency semaphore and
+// request cancellation.
+//
+// Timing-attack resistance: every non-canceled failure path executes at least
+// one Argon2id comparison (setting verified = true ONLY when VerifyAPIKeyContext
+// actually runs, never merely because candidate rows existed).
+func authenticateAPIKey(ctx context.Context, db *storage.DB, agentID, apiKey, orgHeader string) (*model.Agent, *uuid.UUID, error) {
+	if agentID == "" || apiKey == "" {
+		_ = auth.DummyVerifyContext(ctx)
+		return nil, nil, fmt.Errorf("invalid api key format")
+	}
+
 	var requestedOrg *uuid.UUID
-	if strings.TrimSpace(orgHeader) != "" {
-		orgID, parseErr := uuid.Parse(strings.TrimSpace(orgHeader))
+	if trimmed := strings.TrimSpace(orgHeader); trimmed != "" {
+		orgID, parseErr := uuid.Parse(trimmed)
 		if parseErr != nil {
-			auth.DummyVerify() // Timing: burn Argon2 time so org-parse errors aren't faster than auth failures.
-			return nil, fmt.Errorf("invalid org header")
+			_ = auth.DummyVerifyContext(ctx) // Timing: burn Argon2 time so org-parse errors aren't faster than auth failures.
+			return nil, nil, fmt.Errorf("invalid org header")
 		}
 		requestedOrg = &orgID
 	}
 
+	verified := false
+
 	// Phase 1: check managed api_keys table.
-	// Optimization: for ak_-format keys, use the prefix index (idx_api_keys_prefix_agent)
-	// to load at most one candidate row, then Argon2-verify only that row.
-	// For non-ak_ keys (legacy format), fall back to the full scan.
+	// Optimization: for ak_-format keys, use GetAPIKeysByPrefixAndAgent (with
+	// optional org filter) so all matching rows across orgs are checked without
+	// LIMIT 1 collisions. For non-ak_ keys (legacy format), scan active keys.
 	var managedKeys []model.APIKey
 	if prefix, _, parseErr := model.ParseRawKey(apiKey); parseErr == nil {
-		// Managed-format key: prefix pre-filter → at most one Argon2 call.
-		if k, lookupErr := db.GetAPIKeyByPrefixAndAgent(ctx, agentID, prefix); lookupErr == nil {
-			managedKeys = []model.APIKey{k}
-		}
-		// If prefix not found, managedKeys stays empty. No fallback to full scan
-		// for ak_-format keys: if it's not in api_keys, it won't be in agents either.
+		managedKeys, _ = db.GetAPIKeysByPrefixAndAgent(ctx, agentID, prefix, requestedOrg)
 	} else {
-		// Non-ak_ format: full scan for legacy keys.
 		managedKeys, _ = db.GetActiveAPIKeysByAgentIDGlobal(ctx, agentID)
 	}
 
@@ -463,8 +571,15 @@ func verifyAPIKey(ctx context.Context, db *storage.DB, credential, orgHeader str
 		if requestedOrg != nil && k.OrgID != *requestedOrg {
 			continue
 		}
-		valid, verr := auth.VerifyAPIKey(apiKey, k.KeyHash)
-		if verr != nil || !valid {
+		valid, verr := auth.VerifyAPIKeyContext(ctx, apiKey, k.KeyHash)
+		if verr != nil {
+			if errors.Is(verr, context.Canceled) || errors.Is(verr, context.DeadlineExceeded) {
+				return nil, nil, verr
+			}
+			continue
+		}
+		verified = true
+		if !valid {
 			continue
 		}
 		// Matched a managed key — look up the agent to get role and UUID.
@@ -472,61 +587,51 @@ func verifyAPIKey(ctx context.Context, db *storage.DB, credential, orgHeader str
 		if err != nil {
 			continue
 		}
-		claims := &auth.Claims{
-			AgentID:  agent.AgentID,
-			OrgID:    agent.OrgID,
-			Role:     agent.Role,
-			APIKeyID: &k.ID,
-		}
-		claims.Subject = agent.ID.String()
-		return claims, nil
+		kid := k.ID
+		return &agent, &kid, nil
 	}
 
 	// Phase 2: fall back to legacy agents.api_key_hash.
 	agents, err := db.GetAgentsByAgentIDGlobal(ctx, agentID)
 	if err != nil {
-		// Timing: if no managed-key Argon2 ran, burn Argon2 time before returning.
-		if len(managedKeys) == 0 {
-			auth.DummyVerify()
+		if !verified {
+			_ = auth.DummyVerifyContext(ctx)
 		}
-		return nil, fmt.Errorf("invalid credentials")
+		return nil, nil, fmt.Errorf("invalid credentials")
 	}
 
-	if requestedOrg == nil && len(agents) > 1 && len(managedKeys) == 0 {
-		auth.DummyVerify() // Timing: no Argon2 ran yet, burn time before returning.
-		return nil, fmt.Errorf("org header required for ambiguous agent_id")
+	if requestedOrg == nil && len(agents) > 1 && !verified {
+		_ = auth.DummyVerifyContext(ctx) // Timing: no Argon2 ran yet, burn time before returning.
+		return nil, nil, fmt.Errorf("org header required for ambiguous agent_id")
 	}
 
-	// Timing: track whether any real Argon2 comparison has run across both phases.
-	// If we reach the end of the function with verified == false, DummyVerify
-	// fills the timing gap. DO NOT remove this flag or the final DummyVerify call.
-	verified := len(managedKeys) > 0 // Phase 1 loops already called auth.VerifyAPIKey.
-	for _, a := range agents {
+	for i := range agents {
+		a := &agents[i]
 		if requestedOrg != nil && a.OrgID != *requestedOrg {
 			continue
 		}
 		if a.APIKeyHash == nil {
 			continue
 		}
-		valid, verr := auth.VerifyAPIKey(apiKey, *a.APIKeyHash)
-		verified = true
-		if verr != nil || !valid {
+		valid, verr := auth.VerifyAPIKeyContext(ctx, apiKey, *a.APIKeyHash)
+		if verr != nil {
+			if errors.Is(verr, context.Canceled) || errors.Is(verr, context.DeadlineExceeded) {
+				return nil, nil, verr
+			}
 			continue
 		}
-		claims := &auth.Claims{
-			AgentID: a.AgentID,
-			OrgID:   a.OrgID,
-			Role:    a.Role,
+		verified = true
+		if !valid {
+			continue
 		}
-		claims.Subject = a.ID.String()
-		return claims, nil
+		return a, nil, nil
 	}
 
-	// Timing: if neither phase ran a real Argon2 comparison, burn time now.
+	// Timing: if neither phase actually ran an Argon2 comparison, burn time now.
 	if !verified {
-		auth.DummyVerify()
+		_ = auth.DummyVerifyContext(ctx)
 	}
-	return nil, fmt.Errorf("invalid credentials")
+	return nil, nil, fmt.Errorf("invalid credentials")
 }
 
 // requireRole returns middleware that enforces a minimum role level.
@@ -630,16 +735,20 @@ func recoveryMiddleware(logger *slog.Logger, next http.Handler) http.Handler {
 }
 
 // clientIP returns the client IP for rate limiting. When trustProxy is true and
-// X-Forwarded-For is present, uses the leftmost (original client) IP. Otherwise
-// uses r.RemoteAddr. Only enable trustProxy when behind a trusted reverse proxy.
+// X-Forwarded-For is present, extracts the rightmost non-empty entry (the address
+// appended by the trusted reverse proxy, which cannot be spoofed by the client).
+// Otherwise uses r.RemoteAddr. Only enable trustProxy when behind a trusted
+// reverse proxy.
 func clientIP(r *http.Request, trustProxy bool) string {
 	if trustProxy {
-		if ff := r.Header.Get("X-Forwarded-For"); ff != "" {
-			// X-Forwarded-For: client, proxy1, proxy2 — leftmost is the original client.
-			if idx := strings.Index(ff, ","); idx > 0 {
-				return strings.TrimSpace(ff[:idx])
+		values := r.Header.Values("X-Forwarded-For")
+		for i := len(values) - 1; i >= 0; i-- {
+			parts := strings.Split(values[i], ",")
+			for j := len(parts) - 1; j >= 0; j-- {
+				if ip := strings.TrimSpace(parts[j]); ip != "" {
+					return ip
+				}
 			}
-			return strings.TrimSpace(ff)
 		}
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
@@ -674,9 +783,49 @@ func retryAfterSeconds(res ratelimit.Result) string {
 	return "1"
 }
 
+// preAuthRateLimitMiddleware applies IP-based rate limiting BEFORE authMiddleware
+// for requests that do not carry a Bearer JWT on authenticated routes (i.e.,
+// ApiKey requests, unauthenticated requests, and /auth/token). This prevents
+// unauthenticated or ApiKey credential floods from burning Argon2id CPU before
+// rate limiting can reject them, while preserving Bearer JWT per-agent and
+// platform_admin rate-limit semantics in the inner rateLimitMiddleware.
+func preAuthRateLimitMiddleware(limiter ratelimit.Limiter, logger *slog.Logger, trustProxy bool, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Authenticated routes using Bearer JWTs run cheap Ed25519 verification
+		// in authMiddleware and are rate-limited per-agent/key (or bypassed for
+		// platform_admin) in the inner rateLimitMiddleware.
+		authHeader := r.Header.Get("Authorization")
+		if pathNeedsAuth(r.URL.Path) && len(authHeader) >= 7 && strings.EqualFold(authHeader[:7], "Bearer ") {
+			next.ServeHTTP(w, r)
+			return
+		}
+
+		key := "ip:" + clientIP(r, trustProxy)
+		res, err := limiter.Allow(r.Context(), key)
+		if err != nil {
+			logger.Warn("pre-auth rate limiter error, permitting request",
+				"error", err,
+				"key", key,
+				"request_id", RequestIDFromContext(r.Context()))
+			next.ServeHTTP(w, r)
+			return
+		}
+		setRateLimitHeaders(w, res)
+		if !res.Allowed {
+			w.Header().Set("Retry-After", retryAfterSeconds(res))
+			writeError(w, r, http.StatusTooManyRequests, model.ErrCodeRateLimited, "rate limit exceeded")
+			return
+		}
+
+		ctx := context.WithValue(r.Context(), contextKeyPreAuthRateLimited, true)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
 // rateLimitMiddleware enforces per-key rate limiting on all requests.
-// Unauthenticated paths use IP-based keys; authenticated paths use
-// per-agent or per-API-key keys. Platform admins bypass rate limiting.
+// Unauthenticated paths use IP-based keys (skipped if already charged by
+// preAuthRateLimitMiddleware); authenticated paths use per-agent or per-API-key
+// keys. Platform admins bypass rate limiting.
 // On limiter error, the request is permitted (fail-open).
 //
 // All responses (both allowed and denied) include X-RateLimit-* headers
@@ -685,6 +834,10 @@ func rateLimitMiddleware(limiter ratelimit.Limiter, logger *slog.Logger, trustPr
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		claims := ctxutil.ClaimsFromContext(r.Context())
 		if claims == nil {
+			if already, _ := r.Context().Value(contextKeyPreAuthRateLimited).(bool); already {
+				next.ServeHTTP(w, r)
+				return
+			}
 			// Unauthenticated path — apply IP-based rate limiting to protect
 			// endpoints like /auth/token from brute-force attacks.
 			key := "ip:" + clientIP(r, trustProxy)
@@ -758,8 +911,8 @@ func corsMiddleware(allowedOrigins []string, next http.Handler) http.Handler {
 		w.Header().Set("Vary", "Origin")
 		if origin != "" && (allowAll || originSet[origin]) {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
-			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Request-ID, Idempotency-Key, X-Akashi-Session, X-Akashi-Org-ID")
-			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, PATCH, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Request-ID, Idempotency-Key, X-Akashi-Session, X-Akashi-Org-ID, X-Model")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, PATCH, OPTIONS")
 			w.Header().Set("Access-Control-Max-Age", "86400")
 		}
 		if r.Method == http.MethodOptions {
@@ -813,11 +966,13 @@ var gzipWriterPool = sync.Pool{
 
 // gzipMiddleware compresses JSON API responses for clients that accept gzip.
 // Uses BestSpeed to minimize CPU overhead on hot paths (check, trace).
+// The underlying gzip.Writer is lazily initialized on the first non-empty Write
+// so 204 No Content, 304 Not Modified, HEAD, and empty-body responses never
+// carry a Content-Encoding header or a 20-byte gzip trailer.
 func gzipMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Skip SSE streams — they use chunked transfer encoding and
-		// require unbuffered writes for real-time delivery.
-		if r.URL.Path == "/v1/subscribe" || r.URL.Path == "/mcp" {
+		// Skip SSE streams, MCP transport, and HEAD requests.
+		if r.URL.Path == "/v1/subscribe" || r.URL.Path == "/mcp" || r.Method == http.MethodHead {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -826,38 +981,102 @@ func gzipMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
-		gz := gzipWriterPool.Get().(*gzip.Writer)
-		gz.Reset(w)
+		// Preserve existing Vary headers (e.g. Vary: Origin from corsMiddleware).
+		w.Header().Add("Vary", "Accept-Encoding")
 
-		w.Header().Set("Content-Encoding", "gzip")
-		w.Header().Set("Vary", "Accept-Encoding")
-		w.Header().Del("Content-Length")
-
-		gw := &gzipResponseWriter{ResponseWriter: w, Writer: gz}
-		defer func() {
-			// Best-effort close; the response is already written so there's
-			// nothing actionable on error, but we satisfy errcheck.
-			_ = gz.Close()
-			gzipWriterPool.Put(gz)
-		}()
+		gw := &gzipResponseWriter{ResponseWriter: w}
+		defer gw.Close()
 
 		next.ServeHTTP(gw, r)
 	})
 }
 
-// gzipResponseWriter wraps http.ResponseWriter to pipe through gzip.
+// gzipResponseWriter wraps http.ResponseWriter to lazily pipe non-empty
+// response bodies through a pooled gzip.Writer.
 type gzipResponseWriter struct {
 	http.ResponseWriter
-	Writer *gzip.Writer
-}
-
-func (g *gzipResponseWriter) Write(b []byte) (int, error) {
-	return g.Writer.Write(b)
+	gz          *gzip.Writer
+	statusCode  int
+	wroteHeader bool
+	headerSent  bool
+	noBody      bool
 }
 
 func (g *gzipResponseWriter) WriteHeader(statusCode int) {
-	g.ResponseWriter.Header().Del("Content-Length")
-	g.ResponseWriter.WriteHeader(statusCode)
+	if g.wroteHeader {
+		return
+	}
+	g.wroteHeader = true
+	g.statusCode = statusCode
+	if (statusCode >= 100 && statusCode < 200) || statusCode == http.StatusNoContent || statusCode == http.StatusNotModified {
+		g.noBody = true
+		g.headerSent = true
+		g.ResponseWriter.WriteHeader(statusCode)
+	}
+}
+
+func (g *gzipResponseWriter) Write(b []byte) (int, error) {
+	if g.noBody {
+		return 0, http.ErrBodyNotAllowed
+	}
+	if len(b) == 0 {
+		return 0, nil
+	}
+	// If headers were already flushed uncompressed (e.g. Flush() called before
+	// first Write), continue writing uncompressed to match response headers.
+	if g.headerSent && g.gz == nil {
+		return g.ResponseWriter.Write(b)
+	}
+	if g.gz == nil {
+		h := g.Header()
+		h.Set("Content-Encoding", "gzip")
+		h.Del("Content-Length")
+		if h.Get("Content-Type") == "" {
+			h.Set("Content-Type", http.DetectContentType(b))
+		}
+		if !g.wroteHeader {
+			g.wroteHeader = true
+			g.statusCode = http.StatusOK
+		}
+		g.headerSent = true
+		g.ResponseWriter.WriteHeader(g.statusCode)
+
+		gz := gzipWriterPool.Get().(*gzip.Writer)
+		gz.Reset(g.ResponseWriter)
+		g.gz = gz
+	}
+	return g.gz.Write(b)
+}
+
+// Flush implements http.Flusher so streaming responses work through gzipMiddleware.
+func (g *gzipResponseWriter) Flush() {
+	if g.gz != nil {
+		_ = g.gz.Flush()
+	} else if g.wroteHeader && !g.headerSent {
+		g.headerSent = true
+		g.ResponseWriter.WriteHeader(g.statusCode)
+	}
+	if f, ok := g.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+// Unwrap returns the underlying ResponseWriter for http.ResponseController.
+func (g *gzipResponseWriter) Unwrap() http.ResponseWriter {
+	return g.ResponseWriter
+}
+
+// Close finalizes the gzip stream (if initialized) and returns the writer to
+// the pool, or flushes a deferred body-less status header.
+func (g *gzipResponseWriter) Close() {
+	if g.gz != nil {
+		_ = g.gz.Close()
+		gzipWriterPool.Put(g.gz)
+		g.gz = nil
+	} else if g.wroteHeader && !g.headerSent {
+		g.headerSent = true
+		g.ResponseWriter.WriteHeader(g.statusCode)
+	}
 }
 
 // errBodyTooLarge is returned by decodeJSON when the request body exceeds maxBytes.

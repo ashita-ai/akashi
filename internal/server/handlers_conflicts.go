@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/ashita-ai/akashi/internal/authz"
 	"github.com/ashita-ai/akashi/internal/conflicts"
 	"github.com/ashita-ai/akashi/internal/model"
 	"github.com/ashita-ai/akashi/internal/service/decisions"
@@ -59,23 +60,10 @@ func (h *Handlers) HandleListConflictGroups(w http.ResponseWriter, r *http.Reque
 	claims := ClaimsFromContext(r.Context())
 	orgID := OrgIDFromContext(r.Context())
 
-	filters := storage.ConflictGroupFilters{}
-	if dt := r.URL.Query().Get("decision_type"); dt != "" {
-		filters.DecisionType = &dt
-	}
-	if aid := r.URL.Query().Get("agent_id"); aid != "" {
-		filters.AgentID = &aid
-	}
-	if ck := r.URL.Query().Get("conflict_kind"); ck != "" {
-		if !model.ValidConflictKind(ck) {
-			writeError(w, r, http.StatusBadRequest, model.ErrCodeInvalidInput,
-				errInvalidConflictKind(ck).Error())
-			return
-		}
-		filters.ConflictKind = &ck
-	}
-	if st := r.URL.Query().Get("status"); st != "" {
-		filters.Status = &st
+	filters, err := parseConflictGroupFilters(r)
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, model.ErrCodeInvalidInput, err.Error())
+		return
 	}
 
 	limit := queryLimit(r, 25)
@@ -148,15 +136,36 @@ func (h *Handlers) HandlePatchConflict(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// If a winner is declared, validate it belongs to this conflict before
-	// touching the DB (avoids a silent no-op or cross-conflict winner reference).
-	if req.WinningDecisionID != nil {
-		conflict, cErr := h.db.GetConflict(r.Context(), id, orgID)
-		if cErr != nil || conflict == nil {
+	// Fetch the conflict upfront to enforce access control (non-admins must
+	// have access to both sides of the conflict) and validate winning_decision_id.
+	existing, cErr := h.db.GetConflict(r.Context(), id, orgID)
+	if cErr != nil {
+		if isNotFoundError(cErr) {
 			writeError(w, r, http.StatusNotFound, model.ErrCodeNotFound, "conflict not found")
 			return
 		}
-		if *req.WinningDecisionID != conflict.DecisionAID && *req.WinningDecisionID != conflict.DecisionBID {
+		h.writeInternalError(w, r, "failed to get conflict", cErr)
+		return
+	}
+	if existing == nil {
+		writeError(w, r, http.StatusNotFound, model.ErrCodeNotFound, "conflict not found")
+		return
+	}
+
+	filteredExisting, authErr := filterConflictsByAccess(r.Context(), h.db, claims, []model.DecisionConflict{*existing}, h.grantCache)
+	if authErr != nil {
+		h.writeInternalError(w, r, "authorization check failed", authErr)
+		return
+	}
+	if len(filteredExisting) == 0 {
+		writeError(w, r, http.StatusNotFound, model.ErrCodeNotFound, "conflict not found")
+		return
+	}
+
+	// If a winner is declared, validate it belongs to this conflict before
+	// touching the DB (avoids a silent no-op or cross-conflict winner reference).
+	if req.WinningDecisionID != nil {
+		if *req.WinningDecisionID != existing.DecisionAID && *req.WinningDecisionID != existing.DecisionBID {
 			writeError(w, r, http.StatusBadRequest, model.ErrCodeInvalidInput,
 				"winning_decision_id must be one of the two decisions in this conflict")
 			return
@@ -289,6 +298,29 @@ func (h *Handlers) HandleResolveConflictGroup(w http.ResponseWriter, r *http.Req
 		return
 	}
 
+	// Non-admin callers must have access to both agents in the conflict group
+	// before mutating it (return 404 without leaking group existence).
+	if !model.RoleAtLeast(claims.Role, model.RoleAdmin) {
+		members, mErr := h.db.ListConflicts(r.Context(), orgID, storage.ConflictFilters{GroupID: &groupID}, 1, 0)
+		if mErr != nil {
+			h.writeInternalError(w, r, "failed to verify conflict group access", mErr)
+			return
+		}
+		if len(members) == 0 {
+			writeError(w, r, http.StatusNotFound, model.ErrCodeNotFound, "conflict group not found")
+			return
+		}
+		allowed, authErr := filterConflictsByAccess(r.Context(), h.db, claims, members, h.grantCache)
+		if authErr != nil {
+			h.writeInternalError(w, r, "authorization check failed", authErr)
+			return
+		}
+		if len(allowed) == 0 {
+			writeError(w, r, http.StatusNotFound, model.ErrCodeNotFound, "conflict group not found")
+			return
+		}
+	}
+
 	resolvedBy := claims.ActorID()
 
 	audit := h.buildAuditEntry(r, orgID,
@@ -368,9 +400,26 @@ func (h *Handlers) HandleAdjudicateConflict(w http.ResponseWriter, r *http.Reque
 		}
 	}
 
-	// Verify the conflict exists and belongs to this org.
+	// Verify the conflict exists, belongs to this org, and caller can access both sides.
 	conflict, err := h.db.GetConflict(r.Context(), id, orgID)
-	if err != nil || conflict == nil {
+	if err != nil {
+		if isNotFoundError(err) {
+			writeError(w, r, http.StatusNotFound, model.ErrCodeNotFound, "conflict not found")
+			return
+		}
+		h.writeInternalError(w, r, "failed to get conflict", err)
+		return
+	}
+	if conflict == nil {
+		writeError(w, r, http.StatusNotFound, model.ErrCodeNotFound, "conflict not found")
+		return
+	}
+	allowedConflict, authErr := filterConflictsByAccess(r.Context(), h.db, claims, []model.DecisionConflict{*conflict}, h.grantCache)
+	if authErr != nil {
+		h.writeInternalError(w, r, "authorization check failed", authErr)
+		return
+	}
+	if len(allowedConflict) == 0 {
 		writeError(w, r, http.StatusNotFound, model.ErrCodeNotFound, "conflict not found")
 		return
 	}
@@ -413,6 +462,17 @@ func (h *Handlers) HandleAdjudicateConflict(w http.ResponseWriter, r *http.Reque
 		nil, nil,
 		map[string]any{"resolved_by": resolverAgent},
 	)
+	// Inherit project onto the created reconciliation decision when both sides
+	// share a project (or one has a project and the other is nil).
+	var agentContext map[string]any
+	if inheritedProject := inheritConflictProject(conflict.ProjectA, conflict.ProjectB); inheritedProject != "" {
+		agentContext = map[string]any{
+			"server": map[string]any{
+				"project": inheritedProject,
+			},
+		}
+	}
+
 	result, err := h.decisionSvc.AdjudicateConflictWithTrace(r.Context(), orgID, decisions.TraceInput{
 		AgentID: resolverAgent,
 		Decision: model.TraceDecision{
@@ -422,6 +482,7 @@ func (h *Handlers) HandleAdjudicateConflict(w http.ResponseWriter, r *http.Reque
 			Reasoning:    req.Reasoning,
 		},
 		SupersedesIDs: req.Supersedes,
+		AgentContext:  agentContext,
 		APIKeyID:      claims.APIKeyID,
 		AuditMeta:     h.buildAuditMeta(r, orgID),
 	}, storage.AdjudicateConflictInTraceParams{
@@ -602,6 +663,7 @@ const maxAnalyticsRangeDays = 365
 // Returns aggregated conflict metrics over a time window: summary stats,
 // breakdowns by agent pair / decision type / severity, and a daily trend.
 func (h *Handlers) HandleConflictAnalytics(w http.ResponseWriter, r *http.Request) {
+	claims := ClaimsFromContext(r.Context())
 	orgID := OrgIDFromContext(r.Context())
 
 	// Determine time range from query parameters.
@@ -665,10 +727,33 @@ func (h *Handlers) HandleConflictAnalytics(w http.ResponseWriter, r *http.Reques
 		filters.ConflictKind = &v
 	}
 
+	// Enforce grant-based authorization for non-admin callers.
+	granted, authErr := authz.LoadGrantedSet(r.Context(), h.db, claims, h.grantCache)
+	if authErr != nil {
+		h.writeInternalError(w, r, "authorization check failed", authErr)
+		return
+	}
+	if granted != nil {
+		if filters.AgentID != nil {
+			if !granted[*filters.AgentID] {
+				writeError(w, r, http.StatusForbidden, model.ErrCodeForbidden,
+					"no access to this agent's conflict analytics")
+				return
+			}
+		} else if len(granted) == 1 && claims != nil && granted[claims.AgentID] {
+			selfID := claims.AgentID
+			filters.AgentID = &selfID
+		}
+	}
+
 	analytics, err := h.db.GetConflictAnalytics(r.Context(), orgID, filters)
 	if err != nil {
 		h.writeInternalError(w, r, "failed to get conflict analytics", err)
 		return
+	}
+
+	if granted != nil {
+		analytics.ByAgentPair = filterAgentPairStatsByAccess(analytics.ByAgentPair, granted)
 	}
 
 	writeJSON(w, r, http.StatusOK, analytics)
@@ -784,6 +869,84 @@ func parseConflictFilters(r *http.Request) (storage.ConflictFilters, error) {
 		filters.Project = &proj
 	}
 	return filters, nil
+}
+
+// parseConflictGroupFilters extracts conflict group filter parameters from the
+// request query string.
+func parseConflictGroupFilters(r *http.Request) (storage.ConflictGroupFilters, error) {
+	filters := storage.ConflictGroupFilters{}
+	if dt := r.URL.Query().Get("decision_type"); dt != "" {
+		filters.DecisionType = &dt
+	}
+	if aid := r.URL.Query().Get("agent_id"); aid != "" {
+		filters.AgentID = &aid
+	}
+	if ck := r.URL.Query().Get("conflict_kind"); ck != "" {
+		if !model.ValidConflictKind(ck) {
+			return filters, errInvalidConflictKind(ck)
+		}
+		filters.ConflictKind = &ck
+	}
+	if st := r.URL.Query().Get("status"); st != "" {
+		filters.Status = &st
+	}
+	if proj := r.URL.Query().Get("project"); proj != "" {
+		filters.Project = &proj
+	}
+	if sev := r.URL.Query().Get("severity"); sev != "" {
+		filters.Severity = &sev
+	}
+	if cat := r.URL.Query().Get("category"); cat != "" {
+		filters.Category = &cat
+	}
+	detectedSince, err := queryTime(r, "detected_since")
+	if err != nil {
+		return filters, err
+	}
+	if detectedSince != nil {
+		filters.DetectedSince = detectedSince
+	}
+	return filters, nil
+}
+
+// inheritConflictProject returns the project a reconciliation decision should
+// inherit from the two conflicting sides: returns the shared project when both
+// sides match, or the non-empty side when only one side carries a project.
+// Returns "" when neither side has a project or the two sides belong to
+// different projects.
+func inheritConflictProject(projectA, projectB *string) string {
+	var a, b string
+	if projectA != nil {
+		a = *projectA
+	}
+	if projectB != nil {
+		b = *projectB
+	}
+	switch {
+	case a != "" && b != "":
+		if a == b {
+			return a
+		}
+		return ""
+	case a != "":
+		return a
+	case b != "":
+		return b
+	default:
+		return ""
+	}
+}
+
+// filterAgentPairStatsByAccess filters conflict analytics agent-pair breakdowns
+// to pairs where the caller has access to both agents.
+func filterAgentPairStatsByAccess(pairs []model.AgentPairConflictStats, granted map[string]bool) []model.AgentPairConflictStats {
+	filtered := make([]model.AgentPairConflictStats, 0, len(pairs))
+	for _, p := range pairs {
+		if granted[p.AgentA] && granted[p.AgentB] {
+			filtered = append(filtered, p)
+		}
+	}
+	return filtered
 }
 
 // invalidConflictKindMsg builds a user-facing message listing valid conflict_kind values.

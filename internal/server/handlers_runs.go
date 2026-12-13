@@ -145,7 +145,11 @@ func (h *Handlers) HandleAppendEvents(w http.ResponseWriter, r *http.Request) {
 	// Verify run exists within the caller's org and agent has access.
 	run, err := h.db.GetRun(r.Context(), orgID, runID)
 	if err != nil {
-		writeError(w, r, http.StatusNotFound, model.ErrCodeNotFound, "run not found")
+		if isNotFoundError(err) {
+			writeError(w, r, http.StatusNotFound, model.ErrCodeNotFound, "run not found")
+			return
+		}
+		h.writeInternalError(w, r, "failed to get run", err)
 		return
 	}
 
@@ -254,7 +258,11 @@ func (h *Handlers) HandleCompleteRun(w http.ResponseWriter, r *http.Request) {
 
 	run, err := h.db.GetRun(r.Context(), orgID, runID)
 	if err != nil {
-		writeError(w, r, http.StatusNotFound, model.ErrCodeNotFound, "run not found")
+		if isNotFoundError(err) {
+			writeError(w, r, http.StatusNotFound, model.ErrCodeNotFound, "run not found")
+			return
+		}
+		h.writeInternalError(w, r, "failed to get run", err)
 		return
 	}
 	if !model.RoleAtLeast(claims.Role, model.RoleAdmin) && run.AgentID != claims.AgentID {
@@ -316,7 +324,11 @@ func (h *Handlers) HandleGetRun(w http.ResponseWriter, r *http.Request) {
 
 	run, err := h.db.GetRun(r.Context(), orgID, runID)
 	if err != nil {
-		writeError(w, r, http.StatusNotFound, model.ErrCodeNotFound, "run not found")
+		if isNotFoundError(err) {
+			writeError(w, r, http.StatusNotFound, model.ErrCodeNotFound, "run not found")
+			return
+		}
+		h.writeInternalError(w, r, "failed to get run", err)
 		return
 	}
 
@@ -514,9 +526,15 @@ func (h *Handlers) buildDecisionEnrichments(
 
 	for _, d := range toEnrich {
 		g2.Go(func() error {
-			entry := h.buildSingleEnrichment(gctx2, orgID, claims, d,
+			entry, ok := h.buildSingleEnrichment(gctx2, orgID, claims, d,
 				batchLineage, &lineageDegraded,
 				batchConflicts, &conflictsDegraded)
+			if !ok {
+				// Aborted due to context cancellation — leave absent so the
+				// post-Wait cancellation pass fills a properly degraded stub
+				// instead of storing a zero-value Degraded: false entry.
+				return nil
+			}
 			mu.Lock()
 			enrichments[d.ID.String()] = entry
 			mu.Unlock()
@@ -556,6 +574,8 @@ func (h *Handlers) buildDecisionEnrichments(
 
 // buildSingleEnrichment assembles the enrichment for one decision from the
 // batch-fetched lineage/conflict data and per-decision revision queries.
+// Returns (entry, false) when aborted due to context cancellation so the caller
+// does not store a partial/zero-value non-degraded entry.
 func (h *Handlers) buildSingleEnrichment(
 	ctx context.Context,
 	orgID uuid.UUID,
@@ -565,7 +585,7 @@ func (h *Handlers) buildSingleEnrichment(
 	lineageDegraded *atomic.Bool,
 	batchConflicts map[uuid.UUID][]model.DecisionConflict,
 	conflictsDegraded *atomic.Bool,
-) decisionEnrichment {
+) (decisionEnrichment, bool) {
 	decID := d.ID
 	var entry decisionEnrichment
 
@@ -573,7 +593,7 @@ func (h *Handlers) buildSingleEnrichment(
 	// was cancelled — avoids spurious DB calls and warning logs
 	// when the client hangs up mid-enrichment.
 	if ctx.Err() != nil {
-		return entry
+		return entry, false
 	}
 
 	// isCtxErr returns true for context cancellation/deadline errors,
@@ -587,7 +607,7 @@ func (h *Handlers) buildSingleEnrichment(
 	revisions, err := h.db.GetDecisionRevisions(ctx, orgID, decID)
 	if err != nil {
 		if isCtxErr(err) {
-			return entry
+			return entry, false
 		}
 		if !isNotFoundError(err) {
 			h.logger.Warn("enrichment: failed to get revisions",
@@ -601,7 +621,7 @@ func (h *Handlers) buildSingleEnrichment(
 		revisions, filterErr := filterDecisionsByAccess(ctx, h.db, claims, revisions, h.grantCache)
 		if filterErr != nil {
 			if isCtxErr(filterErr) {
-				return entry
+				return entry, false
 			}
 			h.logger.Warn("enrichment: access filter failed for revisions",
 				"decision_id", decID, "error", filterErr)
@@ -621,10 +641,11 @@ func (h *Handlers) buildSingleEnrichment(
 		if lineage, ok := batchLineage[decID]; ok {
 			filtered, fErr := filterLineageByAccess(ctx, h.db, claims, lineage, h.grantCache)
 			if fErr != nil {
-				if !isCtxErr(fErr) {
-					h.logger.Warn("enrichment: access filter failed for lineage",
-						"decision_id", decID, "error", fErr)
+				if isCtxErr(fErr) {
+					return entry, false
 				}
+				h.logger.Warn("enrichment: access filter failed for lineage",
+					"decision_id", decID, "error", fErr)
 				entry.Lineage = storage.DecisionLineage{DecisionID: decID}
 				entry.Degraded = true
 			} else {
@@ -665,5 +686,5 @@ func (h *Handlers) buildSingleEnrichment(
 		entry.Integrity = enrichmentIntegrity{Status: status, ContentHash: d.ContentHash}
 	}
 
-	return entry
+	return entry, true
 }

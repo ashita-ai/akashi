@@ -55,10 +55,13 @@ func (h *spaHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// File not found — serve index.html for client-side routing.
-	r.URL.Path = "/"
+	// Clone the request so r.URL.Path is not mutated in place (preserving the
+	// real request path for outer logging/tracing middleware).
+	r2 := r.Clone(r.Context())
+	r2.URL.Path = "/"
 	w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	h.static.ServeHTTP(w, r)
+	h.static.ServeHTTP(w, r2)
 }
 
 // isAPIPath returns true if the path belongs to a known API prefix.
