@@ -1464,3 +1464,121 @@ func TestValidate_ZeroConflictBackfillWindowIsAllowed(t *testing.T) {
 		t.Fatalf("zero window is unbounded, not invalid: %v", err)
 	}
 }
+
+func TestLoad_CompletenessProfiles_ValidAndNormalized(t *testing.T) {
+	t.Setenv("AKASHI_COMPLETENESS_PROFILES", `{"Security":{"min_evidence":3,"alternatives_expected":true,"max_confidence_no_evidence":0.70},"custom":{"min_evidence":2}}`)
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("expected Load() to succeed with valid completeness profiles, got: %v", err)
+	}
+	if len(cfg.CompletenessProfiles) != 2 {
+		t.Fatalf("expected 2 parsed completeness profiles, got %d", len(cfg.CompletenessProfiles))
+	}
+	sec, ok := cfg.CompletenessProfiles["security"]
+	if !ok {
+		t.Fatal("expected normalized 'security' profile")
+	}
+	if sec.MinEvidence != 3 || !sec.AlternativesExpected || !floatClose(float64(sec.MaxConfidenceNoEvidence), 0.70, 1e-6) {
+		t.Fatalf("unexpected security profile: %+v", sec)
+	}
+	custom, ok := cfg.CompletenessProfiles["custom"]
+	if !ok {
+		t.Fatal("expected 'custom' profile")
+	}
+	if custom.MinEvidence != 2 || !custom.AlternativesExpected || !floatClose(float64(custom.MaxConfidenceNoEvidence), 1.0, 1e-6) {
+		t.Fatalf("unexpected custom profile (omitted fields should inherit defaults): %+v", custom)
+	}
+}
+
+func TestLoad_CompletenessProfiles_RejectsInvalid(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{"invalid json", `{not json}`},
+		{"negative min_evidence", `{"security":{"min_evidence":-1}}`},
+		{"max_confidence_no_evidence > 1", `{"security":{"max_confidence_no_evidence":1.5}}`},
+		{"empty key", `{"":{"min_evidence":1}}`},
+		{"unknown field", `{"security":{"bogus":true}}`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("AKASHI_COMPLETENESS_PROFILES", tc.raw)
+			_, err := Load()
+			if err == nil {
+				t.Fatalf("expected Load() to reject AKASHI_COMPLETENESS_PROFILES=%s", tc.raw)
+			}
+			if !contains(err.Error(), "AKASHI_COMPLETENESS_PROFILES") {
+				t.Fatalf("error should mention AKASHI_COMPLETENESS_PROFILES, got: %s", err.Error())
+			}
+		})
+	}
+}
+
+func TestValidate_CompletenessProfilesJSON_Programmatic(t *testing.T) {
+	cfg := validBaseConfig()
+	cfg.CompletenessProfilesJSON = `{"security":{"min_evidence":-2}}`
+
+	err := cfg.Validate()
+	if err == nil {
+		t.Fatal("expected Validate() to reject invalid CompletenessProfilesJSON")
+	}
+	if !contains(err.Error(), "AKASHI_COMPLETENESS_PROFILES") {
+		t.Fatalf("error should mention AKASHI_COMPLETENESS_PROFILES, got: %s", err.Error())
+	}
+}
+
+func TestLoad_ConflictScreenModelAndMaxGap_Defaults(t *testing.T) {
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() failed: %v", err)
+	}
+	if cfg.ConflictScreenModel != "" {
+		t.Fatalf("expected default ConflictScreenModel to be empty, got %q", cfg.ConflictScreenModel)
+	}
+	if cfg.ConflictMaxGap != 0 {
+		t.Fatalf("expected default ConflictMaxGap to be 0, got %v", cfg.ConflictMaxGap)
+	}
+}
+
+func TestLoad_ConflictScreenModelAndMaxGap_Overrides(t *testing.T) {
+	t.Setenv("AKASHI_CONFLICT_SCREEN_MODEL", "gpt-5-mini")
+	t.Setenv("AKASHI_CONFLICT_MAX_GAP", "72h")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() failed: %v", err)
+	}
+	if cfg.ConflictScreenModel != "gpt-5-mini" {
+		t.Fatalf("expected ConflictScreenModel %q, got %q", "gpt-5-mini", cfg.ConflictScreenModel)
+	}
+	if cfg.ConflictMaxGap != 72*time.Hour {
+		t.Fatalf("expected ConflictMaxGap 72h, got %v", cfg.ConflictMaxGap)
+	}
+}
+
+func TestLoad_ConflictMaxGap_RejectsInvalidAndNegative(t *testing.T) {
+	t.Run("invalid duration", func(t *testing.T) {
+		t.Setenv("AKASHI_CONFLICT_MAX_GAP", "three-days")
+		_, err := Load()
+		if err == nil {
+			t.Fatal("expected Load() to fail on invalid AKASHI_CONFLICT_MAX_GAP")
+		}
+		if !contains(err.Error(), "AKASHI_CONFLICT_MAX_GAP") {
+			t.Fatalf("error should mention AKASHI_CONFLICT_MAX_GAP, got: %s", err.Error())
+		}
+	})
+
+	t.Run("negative duration", func(t *testing.T) {
+		t.Setenv("AKASHI_CONFLICT_MAX_GAP", "-1h")
+		_, err := Load()
+		if err == nil {
+			t.Fatal("expected Load() to fail on negative AKASHI_CONFLICT_MAX_GAP")
+		}
+		if !contains(err.Error(), "AKASHI_CONFLICT_MAX_GAP") {
+			t.Fatalf("error should mention AKASHI_CONFLICT_MAX_GAP, got: %s", err.Error())
+		}
+	})
+}

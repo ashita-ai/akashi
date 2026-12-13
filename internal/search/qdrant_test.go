@@ -309,21 +309,20 @@ func TestBuildQdrantFilter_SessionAndContext(t *testing.T) {
 
 func TestOutboxWorkerDrain_WithoutStart(t *testing.T) {
 	// Create an OutboxWorker with nil pool and index (we will not process any batches).
-	// Call Drain without calling Start first. Drain should return promptly via the
-	// ctx.Done() path since pollLoop was never started and the done channel is never closed.
+	// Call Drain without calling Start first. Drain guards on started.Load() and
+	// must return immediately without blocking until ctx.Done().
 	w := NewOutboxWorker(nil, nil, slog.Default(), time.Second, 10)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 
-	// Drain should not panic and should return within the context deadline.
-	// Since Start was never called, cancelLoop is nil, and the done channel
-	// is never closed. Drain will hit the ctx.Done() select case.
+	start := time.Now()
 	w.Drain(ctx)
+	elapsed := time.Since(start)
 
-	// If we reach here without panic or hang, the test passes.
-	// Verify the context expired (confirming we took the timeout path).
-	assert.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
+	// Drain should return immediately, well before the 200ms context deadline.
+	assert.NoError(t, ctx.Err())
+	assert.Less(t, elapsed, 100*time.Millisecond)
 }
 
 func TestReScore_WithMatchingResults(t *testing.T) {

@@ -50,12 +50,13 @@ type Buffer struct {
 	droppedEvents atomic.Int64 // total events rejected (capacity or drain in progress)
 	draining      atomic.Bool  // true after Drain is initiated; rejects new appends
 
-	started    atomic.Bool // guards against double Start calls
-	drainOnce  sync.Once
-	flushCh    chan struct{}
-	done       chan struct{}
-	cancelLoop context.CancelFunc   // cancels the flushLoop goroutine
-	drainCh    chan context.Context // carries the drain context to flushLoop for the final flush
+	started      atomic.Bool // guards against double Start calls
+	drainOnce    sync.Once
+	walCloseOnce sync.Once // ensures WAL.Close() runs at most once, strictly after flushLoop exits
+	flushCh      chan struct{}
+	done         chan struct{}
+	cancelLoop   context.CancelFunc   // cancels the flushLoop goroutine
+	drainCh      chan context.Context // carries the drain context to flushLoop for the final flush
 }
 
 // NewBuffer creates a new event buffer. Pass wal=nil to disable WAL (existing behavior).
@@ -125,63 +126,7 @@ func (b *Buffer) Start(ctx context.Context) {
 // reserved sequences then failed a post-reserve capacity check (race with
 // another goroutine), those sequences would be consumed but never used.
 func (b *Buffer) Append(ctx context.Context, runID uuid.UUID, agentID string, orgID uuid.UUID, inputs []model.EventInput) ([]model.AgentEvent, error) {
-	if b.draining.Load() {
-		b.droppedEvents.Add(int64(len(inputs)))
-		return nil, fmt.Errorf("%w: rejecting %d new events", ErrBufferDraining, len(inputs))
-	}
-
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	if len(b.events)+len(inputs) > maxBufferCapacity {
-		b.droppedEvents.Add(int64(len(inputs)))
-		return nil, fmt.Errorf("%w (%d events), try again later", ErrBufferAtCapacity, len(b.events))
-	}
-
-	seqNums, err := b.db.ReserveSequenceNums(ctx, len(inputs))
-	if err != nil {
-		return nil, fmt.Errorf("trace: reserve sequence nums: %w", err)
-	}
-
-	now := time.Now().UTC()
-	events := make([]model.AgentEvent, len(inputs))
-	for i, input := range inputs {
-		occurredAt := now
-		if input.OccurredAt != nil {
-			occurredAt = *input.OccurredAt
-		}
-		events[i] = model.AgentEvent{
-			ID:          uuid.New(),
-			RunID:       runID,
-			OrgID:       orgID,
-			EventType:   input.EventType,
-			SequenceNum: seqNums[i],
-			OccurredAt:  occurredAt,
-			AgentID:     agentID,
-			Payload:     input.Payload,
-			CreatedAt:   now,
-		}
-	}
-
-	// Write to WAL before buffering in memory for crash durability.
-	if b.wal != nil {
-		maxLSN, err := b.wal.Write(events)
-		if err != nil {
-			return nil, fmt.Errorf("trace: wal write: %w", err)
-		}
-		b.walMaxLSN = maxLSN
-	}
-
-	b.events = append(b.events, events...)
-
-	if len(b.events) >= b.maxSize {
-		select {
-		case b.flushCh <- struct{}{}:
-		default:
-		}
-	}
-
-	return events, nil
+	return b.AppendWithAudit(ctx, runID, agentID, orgID, inputs, nil)
 }
 
 // BufferAudit enqueues an audit entry to be flushed atomically with the next
@@ -304,6 +249,9 @@ func (b *Buffer) flushLoop(ctx context.Context) {
 				}
 				cancel()
 			}
+			// Close WAL only after the final flush finishes so WAL.Close() never
+			// races with flushOnce calling CheckpointLSN.
+			b.closeWAL()
 			close(b.done)
 			return
 		case <-ticker.C:
@@ -388,11 +336,7 @@ func (b *Buffer) flushOnce(ctx context.Context) (bool, error) {
 		}
 
 		b.mu.Lock()
-		if len(b.audits) >= len(orphanedAudits) {
-			b.audits = b.audits[len(orphanedAudits):]
-		} else {
-			b.audits = nil
-		}
+		b.audits = trimBufferSlice(b.audits, len(orphanedAudits), b.maxSize)
 		b.mu.Unlock()
 
 		b.logger.Info("trace: orphaned audits flushed", "audit_entries", len(orphanedAudits))
@@ -439,21 +383,13 @@ func (b *Buffer) flushOnce(ctx context.Context) (bool, error) {
 		}
 	}
 
-	// Remove only the flushed prefix. New events appended while COPY was in
-	// progress remain queued for the next flush. Audit entries are similarly
-	// trimmed — only the snapshot we flushed is removed.
+	// Remove only the flushed prefix, zeroing vacated slots so referenced
+	// heap objects can be garbage collected and compacting over-allocated
+	// backing arrays after bursts. New events appended while COPY was in
+	// progress remain queued for the next flush.
 	b.mu.Lock()
-	if len(b.events) >= len(batch) {
-		b.events = b.events[len(batch):]
-	} else {
-		// Defensive guard: should not happen because writers only append.
-		b.events = nil
-	}
-	if len(b.audits) >= len(auditBatch) {
-		b.audits = b.audits[len(auditBatch):]
-	} else {
-		b.audits = nil
-	}
+	b.events = trimBufferSlice(b.events, len(batch), b.maxSize)
+	b.audits = trimBufferSlice(b.audits, len(auditBatch), b.maxSize)
 	b.mu.Unlock()
 
 	b.logger.Info("trace: batch flushed",
@@ -473,6 +409,15 @@ func (b *Buffer) flushOnce(ctx context.Context) (bool, error) {
 // Returns nil if all events were flushed, or an error if the drain context
 // expired with events still in the buffer (potential data loss).
 func (b *Buffer) Drain(ctx context.Context) error {
+	if !b.started.Load() {
+		b.draining.Store(true)
+		b.closeWAL()
+		if remaining := b.Len(); remaining > 0 {
+			return fmt.Errorf("trace: drain incomplete, %d entries lost", remaining)
+		}
+		return nil
+	}
+
 	b.drainOnce.Do(func() {
 		b.draining.Store(true)
 		// Send the drain context to flushLoop via channel (race-free).
@@ -486,28 +431,61 @@ func (b *Buffer) Drain(ctx context.Context) error {
 		}
 		sendCancel()
 		if b.cancelLoop != nil {
-			b.cancelLoop() // Signal flushLoop to exit; it does a final flush before closing b.done.
+			b.cancelLoop() // Signal flushLoop to exit; it does a final flush and closes WAL before closing b.done.
 		}
 	})
 	select {
 	case <-b.done:
+		// Belt-and-suspenders: flushLoop already closes the WAL before closing
+		// b.done, and closeWAL is guarded by walCloseOnce.
+		b.closeWAL()
 	case <-ctx.Done():
+		// Do NOT close b.wal here while flushLoop may still be running flushOnce
+		// and calling CheckpointLSN; flushLoop closes b.wal as soon as it exits.
 		b.logger.Error("trace: drain timed out — unflushed entries will be lost",
 			"remaining", b.Len(),
 		)
-	}
-
-	// Close WAL after drain completes (final flush may have advanced checkpoint).
-	if b.wal != nil {
-		if err := b.wal.Close(); err != nil {
-			b.logger.Warn("trace: wal close failed", "error", err)
-		}
 	}
 
 	if remaining := b.Len(); remaining > 0 {
 		return fmt.Errorf("trace: drain incomplete, %d entries lost", remaining)
 	}
 	return nil
+}
+
+// closeWAL closes the WAL at most once.
+func (b *Buffer) closeWAL() {
+	if b.wal == nil {
+		return
+	}
+	b.walCloseOnce.Do(func() {
+		if err := b.wal.Close(); err != nil {
+			b.logger.Warn("trace: wal close failed", "error", err)
+		}
+	})
+}
+
+// trimBufferSlice removes the first n elements from s, zeroing out vacated
+// elements so referenced pointers/maps can be garbage collected, and releases
+// or compacts the backing array when empty or heavily over-allocated.
+func trimBufferSlice[T any](s []T, n int, maxSize int) []T {
+	if n <= 0 {
+		return s
+	}
+	if n >= len(s) {
+		clear(s)
+		return nil
+	}
+	origCap := cap(s)
+	clear(s[:n])
+	rem := s[n:]
+	if maxSize > 0 && origCap > 2*maxSize && len(rem) < origCap/4 {
+		compacted := make([]T, len(rem))
+		copy(compacted, rem)
+		clear(rem)
+		return compacted
+	}
+	return rem
 }
 
 // registerMetrics registers observable OTEL gauges for buffer health monitoring.

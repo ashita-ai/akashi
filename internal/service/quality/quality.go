@@ -16,6 +16,11 @@
 package quality
 
 import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
 	"strings"
 
 	"github.com/ashita-ai/akashi/internal/model"
@@ -164,6 +169,78 @@ func ProfileFor(decisionType string, overrides map[string]CompletenessProfile) C
 	return DefaultProfile
 }
 
+// rawCompletenessProfile uses pointer fields so ParseCompletenessProfiles can
+// distinguish omitted JSON keys (inherit defaults) from explicit zero values
+// (e.g., min_evidence: 0 or alternatives_expected: false).
+type rawCompletenessProfile struct {
+	MinEvidence             *int     `json:"min_evidence"`
+	AlternativesExpected    *bool    `json:"alternatives_expected"`
+	MaxConfidenceNoEvidence *float64 `json:"max_confidence_no_evidence"`
+}
+
+// ParseCompletenessProfiles parses a JSON object mapping decision_type strings
+// to CompletenessProfile overrides (AKASHI_COMPLETENESS_PROFILES). Returns nil
+// for empty/whitespace input so callers can pass the result directly to
+// ProfileFor. Keys are normalized to lowercase and trimmed; empty or duplicate
+// normalized keys, unknown JSON fields, negative min_evidence, and
+// max_confidence_no_evidence outside [0.0, 1.0] are rejected.
+//
+// Omitted fields in a profile entry inherit the built-in profile for that type
+// (or DefaultProfile for custom types), so partial overrides are safe.
+func ParseCompletenessProfiles(rawJSON string) (map[string]CompletenessProfile, error) {
+	rawJSON = strings.TrimSpace(rawJSON)
+	if rawJSON == "" {
+		return nil, nil
+	}
+
+	dec := json.NewDecoder(strings.NewReader(rawJSON))
+	dec.DisallowUnknownFields()
+
+	var parsed map[string]rawCompletenessProfile
+	if err := dec.Decode(&parsed); err != nil {
+		return nil, fmt.Errorf("invalid completeness profiles JSON: %w", err)
+	}
+	// Reject trailing tokens after the top-level JSON value.
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("invalid completeness profiles JSON: unexpected trailing data")
+	}
+	if parsed == nil {
+		return nil, nil
+	}
+
+	out := make(map[string]CompletenessProfile, len(parsed))
+	for k, v := range parsed {
+		key := strings.ToLower(strings.TrimSpace(k))
+		if key == "" {
+			return nil, errors.New("completeness profiles contain empty decision_type key")
+		}
+		if _, dup := out[key]; dup {
+			return nil, fmt.Errorf("completeness profiles contain duplicate decision_type key %q", key)
+		}
+
+		profile := ProfileFor(key, nil)
+		if v.MinEvidence != nil {
+			if *v.MinEvidence < 0 {
+				return nil, fmt.Errorf("completeness profile %q: min_evidence=%d must be >= 0", k, *v.MinEvidence)
+			}
+			profile.MinEvidence = *v.MinEvidence
+		}
+		if v.AlternativesExpected != nil {
+			profile.AlternativesExpected = *v.AlternativesExpected
+		}
+		if v.MaxConfidenceNoEvidence != nil {
+			mc := *v.MaxConfidenceNoEvidence
+			if math.IsNaN(mc) || math.IsInf(mc, 0) || mc < 0 || mc > 1 {
+				return nil, fmt.Errorf("completeness profile %q: max_confidence_no_evidence=%.4f out of range [0.0, 1.0]", k, mc)
+			}
+			profile.MaxConfidenceNoEvidence = float32(mc)
+		}
+		out[key] = profile
+	}
+	return out, nil
+}
+
 // TypeExpectation defines the acceptable completeness level for a decision type.
 // Used by the health stats enrichment to flag types that fall below expectations.
 type TypeExpectation struct {
@@ -200,6 +277,18 @@ func ExpectationFor(decisionType string) TypeExpectation {
 	}
 	return TypeExpectation{ExpectedMin: 0.40}
 }
+
+// Maximum score contributions for each uniform scoring factor.
+// Shared between Score and the exact gain helper functions below so tip
+// estimates can never drift from actual scoring.
+const (
+	maxConfidenceWeight   float32 = 0.15
+	maxReasoningWeight    float32 = 0.30
+	maxAlternativesWeight float32 = 0.20
+	maxEvidenceWeight     float32 = 0.15
+	maxOutcomeWeight      float32 = 0.10
+	maxPrecedentWeight    float32 = 0.10
+)
 
 // Score computes a completeness score (0.0-1.0) for a trace decision.
 // Higher scores indicate more complete traces (more fields populated).
@@ -245,16 +334,78 @@ func Score(d model.TraceDecision, hasPrecedentRef bool) float32 {
 
 	// Factor 6: Precedent reference links this decision to a prior one (0.10).
 	if hasPrecedentRef {
-		score += 0.10
+		score += maxPrecedentWeight
 	}
 
 	return score
 }
 
+// ReasoningMaxGain returns the maximum completeness score contribution of the
+// reasoning factor (0.30). Scoring is uniform across all decision types.
+func ReasoningMaxGain() float32 {
+	return maxReasoningWeight
+}
+
+// ReasoningGain returns the exact score increase gained by expanding reasoning
+// to >100 trimmed characters (the maximum reasoning tier).
+func ReasoningGain(reasoning string) float32 {
+	return maxReasoningWeight - reasoningFactorStr(reasoning)
+}
+
+// AlternativesGain returns the exact score increase gained by raising the
+// number of alternatives with substantive rejection reasons (>20 trimmed chars)
+// from currentSubstantive to targetSubstantive. Returns 0 if currentSubstantive
+// already meets or exceeds targetSubstantive's score tier.
+func AlternativesGain(currentSubstantive, targetSubstantive int) float32 {
+	gain := alternativesFactorCount(targetSubstantive) - alternativesFactorCount(currentSubstantive)
+	if gain < 0 {
+		return 0
+	}
+	return gain
+}
+
+// CountSubstantiveRejections returns the number of alternatives that have a
+// rejection reason longer than 20 characters after trimming whitespace.
+func CountSubstantiveRejections(alts []model.TraceAlternative) int {
+	return countSubstantiveRejections(alts)
+}
+
+// EvidenceGain returns the exact score increase gained by increasing the
+// evidence count from current to target. Returns 0 if current already meets
+// or exceeds target's score tier.
+func EvidenceGain(current, target int) float32 {
+	gain := evidenceFactorCount(target) - evidenceFactorCount(current)
+	if gain < 0 {
+		return 0
+	}
+	return gain
+}
+
+// ConfidenceGain returns the exact score increase gained by adjusting current
+// confidence into the mid-range tier (0.05 < c < 0.95).
+func ConfidenceGain(current float32) float32 {
+	return maxConfidenceWeight - confidenceFactor(current)
+}
+
+// OutcomeGain returns the exact score increase gained by rewriting outcome
+// into the concise tier (21-300 trimmed chars).
+func OutcomeGain(outcome string) float32 {
+	return maxOutcomeWeight - outcomeFactor(outcome)
+}
+
+// PrecedentGain returns the exact score increase gained by attaching a
+// precedent_ref (0.10 when absent, 0 when already present).
+func PrecedentGain(hasPrecedentRef bool) float32 {
+	if hasPrecedentRef {
+		return 0
+	}
+	return maxPrecedentWeight
+}
+
 // confidenceFactor returns the confidence contribution (0, 0.10, or 0.15).
 func confidenceFactor(confidence float32) float32 {
 	if confidence > 0.05 && confidence < 0.95 {
-		return 0.15
+		return maxConfidenceWeight
 	}
 	if confidence > 0 && confidence < 1 {
 		return 0.10
@@ -268,10 +419,14 @@ func reasoningFactor(reasoning *string) float32 {
 	if reasoning == nil {
 		return 0
 	}
-	reasoningLen := len(strings.TrimSpace(*reasoning))
+	return reasoningFactorStr(*reasoning)
+}
+
+func reasoningFactorStr(reasoning string) float32 {
+	reasoningLen := len(strings.TrimSpace(reasoning))
 	switch {
 	case reasoningLen > 100:
-		return 0.30
+		return maxReasoningWeight
 	case reasoningLen > 50:
 		return 0.24
 	case reasoningLen > 20:
@@ -282,10 +437,13 @@ func reasoningFactor(reasoning *string) float32 {
 
 // alternativesFactor returns the alternatives contribution (0, 0.10, 0.15, or 0.20).
 func alternativesFactor(alts []model.TraceAlternative) float32 {
-	substantiveAlts := countSubstantiveRejections(alts)
+	return alternativesFactorCount(countSubstantiveRejections(alts))
+}
+
+func alternativesFactorCount(substantiveAlts int) float32 {
 	switch {
 	case substantiveAlts >= 3:
-		return 0.20
+		return maxAlternativesWeight
 	case substantiveAlts >= 2:
 		return 0.15
 	case substantiveAlts >= 1:
@@ -296,10 +454,14 @@ func alternativesFactor(alts []model.TraceAlternative) float32 {
 
 // evidenceFactor returns the evidence contribution (0, 0.10, or 0.15).
 func evidenceFactor(evidence []model.TraceEvidence) float32 {
-	if len(evidence) >= 2 {
-		return 0.15
+	return evidenceFactorCount(len(evidence))
+}
+
+func evidenceFactorCount(count int) float32 {
+	if count >= 2 {
+		return maxEvidenceWeight
 	}
-	if len(evidence) >= 1 {
+	if count >= 1 {
 		return 0.10
 	}
 	return 0
@@ -315,7 +477,7 @@ func outcomeFactor(outcome string) float32 {
 	case n <= 20:
 		return 0
 	case n <= 300:
-		return 0.10
+		return maxOutcomeWeight
 	case n <= 500:
 		return 0.07
 	default:
