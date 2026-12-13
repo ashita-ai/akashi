@@ -362,15 +362,49 @@ function DecisionLineageSection({ enrichments }: { enrichments?: DecisionEnrichm
 // Session context
 // ---------------------------------------------------------------------------
 
-function SessionContext({ decision }: { decision: Decision }) {
-  const ctx = decision.metadata as Record<string, unknown> | null;
-  if (!ctx) return null;
+function readString(
+  obj: Record<string, unknown> | null | undefined,
+  key: string,
+): string | undefined {
+  const val = obj?.[key];
+  return typeof val === "string" && val.length > 0 ? val : undefined;
+}
 
-  const agentContext = ctx.agent_context as Record<string, unknown> | undefined;
-  const sessionId = (ctx.session_id ?? agentContext?.session_id) as string | undefined;
-  const tool = agentContext?.tool as string | undefined;
-  const model = agentContext?.model as string | undefined;
-  const project = (ctx.project ?? agentContext?.project ?? agentContext?.repo) as string | undefined;
+function asRecord(val: unknown): Record<string, unknown> | undefined {
+  return val && typeof val === "object" && !Array.isArray(val)
+    ? (val as Record<string, unknown>)
+    : undefined;
+}
+
+export function SessionContext({ decision }: { decision: Decision }) {
+  const metadata = asRecord(decision.metadata);
+  const agentContext =
+    asRecord(decision.agent_context) ?? asRecord(metadata?.agent_context);
+  const clientCtx = asRecord(agentContext?.client);
+  const serverCtx = asRecord(agentContext?.server);
+
+  const sessionId =
+    (decision.session_id || undefined) ??
+    readString(agentContext, "session_id") ??
+    readString(clientCtx, "session_id") ??
+    readString(metadata, "session_id");
+  const tool =
+    (decision.tool || undefined) ??
+    readString(clientCtx, "tool") ??
+    readString(serverCtx, "tool") ??
+    readString(agentContext, "tool");
+  const model =
+    (decision.model || undefined) ??
+    readString(clientCtx, "model") ??
+    readString(serverCtx, "model") ??
+    readString(agentContext, "model");
+  const project =
+    (decision.project || undefined) ??
+    readString(clientCtx, "project") ??
+    readString(clientCtx, "repo") ??
+    readString(agentContext, "project") ??
+    readString(agentContext, "repo") ??
+    readString(metadata, "project");
 
   if (!sessionId && !tool && !model && !project) return null;
 

@@ -54,28 +54,35 @@ describe("Dashboard", () => {
   });
 
   it("displays decision count from API", async () => {
+    const decision = {
+      id: "d1",
+      run_id: "r1",
+      agent_id: "coder",
+      org_id: "org1",
+      decision_type: "architecture",
+      outcome: "Use PostgreSQL",
+      confidence: 0.9,
+      reasoning: null,
+      completeness_score: 0.8,
+      outcome_score: null,
+      precedent_ref: null,
+      valid_from: "2025-06-01T00:00:00Z",
+      valid_to: null,
+      transaction_time: "2025-06-01T00:00:00Z",
+      created_at: "2025-06-01T00:00:00Z",
+      metadata: null,
+    };
+
     mockFetchResponses({
+      "/v1/query": {
+        data: [decision],
+        total: 42,
+        has_more: true,
+        limit: 500,
+        offset: 0,
+      },
       "/v1/decisions/recent": {
-        data: [
-          {
-            id: "d1",
-            run_id: "r1",
-            agent_id: "coder",
-            org_id: "org1",
-            decision_type: "architecture",
-            outcome: "Use PostgreSQL",
-            confidence: 0.9,
-            reasoning: null,
-            completeness_score: 0.8,
-            outcome_score: null,
-            precedent_ref: null,
-            valid_from: "2025-06-01T00:00:00Z",
-            valid_to: null,
-            transaction_time: "2025-06-01T00:00:00Z",
-            created_at: "2025-06-01T00:00:00Z",
-            metadata: null,
-          },
-        ],
+        data: [decision],
         total: 42,
         has_more: true,
         limit: 10,
@@ -117,6 +124,116 @@ describe("Dashboard", () => {
     await waitFor(() => {
       expect(screen.getByText("42")).toBeInTheDocument();
     });
+  });
+
+  it("displays open_groups from traceHealth.conflicts and open_individual context", async () => {
+    mockFetchResponses({
+      "/v1/query": {
+        data: [],
+        total: 10,
+        has_more: false,
+        limit: 500,
+        offset: 0,
+      },
+      "/v1/decisions/recent": {
+        data: [],
+        total: 10,
+        has_more: false,
+        limit: 5,
+        offset: 0,
+      },
+      "/v1/trace-health": {
+        data: {
+          status: "needs_attention",
+          completeness: {
+            total_decisions: 10,
+            avg_completeness: 0.8,
+            below_half: 0,
+            below_third: 0,
+            with_reasoning: 10,
+            reasoning_pct: 100,
+            with_alternatives: 8,
+            alternatives_pct: 80,
+          },
+          evidence: {
+            total_decisions: 10,
+            total_records: 5,
+            avg_per_decision: 0.5,
+            with_evidence: 5,
+            without_evidence: 5,
+            coverage_pct: 50,
+          },
+          conflicts: {
+            total_groups: 9,
+            open_groups: 7,
+            total_individual: 25,
+            open_individual: 19,
+            resolved: 4,
+            false_positive: 2,
+            resolved_pct: 24,
+          },
+          gaps: [],
+        },
+        meta: { request_id: "r1", timestamp: "now" },
+      },
+    });
+
+    renderWithProviders(<Dashboard />);
+
+    await waitFor(() => {
+      expect(screen.getByText("7")).toBeInTheDocument();
+      expect(screen.getByText("19 pairs across groups")).toBeInTheDocument();
+    });
+  });
+
+  it("does not mutate analytics.by_agent_pair in place during render", async () => {
+    const frozenPairs = Object.freeze([
+      { agent_a: "alpha", agent_b: "beta", count: 2, open: 1, resolved: 1 },
+      { agent_a: "gamma", agent_b: "delta", count: 8, open: 5, resolved: 3 },
+    ]);
+
+    mockFetchResponses({
+      "/v1/query": {
+        data: [],
+        total: 0,
+        has_more: false,
+        limit: 500,
+        offset: 0,
+      },
+      "/v1/decisions/recent": {
+        data: [],
+        total: 0,
+        has_more: false,
+        limit: 5,
+        offset: 0,
+      },
+      "/v1/conflicts/analytics": {
+        data: {
+          period: { start: "2026-01-01", end: "2026-01-31" },
+          summary: {
+            total_detected: 10,
+            total_resolved: 4,
+            mean_time_to_resolution_hours: 2.5,
+            false_positive_rate: 0.1,
+          },
+          by_agent_pair: frozenPairs,
+          by_decision_type: [],
+          by_severity: [],
+          trend: [],
+        },
+        meta: { request_id: "r1", timestamp: "now" },
+      },
+    });
+
+    renderWithProviders(<Dashboard />);
+
+    await waitFor(() => {
+      expect(screen.getByText("gamma")).toBeInTheDocument();
+      expect(screen.getByText("alpha")).toBeInTheDocument();
+    });
+    // Original order in frozenPairs remains untouched.
+    expect(frozenPairs[0].agent_a).toBe("alpha");
+    expect(frozenPairs[1].agent_a).toBe("gamma");
   });
 
   it("shows empty state when no decisions exist", async () => {
