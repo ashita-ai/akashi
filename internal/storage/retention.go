@@ -375,8 +375,10 @@ func (db *DB) BatchDeleteDecisions(ctx context.Context, orgID uuid.UUID, before 
 		if agentID != nil {
 			q += fmt.Sprintf(" AND d.agent_id = $%d", n)
 			args = append(args, *agentID)
+			n++
 		}
-		q += fmt.Sprintf(" LIMIT %d", batchSize)
+		q += fmt.Sprintf(" LIMIT $%d", n)
+		args = append(args, batchSize)
 
 		rows, err := db.pool.Query(ctx, q, args...)
 		if err != nil {

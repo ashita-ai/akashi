@@ -87,6 +87,8 @@ type Config struct {
 	ConflictLLMModel              string        // Text generation model for conflict validation (e.g. "qwen3.5:9b" for Ollama).
 	ConflictOpenAIModel           string        // OpenAI model for conflict validation (default: "gpt-4o-mini"). Judge capability dominates precision: on the blind gold set, gpt-4o projects to 27% queue precision vs 8% for gpt-4o-mini.
 	ConflictScreenModel           string        // Optional stage-1 screening model for ADR-017's two-stage cascade (default: "" = disabled). When set (e.g. "gpt-5-mini"), screens candidates before confirming with AKASHI_CONFLICT_OPENAI_MODEL.
+	ConflictBindingExtraction     bool          // Extract parameter bindings from decision prose via LLM for binding conflict detection (default: false).
+	ConflictBindingModel          string        // Optional OpenAI model for binding extraction (default: "" = falls back to ConflictScreenModel or gpt-4o-mini).
 	ConflictLLMTimeout            time.Duration // Per-call deadline for one conflict-validation request (default: 15s). Reasoning models exceed this; a timeout is fail-safe (candidate skipped), so too low a value silently drops detections.
 	ConflictLLMThreads            int           // CPU threads Ollama may use per inference call (default: floor(NumCPU/3), min 1). 0 = let Ollama decide.
 	ConflictCandidateLimit        int           // Max candidates retrieved from Qdrant per decision for conflict scoring (default: 20).
@@ -294,6 +296,7 @@ func LoadUnvalidated() (Config, error) {
 		ConflictLLMModel:         envStr("AKASHI_CONFLICT_LLM_MODEL", ""),
 		ConflictOpenAIModel:      envStr("AKASHI_CONFLICT_OPENAI_MODEL", "gpt-4o-mini"),
 		ConflictScreenModel:      envStr("AKASHI_CONFLICT_SCREEN_MODEL", ""),
+		ConflictBindingModel:     envStr("AKASHI_CONFLICT_BINDING_MODEL", ""),
 		CrossEncoderURL:          envStr("AKASHI_CONFLICT_CROSS_ENCODER_URL", ""),
 		NLIURL:                   envStr("AKASHI_CONFLICT_NLI_URL", ""),
 		WALDir:                   envStr("AKASHI_WAL_DIR", "./data/wal"),
@@ -412,6 +415,7 @@ func LoadUnvalidated() (Config, error) {
 	cfg.EnableDestructiveDelete, errs = collectBool(errs, "AKASHI_ENABLE_DESTRUCTIVE_DELETE", false)
 	cfg.WALDisable, errs = collectBool(errs, "AKASHI_WAL_DISABLE", false)
 	cfg.ClaimExtractionLLM, errs = collectBool(errs, "AKASHI_CLAIM_EXTRACTION_LLM", false)
+	cfg.ConflictBindingExtraction, errs = collectBool(errs, "AKASHI_CONFLICT_BINDING_EXTRACTION", false)
 	cfg.ForceConflictRescore, errs = collectBool(errs, "AKASHI_FORCE_CONFLICT_RESCORE", false)
 	cfg.SignupEnabled, errs = collectBool(errs, "AKASHI_SIGNUP_ENABLED", false)
 	cfg.HooksEnabled, errs = collectBool(errs, "AKASHI_HOOKS_ENABLED", true)
