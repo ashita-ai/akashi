@@ -14,13 +14,26 @@ import (
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel/metric"
 
+	"github.com/ashita-ai/akashi/internal/auth"
+	"github.com/ashita-ai/akashi/internal/authz"
+	"github.com/ashita-ai/akashi/internal/model"
 	"github.com/ashita-ai/akashi/internal/storage"
 	"github.com/ashita-ai/akashi/internal/telemetry"
 )
 
-// subscriber tracks an SSE subscriber's channel and org scope.
+// SSEEvent represents a single Postgres LISTEN/NOTIFY notification before
+// delivery to SSE subscribers.
+type SSEEvent struct {
+	Channel string
+	Payload string
+}
+
+// subscriber tracks an SSE subscriber's channel, org scope, and optional
+// per-event authorization predicate. A nil allow function permits all events
+// for orgID (used for admin+ subscribers with zero per-event overhead).
 type subscriber struct {
 	orgID uuid.UUID
+	allow func(SSEEvent) bool
 }
 
 // Broker fans out Postgres LISTEN/NOTIFY messages to SSE subscribers.
@@ -134,7 +147,7 @@ func (b *Broker) Start(ctx context.Context) {
 
 		// Format as SSE event.
 		event := formatSSE(channel, payload)
-		b.broadcastToOrg(event, orgID, ok)
+		b.broadcastEvent(SSEEvent{Channel: channel, Payload: payload}, event, orgID, ok)
 	}
 }
 
@@ -165,15 +178,22 @@ func (b *Broker) listenWithRetry(ctx context.Context, ch string) error {
 // the given org. Only notifications whose payload contains a matching org_id
 // are delivered to this subscriber.
 func (b *Broker) Subscribe(orgID uuid.UUID) chan []byte {
+	return b.SubscribeWithFilter(orgID, nil)
+}
+
+// SubscribeWithFilter returns a channel that receives SSE-formatted events
+// scoped to the given org and permitted by allow. When allow is nil, all
+// events for orgID are delivered (admin+ fast path).
+func (b *Broker) SubscribeWithFilter(orgID uuid.UUID, allow func(SSEEvent) bool) chan []byte {
 	ch := make(chan []byte, 64) // Buffer to avoid blocking the broadcast loop.
 	b.mu.Lock()
-	b.subscribers[ch] = subscriber{orgID: orgID}
+	b.subscribers[ch] = subscriber{orgID: orgID, allow: allow}
 	b.mu.Unlock()
 	return ch
 }
 
 // Unsubscribe removes a subscriber channel and closes it.
-// The close is performed under the lock to prevent a race with broadcastToOrg
+// The close is performed under the lock to prevent a race with broadcastEvent
 // sending on a channel that has been deleted from the map but not yet closed.
 func (b *Broker) Unsubscribe(ch chan []byte) {
 	b.mu.Lock()
@@ -182,14 +202,26 @@ func (b *Broker) Unsubscribe(ch chan []byte) {
 	b.mu.Unlock()
 }
 
-// broadcastToOrg sends an event only to subscribers belonging to the given org.
+// broadcastToOrg parses the SSE-formatted event and broadcasts it to matching
+// subscribers in the given org.
+func (b *Broker) broadcastToOrg(event []byte, orgID uuid.UUID, hasOrgID bool) {
+	b.broadcastEvent(parseSSEEvent(event), event, orgID, hasOrgID)
+}
+
+type filteredSubscriber struct {
+	ch    chan []byte
+	allow func(SSEEvent) bool
+}
+
+// broadcastEvent sends an event only to subscribers belonging to the given org
+// whose optional filter predicate allows ev.
 // hasOrgID must be true for the event to be routed; false means the org_id
 // could not be parsed and the event is dropped rather than leaked to all tenants.
 // The zero UUID is a valid org_id (used by the default org in single-tenant
 // deployments), so hasOrgID is the authoritative parse-success indicator.
 // Slow subscribers that have a full buffer are skipped to prevent one slow
 // client from blocking all others.
-func (b *Broker) broadcastToOrg(event []byte, orgID uuid.UUID, hasOrgID bool) {
+func (b *Broker) broadcastEvent(ev SSEEvent, event []byte, orgID uuid.UUID, hasOrgID bool) {
 	if !hasOrgID {
 		b.logger.Warn("broker: dropping event with unparseable org_id")
 		if b.droppedEvents != nil {
@@ -198,25 +230,177 @@ func (b *Broker) broadcastToOrg(event []byte, orgID uuid.UUID, hasOrgID bool) {
 		return
 	}
 
-	b.mu.RLock()
-	defer b.mu.RUnlock()
+	var toCheck []filteredSubscriber
 
+	b.mu.RLock()
 	for ch, sub := range b.subscribers {
 		if sub.orgID != orgID {
 			continue
 		}
-		select {
-		case ch <- event:
-		default:
-			b.logger.Warn("broker: dropped event for slow subscriber",
-				"org_id", orgID,
-				"buffer_cap", cap(ch),
-				"event_size", len(event))
-			if b.droppedEvents != nil {
-				b.droppedEvents.Add(context.Background(), 1)
-			}
+		if sub.allow == nil {
+			b.trySend(ch, event, orgID)
+			continue
+		}
+		toCheck = append(toCheck, filteredSubscriber{ch: ch, allow: sub.allow})
+	}
+	b.mu.RUnlock()
+
+	if len(toCheck) == 0 {
+		return
+	}
+
+	// Evaluate per-subscriber predicates outside b.mu so a grant-cache miss
+	// (database lookup) never blocks Subscribe or Unsubscribe.
+	var approved []chan []byte
+	for _, sub := range toCheck {
+		if sub.allow(ev) {
+			approved = append(approved, sub.ch)
 		}
 	}
+	if len(approved) == 0 {
+		return
+	}
+
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	for _, ch := range approved {
+		if _, exists := b.subscribers[ch]; !exists {
+			continue
+		}
+		b.trySend(ch, event, orgID)
+	}
+}
+
+func (b *Broker) trySend(ch chan []byte, event []byte, orgID uuid.UUID) {
+	select {
+	case ch <- event:
+	default:
+		b.logger.Warn("broker: dropped event for slow subscriber",
+			"org_id", orgID,
+			"buffer_cap", cap(ch),
+			"event_size", len(event))
+		if b.droppedEvents != nil {
+			b.droppedEvents.Add(context.Background(), 1)
+		}
+	}
+}
+
+// newSSEEventFilter builds a per-subscriber SSE event predicate for claims.
+//   - admin+: returns nil (unrestricted within org, zero per-event overhead).
+//   - nil claims: returns a deny-all predicate (fail-closed).
+//   - non-admin (agent/reader): extracts agent identifiers from the event JSON
+//     payload and verifies all involved agents against authz.LoadGrantedSet.
+//     Events with no recognized agent fields or lookup errors are dropped
+//     (fail-closed).
+func newSSEEventFilter(
+	subCtx context.Context,
+	store storage.Store,
+	claims *auth.Claims,
+	cache *authz.GrantCache,
+	logger *slog.Logger,
+) func(SSEEvent) bool {
+	if claims == nil {
+		return func(SSEEvent) bool { return false }
+	}
+	if model.RoleAtLeast(claims.Role, model.RoleAdmin) {
+		return nil
+	}
+
+	return func(ev SSEEvent) bool {
+		agents, ok := extractEventAgents(ev)
+		if !ok || store == nil {
+			return false
+		}
+		checkCtx, cancel := context.WithTimeout(subCtx, 2*time.Second)
+		defer cancel()
+		granted, err := authz.LoadGrantedSet(checkCtx, store, claims, cache)
+		if err != nil {
+			if logger != nil {
+				logger.Warn("broker: grant lookup failed for SSE subscriber, dropping event",
+					"agent_id", claims.AgentID,
+					"org_id", claims.OrgID,
+					"error", err)
+			}
+			return false
+		}
+		return agentsAllowedByGrants(agents, granted)
+	}
+}
+
+// extractEventAgents parses the JSON payload of an SSE event and returns the
+// agent ID(s) involved in the event. Fails closed (returns false) if the JSON
+// is malformed or lacks recognized non-empty agent fields:
+//   - ChannelConflicts: requires BOTH agent_a and agent_b.
+//   - ChannelDecisions: requires agent_id.
+//   - Other channels: requires both agent_a & agent_b if either is present,
+//     otherwise agent_id.
+func extractEventAgents(ev SSEEvent) ([]string, bool) {
+	var p struct {
+		AgentID string `json:"agent_id"`
+		AgentA  string `json:"agent_a"`
+		AgentB  string `json:"agent_b"`
+	}
+	if err := json.Unmarshal([]byte(ev.Payload), &p); err != nil {
+		return nil, false
+	}
+
+	switch ev.Channel {
+	case storage.ChannelConflicts:
+		if p.AgentA != "" && p.AgentB != "" {
+			return []string{p.AgentA, p.AgentB}, true
+		}
+		return nil, false
+	case storage.ChannelDecisions:
+		if p.AgentID != "" {
+			return []string{p.AgentID}, true
+		}
+		return nil, false
+	default:
+		if p.AgentA != "" || p.AgentB != "" {
+			if p.AgentA != "" && p.AgentB != "" {
+				return []string{p.AgentA, p.AgentB}, true
+			}
+			return nil, false
+		}
+		if p.AgentID != "" {
+			return []string{p.AgentID}, true
+		}
+		return nil, false
+	}
+}
+
+// agentsAllowedByGrants reports whether every agent in agents is permitted by
+// granted (where a nil granted map represents unrestricted/wildcard access).
+func agentsAllowedByGrants(agents []string, granted map[string]bool) bool {
+	if len(agents) == 0 {
+		return false
+	}
+	if granted == nil {
+		return true
+	}
+	for _, a := range agents {
+		if a == "" || !granted[a] {
+			return false
+		}
+	}
+	return true
+}
+
+// parseSSEEvent extracts the event name and data payload from a formatted SSE
+// frame produced by formatSSE.
+func parseSSEEvent(raw []byte) SSEEvent {
+	var ev SSEEvent
+	var dataLines []string
+	for _, line := range strings.Split(string(raw), "\n") {
+		switch {
+		case strings.HasPrefix(line, "event: "):
+			ev.Channel = strings.TrimPrefix(line, "event: ")
+		case strings.HasPrefix(line, "data: "):
+			dataLines = append(dataLines, strings.TrimPrefix(line, "data: "))
+		}
+	}
+	ev.Payload = strings.Join(dataLines, "\n")
+	return ev
 }
 
 // extractOrgID parses the notification payload JSON to extract the org_id field.

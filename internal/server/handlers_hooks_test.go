@@ -1,12 +1,16 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -597,6 +601,7 @@ func TestHandleHookPreToolUse_EmptyProjectBypass(t *testing.T) {
 		body := fmt.Sprintf(`{"session_id":"sess-1","agent_id":"agent-a","tool_name":"Edit","tool_input":{},"cwd":%q}`, dir)
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest("POST", "/hooks/pre-tool-use", strings.NewReader(body))
+		req.RemoteAddr = "127.0.0.1:54321"
 		h.HandleHookPreToolUse(rec, req)
 
 		var resp hookResponse
@@ -612,6 +617,7 @@ func TestHandleHookPreToolUse_EmptyProjectBypass(t *testing.T) {
 		body := fmt.Sprintf(`{"session_id":"sess-1","agent_id":"agent-a","tool_name":"Edit","tool_input":{},"cwd":%q}`, dir)
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest("POST", "/hooks/pre-tool-use", strings.NewReader(body))
+		req.RemoteAddr = "127.0.0.1:54321"
 		h.HandleHookPreToolUse(rec, req)
 
 		var resp hookResponse
@@ -632,6 +638,7 @@ func TestHandleHookPostToolUse_TraceClearsEmptyProject(t *testing.T) {
 	body := fmt.Sprintf(`{"session_id":"sess-1","agent_id":"agent-a","tool_name":"mcp__akashi__akashi_trace","tool_input":{},"cwd":%q}`, dir)
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest("POST", "/hooks/post-tool-use", strings.NewReader(body))
+	req.RemoteAddr = "127.0.0.1:54321"
 	h.HandleHookPostToolUse(rec, req)
 
 	assert.False(t, h.hookChecks.IsProjectEmpty(project), "project should no longer be empty after trace")
@@ -819,8 +826,10 @@ func TestHandlePostCommit_NoMessageParsed(t *testing.T) {
 }
 
 func TestGitRepoNameFromPath_ValidRepo(t *testing.T) {
-	// Test with the current repo (should return a non-empty name)
-	name := gitRepoNameFromPath(".")
+	// Test with the current repo using an absolute path (relative paths are rejected).
+	wd, err := os.Getwd()
+	require.NoError(t, err)
+	name := gitRepoNameFromPath(wd)
 	// This may or may not work depending on the test environment
 	// At minimum, it should not panic
 	_ = name
@@ -877,9 +886,13 @@ func TestGitCommitSubject_InvalidPath(t *testing.T) {
 }
 
 func TestGitCommitSubject_CurrentRepo(t *testing.T) {
-	// Running in a real git repo should return the latest commit subject.
-	subject := gitCommitSubject(".")
+	// Running in a real git repo with an absolute path should return the latest commit subject.
+	wd, err := os.Getwd()
+	require.NoError(t, err)
+	subject := gitCommitSubject(wd)
 	assert.NotEmpty(t, subject, "current repo should have at least one commit")
+	// Relative paths must be rejected by CWD validation.
+	assert.Empty(t, gitCommitSubject("."), "relative cwd must be rejected")
 }
 
 func TestGitDiffNameOnly_EmptyCWD(t *testing.T) {
@@ -907,9 +920,11 @@ func TestGitBranchTask_InvalidPath(t *testing.T) {
 }
 
 func TestGitBranchTask_CurrentRepo(t *testing.T) {
-	// Running in a real git repo should return something non-empty
-	// (unless detached HEAD in CI). Just verify no panic.
-	_ = gitBranchTask(".")
+	// Running in a real git repo with an absolute path should not panic.
+	wd, err := os.Getwd()
+	require.NoError(t, err)
+	_ = gitBranchTask(wd)
+	assert.Empty(t, gitBranchTask("."), "relative cwd must be rejected")
 }
 
 func TestSuggestedTaskLabel(t *testing.T) {
@@ -1238,4 +1253,195 @@ func TestHandleHookPostToolUse_GitCommitNoWarningWhenTraceSucceeded(t *testing.T
 	require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
 	require.NotNil(t, resp.HookSpecificOutput)
 	assert.NotContains(t, resp.HookSpecificOutput.Message, "WARNING")
+}
+
+func TestValidateHookCWD(t *testing.T) {
+	dir := t.TempDir()
+	filePath := filepath.Join(dir, "not-a-dir.txt")
+	require.NoError(t, os.WriteFile(filePath, []byte("hi"), 0o600))
+
+	tests := []struct {
+		name   string
+		cwd    string
+		wantOK bool
+	}{
+		{name: "valid existing directory", cwd: dir, wantOK: true},
+		{name: "valid directory with trailing slash", cwd: dir + string(filepath.Separator), wantOK: true},
+		{name: "empty string", cwd: "", wantOK: false},
+		{name: "relative dot", cwd: ".", wantOK: false},
+		{name: "relative path", cwd: "internal/server", wantOK: false},
+		{name: "relative parent traversal", cwd: "../server", wantOK: false},
+		{name: "absolute with parent traversal", cwd: filepath.Join(dir, "sub") + "/../..", wantOK: false},
+		{name: "absolute with embedded dotdot", cwd: dir + "/../" + filepath.Base(dir), wantOK: false},
+		{name: "contains NUL byte", cwd: dir + "\x00", wantOK: false},
+		{name: "nonexistent path", cwd: filepath.Join(dir, "does-not-exist"), wantOK: false},
+		{name: "regular file not directory", cwd: filePath, wantOK: false},
+		{name: "flag-like string", cwd: "--exec=evil", wantOK: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := validateHookCWD(tt.cwd)
+			assert.Equal(t, tt.wantOK, ok, "cwd=%q", tt.cwd)
+			if tt.wantOK {
+				assert.Equal(t, filepath.Clean(tt.cwd), got)
+			} else {
+				assert.Empty(t, got)
+			}
+		})
+	}
+}
+
+func TestHookRemoteNonLoopbackSkipsLocalGit(t *testing.T) {
+	dir := makeTestGitRepo(t)
+	localProject := inferProjectFromCWD(dir)
+	require.Equal(t, "test-repo", localProject)
+
+	t.Run("remote hook ignores local cwd and denies when repo_url is absent", func(t *testing.T) {
+		h := &Handlers{hookChecks: newHookCheckStore()}
+		h.hookChecks.MarkProjectEmpty(localProject)
+
+		body := fmt.Sprintf(`{"session_id":"sess-r1","agent_id":"agent-a","tool_name":"Edit","tool_input":{},"cwd":%q}`, dir)
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest("POST", "/hooks/pre-tool-use", strings.NewReader(body))
+		req.RemoteAddr = "203.0.113.10:54321"
+		h.HandleHookPreToolUse(rec, req)
+
+		var resp hookResponse
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
+		require.NotNil(t, resp.HookSpecificOutput)
+		assert.Equal(t, "deny", resp.HookSpecificOutput.PermissionDecision,
+			"remote hook must not execute local git -C on untrusted cwd")
+	})
+
+	t.Run("remote hook uses repo_url instead of local cwd", func(t *testing.T) {
+		h := &Handlers{hookChecks: newHookCheckStore()}
+		h.hookChecks.MarkProjectEmpty("remote-proj")
+
+		body := fmt.Sprintf(
+			`{"session_id":"sess-r2","agent_id":"agent-a","tool_name":"Edit","tool_input":{},"cwd":%q,"repo_url":"https://github.com/org/remote-proj.git"}`,
+			dir,
+		)
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest("POST", "/hooks/pre-tool-use", strings.NewReader(body))
+		req.RemoteAddr = "203.0.113.10:54321"
+		h.HandleHookPreToolUse(rec, req)
+
+		var resp hookResponse
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
+		assert.True(t, resp.Continue, "remote hook should resolve project from repo_url")
+		assert.True(t, resp.SuppressOutput)
+	})
+
+	t.Run("proxied remote client behind loopback proxy skips local git", func(t *testing.T) {
+		h := &Handlers{hookChecks: newHookCheckStore(), trustProxy: true}
+		h.hookChecks.MarkProjectEmpty(localProject)
+
+		body := fmt.Sprintf(`{"session_id":"sess-r3","agent_id":"agent-a","tool_name":"Edit","tool_input":{},"cwd":%q}`, dir)
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest("POST", "/hooks/pre-tool-use", strings.NewReader(body))
+		req.RemoteAddr = "127.0.0.1:54321"
+		req.Header.Set("X-Forwarded-For", "203.0.113.20")
+		h.HandleHookPreToolUse(rec, req)
+
+		var resp hookResponse
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
+		require.NotNil(t, resp.HookSpecificOutput)
+		assert.Equal(t, "deny", resp.HookSpecificOutput.PermissionDecision)
+	})
+
+	t.Run("remote post-commit does not pass local cwd to autoTraceCommit", func(t *testing.T) {
+		wd, err := os.Getwd()
+		require.NoError(t, err)
+		require.NotEmpty(t, gitCommitSubject(wd), "precondition: current repo has a commit")
+
+		var gotLocalCWD, gotMsg string
+		done := make(chan struct{})
+		h := NewHandlers(HandlersDeps{Logger: quietLogger(), AutoTrace: true})
+		h.autoTraceFn = func(_ hookPostToolUseInput, localCWD, commitMsg string) {
+			gotLocalCWD = localCWD
+			gotMsg = commitMsg
+			close(done)
+		}
+
+		body := fmt.Sprintf(
+			`{"session_id":"sess-r4","tool_name":"Bash","tool_input":{"command":"git commit -m 'remote commit msg'"},"cwd":%q,"repo_url":"https://github.com/org/remote-proj.git"}`,
+			wd,
+		)
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest("POST", "/hooks/post-tool-use", strings.NewReader(body))
+		req.RemoteAddr = "203.0.113.10:54321"
+		h.HandleHookPostToolUse(rec, req)
+
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for autoTraceFn")
+		}
+		assert.Empty(t, gotLocalCWD, "remote post-commit must pass empty localCWD")
+		assert.Equal(t, "remote commit msg", gotMsg, "remote post-commit should fall back to command message instead of running local git log")
+		require.NoError(t, h.WaitHooks(context.Background()))
+	})
+}
+
+func TestAutoTraceCommit_BoundedConcurrencyAndWaitHooks(t *testing.T) {
+	gate := make(chan struct{})
+	started := make(chan struct{}, maxHookAutoTraceConcurrency+2)
+	var running atomic.Int32
+	var maxObserved atomic.Int32
+
+	h := NewHandlers(HandlersDeps{Logger: quietLogger(), AutoTrace: true})
+	h.autoTraceFn = func(_ hookPostToolUseInput, _, _ string) {
+		cur := running.Add(1)
+		for {
+			prev := maxObserved.Load()
+			if cur <= prev || maxObserved.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		started <- struct{}{}
+		<-gate
+		running.Add(-1)
+	}
+
+	postCommit := func() hookResponse {
+		body := `{"session_id":"sess-c","tool_name":"Bash","tool_input":{"command":"git commit -m 'bounded'"},"cwd":"/tmp"}`
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest("POST", "/hooks/post-tool-use", strings.NewReader(body))
+		req.RemoteAddr = "127.0.0.1:54321"
+		h.HandleHookPostToolUse(rec, req)
+		var resp hookResponse
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
+		return resp
+	}
+
+	// Fill all maxHookAutoTraceConcurrency slots.
+	for range maxHookAutoTraceConcurrency {
+		resp := postCommit()
+		require.NotNil(t, resp.HookSpecificOutput)
+		assert.Contains(t, resp.HookSpecificOutput.Message, "auto-traced commit")
+	}
+	for range maxHookAutoTraceConcurrency {
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for auto-trace workers to start")
+		}
+	}
+
+	// Next commit while saturated must be dropped without blocking and fall back to manual trace hint.
+	overflow := postCommit()
+	require.NotNil(t, overflow.HookSpecificOutput)
+	assert.Contains(t, overflow.HookSpecificOutput.Message, "akashi_trace")
+	assert.Equal(t, int32(maxHookAutoTraceConcurrency), maxObserved.Load())
+
+	// WaitHooks respects context timeout while goroutines are still blocked.
+	shortCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	assert.ErrorIs(t, h.WaitHooks(shortCtx), context.DeadlineExceeded)
+
+	// Unblock all workers and verify WaitHooks drains cleanly.
+	close(gate)
+	require.NoError(t, h.WaitHooks(context.Background()))
+	assert.Equal(t, int32(0), running.Load())
 }

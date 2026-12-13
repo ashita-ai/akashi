@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -45,6 +46,13 @@ type Handlers struct {
 	decisionHooks []DecisionHook
 	// hookChecks tracks when each IDE session last called akashi_check.
 	hookChecks *hookCheckStore
+	// hookSem bounds concurrent background auto-trace goroutines spawned by
+	// POST /hooks/post-tool-use.
+	hookSem chan struct{}
+	// hookWg tracks in-flight background auto-trace goroutines drained by Shutdown.
+	hookWg sync.WaitGroup
+	// autoTraceFn overrides autoTraceCommit in tests when non-nil.
+	autoTraceFn func(input hookPostToolUseInput, localCWD, commitMsg string)
 	// autoTrace enables automatic decision tracing on git commits via IDE hooks.
 	autoTrace bool
 	// signupLimiter enforces a tight per-IP rate limit on POST /auth/signup.
@@ -114,6 +122,7 @@ func NewHandlers(d HandlersDeps) *Handlers {
 		retentionInterval:           d.RetentionInterval,
 		decisionHooks:               d.DecisionHooks,
 		hookChecks:                  newHookCheckStore(),
+		hookSem:                     make(chan struct{}, maxHookAutoTraceConcurrency),
 		autoTrace:                   d.AutoTrace,
 		trustProxy:                  d.TrustProxy,
 		resolutionRecorder:          d.ResolutionRecorder,
@@ -311,7 +320,8 @@ func (h *Handlers) HandleSubscribe(w http.ResponseWriter, r *http.Request) {
 	_ = rc.SetWriteDeadline(time.Time{})
 
 	orgID := OrgIDFromContext(r.Context())
-	ch := h.broker.Subscribe(orgID)
+	claims := ClaimsFromContext(r.Context())
+	ch := h.broker.SubscribeWithFilter(orgID, h.sseEventFilter(r.Context(), claims))
 	defer h.broker.Unsubscribe(ch)
 
 	keepalive := time.NewTicker(15 * time.Second)
@@ -337,6 +347,14 @@ func (h *Handlers) HandleSubscribe(w http.ResponseWriter, r *http.Request) {
 			flusher.Flush()
 		}
 	}
+}
+
+func (h *Handlers) sseEventFilter(subCtx context.Context, claims *auth.Claims) func(SSEEvent) bool {
+	var store storage.Store
+	if h.db != nil {
+		store = h.db
+	}
+	return newSSEEventFilter(subCtx, store, claims, h.grantCache, h.logger)
 }
 
 // HandleHealth handles GET /health.
