@@ -20,16 +20,24 @@ const migrationAdvisoryLockKey int64 = 9021001
 // This is a simple forward-only migration runner for development and testing.
 // Production should use Atlas for proper migration management.
 func (db *DB) RunMigrations(ctx context.Context, migrationsFS fs.FS) error {
+	// Pin a dedicated connection for the session-scoped advisory lock so
+	// pg_try_advisory_lock and pg_advisory_unlock always run on the same session.
+	lockConn, err := db.pool.Acquire(ctx)
+	if err != nil {
+		return fmt.Errorf("storage: acquire connection for migration advisory lock: %w", err)
+	}
+	defer lockConn.Release()
+
 	// Ensure only one process runs migrations at a time.
 	var gotLock bool
-	if err := db.pool.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, migrationAdvisoryLockKey).Scan(&gotLock); err != nil {
+	if err := lockConn.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, migrationAdvisoryLockKey).Scan(&gotLock); err != nil {
 		return fmt.Errorf("storage: acquire migration advisory lock: %w", err)
 	}
 	if !gotLock {
 		return fmt.Errorf("storage: migrations already running in another process")
 	}
 	defer func() {
-		if _, err := db.pool.Exec(context.Background(), `SELECT pg_advisory_unlock($1)`, migrationAdvisoryLockKey); err != nil {
+		if _, err := lockConn.Exec(context.Background(), `SELECT pg_advisory_unlock($1)`, migrationAdvisoryLockKey); err != nil {
 			db.logger.Warn("migration advisory unlock failed", "error", err)
 		}
 	}()

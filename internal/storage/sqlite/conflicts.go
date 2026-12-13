@@ -75,8 +75,16 @@ func conflictGroupWhere(orgID uuid.UUID, filters storage.ConflictGroupFilters) (
 		args = append(args, *filters.ConflictKind)
 	}
 	if filters.Project != nil {
-		conds = append(conds, "EXISTS (SELECT 1 FROM scored_conflicts sc_p WHERE sc_p.group_id = cg.id AND (sc_p.project_a = ? OR sc_p.project_b = ?))")
+		conds = append(conds, "EXISTS (SELECT 1 FROM scored_conflicts sc_p WHERE sc_p.group_id = cg.id AND sc_p.org_id = cg.org_id AND (sc_p.project_a = ? OR sc_p.project_b = ?))")
 		args = append(args, *filters.Project, *filters.Project)
+	}
+	if filters.Severity != nil {
+		conds = append(conds, "EXISTS (SELECT 1 FROM scored_conflicts sc_s WHERE sc_s.group_id = cg.id AND sc_s.org_id = cg.org_id AND sc_s.severity = ?)")
+		args = append(args, *filters.Severity)
+	}
+	if filters.Category != nil {
+		conds = append(conds, "EXISTS (SELECT 1 FROM scored_conflicts sc_c WHERE sc_c.group_id = cg.id AND sc_c.org_id = cg.org_id AND sc_c.category = ?)")
+		args = append(args, *filters.Category)
 	}
 	if filters.DetectedSince != nil {
 		// last_detected_at is written by the column DEFAULT (datetime('now'),
@@ -436,6 +444,9 @@ func (l *LiteDB) UpdateConflictStatusWithAudit(ctx context.Context, id, orgID uu
 		uuidStr(id), uuidStr(orgID),
 	).Scan(&oldStatus, &decAIDStr, &decBIDStr)
 	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", fmt.Errorf("sqlite: conflict: %w", storage.ErrNotFound)
+		}
 		return "", fmt.Errorf("sqlite: get old conflict status: %w", err)
 	}
 
@@ -447,18 +458,19 @@ func (l *LiteDB) UpdateConflictStatusWithAudit(ctx context.Context, id, orgID uu
 		}
 	}
 
+	nowStr := timeStr(time.Now().UTC())
 	switch status {
 	case "resolved", "false_positive":
 		var winIDVal any
-		if winningDecisionID != nil {
+		if status == "resolved" && winningDecisionID != nil {
 			winIDVal = uuidStr(*winningDecisionID)
 		}
 		_, err = tx.ExecContext(ctx,
 			`UPDATE scored_conflicts
-			 SET status = ?, resolved_by = ?, resolved_at = datetime('now'),
+			 SET status = ?, resolved_by = ?, resolved_at = ?,
 			     resolution_note = ?, winning_decision_id = ?
 			 WHERE id = ? AND org_id = ?`,
-			status, resolvedBy, resolutionNote, winIDVal,
+			status, resolvedBy, nowStr, resolutionNote, winIDVal,
 			uuidStr(id), uuidStr(orgID),
 		)
 	default:
@@ -475,13 +487,13 @@ func (l *LiteDB) UpdateConflictStatusWithAudit(ctx context.Context, id, orgID uu
 	if resolutionLabel != nil && (status == "false_positive" || (status == "resolved" && winningDecisionID != nil)) {
 		_, err = tx.ExecContext(ctx,
 			`INSERT INTO conflict_labels (scored_conflict_id, org_id, label, labeled_by, labeled_at)
-			 VALUES (?, ?, ?, ?, datetime('now'))
+			 VALUES (?, ?, ?, ?, ?)
 			 ON CONFLICT (scored_conflict_id) DO UPDATE SET
 			   label = excluded.label,
 			   labeled_by = excluded.labeled_by,
 			   labeled_at = excluded.labeled_at
 			 WHERE conflict_labels.org_id = excluded.org_id`,
-			uuidStr(id), uuidStr(orgID), *resolutionLabel, resolvedBy,
+			uuidStr(id), uuidStr(orgID), *resolutionLabel, resolvedBy, nowStr,
 		)
 		if err != nil {
 			return "", fmt.Errorf("sqlite: label conflict in conflict status tx: %w", err)
@@ -598,6 +610,10 @@ func (l *LiteDB) ResolveConflictGroup(ctx context.Context, groupID, orgID uuid.U
 			*winningAgent, agentA, agentB, storage.ErrWinningAgentNotInGroup)
 	}
 
+	// Bind a single UTC timestamp across the UPDATE, null-winner check, and
+	// label INSERT so a second boundary mid-transaction can never cause a mismatch.
+	nowStr := timeStr(time.Now().UTC())
+
 	var result sql.Result
 	if winningAgent != nil && status == "resolved" {
 		// Count open conflicts before the UPDATE so we can detect revised decisions.
@@ -620,7 +636,7 @@ func (l *LiteDB) ResolveConflictGroup(ctx context.Context, groupID, orgID uuid.U
 		// this after the UPDATE by counting NULL winners.
 		result, err = tx.ExecContext(ctx,
 			`UPDATE scored_conflicts
-			 SET status = ?, resolved_by = ?, resolved_at = datetime('now'),
+			 SET status = ?, resolved_by = ?, resolved_at = ?,
 			     resolution_note = ?,
 			     winning_decision_id = CASE
 			         WHEN (SELECT agent_id FROM decisions WHERE id = scored_conflicts.decision_a_id AND valid_to IS NULL AND org_id = ?) = ?
@@ -630,7 +646,7 @@ func (l *LiteDB) ResolveConflictGroup(ctx context.Context, groupID, orgID uuid.U
 			         ELSE NULL
 			     END
 			 WHERE group_id = ? AND org_id = ? AND status = 'open'`,
-			status, resolvedBy, resolutionNote,
+			status, resolvedBy, nowStr, resolutionNote,
 			uuidStr(orgID), *winningAgent, uuidStr(orgID), *winningAgent,
 			uuidStr(groupID), uuidStr(orgID),
 		)
@@ -644,8 +660,8 @@ func (l *LiteDB) ResolveConflictGroup(ctx context.Context, groupID, orgID uuid.U
 			if scanErr := tx.QueryRowContext(ctx,
 				`SELECT count(*) FROM scored_conflicts
 				 WHERE group_id = ? AND org_id = ? AND status = 'resolved'
-				   AND winning_decision_id IS NULL AND resolved_at = datetime('now')`,
-				uuidStr(groupID), uuidStr(orgID),
+				   AND winning_decision_id IS NULL AND resolved_at = ?`,
+				uuidStr(groupID), uuidStr(orgID), nowStr,
 			).Scan(&nullWinners); scanErr != nil {
 				return 0, fmt.Errorf("sqlite: check for null winners: %w", scanErr)
 			}
@@ -657,10 +673,10 @@ func (l *LiteDB) ResolveConflictGroup(ctx context.Context, groupID, orgID uuid.U
 	} else {
 		result, err = tx.ExecContext(ctx,
 			`UPDATE scored_conflicts
-			 SET status = ?, resolved_by = ?, resolved_at = datetime('now'),
+			 SET status = ?, resolved_by = ?, resolved_at = ?,
 			     resolution_note = ?
 			 WHERE group_id = ? AND org_id = ? AND status = 'open'`,
-			status, resolvedBy, resolutionNote,
+			status, resolvedBy, nowStr, resolutionNote,
 			uuidStr(groupID), uuidStr(orgID),
 		)
 	}
@@ -671,24 +687,21 @@ func (l *LiteDB) ResolveConflictGroup(ctx context.Context, groupID, orgID uuid.U
 	affected, _ := result.RowsAffected()
 
 	// Atomically label all just-resolved conflicts for ground truth training.
-	// The WHERE clause uses resolved_at = datetime('now') (which returns a
-	// constant within a transaction) to precisely target only rows updated in
-	// THIS transaction, avoiding a resolved_by collision when the same actor
-	// resolves the same group twice.
+	// Using the bound nowStr matches the exact rows updated in THIS transaction.
 	if resolutionLabel != nil && (status == "false_positive" || (status == "resolved" && winningAgent != nil)) && affected > 0 {
 		_, err = tx.ExecContext(ctx,
 			`INSERT INTO conflict_labels (scored_conflict_id, org_id, label, labeled_by, labeled_at)
-			 SELECT sc.id, sc.org_id, ?, ?, datetime('now')
+			 SELECT sc.id, sc.org_id, ?, ?, ?
 			 FROM scored_conflicts sc
 			 WHERE sc.group_id = ? AND sc.org_id = ?
 			   AND sc.status = ?
-			   AND sc.resolved_at = datetime('now')
+			   AND sc.resolved_at = ?
 			 ON CONFLICT (scored_conflict_id) DO UPDATE SET
 			   label = excluded.label,
 			   labeled_by = excluded.labeled_by,
 			   labeled_at = excluded.labeled_at
 			 WHERE conflict_labels.org_id = excluded.org_id`,
-			*resolutionLabel, resolvedBy, uuidStr(groupID), uuidStr(orgID), status,
+			*resolutionLabel, resolvedBy, nowStr, uuidStr(groupID), uuidStr(orgID), status, nowStr,
 		)
 		if err != nil {
 			return 0, fmt.Errorf("sqlite: label conflicts in resolve group tx: %w", err)
@@ -740,7 +753,12 @@ func conflictWhere(orgID uuid.UUID, f storage.ConflictFilters) (string, []any) {
 		conds = append(conds, "sc.conflict_kind = ?")
 		args = append(args, *f.ConflictKind)
 	}
-	if f.Status != nil {
+	if len(f.StatusIn) > 0 {
+		conds = append(conds, fmt.Sprintf("sc.status IN (%s)", placeholders(len(f.StatusIn))))
+		for _, s := range f.StatusIn {
+			args = append(args, s)
+		}
+	} else if f.Status != nil {
 		conds = append(conds, "sc.status = ?")
 		args = append(args, *f.Status)
 	}
@@ -915,7 +933,7 @@ func (l *LiteDB) UpsertConflictLabel(ctx context.Context, cl storage.ConflictLab
 	}
 	rows, _ := res.RowsAffected()
 	if rows == 0 {
-		return fmt.Errorf("sqlite: upsert conflict label: conflict not found or org mismatch")
+		return fmt.Errorf("sqlite: conflict %s: %w", cl.ScoredConflictID, storage.ErrNotFound)
 	}
 	return nil
 }

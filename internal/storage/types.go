@@ -136,6 +136,12 @@ type ConflictGroupFilters struct {
 	// Project restricts results to groups that have at least one member
 	// conflict matching the given project (via project_a or project_b).
 	Project *string
+	// Severity restricts results to groups that have at least one member
+	// conflict matching the given severity (e.g. "critical", "high", "medium", "low").
+	Severity *string
+	// Category restricts results to groups that have at least one member
+	// conflict matching the given category (e.g. "factual", "assessment", "strategic", "temporal").
+	Category *string
 	// Status restricts results to groups that have at least one member
 	// conflict matching this exact status (e.g. "open", "resolved",
 	// "false_positive"). When nil, all groups are returned.

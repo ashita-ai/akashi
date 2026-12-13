@@ -69,6 +69,8 @@ func TestFindConflictingBindings_DifferentValueConflicts(t *testing.T) {
 	require.Len(t, got, 1)
 	assert.Equal(t, first.ID, got[0].OtherDecisionID)
 	assert.Equal(t, "true", got[0].OtherValue)
+	assert.Equal(t, "architecture", got[0].OtherDecisionType)
+	assert.Equal(t, "run index creation at startup", got[0].OtherOutcome)
 }
 
 // Agreement is not conflict. Two agents independently setting a parameter the

@@ -52,7 +52,7 @@ func (db *DB) GetOutcomeSignalsSummary(ctx context.Context, orgID uuid.UUID, fro
 		        WHERE cit.precedent_ref = d.id AND cit.org_id = d.org_id AND cit.valid_to IS NULL
 		    ))::int
 		FROM decisions d
-		WHERE d.org_id = $1 AND d.valid_to IS NULL`+timeFilter, args...).Scan(
+		WHERE d.org_id = $1`+timeFilter, args...).Scan(
 		&s.DecisionsTotal,
 		&s.NeverSuperseded,
 		&s.RevisedWithin48h,
@@ -201,7 +201,7 @@ func (db *DB) GetHighConfOutcomeSignals(ctx context.Context, orgID uuid.UUID, fr
 		    COUNT(*) FILTER (WHERE d.outcome_score IS NOT NULL)::int,
 		    COALESCE(AVG(d.outcome_score) FILTER (WHERE d.outcome_score IS NOT NULL), 0)
 		FROM decisions d
-		WHERE d.org_id = $1 AND d.valid_to IS NULL AND d.confidence >= 0.85`+timeFilter,
+		WHERE d.org_id = $1 AND d.confidence >= 0.85`+timeFilter,
 		args...,
 	).Scan(&s.Total, &s.RevisedWithin48h, &s.ConflictsLost, &s.AssessedCount, &s.AvgOutcomeScore)
 	if err != nil {
@@ -254,7 +254,7 @@ func (db *DB) GetConfidenceCalibration(ctx context.Context, orgID uuid.UUID, fro
 		              AND EXTRACT(EPOCH FROM (sup.valid_from - d.valid_from)) / 3600 < 48
 		        ) AS revised
 		    FROM decisions d
-		    WHERE d.org_id = $1 AND d.valid_to IS NULL`+timeFilter+`
+		    WHERE d.org_id = $1`+timeFilter+`
 		) sub
 		GROUP BY tier
 		ORDER BY tier`, args...)
@@ -308,7 +308,7 @@ func (db *DB) GetConfidenceCalibration(ctx context.Context, orgID uuid.UUID, fro
 		    COUNT(*) FILTER (WHERE d.outcome_score IS NOT NULL)::int,
 		    AVG(d.outcome_score) FILTER (WHERE d.outcome_score IS NOT NULL)
 		FROM decisions d
-		WHERE d.org_id = $1 AND d.valid_to IS NULL`+timeFilter+`
+		WHERE d.org_id = $1`+timeFilter+`
 		GROUP BY d.agent_id
 		ORDER BY AVG(d.confidence) DESC`, args...)
 	if err != nil {

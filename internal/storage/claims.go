@@ -72,6 +72,10 @@ func (db *DB) FindDecisionIDsMissingClaims(ctx context.Context, limit int) ([]De
 		   AND d.embedding IS NOT NULL
 		   AND c.id IS NULL
 		   AND d.claim_embeddings_failed_at IS NULL
+		   AND NOT EXISTS (
+		       SELECT 1 FROM decision_erasures de
+		       WHERE de.decision_id = d.id AND de.org_id = d.org_id
+		   )
 		 ORDER BY d.valid_from ASC
 		 LIMIT $1`, limit)
 	if err != nil {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/google/uuid"
@@ -151,7 +152,7 @@ func scanAgent(row *sql.Row) (model.Agent, error) {
 	err := row.Scan(&id, &a.AgentID, &orgID, &a.Name, &role, &keyHash,
 		&tagsJSON, &metaJSON, &created, &updated, &lastSeen)
 	if err != nil {
-		if err == sql.ErrNoRows {
+		if errors.Is(err, sql.ErrNoRows) {
 			return model.Agent{}, storage.ErrNotFound
 		}
 		return model.Agent{}, fmt.Errorf("sqlite: scan agent: %w", err)

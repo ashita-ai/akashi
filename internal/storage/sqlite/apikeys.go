@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 
 	"github.com/google/uuid"
@@ -30,7 +31,7 @@ func (l *LiteDB) GetAPIKeyByID(ctx context.Context, orgID uuid.UUID, keyID uuid.
 	).Scan(&id, &k.Prefix, &k.KeyHash, &k.AgentID, &oid, &k.Label, &k.CreatedBy,
 		&createdStr, &lastUsed, &expiresAt, &revokedAt)
 	if err != nil {
-		if err == sql.ErrNoRows {
+		if errors.Is(err, sql.ErrNoRows) {
 			return model.APIKey{}, storage.ErrNotFound
 		}
 		return model.APIKey{}, fmt.Errorf("sqlite: get api key: %w", err)

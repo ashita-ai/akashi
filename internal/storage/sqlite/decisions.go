@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -473,7 +474,7 @@ const decisionCols = `id, run_id, agent_id, org_id, decision_type, outcome, conf
 
 // QueryDecisions returns filtered, paginated decisions.
 func (l *LiteDB) QueryDecisions(ctx context.Context, orgID uuid.UUID, req model.QueryRequest) ([]model.Decision, int, error) {
-	where, args := buildDecisionWhere(orgID, req.Filters, req.TraceID)
+	where, args := buildDecisionWhere(orgID, req.Filters, req.TraceID, true)
 
 	// Order.
 	orderCol := "valid_from"
@@ -534,12 +535,12 @@ func (l *LiteDB) QueryDecisions(ctx context.Context, orgID uuid.UUID, req model.
 
 // QueryDecisionsTemporal returns decisions as they were at a specific point in time.
 func (l *LiteDB) QueryDecisionsTemporal(ctx context.Context, orgID uuid.UUID, req model.TemporalQueryRequest) ([]model.Decision, error) {
-	where, args := buildDecisionWhere(orgID, req.Filters, nil)
+	where, args := buildDecisionWhere(orgID, req.Filters, nil, false)
 
-	// Add temporal conditions: transaction_time <= asOf AND (valid_to IS NULL OR valid_to > asOf).
+	// Add temporal conditions: transaction_time <= asOf AND valid_from <= asOf AND (valid_to IS NULL OR valid_to > asOf).
 	asOfStr := timeStr(req.AsOf)
-	where += " AND transaction_time <= ? AND (valid_to IS NULL OR valid_to > ?)"
-	args = append(args, asOfStr, asOfStr)
+	where += " AND transaction_time <= ? AND valid_from <= ? AND (valid_to IS NULL OR valid_to > ?)"
+	args = append(args, asOfStr, asOfStr, asOfStr)
 
 	limit := req.Limit
 	if limit <= 0 {
@@ -608,30 +609,34 @@ func (l *LiteDB) GetDecisionsByAgent(ctx context.Context, orgID uuid.UUID, agent
 func (l *LiteDB) GetDecisionForScoring(ctx context.Context, id, orgID uuid.UUID) (model.Decision, error) {
 	row := l.db.QueryRowContext(ctx,
 		`SELECT id, run_id, agent_id, org_id, decision_type, outcome, confidence, reasoning,
-		        valid_from, embedding, outcome_embedding, session_id, agent_context, project, transaction_time
+		        valid_from, embedding, outcome_embedding, session_id, agent_context, project, transaction_time,
+		        precedent_ref, supersedes_id
 		 FROM decisions WHERE id = ? AND org_id = ? AND valid_to IS NULL`,
 		uuidStr(id), uuidStr(orgID),
 	)
 
 	var (
-		d            model.Decision
-		idStr        string
-		runIDStr     string
-		orgIDStr     string
-		validFromStr string
-		embBlob      []byte
-		outEmbBlob   []byte
-		sessionIDStr sql.NullString
-		agentCtxJSON sql.NullString
-		project      sql.NullString
-		txTimeStr    string
+		d             model.Decision
+		idStr         string
+		runIDStr      string
+		orgIDStr      string
+		validFromStr  string
+		embBlob       []byte
+		outEmbBlob    []byte
+		sessionIDStr  sql.NullString
+		agentCtxJSON  sql.NullString
+		project       sql.NullString
+		txTimeStr     string
+		precedentStr  sql.NullString
+		supersedesStr sql.NullString
 	)
 	err := row.Scan(&idStr, &runIDStr, &d.AgentID, &orgIDStr, &d.DecisionType,
 		&d.Outcome, &d.Confidence, &d.Reasoning,
 		&validFromStr, &embBlob, &outEmbBlob,
-		&sessionIDStr, &agentCtxJSON, &project, &txTimeStr)
+		&sessionIDStr, &agentCtxJSON, &project, &txTimeStr,
+		&precedentStr, &supersedesStr)
 	if err != nil {
-		if err == sql.ErrNoRows {
+		if errors.Is(err, sql.ErrNoRows) {
 			return model.Decision{}, storage.ErrNotFound
 		}
 		return model.Decision{}, fmt.Errorf("sqlite: get decision for scoring: %w", err)
@@ -652,6 +657,8 @@ func (l *LiteDB) GetDecisionForScoring(ctx context.Context, id, orgID uuid.UUID)
 	if project.Valid {
 		d.Project = &project.String
 	}
+	d.PrecedentRef = parseNullUUID(precedentStr)
+	d.SupersedesID = parseNullUUID(supersedesStr)
 	return d, nil
 }
 
@@ -664,7 +671,7 @@ func (l *LiteDB) SearchDecisionsByText(ctx context.Context, orgID uuid.UUID, que
 	}
 
 	// Build filter clause for the decisions table (aliased as d).
-	filterWhere, filterArgs := buildDecisionFilterWhere("d", orgID, filters)
+	filterWhere, filterArgs := buildDecisionFilterWhere("d", filters)
 
 	// FTS5 search with BM25 ranking.
 	q := fmt.Sprintf( //nolint:gosec // G201
@@ -768,7 +775,7 @@ func (l *LiteDB) SearchDecisionsByText(ctx context.Context, orgID uuid.UUID, que
 // searchDecisionsByLike is a fallback when FTS5 MATCH fails (e.g. bad query syntax).
 func (l *LiteDB) searchDecisionsByLike(ctx context.Context, orgID uuid.UUID, query string, filters model.QueryFilters, limit int) ([]model.SearchResult, error) {
 	pattern := "%" + query + "%"
-	filterWhere, filterArgs := buildDecisionFilterWhere("d", orgID, filters)
+	filterWhere, filterArgs := buildDecisionFilterWhere("d", filters)
 
 	q := fmt.Sprintf( //nolint:gosec // G201
 		`SELECT d.id, d.run_id, d.agent_id, d.org_id, d.decision_type, d.outcome,
@@ -868,14 +875,16 @@ func (l *LiteDB) searchDecisionsByLike(ctx context.Context, orgID uuid.UUID, que
 // ---- WHERE clause builder ----
 
 // buildDecisionWhere builds a WHERE clause for the decisions table (no alias).
-func buildDecisionWhere(orgID uuid.UUID, f model.QueryFilters, traceID *string) (string, []any) {
+func buildDecisionWhere(orgID uuid.UUID, f model.QueryFilters, traceID *string, currentOnly bool) (string, []any) {
 	var conds []string
 	var args []any
 
 	conds = append(conds, "org_id = ?")
 	args = append(args, uuidStr(orgID))
 
-	conds = append(conds, "valid_to IS NULL")
+	if currentOnly {
+		conds = append(conds, "valid_to IS NULL")
+	}
 
 	if len(f.AgentIDs) > 0 {
 		conds = append(conds, fmt.Sprintf("agent_id IN (%s)", placeholders(len(f.AgentIDs))))
@@ -934,8 +943,9 @@ func buildDecisionWhere(orgID uuid.UUID, f model.QueryFilters, traceID *string) 
 }
 
 // buildDecisionFilterWhere builds additional filter conditions for an aliased decisions table.
-// Returns the extra AND clauses (without leading AND) and args.
-func buildDecisionFilterWhere(alias string, orgID uuid.UUID, f model.QueryFilters) (string, []any) {
+// Callers are responsible for scoping org_id and valid_to on the base query.
+// Returns the extra AND clauses (with leading AND) and args.
+func buildDecisionFilterWhere(alias string, f model.QueryFilters) (string, []any) {
 	var conds []string
 	var args []any
 
