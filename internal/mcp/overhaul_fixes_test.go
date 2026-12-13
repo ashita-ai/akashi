@@ -1,0 +1,1115 @@
+package mcp
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"math"
+	"regexp"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	"github.com/google/uuid"
+	mcplib "github.com/mark3labs/mcp-go/mcp"
+	mcpserver "github.com/mark3labs/mcp-go/server"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/ashita-ai/akashi/internal/auth"
+	"github.com/ashita-ai/akashi/internal/ctxutil"
+	"github.com/ashita-ai/akashi/internal/model"
+	"github.com/ashita-ai/akashi/internal/service/decisions"
+	"github.com/ashita-ai/akashi/internal/service/embedding"
+	"github.com/ashita-ai/akashi/internal/service/quality"
+	"github.com/ashita-ai/akashi/internal/storage"
+)
+
+// ---------------------------------------------------------------------------
+// Lightweight mock storage.Store for fast, deterministic MCP unit tests
+// ---------------------------------------------------------------------------
+
+type mcpMockStore struct {
+	storage.Store // embed interface; unimplemented methods panic if unexpectedly called
+
+	agents                map[string]model.Agent
+	grantedAgents         map[string]bool
+	hasWildcard           bool
+	decisions             []model.Decision
+	sessionDecisions      map[uuid.UUID][]model.Decision
+	conflicts             map[uuid.UUID]*model.DecisionConflict
+	groupConflicts        map[uuid.UUID][]model.DecisionConflict
+	conflictGroups        []model.ConflictGroup
+	lastGroupFilters      storage.ConflictGroupFilters
+	updateConflictCalls   int
+	resolveGroupCalls     int
+	adjudicateCalls       int
+	lastAdjudicateParams  storage.CreateTraceParams
+	adjudicateErr         error
+	createTraceDecision   *model.Decision
+	lastTraceParams       storage.CreateTraceParams
+	assessmentSummary     model.AssessmentSummary
+	updatedOutcomeScore   *float32
+	updateOutcomeCalled   bool
+	updateOutcomeErr      error
+	resolveTypeAlias      map[string]string
+	hasAnyProjects        bool
+	projectExists         map[string]bool
+	resolveProjectAliases map[string]string
+}
+
+func newMCPMockStore() *mcpMockStore {
+	return &mcpMockStore{
+		agents:                make(map[string]model.Agent),
+		grantedAgents:         make(map[string]bool),
+		sessionDecisions:      make(map[uuid.UUID][]model.Decision),
+		conflicts:             make(map[uuid.UUID]*model.DecisionConflict),
+		groupConflicts:        make(map[uuid.UUID][]model.DecisionConflict),
+		resolveTypeAlias:      make(map[string]string),
+		projectExists:         make(map[string]bool),
+		resolveProjectAliases: make(map[string]string),
+	}
+}
+
+func (m *mcpMockStore) GetAgentByAgentID(_ context.Context, _ uuid.UUID, agentID string) (model.Agent, error) {
+	if a, ok := m.agents[agentID]; ok {
+		return a, nil
+	}
+	return model.Agent{}, storage.ErrNotFound
+}
+
+func (m *mcpMockStore) CreateAgentWithAudit(_ context.Context, agent model.Agent, _ storage.MutationAuditEntry) (model.Agent, error) {
+	m.agents[agent.AgentID] = agent
+	return agent, nil
+}
+
+func (m *mcpMockStore) HasAccess(_ context.Context, _ uuid.UUID, _ uuid.UUID, _, resourceID, _ string) (bool, error) {
+	if resourceID == "*" {
+		return m.hasWildcard, nil
+	}
+	return m.grantedAgents[resourceID], nil
+}
+
+func (m *mcpMockStore) ListGrantedAgentIDs(_ context.Context, _ uuid.UUID, _ uuid.UUID, selfAgentID string) (map[string]bool, error) {
+	out := make(map[string]bool, len(m.grantedAgents)+1)
+	if selfAgentID != "" {
+		out[selfAgentID] = true
+	}
+	for k, v := range m.grantedAgents {
+		out[k] = v
+	}
+	return out, nil
+}
+
+func (m *mcpMockStore) ResolveDecisionTypeAlias(_ context.Context, _ uuid.UUID, alias string) (string, error) {
+	return m.resolveTypeAlias[alias], nil
+}
+
+func (m *mcpMockStore) CreateDecisionTypeAlias(_ context.Context, _ uuid.UUID, _, _, _ string) error {
+	return nil
+}
+
+func (m *mcpMockStore) ResolveProjectAlias(_ context.Context, _ uuid.UUID, alias string) (string, error) {
+	return m.resolveProjectAliases[alias], nil
+}
+
+func (m *mcpMockStore) ProjectExists(_ context.Context, _ uuid.UUID, project string) (bool, error) {
+	return m.projectExists[project], nil
+}
+
+func (m *mcpMockStore) HasAnyProjects(_ context.Context, _ uuid.UUID) (bool, error) {
+	return m.hasAnyProjects, nil
+}
+
+func (m *mcpMockStore) Notify(_ context.Context, _, _ string) error { return nil }
+
+func (m *mcpMockStore) CreateTraceTx(_ context.Context, params storage.CreateTraceParams) (model.AgentRun, model.Decision, error) {
+	m.lastTraceParams = params
+	d := params.Decision
+	d.ID = uuid.New()
+	d.AgentID = params.AgentID
+	if m.createTraceDecision != nil {
+		d = *m.createTraceDecision
+	}
+	return model.AgentRun{ID: uuid.New()}, d, nil
+}
+
+func (m *mcpMockStore) CreateTraceAndAdjudicateConflictTx(_ context.Context, traceParams storage.CreateTraceParams, _ storage.AdjudicateConflictInTraceParams) (model.AgentRun, model.Decision, error) {
+	m.adjudicateCalls++
+	m.lastAdjudicateParams = traceParams
+	if m.adjudicateErr != nil {
+		return model.AgentRun{}, model.Decision{}, m.adjudicateErr
+	}
+	d := traceParams.Decision
+	d.ID = uuid.New()
+	d.AgentID = traceParams.AgentID
+	return model.AgentRun{ID: uuid.New()}, d, nil
+}
+
+func (m *mcpMockStore) QueryDecisions(_ context.Context, _ uuid.UUID, req model.QueryRequest) ([]model.Decision, int, error) {
+	if req.Filters.SessionID != nil {
+		decs := m.sessionDecisions[*req.Filters.SessionID]
+		return decs, len(decs), nil
+	}
+	return m.decisions, len(m.decisions), nil
+}
+
+func (m *mcpMockStore) GetDecisionsByAgent(_ context.Context, _ uuid.UUID, agentID string, _, _ int, _, _ *time.Time) ([]model.Decision, int, error) {
+	var out []model.Decision
+	for _, d := range m.decisions {
+		if d.AgentID == agentID {
+			out = append(out, d)
+		}
+	}
+	return out, len(out), nil
+}
+
+func (m *mcpMockStore) ListConflictGroups(_ context.Context, _ uuid.UUID, filters storage.ConflictGroupFilters, _, _ int) ([]model.ConflictGroup, error) {
+	m.lastGroupFilters = filters
+	return m.conflictGroups, nil
+}
+
+func (m *mcpMockStore) GetConflict(_ context.Context, id, _ uuid.UUID) (*model.DecisionConflict, error) {
+	if c, ok := m.conflicts[id]; ok {
+		return c, nil
+	}
+	return nil, nil
+}
+
+func (m *mcpMockStore) ListConflicts(_ context.Context, _ uuid.UUID, filters storage.ConflictFilters, _, _ int) ([]model.DecisionConflict, error) {
+	if filters.GroupID != nil {
+		var out []model.DecisionConflict
+		for _, c := range m.groupConflicts[*filters.GroupID] {
+			if filters.Status != nil && c.Status != *filters.Status {
+				continue
+			}
+			out = append(out, c)
+		}
+		return out, nil
+	}
+	return nil, nil
+}
+
+func (m *mcpMockStore) UpdateConflictStatusWithAudit(_ context.Context, _, _ uuid.UUID, _, _ string, _ *string, _ *uuid.UUID, _ *string, _ storage.MutationAuditEntry) (string, error) {
+	m.updateConflictCalls++
+	return "open", nil
+}
+
+func (m *mcpMockStore) ResolveConflictGroup(_ context.Context, _, _ uuid.UUID, _, _ string, _ *string, _ *string, _ *string, _ storage.MutationAuditEntry) (int, error) {
+	m.resolveGroupCalls++
+	return 1, nil
+}
+
+func (m *mcpMockStore) CreateAssessment(_ context.Context, _ uuid.UUID, a model.DecisionAssessment) (model.DecisionAssessment, error) {
+	a.ID = uuid.New()
+	a.CreatedAt = time.Now().UTC()
+	return a, nil
+}
+
+func (m *mcpMockStore) GetAssessmentSummary(_ context.Context, _, _ uuid.UUID) (model.AssessmentSummary, error) {
+	return m.assessmentSummary, nil
+}
+
+func (m *mcpMockStore) UpdateOutcomeScore(_ context.Context, _, _ uuid.UUID, score *float32) error {
+	m.updateOutcomeCalled = true
+	m.updatedOutcomeScore = score
+	return m.updateOutcomeErr
+}
+
+func (m *mcpMockStore) IsDuplicateKey(_ error) bool { return false }
+
+func newUnitMCPServer(ms *mcpMockStore) (*Server, *decisions.Service) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	svc := decisions.New(ms, embedding.NewNoopProvider(3), nil, logger, nil)
+	srv := New(ms, svc, nil, logger, "test", 0.85, nil)
+	return srv, svc
+}
+
+func unitClaimsCtx(agentID string, role model.AgentRole) context.Context {
+	c := &auth.Claims{
+		AgentID: agentID,
+		OrgID:   uuid.Nil,
+		Role:    role,
+	}
+	c.Subject = uuid.New().String()
+	return ctxutil.WithClaims(context.Background(), c)
+}
+
+type fakeClientSession struct {
+	id string
+}
+
+func (f fakeClientSession) SessionID() string                                      { return f.id }
+func (f fakeClientSession) NotificationChannel() chan<- mcplib.JSONRPCNotification { return nil }
+func (f fakeClientSession) Initialize()                                            {}
+func (f fakeClientSession) Initialized() bool                                      { return true }
+func (f fakeClientSession) GetClientInfo() mcplib.Implementation                   { return mcplib.Implementation{} }
+func (f fakeClientSession) SetClientInfo(mcplib.Implementation)                    {}
+func (f fakeClientSession) GetClientCapabilities() mcplib.ClientCapabilities {
+	return mcplib.ClientCapabilities{}
+}
+func (f fakeClientSession) SetClientCapabilities(mcplib.ClientCapabilities) {}
+
+func withSession(ctx context.Context, sessionID string) context.Context {
+	s := mcpserver.NewMCPServer("test", "0.0.1")
+	return s.WithContext(ctx, fakeClientSession{id: sessionID})
+}
+
+func toolResultText(t *testing.T, res *mcplib.CallToolResult) string {
+	t.Helper()
+	require.NotNil(t, res)
+	for _, c := range res.Content {
+		if tc, ok := c.(mcplib.TextContent); ok {
+			return tc.Text
+		}
+	}
+	t.Fatal("no text content in CallToolResult")
+	return ""
+}
+
+// ---------------------------------------------------------------------------
+// 1. P0-3: Authentication, Role & Grant Checks
+// ---------------------------------------------------------------------------
+
+func TestAuth_NilClaimsRejectedOnStatsAndResources(t *testing.T) {
+	ms := newMCPMockStore()
+	srv, _ := newUnitMCPServer(ms)
+	ctx := context.Background()
+
+	res, err := srv.handleStats(ctx, mcplib.CallToolRequest{})
+	require.NoError(t, err)
+	require.True(t, res.IsError)
+	assert.Contains(t, toolResultText(t, res), "authentication required")
+
+	_, err = srv.handleSessionCurrent(ctx, mcplib.ReadResourceRequest{
+		Params: mcplib.ReadResourceParams{URI: "akashi://session/current"},
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "authentication required")
+
+	_, err = srv.handleDecisionsRecent(ctx, mcplib.ReadResourceRequest{
+		Params: mcplib.ReadResourceParams{URI: "akashi://decisions/recent"},
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "authentication required")
+
+	_, err = srv.handleAgentHistory(ctx, mcplib.ReadResourceRequest{
+		Params: mcplib.ReadResourceParams{URI: "akashi://agent/agent-a/history"},
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "authentication required")
+}
+
+func TestAuth_ReaderRoleDeniedOnWriteTools(t *testing.T) {
+	ms := newMCPMockStore()
+	srv, _ := newUnitMCPServer(ms)
+	readerCtx := unitClaimsCtx("reader-1", model.RoleReader)
+
+	t.Run("akashi_trace", func(t *testing.T) {
+		res, err := srv.handleTrace(readerCtx, mcplib.CallToolRequest{
+			Params: mcplib.CallToolParams{Arguments: map[string]any{
+				"decision_type": "architecture",
+				"outcome":       "chose Redis",
+				"confidence":    0.8,
+			}},
+		})
+		require.NoError(t, err)
+		require.True(t, res.IsError)
+		assert.Contains(t, toolResultText(t, res), "insufficient permissions")
+	})
+
+	t.Run("akashi_assess", func(t *testing.T) {
+		res, err := srv.handleAssess(readerCtx, mcplib.CallToolRequest{
+			Params: mcplib.CallToolParams{Arguments: map[string]any{
+				"decision_id": uuid.New().String(),
+				"outcome":     "correct",
+			}},
+		})
+		require.NoError(t, err)
+		require.True(t, res.IsError)
+		assert.Contains(t, toolResultText(t, res), "insufficient permissions")
+	})
+
+	t.Run("akashi_resolve", func(t *testing.T) {
+		res, err := srv.handleResolve(readerCtx, mcplib.CallToolRequest{
+			Params: mcplib.CallToolParams{Arguments: map[string]any{
+				"conflict_id": uuid.New().String(),
+				"status":      "false_positive",
+			}},
+		})
+		require.NoError(t, err)
+		require.True(t, res.IsError)
+		assert.Contains(t, toolResultText(t, res), "insufficient permissions")
+	})
+
+	t.Run("akashi_reconcile", func(t *testing.T) {
+		res, err := srv.handleReconcile(readerCtx, mcplib.CallToolRequest{
+			Params: mcplib.CallToolParams{Arguments: map[string]any{
+				"conflict_id": uuid.New().String(),
+				"outcome":     "synthesized choice",
+			}},
+		})
+		require.NoError(t, err)
+		require.True(t, res.IsError)
+		assert.Contains(t, toolResultText(t, res), "insufficient permissions")
+	})
+}
+
+func TestAuth_ResolveAndReconcileEnforceConflictGrants(t *testing.T) {
+	ms := newMCPMockStore()
+	conflictID := uuid.New()
+	groupID := uuid.New()
+	c := model.DecisionConflict{
+		ID:          conflictID,
+		GroupID:     &groupID,
+		DecisionAID: uuid.New(),
+		DecisionBID: uuid.New(),
+		AgentA:      "agent-alpha",
+		AgentB:      "agent-beta",
+		Status:      "open",
+	}
+	ms.conflicts[conflictID] = &c
+	ms.groupConflicts[groupID] = []model.DecisionConflict{c}
+	ms.agents["agent-gamma"] = model.Agent{AgentID: "agent-gamma", Role: model.RoleAgent}
+
+	srv, _ := newUnitMCPServer(ms)
+	// Non-admin agent with no grants to agent-alpha or agent-beta.
+	gammaCtx := unitClaimsCtx("agent-gamma", model.RoleAgent)
+
+	t.Run("resolve single conflict denied without grant", func(t *testing.T) {
+		res, err := srv.handleResolve(gammaCtx, mcplib.CallToolRequest{
+			Params: mcplib.CallToolParams{Arguments: map[string]any{
+				"conflict_id": conflictID.String(),
+				"status":      "false_positive",
+			}},
+		})
+		require.NoError(t, err)
+		require.True(t, res.IsError)
+		assert.Contains(t, toolResultText(t, res), "insufficient permissions")
+		assert.Equal(t, 0, ms.updateConflictCalls, "must not mutate conflict before authz passes")
+	})
+
+	t.Run("resolve conflict group denied without grant", func(t *testing.T) {
+		res, err := srv.handleResolve(gammaCtx, mcplib.CallToolRequest{
+			Params: mcplib.CallToolParams{Arguments: map[string]any{
+				"conflict_id": groupID.String(),
+				"status":      "false_positive",
+			}},
+		})
+		require.NoError(t, err)
+		require.True(t, res.IsError)
+		assert.Contains(t, toolResultText(t, res), "insufficient permissions")
+		assert.Equal(t, 0, ms.resolveGroupCalls, "must not mutate conflict group before authz passes")
+	})
+
+	t.Run("reconcile conflict denied without grant", func(t *testing.T) {
+		res, err := srv.handleReconcile(gammaCtx, mcplib.CallToolRequest{
+			Params: mcplib.CallToolParams{Arguments: map[string]any{
+				"conflict_id": conflictID.String(),
+				"outcome":     "synthesized approach",
+			}},
+		})
+		require.NoError(t, err)
+		require.True(t, res.IsError)
+		assert.Contains(t, toolResultText(t, res), "insufficient permissions")
+		assert.Equal(t, 0, ms.adjudicateCalls)
+	})
+
+	t.Run("resolve and reconcile allowed once grants exist for both agents", func(t *testing.T) {
+		ms.grantedAgents["agent-alpha"] = true
+		ms.grantedAgents["agent-beta"] = true
+
+		res, err := srv.handleResolve(gammaCtx, mcplib.CallToolRequest{
+			Params: mcplib.CallToolParams{Arguments: map[string]any{
+				"conflict_id": conflictID.String(),
+				"status":      "false_positive",
+			}},
+		})
+		require.NoError(t, err)
+		require.False(t, res.IsError, toolResultText(t, res))
+		assert.Equal(t, 1, ms.updateConflictCalls)
+
+		res2, err := srv.handleReconcile(gammaCtx, mcplib.CallToolRequest{
+			Params: mcplib.CallToolParams{Arguments: map[string]any{
+				"conflict_id": conflictID.String(),
+				"outcome":     "synthesized approach after grant",
+			}},
+		})
+		require.NoError(t, err)
+		require.False(t, res2.IsError, toolResultText(t, res2))
+		assert.Equal(t, 1, ms.adjudicateCalls)
+	})
+}
+
+// ---------------------------------------------------------------------------
+// 2. handleConflicts SQL Filtering & Nil Representative AuthZ
+// ---------------------------------------------------------------------------
+
+func TestHandleConflicts_PushesFiltersIntoSQLAndNormalizesType(t *testing.T) {
+	ms := newMCPMockStore()
+	srv, _ := newUnitMCPServer(ms)
+
+	res, err := srv.handleConflicts(unitClaimsCtx("admin-1", model.RoleAdmin), mcplib.CallToolRequest{
+		Params: mcplib.CallToolParams{Arguments: map[string]any{
+			"decision_type": "  ArChiTeCtUrE  ",
+			"severity":      "  HIGH ",
+			"category":      " Strategic ",
+			"project":       "akashi",
+			"agent_id":      "agent-1",
+		}},
+	})
+	require.NoError(t, err)
+	require.False(t, res.IsError)
+
+	require.NotNil(t, ms.lastGroupFilters.DecisionType)
+	assert.Equal(t, "architecture", *ms.lastGroupFilters.DecisionType)
+	require.NotNil(t, ms.lastGroupFilters.Severity)
+	assert.Equal(t, "high", *ms.lastGroupFilters.Severity)
+	require.NotNil(t, ms.lastGroupFilters.Category)
+	assert.Equal(t, "strategic", *ms.lastGroupFilters.Category)
+	require.NotNil(t, ms.lastGroupFilters.Project)
+	assert.Equal(t, "akashi", *ms.lastGroupFilters.Project)
+	require.NotNil(t, ms.lastGroupFilters.AgentID)
+	assert.Equal(t, "agent-1", *ms.lastGroupFilters.AgentID)
+}
+
+func TestHandleConflicts_AuthzDeniesNilRepresentative(t *testing.T) {
+	ms := newMCPMockStore()
+	ms.conflictGroups = []model.ConflictGroup{
+		{
+			ID:             uuid.New(),
+			AgentA:         "agent-1",
+			AgentB:         "agent-1",
+			DecisionType:   "architecture",
+			Representative: nil, // must be denied when authz filtering is active
+		},
+		{
+			ID:           uuid.New(),
+			AgentA:       "agent-1",
+			AgentB:       "agent-1",
+			DecisionType: "architecture",
+			Representative: &model.DecisionConflict{
+				ID:     uuid.New(),
+				AgentA: "agent-1",
+				AgentB: "agent-1",
+			},
+		},
+	}
+	srv, _ := newUnitMCPServer(ms)
+
+	res, err := srv.handleConflicts(unitClaimsCtx("agent-1", model.RoleAgent), mcplib.CallToolRequest{
+		Params: mcplib.CallToolParams{Arguments: map[string]any{"project": "*"}},
+	})
+	require.NoError(t, err)
+	require.False(t, res.IsError)
+
+	var resp struct {
+		Conflicts []map[string]any `json:"conflicts"`
+		Total     int              `json:"total"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(toolResultText(t, res)), &resp))
+	assert.Equal(t, 1, resp.Total, "nil-representative group must be denied under active authz filtering")
+}
+
+// ---------------------------------------------------------------------------
+// 3. handleAssess updates decisions.outcome_score
+// ---------------------------------------------------------------------------
+
+func TestHandleAssess_UpdatesOutcomeScore(t *testing.T) {
+	ms := newMCPMockStore()
+	ms.assessmentSummary = model.AssessmentSummary{
+		Total:            2,
+		Correct:          1,
+		PartiallyCorrect: 1,
+	}
+	srv, _ := newUnitMCPServer(ms)
+
+	res, err := srv.handleAssess(unitClaimsCtx("agent-1", model.RoleAgent), mcplib.CallToolRequest{
+		Params: mcplib.CallToolParams{Arguments: map[string]any{
+			"decision_id": uuid.New().String(),
+			"outcome":     "correct",
+		}},
+	})
+	require.NoError(t, err)
+	require.False(t, res.IsError)
+	assert.True(t, ms.updateOutcomeCalled, "handleAssess must update decisions.outcome_score")
+	require.NotNil(t, ms.updatedOutcomeScore)
+	assert.InDelta(t, 0.75, float64(*ms.updatedOutcomeScore), 0.001, "(1 + 0.5*1)/2 = 0.75")
+
+	// Non-fatal failure on UpdateOutcomeScore must not fail the already-committed assessment.
+	ms.updateOutcomeErr = fmt.Errorf("transient db hiccup")
+	res2, err := srv.handleAssess(unitClaimsCtx("agent-1", model.RoleAgent), mcplib.CallToolRequest{
+		Params: mcplib.CallToolParams{Arguments: map[string]any{
+			"decision_id": uuid.New().String(),
+			"outcome":     "correct",
+		}},
+	})
+	require.NoError(t, err)
+	require.False(t, res2.IsError)
+}
+
+// ---------------------------------------------------------------------------
+// 4. handleReconcile: group ID, project inheritance, gate bypass, superseded err
+// ---------------------------------------------------------------------------
+
+func TestHandleReconcile_GroupID_ProjectInheritance_And_GateBypass(t *testing.T) {
+	ms := newMCPMockStore()
+	proj := "akashi"
+	groupID := uuid.New()
+	conflictID := uuid.New()
+	c := model.DecisionConflict{
+		ID:          conflictID,
+		GroupID:     &groupID,
+		DecisionAID: uuid.New(),
+		DecisionBID: uuid.New(),
+		AgentA:      "agent-a",
+		AgentB:      "agent-b",
+		ProjectA:    &proj,
+		ProjectB:    &proj,
+		Status:      "open",
+	}
+	ms.groupConflicts[groupID] = []model.DecisionConflict{c}
+	ms.agents["admin-1"] = model.Agent{AgentID: "admin-1", Role: model.RoleAdmin}
+
+	srv, svc := newUnitMCPServer(ms)
+	// Configure strict reject-mode completeness gate that a reconciliation
+	// trace (which cannot accept alternatives/evidence) would otherwise fail.
+	svc.SetCompletenessGate(quality.CompletenessGate{
+		Mode:      quality.GateModeReject,
+		Threshold: 0.90,
+	})
+
+	// Pass the conflict_groups.id rather than scored_conflicts.id!
+	res, err := srv.handleReconcile(unitClaimsCtx("admin-1", model.RoleAdmin), mcplib.CallToolRequest{
+		Params: mcplib.CallToolParams{Arguments: map[string]any{
+			"conflict_id": groupID.String(),
+			"outcome":     "synthesized approach combining A and B",
+		}},
+	})
+	require.NoError(t, err)
+	require.False(t, res.IsError, toolResultText(t, res))
+
+	var payload map[string]any
+	require.NoError(t, json.Unmarshal([]byte(toolResultText(t, res)), &payload))
+	assert.Equal(t, conflictID.String(), payload["conflict_id"], "should resolve group ID to representative conflict ID")
+
+	// Verify inherited project and non-extreme confidence.
+	serverCtx, ok := ms.lastAdjudicateParams.AgentContext["server"].(map[string]any)
+	require.True(t, ok, "reconciliation decision should inherit server context with project")
+	assert.Equal(t, "akashi", serverCtx["project"])
+	assert.InDelta(t, 0.9, float64(ms.lastAdjudicateParams.Decision.Confidence), 0.2)
+}
+
+func TestInheritConflictProject(t *testing.T) {
+	p1, p2 := "proj-a", "proj-b"
+	assert.Equal(t, "proj-a", inheritConflictProject(&model.DecisionConflict{ProjectA: &p1, ProjectB: &p1}))
+	assert.Equal(t, "proj-a", inheritConflictProject(&model.DecisionConflict{ProjectA: &p1, ProjectB: nil}))
+	assert.Equal(t, "proj-b", inheritConflictProject(&model.DecisionConflict{ProjectA: nil, ProjectB: &p2}))
+	assert.Equal(t, "", inheritConflictProject(&model.DecisionConflict{ProjectA: &p1, ProjectB: &p2}))
+	assert.Equal(t, "", inheritConflictProject(&model.DecisionConflict{}))
+}
+
+func TestHandleReconcile_DistinguishesAlreadySupersededFromNotFound(t *testing.T) {
+	ms := newMCPMockStore()
+	conflictID := uuid.New()
+	decA := uuid.New()
+	ms.conflicts[conflictID] = &model.DecisionConflict{
+		ID:          conflictID,
+		DecisionAID: decA,
+		DecisionBID: uuid.New(),
+		AgentA:      "agent-a",
+		AgentB:      "agent-b",
+		Status:      "open",
+	}
+	ms.agents["admin-1"] = model.Agent{AgentID: "admin-1", Role: model.RoleAdmin}
+	ms.adjudicateErr = fmt.Errorf("storage: superseded decision %s not found (or already superseded): %w", decA, storage.ErrNotFound)
+
+	srv, _ := newUnitMCPServer(ms)
+	res, err := srv.handleReconcile(unitClaimsCtx("admin-1", model.RoleAdmin), mcplib.CallToolRequest{
+		Params: mcplib.CallToolParams{Arguments: map[string]any{
+			"conflict_id": conflictID.String(),
+			"outcome":     "synthesized approach",
+		}},
+	})
+	require.NoError(t, err)
+	require.True(t, res.IsError)
+	txt := toolResultText(t, res)
+	assert.Contains(t, txt, "already been superseded")
+	assert.NotContains(t, txt, "conflict not found")
+}
+
+// ---------------------------------------------------------------------------
+// 5. Completeness Profiles (#765) & Exact Tip Math (#766)
+// ---------------------------------------------------------------------------
+
+func TestComputeMissingFields_CustomProfilesHonored(t *testing.T) {
+	profiles, err := quality.ParseCompletenessProfiles(`{
+		"architecture": {"min_evidence": 0, "alternatives_expected": false},
+		"investigation": {"min_evidence": 2, "alternatives_expected": true}
+	}`)
+	require.NoError(t, err)
+
+	longReasoning := strings.Repeat("detailed reasoning ", 8)
+
+	// Overridden architecture suppresses alternatives and evidence tips.
+	archTips := computeMissingFields("architecture", "chose Redis with 5min TTL", 0.7, &longReasoning, nil, nil, true, true, true, quality.DefaultStandardDecisionTypes, profiles)
+	assert.Empty(t, archTips, "custom architecture profile should suppress alternatives and evidence tips")
+
+	// Overridden investigation enables both alternatives and evidence tips.
+	invTips := computeMissingFields("investigation", "root cause identified in pool", 0.7, &longReasoning, nil, nil, true, true, true, quality.DefaultStandardDecisionTypes, profiles)
+	joined := strings.Join(invTips, "\n")
+	assert.Contains(t, joined, "rejected alternatives")
+	assert.Contains(t, joined, "Add evidence")
+}
+
+var tipPctPattern = regexp.MustCompile(`\+(\d+)%`)
+
+func extractTipPct(t *testing.T, tip string) int {
+	t.Helper()
+	m := tipPctPattern.FindStringSubmatch(tip)
+	require.Len(t, m, 2, "expected +N%% in tip: %q", tip)
+	n, err := strconv.Atoi(m[1])
+	require.NoError(t, err)
+	return n
+}
+
+func TestComputeMissingFields_EveryTipPercentageEqualsExactScoreDelta(t *testing.T) {
+	longReasoning := strings.Repeat("r", 120)
+	medReasoning := strings.Repeat("r", 70)
+	shortReasoning := strings.Repeat("r", 30)
+	tinyReasoning := "too short"
+	substantiveRej := "this rejection reason is definitely longer than twenty chars"
+	fullAlts := []model.TraceAlternative{
+		{Label: "a1", RejectionReason: &substantiveRej},
+		{Label: "a2", RejectionReason: &substantiveRej},
+		{Label: "a3", RejectionReason: &substantiveRej},
+	}
+	fullEv := []model.TraceEvidence{
+		{SourceType: "document", Content: "ev1"},
+		{SourceType: "tool_output", Content: "ev2"},
+	}
+
+	type scenario struct {
+		name           string
+		decisionType   string
+		before         model.TraceDecision
+		beforeHasPrec  bool
+		after          model.TraceDecision
+		afterHasPrec   bool
+		tipMatchSubstr string
+	}
+
+	cases := []scenario{
+		{
+			name:           "reasoning nil (architecture)",
+			decisionType:   "architecture",
+			before:         model.TraceDecision{DecisionType: "architecture", Outcome: "chose Redis for sessions", Confidence: 0.7, Alternatives: fullAlts, Evidence: fullEv},
+			beforeHasPrec:  true,
+			after:          model.TraceDecision{DecisionType: "architecture", Outcome: "chose Redis for sessions", Confidence: 0.7, Reasoning: &longReasoning, Alternatives: fullAlts, Evidence: fullEv},
+			afterHasPrec:   true,
+			tipMatchSubstr: "Add reasoning",
+		},
+		{
+			name:           "reasoning nil (planning — uniform scoring, not 65%)",
+			decisionType:   "planning",
+			before:         model.TraceDecision{DecisionType: "planning", Outcome: "split rollout into two phases", Confidence: 0.7},
+			beforeHasPrec:  true,
+			after:          model.TraceDecision{DecisionType: "planning", Outcome: "split rollout into two phases", Confidence: 0.7, Reasoning: &longReasoning},
+			afterHasPrec:   true,
+			tipMatchSubstr: "Add reasoning",
+		},
+		{
+			name:           "reasoning tiny <=20 chars",
+			decisionType:   "architecture",
+			before:         model.TraceDecision{DecisionType: "architecture", Outcome: "chose Redis for sessions", Confidence: 0.7, Reasoning: &tinyReasoning, Alternatives: fullAlts, Evidence: fullEv},
+			beforeHasPrec:  true,
+			after:          model.TraceDecision{DecisionType: "architecture", Outcome: "chose Redis for sessions", Confidence: 0.7, Reasoning: &longReasoning, Alternatives: fullAlts, Evidence: fullEv},
+			afterHasPrec:   true,
+			tipMatchSubstr: "Add reasoning",
+		},
+		{
+			name:           "reasoning 30 chars (21-50 tier)",
+			decisionType:   "architecture",
+			before:         model.TraceDecision{DecisionType: "architecture", Outcome: "chose Redis for sessions", Confidence: 0.7, Reasoning: &shortReasoning, Alternatives: fullAlts, Evidence: fullEv},
+			beforeHasPrec:  true,
+			after:          model.TraceDecision{DecisionType: "architecture", Outcome: "chose Redis for sessions", Confidence: 0.7, Reasoning: &longReasoning, Alternatives: fullAlts, Evidence: fullEv},
+			afterHasPrec:   true,
+			tipMatchSubstr: "Expand reasoning",
+		},
+		{
+			name:           "reasoning 70 chars (51-100 tier)",
+			decisionType:   "architecture",
+			before:         model.TraceDecision{DecisionType: "architecture", Outcome: "chose Redis for sessions", Confidence: 0.7, Reasoning: &medReasoning, Alternatives: fullAlts, Evidence: fullEv},
+			beforeHasPrec:  true,
+			after:          model.TraceDecision{DecisionType: "architecture", Outcome: "chose Redis for sessions", Confidence: 0.7, Reasoning: &longReasoning, Alternatives: fullAlts, Evidence: fullEv},
+			afterHasPrec:   true,
+			tipMatchSubstr: "Expand reasoning",
+		},
+		{
+			name:           "0 substantive alternatives -> 3",
+			decisionType:   "architecture",
+			before:         model.TraceDecision{DecisionType: "architecture", Outcome: "chose Redis for sessions", Confidence: 0.7, Reasoning: &longReasoning, Evidence: fullEv},
+			beforeHasPrec:  true,
+			after:          model.TraceDecision{DecisionType: "architecture", Outcome: "chose Redis for sessions", Confidence: 0.7, Reasoning: &longReasoning, Alternatives: fullAlts, Evidence: fullEv},
+			afterHasPrec:   true,
+			tipMatchSubstr: "rejected alternatives",
+		},
+		{
+			name:           "1 substantive alternative -> 3",
+			decisionType:   "architecture",
+			before:         model.TraceDecision{DecisionType: "architecture", Outcome: "chose Redis for sessions", Confidence: 0.7, Reasoning: &longReasoning, Alternatives: fullAlts[:1], Evidence: fullEv},
+			beforeHasPrec:  true,
+			after:          model.TraceDecision{DecisionType: "architecture", Outcome: "chose Redis for sessions", Confidence: 0.7, Reasoning: &longReasoning, Alternatives: fullAlts, Evidence: fullEv},
+			afterHasPrec:   true,
+			tipMatchSubstr: "rejected alternatives",
+		},
+		{
+			name:           "2 substantive alternatives -> 3",
+			decisionType:   "architecture",
+			before:         model.TraceDecision{DecisionType: "architecture", Outcome: "chose Redis for sessions", Confidence: 0.7, Reasoning: &longReasoning, Alternatives: fullAlts[:2], Evidence: fullEv},
+			beforeHasPrec:  true,
+			after:          model.TraceDecision{DecisionType: "architecture", Outcome: "chose Redis for sessions", Confidence: 0.7, Reasoning: &longReasoning, Alternatives: fullAlts, Evidence: fullEv},
+			afterHasPrec:   true,
+			tipMatchSubstr: "rejected alternatives",
+		},
+		{
+			name:           "0 evidence -> 2",
+			decisionType:   "architecture",
+			before:         model.TraceDecision{DecisionType: "architecture", Outcome: "chose Redis for sessions", Confidence: 0.7, Reasoning: &longReasoning, Alternatives: fullAlts},
+			beforeHasPrec:  true,
+			after:          model.TraceDecision{DecisionType: "architecture", Outcome: "chose Redis for sessions", Confidence: 0.7, Reasoning: &longReasoning, Alternatives: fullAlts, Evidence: fullEv},
+			afterHasPrec:   true,
+			tipMatchSubstr: "Add evidence",
+		},
+		{
+			name:           "1 evidence -> 2",
+			decisionType:   "architecture",
+			before:         model.TraceDecision{DecisionType: "architecture", Outcome: "chose Redis for sessions", Confidence: 0.7, Reasoning: &longReasoning, Alternatives: fullAlts, Evidence: fullEv[:1]},
+			beforeHasPrec:  true,
+			after:          model.TraceDecision{DecisionType: "architecture", Outcome: "chose Redis for sessions", Confidence: 0.7, Reasoning: &longReasoning, Alternatives: fullAlts, Evidence: fullEv},
+			afterHasPrec:   true,
+			tipMatchSubstr: "Add 1 more evidence",
+		},
+		{
+			name:           "confidence 1.0 -> 0.7",
+			decisionType:   "architecture",
+			before:         model.TraceDecision{DecisionType: "architecture", Outcome: "chose Redis for sessions", Confidence: 1.0, Reasoning: &longReasoning, Alternatives: fullAlts, Evidence: fullEv},
+			beforeHasPrec:  true,
+			after:          model.TraceDecision{DecisionType: "architecture", Outcome: "chose Redis for sessions", Confidence: 0.7, Reasoning: &longReasoning, Alternatives: fullAlts, Evidence: fullEv},
+			afterHasPrec:   true,
+			tipMatchSubstr: "Confidence is at an extreme",
+		},
+		{
+			name:           "confidence 0.95 -> 0.7",
+			decisionType:   "architecture",
+			before:         model.TraceDecision{DecisionType: "architecture", Outcome: "chose Redis for sessions", Confidence: 0.95, Reasoning: &longReasoning, Alternatives: fullAlts, Evidence: fullEv},
+			beforeHasPrec:  true,
+			after:          model.TraceDecision{DecisionType: "architecture", Outcome: "chose Redis for sessions", Confidence: 0.7, Reasoning: &longReasoning, Alternatives: fullAlts, Evidence: fullEv},
+			afterHasPrec:   true,
+			tipMatchSubstr: "Confidence is at an extreme",
+		},
+		{
+			name:           "precedent_ref absent -> present",
+			decisionType:   "architecture",
+			before:         model.TraceDecision{DecisionType: "architecture", Outcome: "chose Redis for sessions", Confidence: 0.7, Reasoning: &longReasoning, Alternatives: fullAlts, Evidence: fullEv},
+			beforeHasPrec:  false,
+			after:          model.TraceDecision{DecisionType: "architecture", Outcome: "chose Redis for sessions", Confidence: 0.7, Reasoning: &longReasoning, Alternatives: fullAlts, Evidence: fullEv},
+			afterHasPrec:   true,
+			tipMatchSubstr: "Set precedent_ref",
+		},
+		{
+			name:           "short outcome <=20 chars -> concise",
+			decisionType:   "architecture",
+			before:         model.TraceDecision{DecisionType: "architecture", Outcome: "use Redis", Confidence: 0.7, Reasoning: &longReasoning, Alternatives: fullAlts, Evidence: fullEv},
+			beforeHasPrec:  true,
+			after:          model.TraceDecision{DecisionType: "architecture", Outcome: "chose Redis for sessions", Confidence: 0.7, Reasoning: &longReasoning, Alternatives: fullAlts, Evidence: fullEv},
+			afterHasPrec:   true,
+			tipMatchSubstr: "Make outcome more specific",
+		},
+		{
+			name:           "long outcome 350 chars -> concise",
+			decisionType:   "architecture",
+			before:         model.TraceDecision{DecisionType: "architecture", Outcome: strings.Repeat("x", 350), Confidence: 0.7, Reasoning: &longReasoning, Alternatives: fullAlts, Evidence: fullEv},
+			beforeHasPrec:  true,
+			after:          model.TraceDecision{DecisionType: "architecture", Outcome: "chose Redis for sessions", Confidence: 0.7, Reasoning: &longReasoning, Alternatives: fullAlts, Evidence: fullEv},
+			afterHasPrec:   true,
+			tipMatchSubstr: "Make outcome more concise",
+		},
+		{
+			name:           "very long outcome 600 chars -> concise",
+			decisionType:   "architecture",
+			before:         model.TraceDecision{DecisionType: "architecture", Outcome: strings.Repeat("x", 600), Confidence: 0.7, Reasoning: &longReasoning, Alternatives: fullAlts, Evidence: fullEv},
+			beforeHasPrec:  true,
+			after:          model.TraceDecision{DecisionType: "architecture", Outcome: "chose Redis for sessions", Confidence: 0.7, Reasoning: &longReasoning, Alternatives: fullAlts, Evidence: fullEv},
+			afterHasPrec:   true,
+			tipMatchSubstr: "Make outcome more concise",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tips := computeMissingFields(
+				tc.decisionType, tc.before.Outcome, tc.before.Confidence, tc.before.Reasoning,
+				tc.before.Alternatives, tc.before.Evidence, tc.beforeHasPrec,
+				true, true, quality.DefaultStandardDecisionTypes, nil,
+			)
+			var matched string
+			for _, tip := range tips {
+				if strings.Contains(tip, tc.tipMatchSubstr) {
+					matched = tip
+					break
+				}
+			}
+			require.NotEmpty(t, matched, "expected tip containing %q in %v", tc.tipMatchSubstr, tips)
+
+			statedPct := extractTipPct(t, matched)
+			expectedDelta := quality.Score(tc.after, tc.afterHasPrec) - quality.Score(tc.before, tc.beforeHasPrec)
+			expectedPct := int(math.Round(float64(expectedDelta) * 100))
+			assert.Equal(t, expectedPct, statedPct, "tip %q stated +%d%% but actual Score delta is +%d%%", matched, statedPct, expectedPct)
+		})
+	}
+}
+
+func TestHandleTrace_PostNormalizedTypeUsedForTipsAndScoreMatchesDB(t *testing.T) {
+	ms := newMCPMockStore()
+	ms.agents["agent-1"] = model.Agent{AgentID: "agent-1", Role: model.RoleAgent}
+	ms.resolveTypeAlias["investigating"] = "investigation"
+
+	srv, _ := newUnitMCPServer(ms)
+	sid := uuid.New().String()
+	srv.checkCache.Store(sid, true) // agent checked and got results, then omitted precedent_ref
+
+	ctx := withSession(unitClaimsCtx("agent-1", model.RoleAgent), sid)
+	longReasoning := strings.Repeat("detailed root cause analysis ", 5)
+
+	res, err := srv.handleTrace(ctx, mcplib.CallToolRequest{
+		Params: mcplib.CallToolParams{Arguments: map[string]any{
+			"decision_type": "investigating", // aliases to "investigation"
+			"outcome":       "root cause found in worker pool",
+			"confidence":    0.7,
+			"reasoning":     longReasoning,
+			"model":         "claude-opus-4-6",
+			"task":          "debugging",
+		}},
+	})
+	require.NoError(t, err)
+	require.False(t, res.IsError, toolResultText(t, res))
+
+	var payload struct {
+		CompletenessScore string   `json:"completeness_score"`
+		CompletenessTips  []string `json:"completeness_tips"`
+		PrecedentMissed   bool     `json:"precedent_ref_missed"`
+		Normalized        string   `json:"decision_type_normalized"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(toolResultText(t, res)), &payload))
+
+	assert.Equal(t, "investigation", payload.Normalized)
+	assert.True(t, payload.PrecedentMissed, "should still emit precedent_ref_missed nudge")
+
+	// Score returned by MCP must match DB completeness_score exactly (no silent -5% subtraction).
+	wantDBScore := fmt.Sprintf("%.0f%%", ms.lastTraceParams.Decision.CompletenessScore*100)
+	assert.Equal(t, wantDBScore, payload.CompletenessScore, "MCP completeness_score must match stored DB completeness_score")
+
+	// Tips must use post-normalization "investigation" profile (suppressing alternatives & evidence).
+	for _, tip := range payload.CompletenessTips {
+		assert.NotContains(t, tip, "rejected alternatives")
+		assert.NotContains(t, tip, "Add evidence")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 6. P2-14: mcpTraceHash, UTF-8 truncation, malformed warnings, session filter, caches, gitRepoName, prompts
+// ---------------------------------------------------------------------------
+
+func TestMCPTraceHash_IncludesAllContextualAndBindingFields(t *testing.T) {
+	base := mcpTraceHashInput{
+		AgentID:      "agent-1",
+		DecisionType: "architecture",
+		Outcome:      "chose Redis",
+		Confidence:   0.8,
+		Reasoning:    "fast enough",
+	}
+	baseHash, err := mcpTraceHash(base)
+	require.NoError(t, err)
+
+	pr := "extends ADR-003"
+	variants := []struct {
+		name   string
+		mutate func(*mcpTraceHashInput)
+	}{
+		{"bindings", func(in *mcpTraceHashInput) {
+			in.Bindings = []model.TraceBinding{{Parameter: "cache.ttl", Value: "5m"}}
+		}},
+		{"project", func(in *mcpTraceHashInput) { in.Project = "akashi" }},
+		{"task", func(in *mcpTraceHashInput) { in.Task = "caching redesign" }},
+		{"model", func(in *mcpTraceHashInput) { in.Model = "claude-opus-4-6" }},
+		{"git_branch", func(in *mcpTraceHashInput) { in.GitBranch = "feat/cache" }},
+		{"precedent_reason", func(in *mcpTraceHashInput) { in.PrecedentReason = &pr }},
+	}
+
+	for _, v := range variants {
+		t.Run(v.name, func(t *testing.T) {
+			cp := base
+			v.mutate(&cp)
+			h, err := mcpTraceHash(cp)
+			require.NoError(t, err)
+			assert.NotEqual(t, baseHash, h, "changing %s must change mcpTraceHash", v.name)
+		})
+	}
+}
+
+func TestTruncateRunes_UTF8Safe(t *testing.T) {
+	// Each CJK rune is 3 bytes; slicing by bytes at MaxPrecedentReasonLen would split a rune.
+	s := strings.Repeat("決", model.MaxPrecedentReasonLen+25)
+	got := truncateRunes(s, model.MaxPrecedentReasonLen)
+	assert.True(t, utf8.ValidString(got), "truncated string must be valid UTF-8")
+	assert.Equal(t, model.MaxPrecedentReasonLen, utf8.RuneCountInString(got))
+}
+
+func TestHandleTrace_MalformedOptionalArgsSurfaceWarnings(t *testing.T) {
+	ms := newMCPMockStore()
+	ms.agents["agent-1"] = model.Agent{AgentID: "agent-1", Role: model.RoleAgent}
+	srv, _ := newUnitMCPServer(ms)
+
+	res, err := srv.handleTrace(unitClaimsCtx("agent-1", model.RoleAgent), mcplib.CallToolRequest{
+		Params: mcplib.CallToolParams{Arguments: map[string]any{
+			"decision_type": "architecture",
+			"outcome":       "chose Redis with 5m TTL",
+			"confidence":    0.7,
+			"evidence":      "{not valid json",
+			"alternatives":  "[not valid json",
+			"precedent_ref": "not-a-uuid",
+		}},
+	})
+	require.NoError(t, err)
+	require.False(t, res.IsError, "malformed optional args should warn rather than fail the trace")
+
+	var payload struct {
+		Status   string   `json:"status"`
+		Warnings []string `json:"warnings"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(toolResultText(t, res)), &payload))
+	assert.Equal(t, "recorded", payload.Status)
+	joined := strings.Join(payload.Warnings, "\n")
+	assert.Contains(t, joined, "malformed evidence JSON")
+	assert.Contains(t, joined, "malformed alternatives JSON")
+	assert.Contains(t, joined, "invalid precedent_ref UUID")
+}
+
+func TestHandleSessionCurrent_FiltersBySessionWithFallback(t *testing.T) {
+	ms := newMCPMockStore()
+	sidWithData := uuid.New()
+	sidEmpty := uuid.New()
+
+	sessionDec := model.Decision{ID: uuid.New(), AgentID: "agent-1", Outcome: "from current session"}
+	recentDec := model.Decision{ID: uuid.New(), AgentID: "agent-1", Outcome: "from earlier session"}
+	ms.sessionDecisions[sidWithData] = []model.Decision{sessionDec}
+	ms.decisions = []model.Decision{recentDec}
+
+	srv, _ := newUnitMCPServer(ms)
+
+	// 1. Session with decisions returns only that session's decisions.
+	ctxWithData := withSession(unitClaimsCtx("agent-1", model.RoleAgent), sidWithData.String())
+	contents, err := srv.handleSessionCurrent(ctxWithData, mcplib.ReadResourceRequest{
+		Params: mcplib.ReadResourceParams{URI: "akashi://session/current"},
+	})
+	require.NoError(t, err)
+	require.Len(t, contents, 1)
+	var decs []model.Decision
+	require.NoError(t, json.Unmarshal([]byte(contents[0].(mcplib.TextResourceContents).Text), &decs))
+	require.Len(t, decs, 1)
+	assert.Equal(t, "from current session", decs[0].Outcome)
+
+	// 2. Session with 0 decisions falls back gracefully to recent accessible decisions.
+	ctxEmpty := withSession(unitClaimsCtx("agent-1", model.RoleAgent), sidEmpty.String())
+	contents2, err := srv.handleSessionCurrent(ctxEmpty, mcplib.ReadResourceRequest{
+		Params: mcplib.ReadResourceParams{URI: "akashi://session/current"},
+	})
+	require.NoError(t, err)
+	var decs2 []model.Decision
+	require.NoError(t, json.Unmarshal([]byte(contents2[0].(mcplib.TextResourceContents).Text), &decs2))
+	require.Len(t, decs2, 1)
+	assert.Equal(t, "from earlier session", decs2[0].Outcome)
+}
+
+func TestCheckCache_BoundedEviction(t *testing.T) {
+	cc := newCheckCache()
+	cc.maxEntries = 3
+
+	cc.Store("s1", true)
+	time.Sleep(time.Millisecond)
+	cc.Store("s2", true)
+	time.Sleep(time.Millisecond)
+	cc.Store("s3", true)
+	time.Sleep(time.Millisecond)
+	cc.Store("s4", true)
+
+	cc.mu.Lock()
+	size := len(cc.cache)
+	_, hasOldest := cc.cache["s1"]
+	_, hasNewest := cc.cache["s4"]
+	cc.mu.Unlock()
+
+	assert.Equal(t, 3, size, "checkCache must not exceed maxEntries")
+	assert.False(t, hasOldest, "oldest entry should be evicted")
+	assert.True(t, hasNewest, "newest entry should be retained")
+}
+
+func TestRootsCache_BoundedEviction(t *testing.T) {
+	rc := newRootsCache()
+	rc.maxEntries = 2
+
+	rc.Set("s1", []mcplib.Root{{URI: "file:///a"}})
+	time.Sleep(time.Millisecond)
+	rc.Set("s2", []mcplib.Root{{URI: "file:///b"}})
+	time.Sleep(time.Millisecond)
+	rc.Set("s3", []mcplib.Root{{URI: "file:///c"}})
+
+	rc.mu.RLock()
+	cacheSize := len(rc.cache)
+	rc.mu.RUnlock()
+	assert.Equal(t, 2, cacheSize, "rootsCache.cache must not exceed maxEntries")
+	_, ok := rc.Get("s1")
+	assert.False(t, ok, "oldest roots entry should be evicted")
+	_, ok = rc.Get("s3")
+	assert.True(t, ok, "newest roots entry should be present")
+
+	assert.True(t, rc.ShouldRetry("r1"))
+	time.Sleep(time.Millisecond)
+	assert.True(t, rc.ShouldRetry("r2"))
+	time.Sleep(time.Millisecond)
+	assert.True(t, rc.ShouldRetry("r3"))
+
+	rc.mu.RLock()
+	retriedSize := len(rc.retried)
+	rc.mu.RUnlock()
+	assert.Equal(t, 2, retriedSize, "rootsCache.retried must not exceed maxEntries")
+}
+
+func TestGitRepoName_SSHShortAndTrailingSlash(t *testing.T) {
+	t.Run("SSH shorthand without org slash", func(t *testing.T) {
+		dir := makeGitRepo(t, "git@host:my-repo.git")
+		assert.Equal(t, "my-repo", gitRepoName(dir))
+	})
+	t.Run("HTTPS with trailing slash", func(t *testing.T) {
+		dir := makeGitRepo(t, "https://github.com/org/my-repo.git/")
+		assert.Equal(t, "my-repo", gitRepoName(dir))
+	})
+}
+
+func TestPromptsAndInstructions_Updated(t *testing.T) {
+	assert.Contains(t, serverInstructions, "akashi_pending_assessments")
+
+	ms := newMCPMockStore()
+	srv, _ := newUnitMCPServer(ms)
+	prompt, err := srv.handleAgentSetupPrompt(context.Background(), mcplib.GetPromptRequest{})
+	require.NoError(t, err)
+	require.NotEmpty(t, prompt.Messages)
+	txt := prompt.Messages[0].Content.(mcplib.TextContent).Text
+	assert.Contains(t, txt, "akashi_pending_assessments")
+	assert.NotContains(t, txt, "quality score bonus", "stale quality bonus claim must be removed")
+}

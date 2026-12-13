@@ -25,56 +25,123 @@ var validRepoName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 // If the client doesn't respond in time, we skip roots gracefully.
 const rootsRequestTimeout = 3 * time.Second
 
+// rootsCacheTTL and maxRootsCacheEntries bound memory usage across long-running
+// servers with many ephemeral MCP sessions.
+const (
+	rootsCacheTTL        = 24 * time.Hour
+	maxRootsCacheEntries = 4096
+)
+
+type rootsCacheEntry struct {
+	roots    []mcplib.Root
+	cachedAt time.Time
+}
+
 // rootsCache caches MCP roots per session ID so we don't re-request
 // on every tool call within the same session. Roots don't change
 // mid-session, so one request per session is sufficient.
 //
 // Failure handling: the first roots failure is NOT cached, allowing one
 // retry on the next tool call. If the retry also fails, the empty result
-// is cached permanently for the session. This prevents a single transient
+// is cached for the session TTL. This prevents a single transient
 // timeout from poisoning all subsequent tool calls in the session.
 type rootsCache struct {
-	mu      sync.RWMutex
-	cache   map[string][]mcplib.Root // sessionID -> roots (only set on success or second failure)
-	retried map[string]bool          // sessions that already had one failed attempt
-	// NOTE: retried grows by one bool per failed session and is never evicted.
-	// This is acceptable because sessions are bounded by connection lifetime
-	// and each entry is ~40 bytes. If the server starts handling millions of
-	// ephemeral sessions, add a TTL or sync.Map with periodic sweep.
+	mu         sync.RWMutex
+	cache      map[string]rootsCacheEntry // sessionID -> roots (only set on success or second failure)
+	retried    map[string]time.Time       // sessions that already had one failed attempt
+	maxEntries int
 }
 
 func newRootsCache() *rootsCache {
 	return &rootsCache{
-		cache:   make(map[string][]mcplib.Root),
-		retried: make(map[string]bool),
+		cache:      make(map[string]rootsCacheEntry),
+		retried:    make(map[string]time.Time),
+		maxEntries: maxRootsCacheEntries,
 	}
 }
 
-// Get returns cached roots for a session, or nil if not cached.
+// Get returns cached roots for a session, or nil if not cached or expired.
 func (rc *rootsCache) Get(sessionID string) ([]mcplib.Root, bool) {
 	rc.mu.RLock()
-	defer rc.mu.RUnlock()
-	roots, ok := rc.cache[sessionID]
-	return roots, ok
+	entry, ok := rc.cache[sessionID]
+	rc.mu.RUnlock()
+	if !ok {
+		return nil, false
+	}
+	if time.Since(entry.cachedAt) > rootsCacheTTL {
+		rc.mu.Lock()
+		if cur, exists := rc.cache[sessionID]; exists && time.Since(cur.cachedAt) > rootsCacheTTL {
+			delete(rc.cache, sessionID)
+		}
+		rc.mu.Unlock()
+		return nil, false
+	}
+	return entry.roots, true
 }
 
-// Set caches roots for a session.
+// Set caches roots for a session, evicting expired or oldest entries when at capacity.
 func (rc *rootsCache) Set(sessionID string, roots []mcplib.Root) {
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
-	rc.cache[sessionID] = roots
+	now := time.Now()
+	if _, exists := rc.cache[sessionID]; !exists && rc.maxEntries > 0 && len(rc.cache) >= rc.maxEntries {
+		for k, v := range rc.cache {
+			if now.Sub(v.cachedAt) > rootsCacheTTL {
+				delete(rc.cache, k)
+			}
+		}
+		if len(rc.cache) >= rc.maxEntries {
+			var oldestKey string
+			var oldestTime time.Time
+			first := true
+			for k, v := range rc.cache {
+				if first || v.cachedAt.Before(oldestTime) {
+					oldestKey = k
+					oldestTime = v.cachedAt
+					first = false
+				}
+			}
+			if !first {
+				delete(rc.cache, oldestKey)
+			}
+		}
+	}
+	rc.cache[sessionID] = rootsCacheEntry{roots: roots, cachedAt: now}
 }
 
 // ShouldRetry reports whether a failed session should retry (first failure)
 // and marks it as retried. Returns false on the second failure, meaning the
-// caller should cache the empty result permanently.
+// caller should cache the empty result for the session.
 func (rc *rootsCache) ShouldRetry(sessionID string) bool {
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
-	if rc.retried[sessionID] {
+	now := time.Now()
+	if ts, ok := rc.retried[sessionID]; ok && now.Sub(ts) <= rootsCacheTTL {
 		return false // already retried once
 	}
-	rc.retried[sessionID] = true
+	if rc.maxEntries > 0 && len(rc.retried) >= rc.maxEntries {
+		for k, ts := range rc.retried {
+			if now.Sub(ts) > rootsCacheTTL {
+				delete(rc.retried, k)
+			}
+		}
+		if len(rc.retried) >= rc.maxEntries {
+			var oldestKey string
+			var oldestTime time.Time
+			first := true
+			for k, ts := range rc.retried {
+				if first || ts.Before(oldestTime) {
+					oldestKey = k
+					oldestTime = ts
+					first = false
+				}
+			}
+			if !first {
+				delete(rc.retried, oldestKey)
+			}
+		}
+	}
+	rc.retried[sessionID] = now
 	return true
 }
 
@@ -160,10 +227,7 @@ func gitRepoName(path string) string {
 	if remote == "" {
 		return ""
 	}
-	// Normalize: strip .git suffix, then take the last path component.
-	// Works for SSH (git@github.com:org/repo.git) and HTTPS (https://github.com/org/repo).
-	remote = strings.TrimSuffix(remote, ".git")
-	return filepath.Base(remote)
+	return parseRepoNameFromURL(remote)
 }
 
 // inferProjectFromRootsWithGit extracts a project name from the first file://
@@ -276,7 +340,7 @@ func parseRepoNameFromURL(repoURL string) string {
 		// Bare filesystem path (e.g. "/etc/passwd"). Not a git remote.
 		return ""
 	}
-	path = strings.TrimSuffix(path, "/")
+	path = strings.TrimRight(path, "/")
 	path = strings.TrimSuffix(path, ".git")
 	base := filepath.Base(path)
 	if !validRepoName.MatchString(base) {

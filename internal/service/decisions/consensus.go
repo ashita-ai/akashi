@@ -77,6 +77,9 @@ func (s *Service) ConsensusScores(ctx context.Context, decisionID, orgID uuid.UU
 // The returned map includes all input IDs; absent entries have [0,0] scores.
 func (s *Service) ConsensusScoresBatch(ctx context.Context, ids []uuid.UUID, orgID uuid.UUID) (map[uuid.UUID][2]int, error) {
 	result := make(map[uuid.UUID][2]int, len(ids))
+	if len(ids) == 0 {
+		return result, nil
+	}
 
 	// Conflict counts: index-backed join, no ANN needed.
 	conflictCounts, err := s.db.GetConflictCountsBatch(ctx, ids, orgID)
