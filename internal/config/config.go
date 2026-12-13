@@ -218,12 +218,62 @@ type Config struct {
 	// AssessmentPromptLimit bounds the number of pending decisions surfaced
 	// to a single MCP/HTTP call. Default 10; AKASHI_ASSESSMENT_PROMPT_LIMIT.
 	AssessmentPromptLimit int
+
+	// Unexported flags tracking whether model-profile-derived fields were
+	// explicitly set by environment variables, so runtime provider auto-detection
+	// can update defaults without clobbering explicit operator overrides.
+	embeddingModelProfileExplicit bool
+	claimTopicSimFloorExplicit    bool
+	claimDivFloorExplicit         bool
+	decisionTopicSimFloorExplicit bool
 }
 
-// Load reads configuration from environment variables with sensible defaults.
-// Returns an error if any environment variable contains an unparseable value.
-// Missing variables use sensible defaults; only malformed values are rejected.
+// EmbeddingModelProfileExplicit reports whether AKASHI_EMBEDDING_MODEL_PROFILE
+// was explicitly set in the environment rather than auto-detected.
+func (c Config) EmbeddingModelProfileExplicit() bool {
+	return c.embeddingModelProfileExplicit
+}
+
+// ApplyEmbeddingModelProfile updates EmbeddingModelProfile and refreshes any
+// model-dependent conflict scoring floor thresholds that were not explicitly
+// overridden via environment variables.
+func (c *Config) ApplyEmbeddingModelProfile(modelName string) {
+	if modelName == "" {
+		return
+	}
+	c.EmbeddingModelProfile = modelName
+	defaults := conflictProfileDefaults(c.ConflictProfile, modelName)
+	if !c.claimTopicSimFloorExplicit {
+		c.ConflictClaimTopicSimFloor = defaults.claimTopicSimFloor
+	}
+	if !c.claimDivFloorExplicit {
+		c.ConflictClaimDivFloor = defaults.claimDivFloor
+	}
+	if !c.decisionTopicSimFloorExplicit {
+		c.ConflictDecisionTopicSimFloor = defaults.decisionTopicSimFloor
+	}
+}
+
+// Load reads configuration from environment variables with sensible defaults
+// and validates the resulting Config.
+// Returns an error if any environment variable contains an unparseable value
+// or fails validation.
 func Load() (Config, error) {
+	cfg, err := LoadUnvalidated()
+	if err != nil {
+		return Config{}, err
+	}
+	if err := cfg.Validate(); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+// LoadUnvalidated reads and parses configuration from environment variables
+// without calling Validate(). Callers that apply programmatic option overrides
+// (such as akashi.WithPort / akashi.WithDatabaseURL) should use LoadUnvalidated,
+// apply overrides, and then call cfg.Validate().
+func LoadUnvalidated() (Config, error) {
 	var errs []error
 	cfg := Config{
 		DatabaseURL:              envStr("DATABASE_URL", "postgres://akashi:akashi@localhost:6432/akashi?sslmode=disable"),
@@ -299,13 +349,15 @@ func Load() (Config, error) {
 	// Resolve embedding model profile for threshold selection. Explicit override
 	// takes priority; otherwise auto-detect from provider config.
 	cfg.EmbeddingModelProfile = envStr("AKASHI_EMBEDDING_MODEL_PROFILE", "")
-	if cfg.EmbeddingModelProfile == "" {
+	if cfg.EmbeddingModelProfile != "" {
+		cfg.embeddingModelProfileExplicit = true
+	} else {
 		switch cfg.EmbeddingProvider {
 		case "ollama":
 			cfg.EmbeddingModelProfile = cfg.OllamaModel
 		case "openai":
 			cfg.EmbeddingModelProfile = cfg.EmbeddingModel
-		default: // "auto" — ollama is tried first
+		default: // "auto" — ollama is tried first; refined after provider auto-detection in akashi.New
 			cfg.EmbeddingModelProfile = cfg.OllamaModel
 		}
 	}
@@ -314,8 +366,11 @@ func Load() (Config, error) {
 
 	cfg.ConflictSignificanceThreshold, errs = collectFloat64(errs, "AKASHI_CONFLICT_SIGNIFICANCE_THRESHOLD", profileDefaults.significanceThreshold)
 	cfg.ConflictDecayLambda, errs = collectFloat64(errs, "AKASHI_CONFLICT_DECAY_LAMBDA", profileDefaults.decayLambda)
+	cfg.claimTopicSimFloorExplicit = os.Getenv("AKASHI_CONFLICT_CLAIM_TOPIC_SIM_FLOOR") != ""
 	cfg.ConflictClaimTopicSimFloor, errs = collectFloat64(errs, "AKASHI_CONFLICT_CLAIM_TOPIC_SIM_FLOOR", profileDefaults.claimTopicSimFloor)
+	cfg.claimDivFloorExplicit = os.Getenv("AKASHI_CONFLICT_CLAIM_DIV_FLOOR") != ""
 	cfg.ConflictClaimDivFloor, errs = collectFloat64(errs, "AKASHI_CONFLICT_CLAIM_DIV_FLOOR", profileDefaults.claimDivFloor)
+	cfg.decisionTopicSimFloorExplicit = os.Getenv("AKASHI_CONFLICT_DECISION_TOPIC_SIM_FLOOR") != ""
 	cfg.ConflictDecisionTopicSimFloor, errs = collectFloat64(errs, "AKASHI_CONFLICT_DECISION_TOPIC_SIM_FLOOR", profileDefaults.decisionTopicSimFloor)
 	cfg.ConflictEarlyExitFloor, errs = collectFloat64(errs, "AKASHI_CONFLICT_EARLY_EXIT_FLOOR", profileDefaults.earlyExitFloor)
 	cfg.ConflictOutcomeSimFloor, errs = collectFloat64(errs, "AKASHI_CONFLICT_OUTCOME_SIM_FLOOR", profileDefaults.outcomeSimFloor)
@@ -410,9 +465,6 @@ func Load() (Config, error) {
 		cfg.WALDir = ""
 	}
 
-	if err := cfg.Validate(); err != nil {
-		return Config{}, err
-	}
 	return cfg, nil
 }
 
@@ -717,13 +769,13 @@ func envDuration(key string, fallback time.Duration) (time.Duration, error) {
 // envStrSlice reads a comma-separated env var into a string slice.
 // Returns fallback if the env var is empty or unset.
 
-// defaultAssessmentWindows returns the built-in per-type windows used when
+// DefaultAssessmentWindows returns the built-in per-type windows used when
 // no AKASHI_ASSESSMENT_WINDOW_* override is supplied for a type. Values are
 // drawn from the May 2026 field assessment: assessment loops are only useful
 // for decision types that carry forward constraints worth revisiting.
 //
 // Types not in this map default to 0 (assessment prompting disabled).
-func defaultAssessmentWindows() map[string]time.Duration {
+func DefaultAssessmentWindows() map[string]time.Duration {
 	return map[string]time.Duration{
 		"architecture": 7 * 24 * time.Hour,
 		"security":     7 * 24 * time.Hour,
@@ -738,7 +790,7 @@ func defaultAssessmentWindows() map[string]time.Duration {
 // override value of "0" disables a previously-enabled type; a positive
 // duration enables a type that defaulted to disabled.
 func loadAssessmentWindows(errs []error) (map[string]time.Duration, []error) {
-	windows := defaultAssessmentWindows()
+	windows := DefaultAssessmentWindows()
 	const prefix = "AKASHI_ASSESSMENT_WINDOW_"
 	for _, kv := range os.Environ() {
 		eq := strings.IndexByte(kv, '=')

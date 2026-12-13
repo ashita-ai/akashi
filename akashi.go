@@ -56,14 +56,29 @@ import (
 	"github.com/ashita-ai/akashi/ui"
 )
 
+// eventBuffer is the subset of trace.Buffer used by App lifecycle methods.
+// Narrowed to an interface so Shutdown error-accumulation paths can be tested
+// without a live Postgres connection.
+type eventBuffer interface {
+	Start(ctx context.Context)
+	Drain(ctx context.Context) error
+	Len() int
+}
+
+// outboxDrainer is the subset of search.OutboxWorker used by App lifecycle methods.
+type outboxDrainer interface {
+	Start(ctx context.Context)
+	Drain(ctx context.Context)
+}
+
 // App is the Akashi server lifecycle. Construct with New(), run with Run().
 // App has no public fields — use New() options to configure it.
 type App struct {
 	cfg             config.Config
 	db              *storage.DB
 	srv             *server.Server
-	buf             *trace.Buffer
-	outbox          *search.OutboxWorker
+	buf             eventBuffer
+	outbox          outboxDrainer
 	qdrantIndex     *search.QdrantIndex // nil when Qdrant is not configured
 	grantCache      *authz.GrantCache
 	conflictScorer  *conflicts.Scorer
@@ -104,8 +119,10 @@ func New(opts ...Option) (*App, error) {
 	// Load .env file if present (non-fatal; production won't have one).
 	_ = godotenv.Load()
 
-	// Load configuration (env vars), then apply option overrides.
-	cfg, err := config.Load()
+	// Load configuration (env vars), apply option overrides, then validate so
+	// programmatic overrides (WithPort, WithDatabaseURL, WithNotifyURL) are
+	// validated and can satisfy or override env defaults.
+	cfg, err := config.LoadUnvalidated()
 	if err != nil {
 		return nil, fmt.Errorf("load config: %w", err)
 	}
@@ -118,6 +135,9 @@ func New(opts ...Option) (*App, error) {
 	if o.notifyURL != "" {
 		cfg.NotifyURL = o.notifyURL
 	}
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("validate config: %w", err)
+	}
 	version := o.version
 	if version == "" {
 		version = "dev"
@@ -125,8 +145,49 @@ func New(opts ...Option) (*App, error) {
 
 	logger.Info("akashi starting", "version", version, "port", cfg.Port)
 
+	// Track initialized resources so any partial-init failure cleanly tears down
+	// everything already opened before returning an error.
+	var (
+		otelShutdown func(context.Context) error
+		db           *storage.DB
+		qdrantIndex  *search.QdrantIndex
+		eventWAL     *trace.WAL
+		grantCache   *authz.GrantCache
+		limiter      ratelimit.Limiter
+		srv          *server.Server
+	)
+	ok := false
+	defer func() {
+		if ok {
+			return
+		}
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if srv != nil {
+			srv.CloseSignupLimiter()
+		}
+		if limiter != nil {
+			_ = limiter.Close()
+		}
+		if grantCache != nil {
+			grantCache.Close()
+		}
+		if eventWAL != nil {
+			_ = eventWAL.Close()
+		}
+		if qdrantIndex != nil {
+			_ = qdrantIndex.Close()
+		}
+		if db != nil {
+			db.Close(cleanupCtx)
+		}
+		if otelShutdown != nil {
+			_ = otelShutdown(cleanupCtx)
+		}
+	}()
+
 	// Initialize OpenTelemetry.
-	otelShutdown, err := telemetry.Init(ctx(opts), cfg.OTELEndpoint, cfg.ServiceName, version, cfg.OTELInsecure, cfg.OTELSampleRate)
+	otelShutdown, err = telemetry.Init(ctx(opts), cfg.OTELEndpoint, cfg.ServiceName, version, cfg.OTELInsecure, cfg.OTELSampleRate)
 	if err != nil {
 		return nil, fmt.Errorf("telemetry: %w", err)
 	}
@@ -142,12 +203,11 @@ func New(opts ...Option) (*App, error) {
 	}
 
 	// Connect to database.
-	db, err := storage.New(context.Background(), cfg.DatabaseURL, cfg.NotifyURL, logger, storage.PoolOptions{
+	db, err = storage.New(context.Background(), cfg.DatabaseURL, cfg.NotifyURL, logger, storage.PoolOptions{
 		MaxConns: cfg.DBMaxConns,
 		MinConns: cfg.DBMinConns,
 	})
 	if err != nil {
-		_ = otelShutdown(context.Background())
 		return nil, fmt.Errorf("storage: %w", err)
 	}
 	db.RegisterPoolMetrics()
@@ -156,16 +216,12 @@ func New(opts ...Option) (*App, error) {
 	if cfg.SkipEmbeddedMigrations {
 		logger.Info("embedded migrations skipped by config")
 	} else if err := db.RunMigrations(context.Background(), migrations.FS); err != nil {
-		db.Close(context.Background())
-		_ = otelShutdown(context.Background())
 		return nil, fmt.Errorf("migrations: %w", err)
 	}
 
 	// Run extra (enterprise) migrations after OSS migrations.
 	for i, extraFS := range o.extraMigrations {
 		if err := db.RunMigrations(context.Background(), extraFS); err != nil {
-			db.Close(context.Background())
-			_ = otelShutdown(context.Background())
 			return nil, fmt.Errorf("extra migrations[%d]: %w", i, err)
 		}
 	}
@@ -175,21 +231,15 @@ func New(opts ...Option) (*App, error) {
 	if err := db.Pool().QueryRow(context.Background(),
 		`SELECT EXISTS (SELECT FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'decisions')`,
 	).Scan(&schemaOK); err != nil {
-		db.Close(context.Background())
-		_ = otelShutdown(context.Background())
 		return nil, fmt.Errorf("schema verification: %w", err)
 	}
 	if !schemaOK {
-		db.Close(context.Background())
-		_ = otelShutdown(context.Background())
 		return nil, fmt.Errorf("critical table 'decisions' does not exist after migration — check that pgvector and timescaledb extensions are created (see docker/init.sql)")
 	}
 
 	// Create JWT manager.
 	jwtMgr, err := auth.NewJWTManager(cfg.JWTPrivateKeyPath, cfg.JWTPublicKeyPath, cfg.JWTExpiration)
 	if err != nil {
-		db.Close(context.Background())
-		_ = otelShutdown(context.Background())
 		return nil, fmt.Errorf("auth: %w", err)
 	}
 
@@ -201,10 +251,16 @@ func New(opts ...Option) (*App, error) {
 		embedder = newEmbeddingProvider(cfg, logger)
 	}
 
+	// Reconcile EmbeddingModelProfile against the actually-selected provider so
+	// auto-detection falling back to OpenAI uses text-embedding-3-small's
+	// calibrated thresholds instead of Ollama's mxbai-embed-large defaults.
+	if resolvedProfile := resolveEmbeddingModelProfile(cfg, embedder); resolvedProfile != "" && resolvedProfile != cfg.EmbeddingModelProfile {
+		cfg.ApplyEmbeddingModelProfile(resolvedProfile)
+	}
+
 	// Initialize Qdrant search index and outbox worker.
 	var searcher search.Searcher
-	var qdrantIndex *search.QdrantIndex
-	var outboxWorker *search.OutboxWorker
+	var outboxWorker outboxDrainer
 	if cfg.QdrantURL != "" {
 		var idxErr error
 		qdrantIndex, idxErr = search.NewQdrantIndex(search.QdrantConfig{
@@ -214,14 +270,9 @@ func New(opts ...Option) (*App, error) {
 			Dims:       uint64(cfg.EmbeddingDimensions), //nolint:gosec // validated positive in config.Validate
 		}, logger)
 		if idxErr != nil {
-			db.Close(context.Background())
-			_ = otelShutdown(context.Background())
 			return nil, fmt.Errorf("qdrant: %w", idxErr)
 		}
 		if err := qdrantIndex.EnsureCollection(context.Background()); err != nil {
-			_ = qdrantIndex.Close()
-			db.Close(context.Background())
-			_ = otelShutdown(context.Background())
 			return nil, fmt.Errorf("qdrant ensure collection: %w", err)
 		}
 		searcher = qdrantIndex
@@ -267,6 +318,9 @@ func New(opts ...Option) (*App, error) {
 		WithOutcomeSimFloor(cfg.ConflictOutcomeSimFloor).
 		WithSuppressionSampleRate(cfg.ConflictSuppressionSampleRate).
 		WithBackfillWindow(cfg.ConflictBackfillWindow)
+	if cfg.ConflictMaxGap > 0 {
+		conflictScorer = conflictScorer.WithMaxGap(cfg.ConflictMaxGap)
+	}
 	if qdrantIndex != nil {
 		conflictScorer = conflictScorer.WithCandidateFinder(qdrantIndex)
 	}
@@ -290,6 +344,8 @@ func New(opts ...Option) (*App, error) {
 
 	// Create decision service.
 	decisionSvc := decisions.New(db, embedder, searcher, logger, conflictScorer)
+	decisionSvc.SetStandardTypes(cfg.StandardDecisionTypes)
+	decisionSvc.SetScoreTimeout(max(5*time.Minute, cfg.ConflictLLMTimeout*6))
 	if extractor := newClaimExtractor(cfg, logger); extractor != nil {
 		decisionSvc.SetClaimExtractor(extractor)
 	}
@@ -323,23 +379,6 @@ func New(opts ...Option) (*App, error) {
 		)
 	}
 
-	// Embedding backfills (non-fatal).
-	if n, err := decisionSvc.BackfillEmbeddings(context.Background(), 500); err != nil {
-		logger.Warn("embedding backfill failed", "error", err)
-	} else if n > 0 {
-		logger.Info("embedding backfill complete", "count", n)
-	}
-	if n, err := decisionSvc.BackfillOutcomeEmbeddings(context.Background(), 500); err != nil {
-		logger.Warn("outcome embedding backfill failed", "error", err)
-	} else if n > 0 {
-		logger.Info("outcome embedding backfill complete", "count", n)
-	}
-	if n, err := decisionSvc.BackfillClaims(context.Background(), 500); err != nil {
-		logger.Warn("claims backfill failed", "error", err)
-	} else if n > 0 {
-		logger.Info("claims backfill complete", "count", n)
-	}
-
 	// Force conflict rescore if configured.
 	if cfg.ForceConflictRescore && conflictScorer.HasLLMValidator() {
 		logger.Info("force conflict rescore requested — clearing all conflicts")
@@ -364,21 +403,20 @@ func New(opts ...Option) (*App, error) {
 				logger.Warn("failed to clear unvalidated conflicts", "error", err)
 			} else {
 				logger.Info("cleared unvalidated conflicts before LLM backfill", "deleted", cleared)
-			}
-			if reset, err := db.ResetConflictScoredAt(context.Background()); err != nil {
-				logger.Warn("failed to reset conflict scored_at for LLM re-scoring", "error", err)
-			} else if reset > 0 {
-				logger.Info("reset conflict scored marks for LLM re-scoring", "reset", reset)
+				if cleared > 0 {
+					if reset, err := db.ResetConflictScoredAt(context.Background()); err != nil {
+						logger.Warn("failed to reset conflict scored_at for LLM re-scoring", "error", err)
+					} else if reset > 0 {
+						logger.Info("reset conflict scored marks for LLM re-scoring", "reset", reset)
+					}
+				}
 			}
 		}
 	}
 
 	// Event WAL.
-	var eventWAL *trace.WAL
 	if cfg.WALDir != "" {
 		if err := os.MkdirAll(cfg.WALDir, 0o750); err != nil {
-			db.Close(context.Background())
-			_ = otelShutdown(context.Background())
 			return nil, fmt.Errorf("event WAL: create directory %s: %w", cfg.WALDir, err)
 		}
 		var walErr error
@@ -390,8 +428,6 @@ func New(opts ...Option) (*App, error) {
 			MaxSegmentRecs: cfg.WALSegmentRecords,
 		})
 		if walErr != nil {
-			db.Close(context.Background())
-			_ = otelShutdown(context.Background())
 			return nil, fmt.Errorf("event WAL: %w", walErr)
 		}
 		logger.Info("write-ahead log", "enabled", true, "dir", cfg.WALDir, "sync_mode", cfg.WALSyncMode)
@@ -404,7 +440,7 @@ func New(opts ...Option) (*App, error) {
 	buf := trace.NewBuffer(db, logger, cfg.EventBufferSize, cfg.EventFlushTimeout, eventWAL)
 
 	// Grant cache.
-	grantCache := authz.NewGrantCache(30 * time.Second)
+	grantCache = authz.NewGrantCache(30 * time.Second)
 
 	// Outcome-assessment prompt service (issue #716).
 	pendingAssess := pendingassess.New(db, cfg.AssessmentWindows, cfg.AssessmentPromptLimit)
@@ -413,6 +449,7 @@ func New(opts ...Option) (*App, error) {
 	mcpSrv := mcp.New(db, decisionSvc, grantCache, logger, version, cfg.HighConfidenceWarnThreshold, quality.BuildStandardTypes(cfg.StandardDecisionTypes))
 	mcpSrv.SetAutoAssessor(assessor)
 	mcpSrv.SetPendingAssessor(pendingAssess)
+	mcpSrv.SetCompletenessProfiles(cfg.CompletenessProfiles)
 
 	// SSE broker.
 	var broker *server.Broker
@@ -425,8 +462,6 @@ func New(opts ...Option) (*App, error) {
 	// UI filesystem.
 	uiFS, err := ui.DistFS()
 	if err != nil {
-		db.Close(context.Background())
-		_ = otelShutdown(context.Background())
 		return nil, fmt.Errorf("ui: %w", err)
 	}
 	if uiFS != nil {
@@ -434,7 +469,6 @@ func New(opts ...Option) (*App, error) {
 	}
 
 	// Rate limiter.
-	var limiter ratelimit.Limiter
 	if cfg.RateLimitEnabled {
 		limiter = ratelimit.NewMemoryLimiter(cfg.RateLimitRPS, cfg.RateLimitBurst)
 		logger.Info("rate limiting: memory (in-process token bucket)",
@@ -467,7 +501,7 @@ func New(opts ...Option) (*App, error) {
 	}
 
 	// Create HTTP server.
-	srv := server.New(server.ServerConfig{
+	srv = server.New(server.ServerConfig{
 		DB:                          db,
 		JWTMgr:                      jwtMgr,
 		DecisionSvc:                 decisionSvc,
@@ -516,8 +550,6 @@ func New(opts ...Option) (*App, error) {
 
 	// Seed admin agent.
 	if err := srv.Handlers().SeedAdmin(context.Background(), cfg.AdminAPIKey.Value()); err != nil {
-		db.Close(context.Background())
-		_ = otelShutdown(context.Background())
 		return nil, fmt.Errorf("admin seed: %w", err)
 	}
 
@@ -528,6 +560,7 @@ func New(opts ...Option) (*App, error) {
 		logger.Info("migrated legacy agent keys to api_keys table", "count", migrated)
 	}
 
+	ok = true
 	return &App{
 		cfg:                 cfg,
 		db:                  db,
@@ -554,22 +587,26 @@ func New(opts ...Option) (*App, error) {
 // ctx is cancelled or a fatal server error occurs. On return, Shutdown is called
 // automatically — callers should not call Shutdown separately.
 func (a *App) Run(ctx context.Context) error {
+	runCtx, runCancel := context.WithCancel(ctx)
+	defer runCancel()
+
 	// Start background services.
-	a.buf.Start(ctx)
+	a.buf.Start(runCtx)
 	if a.outbox != nil {
-		a.outbox.Start(ctx)
+		a.outbox.Start(runCtx)
 	}
 	if a.broker != nil {
 		a.bgLoops.Add(1)
 		go func() {
 			defer a.bgLoops.Done()
-			a.broker.Start(ctx)
+			a.broker.Start(runCtx)
 		}()
 	}
 
 	// Background goroutines — all tracked by bgLoops so Shutdown can wait
 	// for them to exit before closing the database pool.
 	for _, fn := range []func(context.Context){
+		a.startupEmbeddingBackfill,
 		a.conflictBackfillLoop,
 		a.conflictRefreshLoop,
 		a.integrityProofLoop,
@@ -585,7 +622,7 @@ func (a *App) Run(ctx context.Context) error {
 		a.bgLoops.Add(1)
 		go func() {
 			defer a.bgLoops.Done()
-			fn(ctx)
+			fn(runCtx)
 		}()
 	}
 
@@ -598,13 +635,19 @@ func (a *App) Run(ctx context.Context) error {
 	}()
 
 	// Block until signal or server error.
+	var runErr error
 	select {
 	case <-ctx.Done():
 	case err := <-errCh:
-		return err
+		runErr = err
 	}
 
-	return a.Shutdown(context.Background())
+	// Cancel background goroutines before draining so bgLoops.Wait() unblocks
+	// even when exiting due to a server start failure.
+	runCancel()
+
+	shutdownErr := a.Shutdown(context.Background())
+	return errors.Join(runErr, shutdownErr)
 }
 
 // Shutdown performs a three-phase graceful shutdown:
@@ -615,36 +658,44 @@ func (a *App) Run(ctx context.Context) error {
 func (a *App) Shutdown(ctx context.Context) error {
 	a.logger.Info("akashi shutting down")
 
+	var errs []error
+
 	// Phase 1: HTTP drain.
-	httpCtx, httpCancel := contextWithOptionalTimeout(ctx, a.cfg.ShutdownHTTPTimeout)
-	if err := a.srv.Shutdown(httpCtx); err != nil {
-		a.logger.Error("http shutdown error", "error", err)
+	if a.srv != nil {
+		httpCtx, httpCancel := contextWithOptionalTimeout(ctx, a.cfg.ShutdownHTTPTimeout)
+		if err := a.srv.Shutdown(httpCtx); err != nil {
+			a.logger.Error("http shutdown error", "error", err)
+		}
+		httpCancel()
 	}
-	httpCancel()
 
 	// Phase 1.5: wait for in-flight post-trace async work (claim generation,
 	// conflict scoring) so goroutines finish their DB writes before pool close.
-	asyncCtx, asyncCancel := contextWithOptionalTimeout(ctx, a.cfg.ShutdownAsyncDrainTimeout)
-	if err := a.decisionSvc.DrainAsync(asyncCtx); err != nil {
-		a.logger.Warn("async post-trace drain incomplete — some claims or conflict scores may be missing",
-			"error", err,
-			"configured_timeout", a.cfg.ShutdownAsyncDrainTimeout,
-		)
+	if a.decisionSvc != nil {
+		asyncCtx, asyncCancel := contextWithOptionalTimeout(ctx, a.cfg.ShutdownAsyncDrainTimeout)
+		if err := a.decisionSvc.DrainAsync(asyncCtx); err != nil {
+			a.logger.Warn("async post-trace drain incomplete — some claims or conflict scores may be missing",
+				"error", err,
+				"configured_timeout", a.cfg.ShutdownAsyncDrainTimeout,
+			)
+		}
+		asyncCancel()
 	}
-	asyncCancel()
 
-	// Phase 2: buffer drain.
-	bufCtx, bufCancel := contextWithOptionalTimeout(ctx, a.cfg.ShutdownBufferDrainTimeout)
-	if err := a.buf.Drain(bufCtx); err != nil {
-		a.logger.Error("event buffer drain incomplete — unflushed events will be lost",
-			"error", err,
-			"remaining_events", a.buf.Len(),
-			"configured_timeout", a.cfg.ShutdownBufferDrainTimeout,
-		)
+	// Phase 2: buffer drain. Accumulate any error instead of returning early so
+	// Phase 3 (outbox drain, background loop wait, resource cleanup) always runs.
+	if a.buf != nil {
+		bufCtx, bufCancel := contextWithOptionalTimeout(ctx, a.cfg.ShutdownBufferDrainTimeout)
+		if err := a.buf.Drain(bufCtx); err != nil {
+			a.logger.Error("event buffer drain incomplete — unflushed events will be lost",
+				"error", err,
+				"remaining_events", a.buf.Len(),
+				"configured_timeout", a.cfg.ShutdownBufferDrainTimeout,
+			)
+			errs = append(errs, fmt.Errorf("buffer drain failed: %w", err))
+		}
 		bufCancel()
-		return fmt.Errorf("buffer drain failed: %w", err)
 	}
-	bufCancel()
 
 	// Phase 3: outbox drain.
 	if a.outbox != nil {
@@ -676,19 +727,27 @@ func (a *App) Shutdown(ctx context.Context) error {
 	loopCancel()
 
 	// Cleanup.
-	a.grantCache.Close()
+	if a.grantCache != nil {
+		a.grantCache.Close()
+	}
 	if a.limiter != nil {
 		_ = a.limiter.Close()
 	}
-	a.srv.CloseSignupLimiter()
+	if a.srv != nil {
+		a.srv.CloseSignupLimiter()
+	}
 	if a.qdrantIndex != nil {
 		_ = a.qdrantIndex.Close()
 	}
-	_ = a.otelShutdown(ctx)
-	a.db.Close(ctx)
+	if a.otelShutdown != nil {
+		_ = a.otelShutdown(ctx)
+	}
+	if a.db != nil {
+		a.db.Close(ctx)
+	}
 
 	a.logger.Info("akashi stopped")
-	return nil
+	return errors.Join(errs...)
 }
 
 // ── Background loop helper ─────────────────────────────────────────────────────

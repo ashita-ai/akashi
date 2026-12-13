@@ -14,12 +14,15 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
+	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	mcpserver "github.com/mark3labs/mcp-go/server"
 
 	"github.com/ashita-ai/akashi/internal/auth"
+	"github.com/ashita-ai/akashi/internal/config"
 	"github.com/ashita-ai/akashi/internal/conflicts"
 	"github.com/ashita-ai/akashi/internal/ctxutil"
 	"github.com/ashita-ai/akashi/internal/mcp"
@@ -28,6 +31,7 @@ import (
 	"github.com/ashita-ai/akashi/internal/service/autoassess"
 	"github.com/ashita-ai/akashi/internal/service/decisions"
 	"github.com/ashita-ai/akashi/internal/service/embedding"
+	"github.com/ashita-ai/akashi/internal/service/pendingassess"
 	"github.com/ashita-ai/akashi/internal/storage/sqlite"
 )
 
@@ -38,10 +42,23 @@ func main() {
 	os.Exit(run())
 }
 
+func parseLogLevel(raw string) slog.Level {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "debug":
+		return slog.LevelDebug
+	case "warn", "warning":
+		return slog.LevelWarn
+	case "error":
+		return slog.LevelError
+	default:
+		return slog.LevelInfo
+	}
+}
+
 func run() int {
 	// Logs go to stderr — stdout is reserved for MCP JSON-RPC.
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{
-		Level: slog.LevelInfo,
+		Level: parseLogLevel(os.Getenv("AKASHI_LOG_LEVEL")),
 	}))
 	slog.SetDefault(logger)
 
@@ -85,14 +102,27 @@ func run() int {
 	conflictScorer := conflicts.NewLiteScorer(db.RawDB(), logger)
 
 	decisionSvc := decisions.New(db, embedder, searcher, logger, conflictScorer)
+	// Drain in-flight LiteScorer / autoAssessor goroutines before deferred db.Close
+	// runs (defers execute LIFO) so background writes never race with SQLite close.
+	defer func() {
+		drainCtx, drainCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer drainCancel()
+		if err := decisionSvc.DrainAsync(drainCtx); err != nil {
+			logger.Warn("async post-trace drain incomplete", "error", err)
+		}
+	}()
 
 	// Auto-assessor for generating assessments from observable signals.
 	assessor := autoassess.New(db, logger)
 	decisionSvc.SetAutoAssessor(assessor)
 
+	// Outcome-assessment prompt service (issue #716).
+	pendingAssess := pendingassess.New(db, config.DefaultAssessmentWindows(), 10)
+
 	// nil grantCache: no caching needed for single-user local mode.
 	mcpSrv := mcp.New(db, decisionSvc, nil, logger, version, 0.85, nil)
 	mcpSrv.SetAutoAssessor(assessor)
+	mcpSrv.SetPendingAssessor(pendingAssess)
 
 	// Fixed local identity: platform_admin on the default org.
 	// This bypasses all RBAC checks and gives full access.

@@ -28,26 +28,18 @@ func (a *App) integrityProofLoop(ctx context.Context) {
 
 func (a *App) integrityAuditLoop(ctx context.Context) {
 	// Jitter the first tick so multiple replicas don't audit at the same wall-clock time.
-	jitter := time.Duration(rand.IntN(int(a.cfg.IntegrityAuditInterval))) //nolint:gosec // jitter, not security
+	jitter := time.Duration(rand.Int64N(int64(a.cfg.IntegrityAuditInterval))) //nolint:gosec // jitter, not security
 	select {
 	case <-ctx.Done():
 		return
 	case <-time.After(jitter):
 	}
 
-	ticker := time.NewTicker(a.cfg.IntegrityAuditInterval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			opCtx, cancel := context.WithTimeout(ctx, a.cfg.IntegrityAuditTimeout)
-			a.auditIntegrityProofs(opCtx)
-			cancel()
-		}
-	}
+	a.runLoop(ctx, "integrityAudit", a.cfg.IntegrityAuditInterval, func(ctx context.Context) {
+		opCtx, cancel := context.WithTimeout(ctx, a.cfg.IntegrityAuditTimeout)
+		defer cancel()
+		a.auditIntegrityProofs(opCtx)
+	})
 }
 
 // integrityFullAuditLoop runs an exhaustive integrity audit across all orgs
@@ -59,27 +51,27 @@ func (a *App) integrityFullAuditLoop(ctx context.Context) {
 		return
 	}
 
-	// Jitter the first tick so multiple replicas don't all run the full sweep simultaneously.
-	jitter := time.Duration(rand.IntN(int(a.cfg.IntegrityFullAuditInterval))) //nolint:gosec // jitter, not security
+	// Jitter the first pass so multiple replicas don't all run the full sweep simultaneously.
+	jitter := time.Duration(rand.Int64N(int64(a.cfg.IntegrityFullAuditInterval))) //nolint:gosec // jitter, not security
 	select {
 	case <-ctx.Done():
 		return
 	case <-time.After(jitter):
 	}
 
-	ticker := time.NewTicker(a.cfg.IntegrityFullAuditInterval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			opCtx, cancel := context.WithTimeout(ctx, a.cfg.IntegrityAuditTimeout)
-			a.fullIntegrityAudit(opCtx)
-			cancel()
-		}
+	// Overall sweep budget is larger than the per-org IntegrityAuditTimeout so
+	// fullIntegrityAudit's per-org timeout actually applies across multiple orgs.
+	sweepTimeout := max(a.cfg.IntegrityAuditTimeout*4, a.cfg.IntegrityFullAuditInterval/2)
+	runFullAudit := func(ctx context.Context) {
+		opCtx, cancel := context.WithTimeout(ctx, sweepTimeout)
+		defer cancel()
+		a.fullIntegrityAudit(opCtx)
 	}
+
+	// Run the first full audit immediately after the jitter sleep rather than
+	// waiting an extra full interval.
+	a.safeRun(ctx, "integrityFullAudit", runFullAudit)
+	a.runLoop(ctx, "integrityFullAudit", a.cfg.IntegrityFullAuditInterval, runFullAudit)
 }
 
 // auditIntegrityProofs picks one org per tick (sampling-based, not exhaustive)
@@ -321,7 +313,7 @@ func (a *App) verifyProofsForOrg(ctx context.Context, orgID uuid.UUID, proofs []
 // blip, disk full) must not silently swallow the violation. We retry up to 3
 // times with exponential backoff before giving up. The violation payload is
 // small and the insert is idempotent (UUID is generated once, before retries).
-func (a *App) persistViolation(ctx context.Context, orgID, proofID uuid.UUID, violationType string, details map[string]any) {
+func (a *App) persistViolation(_ context.Context, orgID, proofID uuid.UUID, violationType string, details map[string]any) {
 	v := storage.IntegrityViolation{
 		ID:            uuid.New(),
 		OrgID:         orgID,
@@ -331,21 +323,29 @@ func (a *App) persistViolation(ctx context.Context, orgID, proofID uuid.UUID, vi
 		CreatedAt:     time.Now(),
 	}
 
+	// Use a dedicated short-lived context rather than the verification context,
+	// which may be near or past its deadline when tampering is detected.
+	persistCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
 	const maxRetries = 3
 	backoff := 500 * time.Millisecond
 
 	var lastErr error
 	for attempt := range maxRetries {
-		if err := a.db.CreateIntegrityViolation(ctx, v); err != nil {
+		if err := a.db.CreateIntegrityViolation(persistCtx, v); err != nil {
 			lastErr = err
+			if attempt == maxRetries-1 {
+				break
+			}
 			a.logger.Warn("integrity audit: violation persist attempt failed, will retry",
 				"org_id", orgID, "proof_id", proofID, "violation_type", violationType,
 				"attempt", attempt+1, "max_retries", maxRetries, "error", err)
 
 			select {
-			case <-ctx.Done():
+			case <-persistCtx.Done():
 				a.logger.Error("integrity audit: context cancelled during violation persist retry — violation detected but not durably stored",
-					"org_id", orgID, "proof_id", proofID, "violation_type", violationType, "error", ctx.Err())
+					"org_id", orgID, "proof_id", proofID, "violation_type", violationType, "error", persistCtx.Err())
 				return
 			case <-time.After(backoff):
 				backoff *= 2
