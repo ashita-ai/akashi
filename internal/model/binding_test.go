@@ -122,4 +122,219 @@ func TestCanonicalizeBindings_PreservesRawSpelling(t *testing.T) {
 	assert.Equal(t, "Cache TTL", out[0].Parameter, "the agent's spelling is what a human reads back")
 	assert.Equal(t, "5 Minutes", out[0].Value)
 	assert.Equal(t, "cache.ttl", out[0].ParameterKey)
+	assert.Equal(t, BindingProvenanceDeclared, out[0].Provenance)
+}
+
+func TestBindingCanonicalize_Provenance(t *testing.T) {
+	tests := []struct {
+		name     string
+		in       string
+		want     string
+		wantErr  bool
+		errMatch string
+	}{
+		{
+			name: "empty defaults to declared",
+			in:   "",
+			want: BindingProvenanceDeclared,
+		},
+		{
+			name: "explicit declared accepted",
+			in:   BindingProvenanceDeclared,
+			want: BindingProvenanceDeclared,
+		},
+		{
+			name: "explicit extracted accepted",
+			in:   BindingProvenanceExtracted,
+			want: BindingProvenanceExtracted,
+		},
+		{
+			name:     "unknown provenance rejected",
+			in:       "inferred",
+			wantErr:  true,
+			errMatch: "invalid provenance",
+		},
+		{
+			name:     "uppercase provenance rejected",
+			in:       "DECLARED",
+			wantErr:  true,
+			errMatch: "invalid provenance",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			b := Binding{Parameter: "cache.ttl", Value: "5m", Provenance: tc.in}
+			err := b.Canonicalize()
+			if tc.wantErr {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.errMatch)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, b.Provenance)
+		})
+	}
+}
+
+func TestMergeAndDeduplicateBindings(t *testing.T) {
+	makeDistinct := func(prefix string, n int) []Binding {
+		out := make([]Binding, n)
+		for i := range n {
+			out[i] = Binding{
+				Parameter: prefix + "." + string(rune('a'+i%26)) + strings.Repeat("x", i/26),
+				Value:     "val",
+			}
+		}
+		return out
+	}
+
+	tests := []struct {
+		name              string
+		declared          []Binding
+		extracted         []Binding
+		wantParams        []string
+		wantProvenances   []string
+		wantCanonFailWith string
+	}{
+		{
+			name:       "both empty returns nil",
+			declared:   nil,
+			extracted:  nil,
+			wantParams: nil,
+		},
+		{
+			name:            "declared only keeps declared provenance",
+			declared:        []Binding{{Parameter: "cache.ttl", Value: "5m"}},
+			extracted:       nil,
+			wantParams:      []string{"cache.ttl"},
+			wantProvenances: []string{BindingProvenanceDeclared},
+		},
+		{
+			name:            "extracted only gets extracted provenance",
+			declared:        nil,
+			extracted:       []Binding{{Parameter: "retry.max", Value: "3"}},
+			wantParams:      []string{"retry.max"},
+			wantProvenances: []string{BindingProvenanceExtracted},
+		},
+		{
+			name: "declared wins on canonical key collision with extracted",
+			declared: []Binding{
+				{Parameter: "Cache TTL", Value: "5m"},
+			},
+			extracted: []Binding{
+				{Parameter: "cache_ttl", Value: "10m"},
+				{Parameter: "retry.max", Value: "3"},
+			},
+			wantParams:      []string{"Cache TTL", "retry.max"},
+			wantProvenances: []string{BindingProvenanceDeclared, BindingProvenanceExtracted},
+		},
+		{
+			name:     "invalid extracted bindings are silently dropped",
+			declared: []Binding{{Parameter: "cache.ttl", Value: "5m"}},
+			extracted: []Binding{
+				{Parameter: "", Value: "missing-param"},
+				{Parameter: "missing.val", Value: "   "},
+				{Parameter: "...", Value: "x"},
+				{Parameter: "bad.prov", Value: "1", Provenance: "bogus"},
+				{Parameter: strings.Repeat("a", maxBindingParameterLen+1), Value: "1"},
+				{Parameter: "good.param", Value: "yes"},
+			},
+			wantParams:      []string{"cache.ttl", "good.param"},
+			wantProvenances: []string{BindingProvenanceDeclared, BindingProvenanceExtracted},
+		},
+		{
+			name:     "extracted self-contradiction drops ALL extracted entries for that canonical key",
+			declared: nil,
+			extracted: []Binding{
+				{Parameter: "cache.ttl", Value: "5m"},
+				{Parameter: "Cache TTL", Value: "10m"},
+				{Parameter: "unique.key", Value: "on"},
+			},
+			wantParams:      []string{"unique.key"},
+			wantProvenances: []string{BindingProvenanceExtracted},
+		},
+		{
+			name:     "extracted duplicate with same value also drops ALL entries for that key",
+			declared: nil,
+			extracted: []Binding{
+				{Parameter: "cache.ttl", Value: "5m"},
+				{Parameter: "cache_ttl", Value: "5m"},
+				{Parameter: "other.key", Value: "1"},
+			},
+			wantParams:      []string{"other.key"},
+			wantProvenances: []string{BindingProvenanceExtracted},
+		},
+		{
+			name: "duplicate declared bindings are preserved untouched so CanonicalizeBindings still hard-fails",
+			declared: []Binding{
+				{Parameter: "cache.ttl", Value: "5m"},
+				{Parameter: "Cache TTL", Value: "10m"},
+			},
+			extracted: []Binding{
+				{Parameter: "cache_ttl", Value: "15m"},
+				{Parameter: "retry.max", Value: "3"},
+			},
+			wantParams:        []string{"cache.ttl", "Cache TTL", "retry.max"},
+			wantProvenances:   []string{BindingProvenanceDeclared, BindingProvenanceDeclared, BindingProvenanceExtracted},
+			wantCanonFailWith: "bound twice",
+		},
+		{
+			name:      "all extracted invalid returns nil when declared empty",
+			declared:  nil,
+			extracted: []Binding{{Parameter: "", Value: ""}},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := MergeAndDeduplicateBindings(tc.declared, tc.extracted)
+			if tc.wantParams == nil {
+				assert.Nil(t, got)
+				return
+			}
+			require.Len(t, got, len(tc.wantParams))
+			for i := range got {
+				assert.Equal(t, tc.wantParams[i], got[i].Parameter)
+				assert.Equal(t, tc.wantProvenances[i], got[i].Provenance)
+			}
+			if tc.wantCanonFailWith != "" {
+				_, err := CanonicalizeBindings(got)
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.wantCanonFailWith)
+			} else {
+				canon, err := CanonicalizeBindings(got)
+				require.NoError(t, err)
+				assert.Len(t, canon, len(got))
+			}
+		})
+	}
+
+	t.Run("caps merged result at MaxBindingsPerDecision without dropping declared", func(t *testing.T) {
+		declared := makeDistinct("decl", MaxBindingsPerDecision-2)
+		extracted := makeDistinct("ext", 5)
+
+		got := MergeAndDeduplicateBindings(declared, extracted)
+		require.Len(t, got, MaxBindingsPerDecision)
+		for i := range MaxBindingsPerDecision - 2 {
+			assert.Equal(t, BindingProvenanceDeclared, got[i].Provenance)
+		}
+		for i := MaxBindingsPerDecision - 2; i < MaxBindingsPerDecision; i++ {
+			assert.Equal(t, BindingProvenanceExtracted, got[i].Provenance)
+		}
+	})
+
+	t.Run("never drops declared even when declared exceeds MaxBindingsPerDecision", func(t *testing.T) {
+		declared := makeDistinct("decl", MaxBindingsPerDecision+2)
+		extracted := makeDistinct("ext", 3)
+
+		got := MergeAndDeduplicateBindings(declared, extracted)
+		require.Len(t, got, MaxBindingsPerDecision+2)
+		for _, b := range got {
+			assert.Equal(t, BindingProvenanceDeclared, b.Provenance)
+		}
+		_, err := CanonicalizeBindings(got)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "exceeds the limit")
+	})
 }

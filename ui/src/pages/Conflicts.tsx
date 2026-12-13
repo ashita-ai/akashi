@@ -1,7 +1,22 @@
 import { Link, useSearchParams } from "react-router";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { listConflictGroups, patchConflict, getConflictDetail, listAgents, ApiError } from "@/lib/api";
-import type { ConflictGroup, DecisionConflict } from "@/types/api";
+import {
+  listConflictGroups,
+  patchConflict,
+  getConflictDetail,
+  listAgents,
+  listSupersedesSuggestions,
+  confirmSupersedesSuggestion,
+  dismissSupersedesSuggestion,
+  ApiError,
+} from "@/lib/api";
+import type {
+  ConflictGroup,
+  DecisionConflict,
+  FalsePositiveLabel,
+  SupersedesSuggestion,
+} from "@/types/api";
+import { ReconcileConflictDialog } from "@/components/ReconcileConflictDialog";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import { Badge, decisionTypeBadgeVariant } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -24,6 +39,7 @@ import {
 import { formatDate } from "@/lib/utils";
 import {
   AlertTriangle,
+  ArrowRight,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -31,6 +47,7 @@ import {
   ChevronRight,
   ChevronUp,
   Eye,
+  GitMerge,
   HelpCircle,
   Lightbulb,
   RefreshCw,
@@ -76,6 +93,14 @@ function SeverityBadge({ severity }: { severity: string | null }) {
   );
 }
 
+export const FALSE_POSITIVE_LABEL_OPTIONS: {
+  value: FalsePositiveLabel;
+  label: string;
+}[] = [
+  { value: "unrelated_false_positive", label: "Unrelated false positive" },
+  { value: "related_not_contradicting", label: "Related, not contradicting" },
+];
+
 export function ScoringMethodBadge({ method }: { method?: string | null }) {
   if (!method) return null;
   if (method === "binding_v1") {
@@ -86,6 +111,17 @@ export function ScoringMethodBadge({ method }: { method?: string | null }) {
         title="Exact parameter binding conflict (binding_v1)"
       >
         Exact binding
+      </Badge>
+    );
+  }
+  if (method === "binding_extracted_v1") {
+    return (
+      <Badge
+        variant="outline"
+        className="text-[10px] font-medium shrink-0 border-indigo-500/30 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300"
+        title="Extracted binding conflict (binding_extracted_v1)"
+      >
+        Extracted binding
       </Badge>
     );
   }
@@ -147,12 +183,14 @@ function ConflictPairRow({
   repeatedLeft,
   repeatedRight,
   onAdjudicate,
+  onReconcile,
 }: {
   c: DecisionConflict;
   groupAgentA: string;
   repeatedLeft: boolean;
   repeatedRight: boolean;
   onAdjudicate: (c: DecisionConflict) => void;
+  onReconcile?: (c: DecisionConflict) => void;
 }) {
   const [showReasoning, setShowReasoning] = useState(false);
 
@@ -265,6 +303,17 @@ function ConflictPairRow({
             <Link to={`/conflicts/${c.id}`} className="inline-flex items-center h-6 px-2 text-[10px] text-muted-foreground hover:text-foreground transition-colors">
               Details
             </Link>
+            {canAdjudicate && onReconcile && (
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-6 text-[10px]"
+                onClick={() => onReconcile(c)}
+              >
+                <GitMerge className="h-3 w-3 mr-1" />
+                Reconcile
+              </Button>
+            )}
             {canAdjudicate && (
               <Button
                 variant="ghost"
@@ -288,9 +337,11 @@ function ConflictPairRow({
 export function ConflictGroupCard({
   group,
   onAdjudicate,
+  onReconcile,
 }: {
   group: ConflictGroup;
   onAdjudicate: (conflict: DecisionConflict) => void;
+  onReconcile?: (conflict: DecisionConflict) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
 
@@ -373,6 +424,17 @@ export function ConflictGroupCard({
 
           {/* ── Actions ── */}
           <div className="flex items-center gap-1 shrink-0">
+            {canAdjudicate && onReconcile && (
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-7 text-xs"
+                onClick={() => onReconcile(rep)}
+              >
+                <GitMerge className="h-3 w-3 mr-1" />
+                Reconcile
+              </Button>
+            )}
             {canAdjudicate && (
               <Button
                 variant="ghost"
@@ -544,6 +606,7 @@ export function ConflictGroupCard({
                         repeatedLeft={repeatedLeft}
                         repeatedRight={repeatedRight}
                         onAdjudicate={onAdjudicate}
+                        onReconcile={onReconcile}
                       />
                     );
                   });
@@ -557,15 +620,185 @@ export function ConflictGroupCard({
   );
 }
 
+// ── Supersedes suggestion card ───────────────────────────────────────────────
+
+function SupersedesSuggestionCard({
+  suggestion,
+  isBusy,
+  onConfirm,
+  onDismiss,
+}: {
+  suggestion: SupersedesSuggestion;
+  isBusy: boolean;
+  onConfirm: (decisionId: string, supersededId: string) => void;
+  onDismiss: (decisionId: string, supersededId: string) => void;
+}) {
+  const decisionId = suggestion.superseding_id || suggestion.decision_id || "";
+  const source = suggestion.suggested_by || suggestion.source || "detector";
+  const displayAgent =
+    suggestion.superseding_agent_id ||
+    suggestion.superseded_agent_id ||
+    suggestion.agent_id;
+  const displayDecisionType =
+    suggestion.superseding_decision_type ||
+    suggestion.superseded_decision_type ||
+    suggestion.decision_type;
+
+  return (
+    <Card>
+      <CardHeader className="pb-3">
+        <div className="flex items-start justify-between gap-4">
+          <div className="space-y-1.5 min-w-0">
+            <div className="flex items-center gap-2 flex-wrap">
+              {displayAgent && (
+                <Badge variant="outline" className="font-mono text-xs">
+                  {displayAgent}
+                </Badge>
+              )}
+              {suggestion.superseded_agent_id &&
+                suggestion.superseding_agent_id &&
+                suggestion.superseded_agent_id !== suggestion.superseding_agent_id && (
+                  <Badge variant="outline" className="font-mono text-xs">
+                    {suggestion.superseded_agent_id}
+                  </Badge>
+                )}
+              {displayDecisionType && (
+                <Badge
+                  variant={decisionTypeBadgeVariant(displayDecisionType)}
+                  className="font-mono text-xs"
+                >
+                  {displayDecisionType}
+                </Badge>
+              )}
+              <Badge
+                variant="outline"
+                className="text-[10px] font-mono text-muted-foreground"
+                title={`Suggestion source: ${source}`}
+              >
+                {source}
+              </Badge>
+              {suggestion.confidence != null && (
+                <Badge variant="secondary" className="text-[10px]">
+                  {(suggestion.confidence * 100).toFixed(0)}% match
+                </Badge>
+              )}
+              {suggestion.recorded_at && (
+                <span className="text-xs text-muted-foreground/70">
+                  {formatDate(suggestion.recorded_at)}
+                </span>
+              )}
+            </div>
+            {suggestion.reason && (
+              <p className="text-sm text-foreground/85 leading-snug">
+                {suggestion.reason}
+              </p>
+            )}
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <Button
+              size="sm"
+              className="h-7 text-xs"
+              disabled={isBusy || !decisionId}
+              onClick={() => onConfirm(decisionId, suggestion.superseded_id)}
+            >
+              <Check className="h-3 w-3 mr-1" />
+              Confirm
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-7 text-xs"
+              disabled={isBusy || !decisionId}
+              onClick={() => onDismiss(decisionId, suggestion.superseded_id)}
+            >
+              <XCircle className="h-3 w-3 mr-1" />
+              Dismiss
+            </Button>
+          </div>
+        </div>
+      </CardHeader>
+      <CardContent className="pt-0">
+        <div className="rounded border overflow-hidden text-xs">
+          <div className="grid grid-cols-[1fr,auto,1fr]">
+            <div className="p-3 min-w-0">
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <span className="text-[10px] font-medium uppercase tracking-wider text-emerald-600 dark:text-emerald-400">
+                  Newer decision
+                </span>
+                <span className="font-mono text-[10px] text-muted-foreground truncate">
+                  {decisionId.slice(0, 8)}
+                </span>
+              </div>
+              {suggestion.superseding_outcome ? (
+                <p className="leading-snug text-foreground/85">
+                  {truncate(suggestion.superseding_outcome, 160)}
+                </p>
+              ) : (
+                <p className="font-mono text-[11px] text-muted-foreground break-all">
+                  {decisionId}
+                </p>
+              )}
+              {suggestion.superseding_run_id && (
+                <Link
+                  to={`/decisions/${suggestion.superseding_run_id}`}
+                  className="inline-block mt-1.5 text-[10px] text-primary hover:underline"
+                >
+                  View decision
+                </Link>
+              )}
+            </div>
+            <div className="flex flex-col items-center justify-center px-2.5 border-x bg-muted/30 gap-0.5">
+              <ArrowRight className="h-3.5 w-3.5 text-muted-foreground" />
+              <span className="text-[9px] uppercase tracking-wider text-muted-foreground">
+                supersedes
+              </span>
+            </div>
+            <div className="p-3 min-w-0">
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <span className="text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
+                  Older decision
+                </span>
+                <span className="font-mono text-[10px] text-muted-foreground truncate">
+                  {suggestion.superseded_id.slice(0, 8)}
+                </span>
+              </div>
+              {suggestion.superseded_outcome ? (
+                <p className="leading-snug text-muted-foreground">
+                  {truncate(suggestion.superseded_outcome, 160)}
+                </p>
+              ) : (
+                <p className="font-mono text-[11px] text-muted-foreground break-all">
+                  {suggestion.superseded_id}
+                </p>
+              )}
+              {suggestion.superseded_run_id && (
+                <Link
+                  to={`/decisions/${suggestion.superseded_run_id}`}
+                  className="inline-block mt-1.5 text-[10px] text-primary hover:underline"
+                >
+                  View decision
+                </Link>
+              )}
+            </div>
+          </div>
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
 // ── Page ────────────────────────────────────────────────────────────────────
 
 const PAGE_SIZE = 25;
 const ALL_AGENTS = "__all__";
+type ConflictsTab = "conflicts" | "supersedes";
 
 export default function Conflicts() {
   const queryClient = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
 
+  const activeTab: ConflictsTab =
+    searchParams.get("tab") === "supersedes" ? "supersedes" : "conflicts";
   const page = Math.max(1, Number.parseInt(searchParams.get("page") ?? "1", 10) || 1);
   const agentFilter = searchParams.get("agent") ?? "";
   // Default to "open" so the page loads showing actionable conflicts.
@@ -584,7 +817,14 @@ export default function Conflicts() {
     useState<string>("resolved");
   const [adjudicateNote, setAdjudicateNote] = useState("");
   const [adjudicateWinner, setAdjudicateWinner] = useState<string | null>(null);
+  const [falsePositiveLabel, setFalsePositiveLabel] =
+    useState<FalsePositiveLabel>("unrelated_false_positive");
   const [adjudicateError, setAdjudicateError] = useState<string | null>(null);
+
+  const [reconcileTarget, setReconcileTarget] =
+    useState<DecisionConflict | null>(null);
+  const [suggestionError, setSuggestionError] = useState<string | null>(null);
+  const [pendingSuggestionKey, setPendingSuggestionKey] = useState<string | null>(null);
 
   const { data: conflictDetail, isFetching: isLoadingDetail } = useQuery({
     queryKey: ["conflict-detail", adjudicateTarget?.id],
@@ -606,6 +846,18 @@ export default function Conflicts() {
       }),
   });
 
+  const {
+    data: supersedesSuggestions = [],
+    isPending: isSuggestionsPending,
+    isError: isSuggestionsError,
+    error: suggestionsError,
+    refetch: refetchSuggestions,
+  } = useQuery({
+    queryKey: ["supersedes-suggestions"],
+    queryFn: listSupersedesSuggestions,
+    staleTime: 30_000,
+  });
+
   const groups = data?.conflict_groups;
   const totalPages = data ? Math.ceil(data.total / PAGE_SIZE) : 0;
 
@@ -615,11 +867,13 @@ export default function Conflicts() {
       status: string;
       resolution_note?: string;
       winning_decision_id?: string;
+      false_positive_label?: FalsePositiveLabel;
     }) =>
       patchConflict(params.id, {
         status: params.status,
         resolution_note: params.resolution_note,
         winning_decision_id: params.winning_decision_id,
+        false_positive_label: params.false_positive_label,
       }),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["conflict-groups"] });
@@ -629,6 +883,7 @@ export default function Conflicts() {
       setAdjudicateTarget(null);
       setAdjudicateNote("");
       setAdjudicateWinner(null);
+      setFalsePositiveLabel("related_not_contradicting");
       setAdjudicateError(null);
     },
     onError: (err) => {
@@ -637,6 +892,52 @@ export default function Conflicts() {
       );
     },
   });
+
+  const suggestionActionMutation = useMutation({
+    mutationFn: async (params: {
+      action: "confirm" | "dismiss";
+      decisionId: string;
+      supersededId: string;
+    }) => {
+      if (params.action === "confirm") {
+        await confirmSupersedesSuggestion(params.decisionId, params.supersededId);
+      } else {
+        await dismissSupersedesSuggestion(params.decisionId, params.supersededId);
+      }
+    },
+    onMutate: (params) => {
+      setSuggestionError(null);
+      setPendingSuggestionKey(`${params.decisionId}:${params.supersededId}`);
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["supersedes-suggestions"] });
+      queryClient.invalidateQueries({ queryKey: ["conflict-groups"] });
+      queryClient.invalidateQueries({ queryKey: ["conflicts"] });
+      queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+      queryClient.invalidateQueries({ queryKey: ["decisions"] });
+    },
+    onError: (err) => {
+      setSuggestionError(
+        err instanceof ApiError
+          ? err.message
+          : "Failed to process supersedes suggestion",
+      );
+    },
+    onSettled: () => {
+      setPendingSuggestionKey(null);
+    },
+  });
+
+  function setTab(nextTab: ConflictsTab) {
+    const params: Record<string, string> = {};
+    if (nextTab === "supersedes") {
+      params.tab = "supersedes";
+    } else {
+      if (agentFilter) params.agent = agentFilter;
+      if (statusFilter !== "open") params.status = statusFilter;
+    }
+    setSearchParams(params);
+  }
 
   function selectAgent(value: string) {
     const agent = value === ALL_AGENTS ? "" : value;
@@ -669,7 +970,12 @@ export default function Conflicts() {
     setAdjudicateStatus("resolved");
     setAdjudicateNote("");
     setAdjudicateWinner(null);
+    setFalsePositiveLabel("unrelated_false_positive");
     setAdjudicateError(null);
+  }
+
+  function openReconcileDialog(conflict: DecisionConflict) {
+    setReconcileTarget(conflict);
   }
 
   function handleAdjudicate() {
@@ -681,6 +987,9 @@ export default function Conflicts() {
       ...(adjudicateStatus === "resolved" && adjudicateWinner
         ? { winning_decision_id: adjudicateWinner }
         : {}),
+      ...(adjudicateStatus === "false_positive"
+        ? { false_positive_label: falsePositiveLabel }
+        : {}),
     });
   }
 
@@ -691,12 +1000,132 @@ export default function Conflicts() {
           <h1 className="text-2xl font-semibold">Conflicts</h1>
           <p className="mt-1 text-sm text-muted-foreground">Contradictions detected between agent decisions</p>
         </div>
-        {data?.total != null && data.total > 0 && (
+        {activeTab === "conflicts" && data?.total != null && data.total > 0 && (
           <Badge variant="outline" className="shrink-0 mt-1 text-[11px]">
             {data.total} group{data.total !== 1 ? "s" : ""}
           </Badge>
         )}
       </div>
+
+      {/* Tabs */}
+      <div
+        role="tablist"
+        aria-label="Conflict triage views"
+        className="flex items-center gap-1 border-b"
+      >
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "conflicts"}
+          onClick={() => setTab("conflicts")}
+          className={`px-3 py-2 text-sm font-medium border-b-2 -mb-px transition-colors ${
+            activeTab === "conflicts"
+              ? "border-primary text-foreground"
+              : "border-transparent text-muted-foreground hover:text-foreground"
+          }`}
+        >
+          Conflict Groups
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "supersedes"}
+          onClick={() => setTab("supersedes")}
+          className={`inline-flex items-center gap-2 px-3 py-2 text-sm font-medium border-b-2 -mb-px transition-colors ${
+            activeTab === "supersedes"
+              ? "border-primary text-foreground"
+              : "border-transparent text-muted-foreground hover:text-foreground"
+          }`}
+        >
+          Supersedes Suggestions
+          {supersedesSuggestions.length > 0 && (
+            <Badge variant="warning" className="text-[10px] px-1.5 py-0">
+              {supersedesSuggestions.length}
+            </Badge>
+          )}
+        </button>
+      </div>
+
+      {activeTab === "supersedes" ? (
+        <div role="tabpanel" aria-label="Supersedes Suggestions" className="space-y-4">
+          {suggestionError && (
+            <p role="alert" className="text-sm text-destructive">
+              {suggestionError}
+            </p>
+          )}
+          {isSuggestionsPending ? (
+            <div className="space-y-3">
+              {Array.from({ length: 3 }).map((_, i) => (
+                <Skeleton key={i} className="h-28 w-full" />
+              ))}
+            </div>
+          ) : isSuggestionsError ? (
+            <div role="alert" className="flex flex-col items-center py-14 text-center">
+              <AlertTriangle className="h-10 w-10 text-destructive/60 mb-3" />
+              <p className="text-sm font-medium text-foreground">
+                Failed to load supersedes suggestions
+              </p>
+              <p className="text-xs text-muted-foreground mt-1 max-w-md">
+                {suggestionsError instanceof Error
+                  ? suggestionsError.message
+                  : "An unexpected error occurred."}
+              </p>
+              <Button
+                variant="outline"
+                size="sm"
+                className="mt-4"
+                onClick={() => refetchSuggestions()}
+              >
+                <RefreshCw className="h-3.5 w-3.5 mr-1.5" />
+                Retry
+              </Button>
+            </div>
+          ) : supersedesSuggestions.length === 0 ? (
+            <div className="flex flex-col items-center py-14 text-center">
+              <CheckCircle2 className="h-10 w-10 text-emerald-500/30 mb-3" />
+              <p className="text-sm font-medium text-muted-foreground">
+                No pending supersedes suggestions
+              </p>
+              <p className="text-xs text-muted-foreground/60 mt-1 max-w-md">
+                When the detector identifies a newer decision refining an older one, suggestions appear here for confirmation.
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {supersedesSuggestions.map((suggestion) => {
+                const decisionId =
+                  suggestion.superseding_id || suggestion.decision_id || "";
+                const rowKey = `${decisionId}:${suggestion.superseded_id}`;
+                return (
+                  <SupersedesSuggestionCard
+                    key={rowKey}
+                    suggestion={suggestion}
+                    isBusy={
+                      suggestionActionMutation.isPending &&
+                      pendingSuggestionKey === rowKey
+                    }
+                    onConfirm={(dId, sId) =>
+                      suggestionActionMutation.mutate({
+                        action: "confirm",
+                        decisionId: dId,
+                        supersededId: sId,
+                      })
+                    }
+                    onDismiss={(dId, sId) =>
+                      suggestionActionMutation.mutate({
+                        action: "dismiss",
+                        decisionId: dId,
+                        supersededId: sId,
+                      })
+                    }
+                  />
+                );
+              })}
+            </div>
+          )}
+        </div>
+      ) : (
+        <>
 
       {/* Filters */}
       <div className="flex flex-wrap items-end gap-3">
@@ -797,6 +1226,7 @@ export default function Conflicts() {
                 <ConflictGroupCard
                   group={group}
                   onAdjudicate={openAdjudicateDialog}
+                  onReconcile={openReconcileDialog}
                 />
               </div>
             ))}
@@ -831,6 +1261,8 @@ export default function Conflicts() {
               </div>
             </div>
           )}
+        </>
+      )}
         </>
       )}
 
@@ -1015,6 +1447,30 @@ export default function Conflicts() {
                 </div>
               </div>
             )}
+            {adjudicateStatus === "false_positive" && (
+              <div className="space-y-2">
+                <label
+                  htmlFor="adjudicate-fp-label"
+                  className="text-sm font-medium"
+                >
+                  False positive reason
+                </label>
+                <select
+                  id="adjudicate-fp-label"
+                  value={falsePositiveLabel}
+                  onChange={(e) =>
+                    setFalsePositiveLabel(e.target.value as FalsePositiveLabel)
+                  }
+                  className="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-sm focus:outline-none focus:ring-2 focus:ring-ring"
+                >
+                  {FALSE_POSITIVE_LABEL_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
             <div className="space-y-2">
               <label className="text-sm font-medium">Note (optional)</label>
               <textarea
@@ -1045,6 +1501,13 @@ export default function Conflicts() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      {/* Reconcile (ADR-016 Synthesis) dialog */}
+      <ReconcileConflictDialog
+        conflict={reconcileTarget}
+        open={reconcileTarget !== null}
+        onOpenChange={(open) => !open && setReconcileTarget(null)}
+      />
     </div>
   );
 }

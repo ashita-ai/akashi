@@ -124,6 +124,31 @@ describe("ConflictGroupCard", () => {
 
     expect(screen.getByText("LLM")).toBeInTheDocument();
   });
+
+  it("shows Extracted binding badge when scoring_method is binding_extracted_v1", () => {
+    const rep = makeConflict({ scoring_method: "binding_extracted_v1" });
+    const group: ConflictGroup = {
+      id: "g3",
+      agent_a: "agent-alpha",
+      agent_b: "agent-beta",
+      conflict_kind: "cross_agent",
+      decision_type: "architecture",
+      first_detected_at: "2026-06-01T10:00:00Z",
+      last_detected_at: "2026-06-01T12:00:00Z",
+      conflict_count: 1,
+      open_count: 1,
+      representative: rep,
+      open_conflicts: [rep],
+    };
+
+    renderWithProviders(
+      <ConflictGroupCard group={group} onAdjudicate={vi.fn()} />,
+    );
+
+    expect(screen.getByText("Extracted binding")).toBeInTheDocument();
+    expect(screen.queryByText("Exact binding")).not.toBeInTheDocument();
+    expect(screen.queryByText("LLM")).not.toBeInTheDocument();
+  });
 });
 
 describe("Conflicts page", () => {
@@ -315,6 +340,327 @@ describe("Conflicts page", () => {
       expect(invalidatedKeys).toContainEqual(["conflicts"]);
       expect(invalidatedKeys).toContainEqual(["conflict-detail"]);
       expect(invalidatedKeys).toContainEqual(["dashboard"]);
+    });
+  });
+
+  it("sends false_positive_label when dismissing a conflict as false positive", async () => {
+    const user = userEvent.setup();
+    const rep = makeConflict({ id: "c-fp" });
+    const group: ConflictGroup = {
+      id: "g-fp",
+      agent_a: "agent-alpha",
+      agent_b: "agent-beta",
+      conflict_kind: "cross_agent",
+      decision_type: "architecture",
+      first_detected_at: "2026-06-01T10:00:00Z",
+      last_detected_at: "2026-06-01T12:00:00Z",
+      conflict_count: 1,
+      open_count: 1,
+      representative: rep,
+      open_conflicts: [rep],
+    };
+
+    let patchBody: Record<string, unknown> | null = null;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+        if (url.includes("/v1/conflict-groups")) {
+          return Promise.resolve({
+            ok: true,
+            json: () =>
+              Promise.resolve({
+                data: [group],
+                total: 1,
+                has_more: false,
+                limit: 25,
+                offset: 0,
+              }),
+          });
+        }
+        if (url.includes("/v1/conflicts/c-fp") && init?.method === "PATCH") {
+          patchBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+          return Promise.resolve({
+            ok: true,
+            json: () =>
+              Promise.resolve({ data: { ...rep, status: "false_positive" } }),
+          });
+        }
+        if (url.includes("/v1/conflicts/c-fp")) {
+          return Promise.resolve({
+            ok: true,
+            json: () => Promise.resolve({ data: rep }),
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve({ data: [] }),
+        });
+      }),
+    );
+
+    renderWithProviders(<Conflicts />);
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Adjudicate/i })).toBeInTheDocument();
+    });
+    await user.click(screen.getByRole("button", { name: /Adjudicate/i }));
+    await user.click(screen.getByRole("button", { name: /False Positive/i }));
+
+    const labelSelect = screen.getByLabelText("False positive reason");
+    expect(labelSelect).toHaveValue("unrelated_false_positive");
+    await user.selectOptions(labelSelect, "related_not_contradicting");
+    await user.click(screen.getByRole("button", { name: /Save/i }));
+
+    await waitFor(() => {
+      expect(patchBody).toEqual({
+        status: "false_positive",
+        false_positive_label: "related_not_contradicting",
+      });
+    });
+  });
+
+  it("opens Reconcile dialog from card, submits to POST /v1/conflicts/{id}/adjudicate, and invalidates queries", async () => {
+    const user = userEvent.setup();
+    const rep = makeConflict({ id: "c-rec" });
+    const group: ConflictGroup = {
+      id: "g-rec",
+      agent_a: "agent-alpha",
+      agent_b: "agent-beta",
+      conflict_kind: "cross_agent",
+      decision_type: "architecture",
+      first_detected_at: "2026-06-01T10:00:00Z",
+      last_detected_at: "2026-06-01T12:00:00Z",
+      conflict_count: 1,
+      open_count: 1,
+      representative: rep,
+      open_conflicts: [rep],
+    };
+
+    let adjudicateBody: Record<string, unknown> | null = null;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+        if (url.includes("/v1/conflict-groups")) {
+          return Promise.resolve({
+            ok: true,
+            json: () =>
+              Promise.resolve({
+                data: [group],
+                total: 1,
+                has_more: false,
+                limit: 25,
+                offset: 0,
+              }),
+          });
+        }
+        if (
+          url.includes("/v1/conflicts/c-rec/adjudicate") &&
+          init?.method === "POST"
+        ) {
+          adjudicateBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+          return Promise.resolve({
+            ok: true,
+            json: () => Promise.resolve({ data: { ...rep, status: "resolved" } }),
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve({ data: [] }),
+        });
+      }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    });
+    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AuthProvider>
+          <MemoryRouter initialEntries={["/conflicts"]}>
+            <Conflicts />
+          </MemoryRouter>
+        </AuthProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /^Reconcile$/i })).toBeInTheDocument();
+    });
+    await user.click(screen.getByRole("button", { name: /^Reconcile$/i }));
+
+    await user.type(
+      screen.getByLabelText(/Synthesis outcome/i),
+      "Standardize on PostgreSQL 18 with pgvector",
+    );
+    await user.type(
+      screen.getByLabelText(/Reasoning/i),
+      "Unifies relational and vector queries in one store",
+    );
+
+    const reconcileBtns = screen.getAllByRole("button", { name: /^Reconcile$/i });
+    await user.click(reconcileBtns[reconcileBtns.length - 1]!);
+
+    await waitFor(() => {
+      expect(adjudicateBody).toEqual({
+        outcome: "Standardize on PostgreSQL 18 with pgvector",
+        reasoning: "Unifies relational and vector queries in one store",
+      });
+    });
+
+    const invalidatedKeys = invalidateSpy.mock.calls.map(
+      (call) => (call[0] as { queryKey?: unknown[] })?.queryKey,
+    );
+    expect(invalidatedKeys).toContainEqual(["conflict-groups"]);
+    expect(invalidatedKeys).toContainEqual(["conflicts"]);
+    expect(invalidatedKeys).toContainEqual(["conflict-detail"]);
+    expect(invalidatedKeys).toContainEqual(["dashboard"]);
+    expect(invalidatedKeys).toContainEqual(["decisions"]);
+  });
+
+  it("displays Supersedes Suggestions tab with count badge and calls confirm/dismiss endpoints", async () => {
+    const user = userEvent.setup();
+    const calledEndpoints: { method: string; url: string }[] = [];
+
+    const suggestions = [
+      {
+        superseding_id: "dec-new-1",
+        superseded_id: "dec-old-1",
+        suggested_by: "detector:same_agent_same_ticket",
+        confidence: 0.92,
+        reason: 'same agent "claude-code", same ticket "ARD-958"',
+        recorded_at: "2026-06-02T12:00:00Z",
+        agent_id: "claude-code",
+        decision_type: "architecture",
+        superseding_outcome: "Use Redis Streams for event buffering",
+        superseded_outcome: "Use in-memory channel for event buffering",
+      },
+      {
+        superseding_id: "dec-new-2",
+        superseded_id: "dec-old-2",
+        suggested_by: "validator:supersedes",
+        confidence: 0.87,
+        reason: "Newer decision explicitly refines rate-limit threshold",
+        recorded_at: "2026-06-03T12:00:00Z",
+      },
+    ];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+        if (url.includes("/v1/supersedes-suggestions/") && init?.method === "POST") {
+          calledEndpoints.push({ method: "POST", url });
+          return Promise.resolve({ ok: true, status: 204 });
+        }
+        if (url.includes("/v1/supersedes-suggestions")) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: () => Promise.resolve({ data: suggestions }),
+          });
+        }
+        if (url.includes("/v1/conflict-groups")) {
+          return Promise.resolve({
+            ok: true,
+            json: () =>
+              Promise.resolve({
+                data: [],
+                total: 0,
+                has_more: false,
+                limit: 25,
+                offset: 0,
+              }),
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve({ data: { agents: [] } }),
+        });
+      }),
+    );
+
+    renderWithProviders(<Conflicts />);
+
+    const tab = await screen.findByRole("tab", { name: /Supersedes Suggestions/i });
+    await waitFor(() => {
+      expect(within(tab).getByText("2")).toBeInTheDocument();
+    });
+
+    await user.click(tab);
+
+    expect(
+      await screen.findByText('same agent "claude-code", same ticket "ARD-958"'),
+    ).toBeInTheDocument();
+    expect(screen.getByText("detector:same_agent_same_ticket")).toBeInTheDocument();
+    expect(screen.getByText("Use Redis Streams for event buffering")).toBeInTheDocument();
+    expect(screen.getByText("Use in-memory channel for event buffering")).toBeInTheDocument();
+
+    const confirmButtons = screen.getAllByRole("button", { name: /Confirm/i });
+    await user.click(confirmButtons[0]!);
+
+    await waitFor(() => {
+      expect(calledEndpoints).toContainEqual({
+        method: "POST",
+        url: "/v1/supersedes-suggestions/dec-new-1/dec-old-1/confirm",
+      });
+    });
+
+    const dismissButtons = screen.getAllByRole("button", { name: /Dismiss/i });
+    await user.click(dismissButtons[1]!);
+
+    await waitFor(() => {
+      expect(calledEndpoints).toContainEqual({
+        method: "POST",
+        url: "/v1/supersedes-suggestions/dec-new-2/dec-old-2/dismiss",
+      });
+    });
+  });
+
+  it("handles 404 from /v1/supersedes-suggestions gracefully", async () => {
+    const user = userEvent.setup();
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((url: string) => {
+        if (url.includes("/v1/supersedes-suggestions")) {
+          return Promise.resolve({
+            ok: false,
+            status: 404,
+            json: () =>
+              Promise.resolve({ error: { code: "NOT_FOUND", message: "Not found" } }),
+          });
+        }
+        if (url.includes("/v1/conflict-groups")) {
+          return Promise.resolve({
+            ok: true,
+            json: () =>
+              Promise.resolve({
+                data: [],
+                total: 0,
+                has_more: false,
+                limit: 25,
+                offset: 0,
+              }),
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve({ data: { agents: [] } }),
+        });
+      }),
+    );
+
+    renderWithProviders(<Conflicts />);
+
+    await user.click(screen.getByRole("tab", { name: /Supersedes Suggestions/i }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText("No pending supersedes suggestions"),
+      ).toBeInTheDocument();
     });
   });
 });

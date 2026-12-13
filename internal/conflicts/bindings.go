@@ -4,6 +4,7 @@ package conflicts
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -17,11 +18,29 @@ import (
 )
 
 // scoringMethodBinding marks conflicts found by joining declared bindings
-// rather than by scoring text. Keeping it distinct from the LLM methods is what
-// lets the two be measured separately: a binding conflict has no
-// false-positive rate to estimate, and averaging it into the judge's numbers
-// would flatter them.
-const scoringMethodBinding = "binding_v1"
+// rather than by scoring text. Keeping it distinct from the LLM methods and
+// from automatically extracted bindings is what lets each channel be measured
+// separately: a declared binding conflict has no extractor/judge
+// false-positive rate to estimate, and averaging it into extracted or LLM
+// numbers would flatter them.
+const (
+	scoringMethodBinding          = "binding_v1"
+	scoringMethodBindingExtracted = "binding_extracted_v1"
+)
+
+// bindingConflictScoringMethod returns scoringMethodBinding when every
+// colliding parameter pair has declared (non-extracted) provenance on both
+// sides, and scoringMethodBindingExtracted whenever any colliding binding on
+// either side was automatically extracted.
+func bindingConflictScoringMethod(cols []bindingCollision) string {
+	for _, col := range cols {
+		if col.mine.Provenance == model.BindingProvenanceExtracted ||
+			col.other.OtherProvenance == model.BindingProvenanceExtracted {
+			return scoringMethodBindingExtracted
+		}
+	}
+	return scoringMethodBinding
+}
 
 // bindingStore is the minimal storage surface needed by scoreBindings,
 // extracted as an interface so binding collision aggregation, persistence,
@@ -148,7 +167,7 @@ func buildBindingConflicts(
 			DecisionTypeB:      decisionTypeB,
 			OutcomeA:           d.Outcome,
 			OutcomeB:           first.OtherOutcome,
-			ScoringMethod:      scoringMethodBinding,
+			ScoringMethod:      bindingConflictScoringMethod(cols),
 			Relationship:       ptr("contradiction"),
 			Explanation:        &explanation,
 			Category:           ptr("factual"),
@@ -243,12 +262,19 @@ func (s *Scorer) scoreBindingsWithStore(ctx context.Context, store bindingStore,
 		if s.metrics.bindingConflicts != nil {
 			s.metrics.bindingConflicts.Add(ctx, 1)
 		}
-		notifyPayload := fmt.Sprintf(`{"source":"binding","org_id":"%s","conflict_id":"%s"}`,
-			orgID.String(), conflictID.String())
-		if err := store.Notify(ctx, storage.ChannelConflicts, notifyPayload); err != nil {
-			s.logger.Debug("conflict scorer: binding notify failed", "error", err)
+		if payloadBytes, err := json.Marshal(map[string]string{
+			"source":      "binding",
+			"org_id":      orgID.String(),
+			"conflict_id": conflictID.String(),
+			"agent_a":     conflict.AgentA,
+			"agent_b":     conflict.AgentB,
+		}); err == nil {
+			if err := store.Notify(ctx, storage.ChannelConflicts, string(payloadBytes)); err != nil {
+				s.logger.Debug("conflict scorer: binding notify failed", "error", err)
+			}
 		}
 		s.logger.Info("conflict scorer: binding conflict",
+			"scoring_method", conflict.ScoringMethod,
 			"question", derefString(conflict.DisputedQuestion),
 			"severity", derefString(conflict.Severity),
 			"decision_a", d.ID, "decision_b", conflict.DecisionBID)

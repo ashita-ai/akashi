@@ -314,6 +314,32 @@ export interface SearchResponse {
 export type ConflictStatus = "open" | "resolved" | "false_positive";
 export type ConflictCategory = "factual" | "assessment" | "strategic" | "temporal";
 export type ConflictSeverity = "critical" | "high" | "medium" | "low";
+export type FalsePositiveLabel =
+  | "unrelated_false_positive"
+  | "related_not_contradicting";
+
+// Supersedes suggestion — mirrors model.SupersedesSuggestion from Go
+// with enriched decision metadata returned by GET /v1/supersedes-suggestions.
+export interface SupersedesSuggestion {
+  superseding_id: string;
+  superseded_id: string;
+  decision_id?: string;
+  suggested_by: string;
+  source?: string;
+  confidence?: number | null;
+  reason?: string | null;
+  recorded_at: string;
+  agent_id?: string;
+  decision_type?: string;
+  superseding_agent_id?: string;
+  superseded_agent_id?: string;
+  superseding_decision_type?: string;
+  superseded_decision_type?: string;
+  superseding_outcome?: string;
+  superseded_outcome?: string;
+  superseding_run_id?: string;
+  superseded_run_id?: string;
+}
 
 // Agent stats
 export interface AgentStats {
@@ -344,6 +370,74 @@ export interface DecisionTypeCount {
   count: number;
 }
 
+// Per-type completeness — mirrors storage.DecisionTypeCompleteness from Go
+export interface DecisionTypeCompleteness {
+  decision_type: string;
+  count: number;
+  avg_completeness: number;
+  expected_min?: number;
+  status?: string;
+}
+
+// Confidence distribution — mirrors storage.ConfidenceDistribution from Go
+export interface ConfidenceBucket {
+  bucket: string;
+  count: number;
+}
+
+export interface AgentConfidenceStats {
+  agent_id: string;
+  avg_confidence: number;
+  min_confidence: number;
+  max_confidence: number;
+  decision_count: number;
+}
+
+export interface ConfidenceDistribution {
+  total_decisions: number;
+  avg_confidence: number;
+  median_confidence: number;
+  buckets?: ConfidenceBucket[];
+  high_confidence_pct?: number;
+  overconfident_pct?: number;
+  by_agent?: AgentConfidenceStats[];
+}
+
+// High-confidence outcome signals — mirrors storage.HighConfOutcomeSignals from Go
+export interface HighConfOutcomeSignals {
+  total: number;
+  revised_within_48h: number;
+  conflicts_lost: number;
+  assessed_count: number;
+  avg_outcome_score: number;
+}
+
+// Confidence calibration — mirrors storage.ConfidenceCalibration from Go
+export interface ConfidenceTier {
+  tier: string;
+  total: number;
+  revision_rate: number;
+  avg_outcome: number | null;
+  assessed_count: number;
+}
+
+export interface AgentCalibration {
+  agent_id: string;
+  total: number;
+  avg_confidence: number;
+  revision_rate: number;
+  avg_outcome: number | null;
+  assessed_count: number;
+}
+
+export interface ConfidenceCalibration {
+  tiers: ConfidenceTier[];
+  by_agent: AgentCalibration[];
+  calibrated: boolean;
+  calibration_basis: string;
+  has_outcome_data: boolean;
+}
+
 // Trace health — mirrors tracehealth.Metrics from Go
 export interface TraceHealth {
   status: string;
@@ -351,9 +445,17 @@ export interface TraceHealth {
   evidence: TraceHealthEvidence;
   conflicts?: TraceHealthConflicts;
   outcome_signals?: OutcomeSignals;
+  confidence_distribution?: ConfidenceDistribution;
+  high_conf_outcome_signals?: HighConfOutcomeSignals;
+  confidence_calibration?: ConfidenceCalibration;
   decision_type_distribution?: DecisionTypeCount[];
+  completeness_by_type?: DecisionTypeCompleteness[];
+  /** Optional alias for completeness_by_type. */
+  by_decision_type?: DecisionTypeCompleteness[];
   gaps: string[];
 }
+
+export type TraceHealthResponse = TraceHealth;
 
 export interface TraceHealthCompleteness {
   total_decisions: number;

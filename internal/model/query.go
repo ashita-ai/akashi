@@ -137,6 +137,17 @@ type SupersedesSuggestion struct {
 	// "same agent \"claude-code\", same ticket \"ARD-958\"".
 	Reason     string    `json:"reason,omitempty"`
 	RecordedAt time.Time `json:"recorded_at"`
+
+	// Optional display metadata populated by org-wide pending suggestion
+	// queries (ListPendingSupersedesSuggestions) to avoid N+1 lookups.
+	SupersedingOutcome      string `json:"superseding_outcome,omitempty"`
+	SupersedingAgentID      string `json:"superseding_agent_id,omitempty"`
+	SupersedingDecisionType string `json:"superseding_decision_type,omitempty"`
+	SupersedingRunID        string `json:"superseding_run_id,omitempty"`
+	SupersededOutcome       string `json:"superseded_outcome,omitempty"`
+	SupersededAgentID       string `json:"superseded_agent_id,omitempty"`
+	SupersededDecisionType  string `json:"superseded_decision_type,omitempty"`
+	SupersededRunID         string `json:"superseded_run_id,omitempty"`
 }
 
 // CheckResponse is the response for POST /v1/check.

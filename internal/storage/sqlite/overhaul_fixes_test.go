@@ -510,3 +510,70 @@ func TestCreateAssessment_VerifiesOrgAndActive(t *testing.T) {
 	require.Error(t, err)
 	assert.ErrorIs(t, err, storage.ErrNotFound)
 }
+
+func TestQueryDecisions_OffsetPastTotalReturnsTrueTotal(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	require.NoError(t, db.EnsureDefaultOrg(ctx))
+	orgID := uuid.Nil
+
+	_, err := db.CreateAgent(ctx, model.Agent{
+		AgentID: "page-agent", OrgID: orgID, Name: "P", Role: model.RoleAgent,
+		Tags: []string{}, Metadata: map[string]any{},
+		CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+	})
+	require.NoError(t, err)
+
+	for i, typ := range []string{"arch", "arch", "ops"} {
+		_, _, err := db.CreateTraceTx(ctx, storage.CreateTraceParams{
+			AgentID: "page-agent", OrgID: orgID, Metadata: map[string]any{},
+			Decision: model.Decision{
+				DecisionType: typ,
+				Outcome:      "decision-" + string(rune('a'+i)),
+				Confidence:   0.8,
+				Metadata:     map[string]any{},
+			},
+		})
+		require.NoError(t, err)
+	}
+
+	// offset == total: empty page, true total == 3.
+	rows, total, err := db.QueryDecisions(ctx, orgID, model.QueryRequest{Limit: 10, Offset: 3})
+	require.NoError(t, err)
+	assert.Empty(t, rows)
+	assert.Equal(t, 3, total)
+
+	// offset > total: empty page, true total == 3.
+	rows, total, err = db.QueryDecisions(ctx, orgID, model.QueryRequest{Limit: 10, Offset: 100})
+	require.NoError(t, err)
+	assert.Empty(t, rows)
+	assert.Equal(t, 3, total)
+
+	// Filtered query with offset > filtered total: returns filtered total (2), not unfiltered (3).
+	archType := "arch"
+	rows, total, err = db.QueryDecisions(ctx, orgID, model.QueryRequest{
+		Filters: model.QueryFilters{DecisionType: &archType},
+		Limit:   10,
+		Offset:  5,
+	})
+	require.NoError(t, err)
+	assert.Empty(t, rows)
+	assert.Equal(t, 2, total)
+
+	// GetDecisionsByAgent with offset >= total also returns true total.
+	rows, total, err = db.GetDecisionsByAgent(ctx, orgID, "page-agent", 10, 50, nil, nil)
+	require.NoError(t, err)
+	assert.Empty(t, rows)
+	assert.Equal(t, 3, total)
+
+	// Query matching zero rows with offset > 0 still returns 0.
+	missingType := "nonexistent"
+	rows, total, err = db.QueryDecisions(ctx, orgID, model.QueryRequest{
+		Filters: model.QueryFilters{DecisionType: &missingType},
+		Limit:   10,
+		Offset:  5,
+	})
+	require.NoError(t, err)
+	assert.Empty(t, rows)
+	assert.Equal(t, 0, total)
+}

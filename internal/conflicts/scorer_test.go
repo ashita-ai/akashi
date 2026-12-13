@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"math"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -1359,14 +1360,18 @@ func (m *mockCrossEncoder) ScoreContradiction(_ context.Context, _, _ string) (f
 // scorerMockValidator records calls and returns a fixed result or error.
 // Named differently from mockValidator in validator_test.go to avoid redeclaration.
 type scorerMockValidator struct {
+	mu     sync.Mutex
 	result ValidationResult
 	err    error
 	calls  int
 }
 
 func (m *scorerMockValidator) Validate(_ context.Context, _ ValidateInput) (ValidationResult, error) {
+	m.mu.Lock()
 	m.calls++
-	return m.result, m.err
+	res, err := m.result, m.err
+	m.mu.Unlock()
+	return res, err
 }
 
 func TestScoreForDecision_CrossEncoderFilters(t *testing.T) {

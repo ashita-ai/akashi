@@ -163,12 +163,39 @@ func runValidatorEval(ctx context.Context, baseURL, token string, save bool, cos
 	return 0
 }
 
-type scorerEvalResult struct {
+type scorerMethodResult struct {
 	Precision      float64 `json:"precision"`
 	TruePositives  int     `json:"true_positives"`
 	FalsePositives int     `json:"false_positives"`
 	TotalLabeled   int     `json:"total_labeled"`
-	Message        string  `json:"message,omitempty"`
+}
+
+type scorerEvalResult struct {
+	Precision       float64                       `json:"precision"`
+	TruePositives   int                           `json:"true_positives"`
+	FalsePositives  int                           `json:"false_positives"`
+	TotalLabeled    int                           `json:"total_labeled"`
+	ByScoringMethod map[string]scorerMethodResult `json:"by_scoring_method,omitempty"`
+	Message         string                        `json:"message,omitempty"`
+}
+
+func printScorerEvalResult(result scorerEvalResult) {
+	fmt.Printf("Scorer Precision: %.1f%% (%d TP, %d FP, %d labeled)\n",
+		result.Precision*100, result.TruePositives, result.FalsePositives, result.TotalLabeled)
+	if len(result.ByScoringMethod) == 0 {
+		return
+	}
+	methods := make([]string, 0, len(result.ByScoringMethod))
+	for method := range result.ByScoringMethod {
+		methods = append(methods, method)
+	}
+	sort.Strings(methods)
+	fmt.Println("\nby scoring_method (channels reported separately):")
+	for _, method := range methods {
+		m := result.ByScoringMethod[method]
+		fmt.Printf("  %-22s precision=%.1f%% (%d TP, %d FP, %d labeled)\n",
+			method, m.Precision*100, m.TruePositives, m.FalsePositives, m.TotalLabeled)
+	}
 }
 
 func runScorerEval(ctx context.Context, baseURL, token string, save bool) int {
@@ -188,8 +215,7 @@ func runScorerEval(ctx context.Context, baseURL, token string, save bool) int {
 		return 0
 	}
 
-	fmt.Printf("Scorer Precision: %.1f%% (%d TP, %d FP, %d labeled)\n",
-		result.Precision*100, result.TruePositives, result.FalsePositives, result.TotalLabeled)
+	printScorerEvalResult(result)
 
 	if save {
 		if err := saveResults("scorer", result); err != nil {
@@ -539,7 +565,11 @@ func runGoldMode(ctx context.Context, limit, conc int, model string, timeout tim
 		wg.Add(1)
 		go func(i int, p conflicts.EvalPair) {
 			defer wg.Done()
-			er := conflicts.EvalResult{Label: p.Label, ExpectedRelationship: p.ExpectedRelationship}
+			er := conflicts.EvalResult{
+				Label:                p.Label,
+				ScoringMethod:        p.ScoringMethod,
+				ExpectedRelationship: p.ExpectedRelationship,
+			}
 			select {
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
@@ -772,10 +802,46 @@ func reportGold(results []conflicts.EvalResult, model string, corpusSizes map[st
 		}
 		fmt.Println()
 	}
+	printScoringMethodBreakdown(results)
+
 	if correctionErr != nil {
 		return fmt.Errorf("label-noise correction is inadmissible, so the base rate is not established: %w", correctionErr)
 	}
 	return nil
+}
+
+// printScoringMethodBreakdown reports metrics separately for each distinct
+// scoring_method channel (never pooling binding_v1 with binding_extracted_v1 or
+// LLM channels). Silent when no result carries a scoring_method.
+func printScoringMethodBreakdown(results []conflicts.EvalResult) {
+	byMethod := make(map[string][]conflicts.EvalResult)
+	hasAnyMethod := false
+	for _, r := range results {
+		key := strings.TrimSpace(r.ScoringMethod)
+		if key != "" {
+			hasAnyMethod = true
+		} else {
+			key = "(unspecified)"
+		}
+		byMethod[key] = append(byMethod[key], r)
+	}
+	if !hasAnyMethod {
+		return
+	}
+
+	methods := make([]string, 0, len(byMethod))
+	for m := range byMethod {
+		methods = append(methods, m)
+	}
+	sort.Strings(methods)
+
+	fmt.Println("\nby scoring_method (channels reported separately):")
+	for _, method := range methods {
+		m := conflicts.ComputeMetrics(byMethod[method])
+		fmt.Printf("  %-22s n=%-4d precision=%5.1f%%  recall=%5.1f%%  acc=%5.1f%%  (TP=%d FP=%d FN=%d err=%d)\n",
+			method, m.TotalPairs, m.ConflictPrec*100, m.ConflictRecall*100, m.RelationshipAcc*100,
+			m.TruePositives, m.FalsePositives, m.FalseNegatives, m.Errors)
+	}
 }
 
 // parseLabelCalibration turns the --label-* flags into a calibration, or nil

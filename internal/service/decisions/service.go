@@ -75,9 +75,10 @@ func AsCompletenessRejection(err error) *CompletenessRejection {
 }
 
 const (
-	defaultScoreTimeout    = 5 * time.Minute
-	defaultMaxAsyncWorkers = 8
-	maxEmbedBatchSize      = 64
+	defaultScoreTimeout          = 5 * time.Minute
+	defaultBindingExtractTimeout = 10 * time.Second
+	defaultMaxAsyncWorkers       = 8
+	maxEmbedBatchSize            = 64
 )
 
 type mutationAuditWriter interface {
@@ -94,14 +95,21 @@ type ConflictScorer interface {
 	ScoreForDecision(ctx context.Context, decisionID, orgID uuid.UUID)
 }
 
+// BindingExtractor extracts explicit parameter-value bindings from decision prose.
+// Implementations must abstain (return nil/empty) on ambiguous text.
+type BindingExtractor interface {
+	ExtractBindings(ctx context.Context, outcome, reasoning string) ([]model.Binding, error)
+}
+
 // Service encapsulates decision business logic shared by HTTP and MCP handlers.
 type Service struct {
-	db             storage.Store
-	embedder       embedding.Provider
-	searcher       search.Searcher
-	conflictScorer ConflictScorer
-	claimExtractor conflicts.ClaimExtractor // nil = fall back to regex SplitClaims
-	logger         *slog.Logger
+	db               storage.Store
+	embedder         embedding.Provider
+	searcher         search.Searcher
+	conflictScorer   ConflictScorer
+	claimExtractor   conflicts.ClaimExtractor // nil = fall back to regex SplitClaims
+	bindingExtractor BindingExtractor         // nil = store declared bindings only
+	logger           *slog.Logger
 
 	embeddingDuration      metric.Float64Histogram
 	searchDuration         metric.Float64Histogram
@@ -257,6 +265,11 @@ func bootstrapMetadata(input *TraceInput) {
 // generateClaims uses the extractor instead of regex-based SplitClaims,
 // producing categorized claims (finding, recommendation, assessment, status).
 func (s *Service) SetClaimExtractor(e conflicts.ClaimExtractor) { s.claimExtractor = e }
+
+// SetBindingExtractor configures an optional extractor that derives explicit
+// parameter-value bindings from decision prose at trace time (issue #772).
+// When nil, only agent-declared bindings are stored.
+func (s *Service) SetBindingExtractor(be BindingExtractor) { s.bindingExtractor = be }
 
 // DrainAsync waits for in-flight post-trace goroutines (claim generation and
 // conflict scoring) to complete. If ctx expires first, it cancels the
@@ -614,11 +627,35 @@ func (s *Service) prepareTrace(ctx context.Context, orgID uuid.UUID, input Trace
 	// at insert keeps the failure attributable to the caller's trace, and a
 	// binding with no canonical key would be stored blank and silently never
 	// join with anything.
-	rawBinds := make([]model.Binding, len(input.Decision.Bindings))
+	declaredBinds := make([]model.Binding, len(input.Decision.Bindings))
 	for i, b := range input.Decision.Bindings {
-		rawBinds[i] = model.Binding{Parameter: b.Parameter, Value: b.Value}
+		declaredBinds[i] = model.Binding{
+			Parameter:  b.Parameter,
+			Value:      b.Value,
+			Provenance: model.BindingProvenanceDeclared,
+		}
 	}
-	binds, err := model.CanonicalizeBindings(rawBinds)
+	var extractedBinds []model.Binding
+	if s.bindingExtractor != nil && len(declaredBinds) < model.MaxBindingsPerDecision {
+		var reasoning string
+		if input.Decision.Reasoning != nil {
+			reasoning = *input.Decision.Reasoning
+		}
+		extractCtx, cancel := context.WithTimeout(ctx, defaultBindingExtractTimeout)
+		var extractErr error
+		extractedBinds, extractErr = s.bindingExtractor.ExtractBindings(extractCtx, input.Decision.Outcome, reasoning)
+		cancel()
+		if extractErr != nil {
+			s.logger.Warn("trace: binding extraction failed, continuing with declared bindings",
+				"agent_id", input.AgentID,
+				"decision_type", input.Decision.DecisionType,
+				"error", extractErr,
+			)
+			extractedBinds = nil
+		}
+	}
+	mergedBinds := model.MergeAndDeduplicateBindings(declaredBinds, extractedBinds)
+	binds, err := model.CanonicalizeBindings(mergedBinds)
 	if err != nil {
 		return storage.CreateTraceParams{}, nil, nil, fmt.Errorf("trace: %w", err)
 	}

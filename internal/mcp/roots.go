@@ -211,15 +211,45 @@ func inferProjectFromRoots(roots []mcplib.Root) string {
 	return ""
 }
 
+// gitCommandRunner executes git with the provided arguments and returns stdout.
+type gitCommandRunner func(ctx context.Context, args ...string) ([]byte, error)
+
+func runGitCommand(ctx context.Context, args ...string) ([]byte, error) {
+	return exec.CommandContext(ctx, "git", args...).Output()
+}
+
+// sanitizeLocalGitDir validates a client-supplied directory path before passing
+// it to local `git -C`. Requires an absolute, cleaned, non-root, NUL-free path.
+func sanitizeLocalGitDir(raw string) (string, bool) {
+	if raw == "" || strings.ContainsRune(raw, 0) {
+		return "", false
+	}
+	if !filepath.IsAbs(raw) {
+		return "", false
+	}
+	cleaned := filepath.Clean(raw)
+	if cleaned == "" || cleaned == "/" || cleaned == "." || strings.HasPrefix(cleaned, "-") {
+		return "", false
+	}
+	return cleaned, true
+}
+
 // gitRepoName extracts the repository name from the git origin remote URL
 // at the given path. Returns "" if the path is not a git repo, has no remote,
 // git is not installed, or the call times out.
 //
 // Uses exec (not shell) so the path is passed as a literal argument — no injection risk.
 func gitRepoName(path string) string {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	return gitRepoNameWithRunner(context.Background(), path, runGitCommand)
+}
+
+func gitRepoNameWithRunner(ctx context.Context, path string, runner gitCommandRunner) string {
+	if path == "" || strings.ContainsRune(path, 0) || strings.HasPrefix(path, "-") {
+		return ""
+	}
+	runCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "git", "-C", path, "remote", "get-url", "origin").Output()
+	out, err := runner(runCtx, "-C", path, "remote", "get-url", "origin")
 	if err != nil {
 		return ""
 	}
@@ -239,6 +269,10 @@ func gitRepoName(path string) string {
 // runs remotely, the root path is a client-side path (e.g. a Conductor workspace
 // directory) whose basename is a workspace name, not a repository name.
 func inferProjectFromRootsWithGit(roots []mcplib.Root) string {
+	return inferProjectFromRootsWithGitRunner(context.Background(), roots, runGitCommand)
+}
+
+func inferProjectFromRootsWithGitRunner(ctx context.Context, roots []mcplib.Root, runner gitCommandRunner) string {
 	for _, root := range roots {
 		if !strings.HasPrefix(root.URI, "file://") {
 			continue
@@ -247,11 +281,14 @@ func inferProjectFromRootsWithGit(roots []mcplib.Root) string {
 		if err != nil {
 			continue
 		}
-		path := filepath.Clean(parsed.Path)
-		if path == "" || path == "/" || path == "." {
+		if parsed.Host != "" && parsed.Host != "localhost" {
 			continue
 		}
-		if name := gitRepoName(path); name != "" {
+		dir, ok := sanitizeLocalGitDir(parsed.Path)
+		if !ok {
+			continue
+		}
+		if name := gitRepoNameWithRunner(ctx, dir, runner); name != "" {
 			return name
 		}
 	}
@@ -267,6 +304,10 @@ func inferProjectFromRootsWithGit(roots []mcplib.Root) string {
 // filesystem access to the root path, which is true for local MCP sessions
 // but not for remote ones.
 func gitBranchFromRoots(roots []mcplib.Root) string {
+	return gitBranchFromRootsWithRunner(context.Background(), roots, runGitCommand)
+}
+
+func gitBranchFromRootsWithRunner(ctx context.Context, roots []mcplib.Root, runner gitCommandRunner) string {
 	for _, root := range roots {
 		if !strings.HasPrefix(root.URI, "file://") {
 			continue
@@ -275,11 +316,14 @@ func gitBranchFromRoots(roots []mcplib.Root) string {
 		if err != nil {
 			continue
 		}
-		path := filepath.Clean(parsed.Path)
-		if path == "" || path == "/" || path == "." {
+		if parsed.Host != "" && parsed.Host != "localhost" {
 			continue
 		}
-		if branch := gitBranch(path); branch != "" {
+		dir, ok := sanitizeLocalGitDir(parsed.Path)
+		if !ok {
+			continue
+		}
+		if branch := gitBranchWithRunner(ctx, dir, runner); branch != "" {
 			return branch
 		}
 	}
@@ -290,9 +334,16 @@ func gitBranchFromRoots(roots []mcplib.Root) string {
 // `git rev-parse --abbrev-ref HEAD`. Returns "" for detached HEAD, errors,
 // or timeout.
 func gitBranch(path string) string {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	return gitBranchWithRunner(context.Background(), path, runGitCommand)
+}
+
+func gitBranchWithRunner(ctx context.Context, path string, runner gitCommandRunner) string {
+	if path == "" || strings.ContainsRune(path, 0) || strings.HasPrefix(path, "-") {
+		return ""
+	}
+	runCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "git", "-C", path, "rev-parse", "--abbrev-ref", "HEAD").Output()
+	out, err := runner(runCtx, "-C", path, "rev-parse", "--abbrev-ref", "HEAD")
 	if err != nil {
 		return ""
 	}
@@ -302,6 +353,49 @@ func gitBranch(path string) string {
 		return ""
 	}
 	return branch
+}
+
+func (s *Server) gitRunner() gitCommandRunner {
+	if s.gitExec != nil {
+		return s.gitExec
+	}
+	return runGitCommand
+}
+
+func (s *Server) localGitRepoName(ctx context.Context, cwd string) string {
+	if !s.allowLocalGit {
+		return ""
+	}
+	dir, ok := sanitizeLocalGitDir(cwd)
+	if !ok {
+		return ""
+	}
+	return gitRepoNameWithRunner(ctx, dir, s.gitRunner())
+}
+
+func (s *Server) localGitBranch(ctx context.Context, cwd string) string {
+	if !s.allowLocalGit {
+		return ""
+	}
+	dir, ok := sanitizeLocalGitDir(cwd)
+	if !ok {
+		return ""
+	}
+	return gitBranchWithRunner(ctx, dir, s.gitRunner())
+}
+
+func (s *Server) localInferProjectFromRootsWithGit(ctx context.Context, roots []mcplib.Root) string {
+	if !s.allowLocalGit {
+		return ""
+	}
+	return inferProjectFromRootsWithGitRunner(ctx, roots, s.gitRunner())
+}
+
+func (s *Server) localGitBranchFromRoots(ctx context.Context, roots []mcplib.Root) string {
+	if !s.allowLocalGit {
+		return ""
+	}
+	return gitBranchFromRootsWithRunner(ctx, roots, s.gitRunner())
 }
 
 // parseRepoNameFromURL extracts the canonical repo name from a git remote URL.

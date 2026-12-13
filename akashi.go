@@ -350,6 +350,9 @@ func New(opts ...Option) (*App, error) {
 	if extractor := newClaimExtractor(cfg, logger); extractor != nil {
 		decisionSvc.SetClaimExtractor(extractor)
 	}
+	if bindingExtractor := newBindingExtractor(cfg, logger); bindingExtractor != nil {
+		decisionSvc.SetBindingExtractor(bindingExtractor)
+	}
 	rescoreMetrics := search.RegisterReScoreMetrics(logger)
 	decisionSvc.SetReScoreMetrics(rescoreMetrics)
 	// PercentileCache is wired after App construction in Run() since it needs

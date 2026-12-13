@@ -303,7 +303,7 @@ function DecisionTypeChart({ data }: { data: DecisionTypeCount[] }) {
               {dt.decision_type}
             </span>
             <span className="font-semibold tabular-nums shrink-0">
-              {dt.count}
+              {dt.count.toLocaleString()}
             </span>
           </div>
           <div className="h-2 rounded-full bg-muted overflow-hidden">
@@ -332,6 +332,7 @@ type ScorecardAgent = {
   agent_id: string;
   decision_count: number;
   last_decision_at: string | null;
+  avg_confidence?: number;
 };
 
 /** Agent scorecard table. */
@@ -341,6 +342,7 @@ function AgentScorecard({ agents }: { agents: ScorecardAgent[] }) {
     .sort((a, b) => b.decision_count - a.decision_count);
   const sorted = active.slice(0, 5);
   const overflow = active.length - sorted.length;
+  const showConfidence = sorted.some((a) => a.avg_confidence != null);
 
   if (sorted.length === 0) {
     return (
@@ -357,6 +359,9 @@ function AgentScorecard({ agents }: { agents: ScorecardAgent[] }) {
           <tr className="border-b text-left text-xs text-muted-foreground">
             <th className="pb-2 font-medium">Agent</th>
             <th className="pb-2 font-medium text-right">Decisions</th>
+            {showConfidence && (
+              <th className="pb-2 font-medium text-right">Avg Conf.</th>
+            )}
             <th className="pb-2 font-medium text-right">Last Active</th>
           </tr>
         </thead>
@@ -368,7 +373,16 @@ function AgentScorecard({ agents }: { agents: ScorecardAgent[] }) {
                   {a.agent_id}
                 </Badge>
               </td>
-              <td className="py-2 text-right">{a.decision_count ?? 0}</td>
+              <td className="py-2 text-right tabular-nums">
+                {(a.decision_count ?? 0).toLocaleString()}
+              </td>
+              {showConfidence && (
+                <td className="py-2 text-right text-xs text-muted-foreground tabular-nums">
+                  {a.avg_confidence != null
+                    ? `${(a.avg_confidence * 100).toFixed(0)}%`
+                    : "-"}
+                </td>
+              )}
               <td className="py-2 text-right text-xs text-muted-foreground">
                 {a.last_decision_at
                   ? new Date(a.last_decision_at).toLocaleDateString()
@@ -433,14 +447,42 @@ export default function Dashboard() {
   const decisionList = decisionsTrend.data?.decisions ?? [];
   const dailyStats = useMemo(() => buildDailyStats(decisionList), [decisionList]);
 
-  /** Period-scoped distinct active agents, derived from the already-fetched decisions list. */
+  /** Server-aggregated total decisions for the period, falling back to query total. */
+  const periodTotalDecisions =
+    health?.completeness != null
+      ? health.completeness.total_decisions
+      : (decisionsTrend.data?.total ?? 0);
+
+  const serverAgents = health?.confidence_distribution?.by_agent;
+
+  /** Period-scoped distinct active agents: prefer server-aggregated traceHealth over the 500-row sample. */
   const periodActiveAgentCount = useMemo(() => {
+    if (serverAgents) {
+      return serverAgents.filter((a) => a.decision_count > 0).length;
+    }
     const ids = new Set(decisionList.map((d) => d.agent_id));
     return ids.size;
-  }, [decisionList]);
+  }, [serverAgents, decisionList]);
 
-  /** Period-scoped agent scorecard, derived from the already-fetched decisions list. */
+  /** Period-scoped agent scorecard: prefer server-aggregated traceHealth counts, enriched with last_decision_at from recent sample when available. */
   const periodAgentScorecard = useMemo((): ScorecardAgent[] => {
+    const lastAtByAgent: Record<string, string> = {};
+    for (const d of decisionList) {
+      const prev = lastAtByAgent[d.agent_id];
+      if (!prev || d.created_at > prev) {
+        lastAtByAgent[d.agent_id] = d.created_at;
+      }
+    }
+
+    if (serverAgents) {
+      return serverAgents.map((a) => ({
+        agent_id: a.agent_id,
+        decision_count: a.decision_count,
+        avg_confidence: a.avg_confidence,
+        last_decision_at: lastAtByAgent[a.agent_id] ?? null,
+      }));
+    }
+
     const byAgent: Record<string, { count: number; lastAt: string }> = {};
     for (const d of decisionList) {
       const prev = byAgent[d.agent_id];
@@ -454,10 +496,27 @@ export default function Dashboard() {
       decision_count: stats.count,
       last_decision_at: stats.lastAt,
     }));
-  }, [decisionList]);
+  }, [serverAgents, decisionList]);
 
-  /** Decision type distribution derived from the period-filtered query. */
-  const periodDecisionTypes: { decision_type: string; count: number }[] = useMemo(() => {
+  const serverDecisionTypes = useMemo((): DecisionTypeCount[] | null => {
+    if (health?.decision_type_distribution && health.decision_type_distribution.length > 0) {
+      return health.decision_type_distribution;
+    }
+    const byType = health?.completeness_by_type ?? health?.by_decision_type;
+    if (byType && byType.length > 0) {
+      return byType.map((t) => ({
+        decision_type: t.decision_type,
+        count: t.count,
+      }));
+    }
+    return null;
+  }, [health?.decision_type_distribution, health?.completeness_by_type, health?.by_decision_type]);
+
+  /** Decision type distribution: prefer server-aggregated traceHealth over the 500-row sample. */
+  const periodDecisionTypes: DecisionTypeCount[] = useMemo(() => {
+    if (serverDecisionTypes) {
+      return [...serverDecisionTypes].sort((a, b) => b.count - a.count);
+    }
     const counts: Record<string, number> = {};
     for (const d of decisionList) {
       counts[d.decision_type] = (counts[d.decision_type] ?? 0) + 1;
@@ -465,10 +524,21 @@ export default function Dashboard() {
     return Object.entries(counts)
       .map(([decision_type, count]) => ({ decision_type, count }))
       .sort((a, b) => b.count - a.count);
-  }, [decisionList]);
+  }, [serverDecisionTypes, decisionList]);
 
-  /** Trace quality metrics derived from the period-filtered query. */
+  /** Trace quality metrics: prefer server-aggregated traceHealth completeness/evidence over the 500-row sample. */
   const periodTraceQuality = useMemo(() => {
+    if (health?.completeness) {
+      const total = health.completeness.total_decisions;
+      const evidenceTotal = health.evidence?.total_decisions ?? total;
+      return {
+        total,
+        withReasoning: health.completeness.with_reasoning,
+        withAlternatives: health.completeness.with_alternatives,
+        withEvidence: health.evidence?.with_evidence ?? 0,
+        evidenceTotal,
+      };
+    }
     const total = decisionList.length;
     const withReasoning = decisionList.filter(
       (d) => d.reasoning != null && d.reasoning.length > 0,
@@ -479,8 +549,8 @@ export default function Dashboard() {
     const withEvidence = decisionList.filter(
       (d) => d.evidence != null && d.evidence.length > 0,
     ).length;
-    return { total, withReasoning, withAlternatives, withEvidence };
-  }, [decisionList]);
+    return { total, withReasoning, withAlternatives, withEvidence, evidenceTotal: total };
+  }, [health?.completeness, health?.evidence, decisionList]);
 
   const os = health?.outcome_signals;
   const conflictMetrics = health?.conflicts;
@@ -524,11 +594,11 @@ export default function Dashboard() {
             <FileText className="h-4 w-4 text-primary/50" />
           </CardHeader>
           <CardContent>
-            {decisionsTrend.isPending ? (
+            {health?.completeness == null && decisionsTrend.isPending ? (
               <Skeleton className="h-8 w-20" />
             ) : (
               <div className="text-3xl font-semibold tabular-nums tracking-tight">
-                {(decisionsTrend.data?.total ?? 0).toLocaleString()}
+                {periodTotalDecisions.toLocaleString()}
               </div>
             )}
             <p className="text-[11px] text-muted-foreground mt-1">in period</p>
@@ -541,11 +611,11 @@ export default function Dashboard() {
             <Users className="h-4 w-4 text-primary/50" />
           </CardHeader>
           <CardContent>
-            {decisionsTrend.isPending ? (
+            {!serverAgents && decisionsTrend.isPending ? (
               <Skeleton className="h-8 w-12" />
             ) : (
               <div className="text-3xl font-semibold tabular-nums tracking-tight">
-                {periodActiveAgentCount}
+                {periodActiveAgentCount.toLocaleString()}
               </div>
             )}
             <p className="text-[11px] text-muted-foreground mt-1">with decisions in period</p>
@@ -722,7 +792,7 @@ export default function Dashboard() {
             <CardTitle className="text-sm font-medium">Decision Types</CardTitle>
           </CardHeader>
           <CardContent>
-            {decisionsTrend.isPending ? (
+            {!serverDecisionTypes && decisionsTrend.isPending ? (
               <Skeleton className="h-32 w-full" />
             ) : (
               <DecisionTypeChart data={periodDecisionTypes} />
@@ -735,7 +805,7 @@ export default function Dashboard() {
             <CardTitle className="text-sm font-medium">Trace Quality Breakdown</CardTitle>
           </CardHeader>
           <CardContent>
-            {decisionsTrend.isPending ? (
+            {health?.completeness == null && decisionsTrend.isPending ? (
               <Skeleton className="h-32 w-full" />
             ) : periodTraceQuality.total === 0 ? (
               <p className="text-sm text-muted-foreground py-4 text-center">No data yet.</p>
@@ -759,7 +829,7 @@ export default function Dashboard() {
                   {
                     label: "With evidence",
                     value: periodTraceQuality.withEvidence,
-                    total: periodTraceQuality.total,
+                    total: periodTraceQuality.evidenceTotal,
                     color: "bg-gradient-to-r from-purple-600 to-purple-400",
                     glow: "shadow-purple-500/30",
                   },
@@ -768,7 +838,7 @@ export default function Dashboard() {
                     <div className="flex justify-between text-xs">
                       <span className="text-muted-foreground font-medium">{item.label}</span>
                       <span className="font-semibold tabular-nums">
-                        {item.value}/{item.total} ({pct(item.value, item.total)})
+                        {item.value.toLocaleString()}/{item.total.toLocaleString()} ({pct(item.value, item.total)})
                       </span>
                     </div>
                     <div className="h-2.5 rounded-full bg-muted overflow-hidden">
@@ -969,7 +1039,7 @@ export default function Dashboard() {
             </CardTitle>
           </CardHeader>
           <CardContent>
-            {decisionsTrend.isPending ? (
+            {!serverAgents && decisionsTrend.isPending ? (
               <Skeleton className="h-32 w-full" />
             ) : (
               <AgentScorecard agents={periodAgentScorecard} />

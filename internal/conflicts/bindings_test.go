@@ -256,6 +256,154 @@ func TestBuildBindingConflicts(t *testing.T) {
 	}
 }
 
+func mustCanonicalBindingWithProvenance(t *testing.T, param, val, provenance string) model.Binding {
+	t.Helper()
+	b := model.Binding{Parameter: param, Value: val, Provenance: provenance}
+	require.NoError(t, b.Canonicalize())
+	return b
+}
+
+func TestBuildBindingConflicts_ScoringMethodByProvenance(t *testing.T) {
+	orgID := uuid.New()
+	decA := uuid.New()
+	decB := uuid.New()
+	proj := "akashi"
+	now := time.Date(2026, 8, 12, 10, 0, 0, 0, time.UTC)
+
+	baseDecision := model.Decision{
+		ID:              decA,
+		OrgID:           orgID,
+		AgentID:         "agent-a",
+		DecisionType:    "architecture",
+		Outcome:         "Set llm_timeout to 120s and max_conns to 20",
+		Confidence:      0.9,
+		Project:         &proj,
+		TransactionTime: now,
+	}
+
+	tests := []struct {
+		name       string
+		bindings   []model.Binding
+		raw        []storage.ConflictingBinding
+		wantMethod string
+	}{
+		{
+			name: "declared x declared produces binding_v1",
+			bindings: []model.Binding{
+				mustCanonicalBindingWithProvenance(t, "llm_timeout", "120s", model.BindingProvenanceDeclared),
+			},
+			raw: []storage.ConflictingBinding{
+				{
+					Parameter:         "llm_timeout",
+					OtherDecisionID:   decB,
+					OtherValue:        "30s",
+					OtherProvenance:   model.BindingProvenanceDeclared,
+					OtherAgentID:      "agent-b",
+					OtherProject:      &proj,
+					OtherDecisionType: "architecture",
+					OtherOutcome:      "Set llm_timeout to 30s",
+				},
+			},
+			wantMethod: scoringMethodBinding,
+		},
+		{
+			name: "declared x extracted produces binding_extracted_v1",
+			bindings: []model.Binding{
+				mustCanonicalBindingWithProvenance(t, "llm_timeout", "120s", model.BindingProvenanceDeclared),
+			},
+			raw: []storage.ConflictingBinding{
+				{
+					Parameter:         "llm_timeout",
+					OtherDecisionID:   decB,
+					OtherValue:        "30s",
+					OtherProvenance:   model.BindingProvenanceExtracted,
+					OtherAgentID:      "agent-b",
+					OtherProject:      &proj,
+					OtherDecisionType: "architecture",
+					OtherOutcome:      "Set llm_timeout to 30s",
+				},
+			},
+			wantMethod: scoringMethodBindingExtracted,
+		},
+		{
+			name: "extracted x declared produces binding_extracted_v1",
+			bindings: []model.Binding{
+				mustCanonicalBindingWithProvenance(t, "llm_timeout", "120s", model.BindingProvenanceExtracted),
+			},
+			raw: []storage.ConflictingBinding{
+				{
+					Parameter:         "llm_timeout",
+					OtherDecisionID:   decB,
+					OtherValue:        "30s",
+					OtherProvenance:   model.BindingProvenanceDeclared,
+					OtherAgentID:      "agent-b",
+					OtherProject:      &proj,
+					OtherDecisionType: "architecture",
+					OtherOutcome:      "Set llm_timeout to 30s",
+				},
+			},
+			wantMethod: scoringMethodBindingExtracted,
+		},
+		{
+			name: "extracted x extracted produces binding_extracted_v1",
+			bindings: []model.Binding{
+				mustCanonicalBindingWithProvenance(t, "llm_timeout", "120s", model.BindingProvenanceExtracted),
+			},
+			raw: []storage.ConflictingBinding{
+				{
+					Parameter:         "llm_timeout",
+					OtherDecisionID:   decB,
+					OtherValue:        "30s",
+					OtherProvenance:   model.BindingProvenanceExtracted,
+					OtherAgentID:      "agent-b",
+					OtherProject:      &proj,
+					OtherDecisionType: "architecture",
+					OtherOutcome:      "Set llm_timeout to 30s",
+				},
+			},
+			wantMethod: scoringMethodBindingExtracted,
+		},
+		{
+			name: "mixed multi-parameter collision with one extracted binding produces binding_extracted_v1",
+			bindings: []model.Binding{
+				mustCanonicalBindingWithProvenance(t, "llm_timeout", "120s", model.BindingProvenanceDeclared),
+				mustCanonicalBindingWithProvenance(t, "max_conns", "20", model.BindingProvenanceDeclared),
+			},
+			raw: []storage.ConflictingBinding{
+				{
+					Parameter:         "llm_timeout",
+					OtherDecisionID:   decB,
+					OtherValue:        "30s",
+					OtherProvenance:   model.BindingProvenanceDeclared,
+					OtherAgentID:      "agent-b",
+					OtherProject:      &proj,
+					OtherDecisionType: "architecture",
+					OtherOutcome:      "Set llm_timeout to 30s and max_conns to 50",
+				},
+				{
+					Parameter:         "max_conns",
+					OtherDecisionID:   decB,
+					OtherValue:        "50",
+					OtherProvenance:   model.BindingProvenanceExtracted,
+					OtherAgentID:      "agent-b",
+					OtherProject:      &proj,
+					OtherDecisionType: "architecture",
+					OtherOutcome:      "Set llm_timeout to 30s and max_conns to 50",
+				},
+			},
+			wantMethod: scoringMethodBindingExtracted,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := buildBindingConflicts(baseDecision, orgID, tc.bindings, tc.raw)
+			require.Len(t, got, 1)
+			assert.Equal(t, tc.wantMethod, got[0].ScoringMethod)
+		})
+	}
+}
+
 func TestScoreBindingsWithStore_GroupsNotifiesAndSkipsInLLMScoring(t *testing.T) {
 	ctx := context.Background()
 	orgID := uuid.New()

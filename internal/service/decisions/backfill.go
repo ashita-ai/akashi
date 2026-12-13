@@ -23,10 +23,11 @@ import (
 // provider is noop (returns 0, nil).
 func (s *Service) BackfillEmbeddings(ctx context.Context, batchSize int) (int, error) {
 	return s.backfillBatch(ctx, batchSize, backfillSpec{
-		find:  s.db.FindUnembeddedDecisions,
-		text:  embeddingText,
-		write: s.db.BackfillEmbedding,
-		label: "backfill: embedded decisions",
+		find:       s.db.FindUnembeddedDecisions,
+		text:       embeddingText,
+		write:      s.db.BackfillEmbedding,
+		writeBatch: s.backfillEmbeddingsBatchWriter(),
+		label:      "backfill: embedded decisions",
 	})
 }
 
@@ -34,10 +35,11 @@ func (s *Service) BackfillEmbeddings(ctx context.Context, batchSize int) (int, e
 // embedding but no outcome_embedding (Option B). Returns the number backfilled.
 func (s *Service) BackfillOutcomeEmbeddings(ctx context.Context, batchSize int) (int, error) {
 	return s.backfillBatch(ctx, batchSize, backfillSpec{
-		find:  s.db.FindDecisionsMissingOutcomeEmbedding,
-		text:  func(d storage.UnembeddedDecision) string { return d.Outcome },
-		write: s.db.BackfillOutcomeEmbedding,
-		label: "backfill: outcome embeddings",
+		find:       s.db.FindDecisionsMissingOutcomeEmbedding,
+		text:       func(d storage.UnembeddedDecision) string { return d.Outcome },
+		write:      s.db.BackfillOutcomeEmbedding,
+		writeBatch: s.backfillOutcomeEmbeddingsBatchWriter(),
+		label:      "backfill: outcome embeddings",
 	})
 }
 
@@ -51,12 +53,21 @@ func embeddingText(d storage.UnembeddedDecision) string {
 	return s
 }
 
+type backfillItem struct {
+	decisionID uuid.UUID
+	orgID      uuid.UUID
+	embedding  pgvector.Vector
+}
+
+type backfillBatchWriter func(ctx context.Context, items []backfillItem) (int, error)
+
 // backfillSpec parameterizes the shared backfill loop.
 type backfillSpec struct {
-	find  func(ctx context.Context, limit int) ([]storage.UnembeddedDecision, error)
-	text  func(d storage.UnembeddedDecision) string
-	write func(ctx context.Context, id uuid.UUID, orgID uuid.UUID, vec pgvector.Vector) error
-	label string
+	find       func(ctx context.Context, limit int) ([]storage.UnembeddedDecision, error)
+	text       func(d storage.UnembeddedDecision) string
+	write      func(ctx context.Context, id uuid.UUID, orgID uuid.UUID, vec pgvector.Vector) error
+	writeBatch backfillBatchWriter
+	label      string
 }
 
 // backfillBatch checks if a real embedding provider is configured, finds records
@@ -95,6 +106,31 @@ func (s *Service) backfillBatch(ctx context.Context, batchSize int, spec backfil
 		}
 		if len(vecs) != len(chunk) {
 			return backfilled, fmt.Errorf("%s: embed batch returned %d vectors for %d inputs", spec.label, len(vecs), len(chunk))
+		}
+
+		if spec.writeBatch != nil {
+			items := make([]backfillItem, 0, len(chunk))
+			for i, d := range chunk {
+				if err := s.validateEmbeddingDims(vecs[i]); err != nil {
+					s.logger.Warn(spec.label+": dimension mismatch, skipping", "decision_id", d.ID, "error", err)
+					continue
+				}
+				items = append(items, backfillItem{
+					decisionID: d.ID,
+					orgID:      d.OrgID,
+					embedding:  vecs[i],
+				})
+			}
+			if len(items) == 0 {
+				continue
+			}
+			updated, err := spec.writeBatch(ctx, items)
+			if err != nil {
+				s.logger.Warn(spec.label+": batch update failed", "count", len(items), "error", err)
+				continue
+			}
+			backfilled += updated
+			continue
 		}
 
 		for i, d := range chunk {

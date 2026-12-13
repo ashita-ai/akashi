@@ -65,32 +65,75 @@ func (a *App) sweepEmbeddingBackfill(ctx context.Context) {
 		batchTimeout = 2 * time.Minute
 	)
 
-	drain := func(label string, fn func(context.Context, int) (int, error)) {
-		total := 0
-		for range maxBatches {
-			if ctx.Err() != nil {
-				return
-			}
+	// Interleave main and outcome embedding backfills per batch so the newest
+	// decisions receive BOTH vectors immediately (becoming conflict-scorable
+	// right away) instead of waiting for the entire historical backlog of main
+	// embeddings to finish before outcome embeddings begin.
+	var totalEmb, totalOut int
+	embDone, outDone := false, false
+	for range maxBatches {
+		if ctx.Err() != nil || (embDone && outDone) {
+			break
+		}
+		if !embDone {
 			bCtx, cancel := context.WithTimeout(ctx, batchTimeout)
-			n, err := fn(bCtx, batchSize)
+			n, err := a.decisionSvc.BackfillEmbeddings(bCtx, batchSize)
 			cancel()
 			if err != nil {
-				a.logger.Warn(label+" backfill failed", "error", err, "processed_so_far", total)
-				return
-			}
-			total += n
-			if n < batchSize {
-				break
+				a.logger.Warn("embedding backfill failed", "error", err, "processed_so_far", totalEmb)
+				embDone = true
+			} else {
+				totalEmb += n
+				if n < batchSize {
+					embDone = true
+				}
 			}
 		}
-		if total > 0 {
-			a.logger.Info(label+" backfill complete", "count", total)
+		if ctx.Err() != nil {
+			break
+		}
+		if !outDone {
+			bCtx, cancel := context.WithTimeout(ctx, batchTimeout)
+			n, err := a.decisionSvc.BackfillOutcomeEmbeddings(bCtx, batchSize)
+			cancel()
+			if err != nil {
+				a.logger.Warn("outcome embedding backfill failed", "error", err, "processed_so_far", totalOut)
+				outDone = true
+			} else {
+				totalOut += n
+				if n < batchSize {
+					outDone = true
+				}
+			}
 		}
 	}
+	if totalEmb > 0 {
+		a.logger.Info("embedding backfill complete", "count", totalEmb)
+	}
+	if totalOut > 0 {
+		a.logger.Info("outcome embedding backfill complete", "count", totalOut)
+	}
 
-	drain("embedding", a.decisionSvc.BackfillEmbeddings)
-	drain("outcome embedding", a.decisionSvc.BackfillOutcomeEmbeddings)
-	drain("claims", a.decisionSvc.BackfillClaims)
+	var totalClaims int
+	for range maxBatches {
+		if ctx.Err() != nil {
+			return
+		}
+		bCtx, cancel := context.WithTimeout(ctx, batchTimeout)
+		n, err := a.decisionSvc.BackfillClaims(bCtx, batchSize)
+		cancel()
+		if err != nil {
+			a.logger.Warn("claims backfill failed", "error", err, "processed_so_far", totalClaims)
+			return
+		}
+		totalClaims += n
+		if n < batchSize {
+			break
+		}
+	}
+	if totalClaims > 0 {
+		a.logger.Info("claims backfill complete", "count", totalClaims)
+	}
 }
 
 func (a *App) conflictBackfillLoop(ctx context.Context) {

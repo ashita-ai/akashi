@@ -284,4 +284,142 @@ describe("Dashboard", () => {
       ).toBeInTheDocument();
     });
   });
+
+  it("uses server-aggregated traceHealth metrics instead of truncating to the sampled decisions list", async () => {
+    const sampleDecision = {
+      id: "d1",
+      run_id: "r1",
+      agent_id: "agent-a",
+      org_id: "org1",
+      decision_type: "architecture",
+      outcome: "Use Postgres",
+      confidence: 0.9,
+      reasoning: "ACID compliance",
+      completeness_score: 0.9,
+      outcome_score: null,
+      precedent_ref: null,
+      valid_from: "2026-06-01T00:00:00Z",
+      valid_to: null,
+      transaction_time: "2026-06-01T00:00:00Z",
+      created_at: "2026-06-01T00:00:00Z",
+      metadata: null,
+      alternatives: [],
+      evidence: [],
+    };
+
+    mockFetchResponses({
+      "/v1/query": {
+        // Only 1 sampled decision returned, even though org has 12,450 total.
+        data: [sampleDecision],
+        total: 12450,
+        has_more: true,
+        limit: 500,
+        offset: 0,
+      },
+      "/v1/decisions/recent": {
+        data: [sampleDecision],
+        total: 12450,
+        has_more: true,
+        limit: 5,
+        offset: 0,
+      },
+      "/v1/trace-health": {
+        data: {
+          status: "healthy",
+          completeness: {
+            total_decisions: 12450,
+            avg_completeness: 0.84,
+            below_half: 120,
+            below_third: 15,
+            with_reasoning: 11205,
+            reasoning_pct: 90,
+            with_alternatives: 8715,
+            alternatives_pct: 70,
+          },
+          evidence: {
+            total_decisions: 12450,
+            total_records: 9000,
+            avg_per_decision: 0.72,
+            with_evidence: 6225,
+            without_evidence: 6225,
+            coverage_pct: 50,
+          },
+          confidence_distribution: {
+            total_decisions: 12450,
+            avg_confidence: 0.78,
+            median_confidence: 0.8,
+            by_agent: [
+              {
+                agent_id: "agent-a",
+                avg_confidence: 0.82,
+                min_confidence: 0.4,
+                max_confidence: 0.98,
+                decision_count: 6500,
+              },
+              {
+                agent_id: "agent-b",
+                avg_confidence: 0.75,
+                min_confidence: 0.3,
+                max_confidence: 0.95,
+                decision_count: 3200,
+              },
+              {
+                agent_id: "agent-c",
+                avg_confidence: 0.71,
+                min_confidence: 0.5,
+                max_confidence: 0.9,
+                decision_count: 2000,
+              },
+              {
+                agent_id: "agent-d",
+                avg_confidence: 0.88,
+                min_confidence: 0.6,
+                max_confidence: 0.99,
+                decision_count: 750,
+              },
+            ],
+          },
+          completeness_by_type: [
+            {
+              decision_type: "architecture",
+              count: 7200,
+              avg_completeness: 0.88,
+              expected_min: 0.7,
+              status: "healthy",
+            },
+            {
+              decision_type: "security",
+              count: 5250,
+              avg_completeness: 0.79,
+              expected_min: 0.75,
+              status: "healthy",
+            },
+          ],
+          gaps: [],
+        },
+        meta: { request_id: "r1", timestamp: "now" },
+      },
+    });
+
+    renderWithProviders(<Dashboard />);
+
+    await waitFor(() => {
+      // Total decisions from traceHealth.completeness.total_decisions
+      expect(screen.getByText("12,450")).toBeInTheDocument();
+      // Active agents count from confidence_distribution.by_agent (4, not 1 from sample)
+      expect(screen.getByText("4")).toBeInTheDocument();
+      // Trace Quality Breakdown uses server totals, not sampled 1-item list
+      expect(screen.getByText("11,205/12,450 (90%)")).toBeInTheDocument();
+      expect(screen.getByText("8,715/12,450 (70%)")).toBeInTheDocument();
+      expect(screen.getByText("6,225/12,450 (50%)")).toBeInTheDocument();
+      // Decision Types from completeness_by_type
+      expect(screen.getByText("7,200")).toBeInTheDocument();
+      expect(screen.getByText("5,250")).toBeInTheDocument();
+      // Agent Scorecard includes agents beyond the sample with full counts
+      expect(screen.getByText("agent-b")).toBeInTheDocument();
+      expect(screen.getByText("agent-d")).toBeInTheDocument();
+      expect(screen.getByText("6,500")).toBeInTheDocument();
+      expect(screen.getByText("3,200")).toBeInTheDocument();
+    });
+  });
 });

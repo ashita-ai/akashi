@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"sync"
 	"testing"
 	"time"
 
@@ -1008,14 +1009,18 @@ func TestOpenAIValidator_DefaultModel(t *testing.T) {
 
 // mockValidator is a test double that returns preconfigured results.
 type mockValidator struct {
+	mu        sync.Mutex
 	result    ValidationResult
 	err       error
 	callCount int
 }
 
 func (m *mockValidator) Validate(_ context.Context, _ ValidateInput) (ValidationResult, error) {
+	m.mu.Lock()
 	m.callCount++
-	return m.result, m.err
+	res, err := m.result, m.err
+	m.mu.Unlock()
+	return res, err
 }
 
 func TestScoreForDecision_LLMConfirms(t *testing.T) {

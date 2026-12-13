@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/ashita-ai/akashi/internal/model"
 )
@@ -109,6 +110,142 @@ func (db *DB) ListSupersedesSuggestionsForDecisions(ctx context.Context, orgID u
 		return nil, fmt.Errorf("storage: iterate supersedes suggestions: %w", err)
 	}
 	return out, nil
+}
+
+// ListPendingSupersedesSuggestions returns pending ('suggested') supersedes
+// suggestions for an org, joined with both the superseding and superseded
+// decisions (both active: valid_to IS NULL) so callers get full display
+// metadata in a single query. Ordered newest-first by recorded_at.
+func (db *DB) ListPendingSupersedesSuggestions(ctx context.Context, orgID uuid.UUID, limit int) ([]model.SupersedesSuggestion, error) {
+	limit, _ = clampPagination(limit, 0, 50, 500)
+
+	rows, err := db.pool.Query(ctx,
+		`SELECT ds.superseding_id, ds.superseded_id, ds.suggested_by,
+		        ds.suggested_confidence, ds.suggested_reason, ds.recorded_at,
+		        d_new.outcome, d_new.agent_id, d_new.decision_type, d_new.run_id::text,
+		        d_old.outcome, d_old.agent_id, d_old.decision_type, d_old.run_id::text
+		 FROM decision_supersedes ds
+		 JOIN decisions d_new ON d_new.id = ds.superseding_id AND d_new.org_id = ds.org_id
+		 JOIN decisions d_old ON d_old.id = ds.superseded_id AND d_old.org_id = ds.org_id
+		 WHERE ds.org_id = $1
+		   AND ds.relationship = 'suggested'
+		   AND d_new.valid_to IS NULL
+		   AND d_old.valid_to IS NULL
+		 ORDER BY ds.recorded_at DESC
+		 LIMIT $2`,
+		orgID, limit,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("storage: list pending supersedes suggestions: %w", err)
+	}
+	defer rows.Close()
+
+	var out []model.SupersedesSuggestion
+	for rows.Next() {
+		var s model.SupersedesSuggestion
+		var reason *string
+		if err := rows.Scan(
+			&s.SupersedingID, &s.SupersededID, &s.SuggestedBy,
+			&s.Confidence, &reason, &s.RecordedAt,
+			&s.SupersedingOutcome, &s.SupersedingAgentID, &s.SupersedingDecisionType, &s.SupersedingRunID,
+			&s.SupersededOutcome, &s.SupersededAgentID, &s.SupersededDecisionType, &s.SupersededRunID,
+		); err != nil {
+			return nil, fmt.Errorf("storage: scan pending supersedes suggestion: %w", err)
+		}
+		if reason != nil {
+			s.Reason = *reason
+		}
+		out = append(out, s)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("storage: iterate pending supersedes suggestions: %w", err)
+	}
+	return out, nil
+}
+
+// ConfirmSupersedesSuggestion promotes a pending ('suggested') supersedes link
+// to a confirmed 'supersedes' link within a single org-scoped transaction.
+//
+// In addition to promoting the decision_supersedes row (and clearing its
+// suggestion attribution columns per migration 105's CHECK constraint), it:
+//   - attaches supersedes_id on the superseding decision if unset (triggering
+//     migration 106 to set is_primary and retire duplicate same-agent hints),
+//   - soft-invalidates the superseded decision if still active (valid_to IS NULL),
+//   - queues a search_outbox delete and auto-resolves open conflicts on it.
+//
+// Returns ErrNotFound if no matching pending suggestion exists in orgID.
+func (db *DB) ConfirmSupersedesSuggestion(ctx context.Context, orgID, supersedingID, supersededID uuid.UUID) error {
+	return db.WithTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx,
+			`UPDATE decision_supersedes
+			 SET relationship = 'supersedes',
+			     is_primary = FALSE,
+			     suggested_by = NULL,
+			     suggested_confidence = NULL,
+			     suggested_reason = NULL
+			 WHERE org_id = $1
+			   AND superseding_id = $2
+			   AND superseded_id = $3
+			   AND relationship = 'suggested'`,
+			orgID, supersedingID, supersededID,
+		)
+		if err != nil {
+			return fmt.Errorf("storage: confirm supersedes suggestion: %w", err)
+		}
+		if tag.RowsAffected() == 0 {
+			return fmt.Errorf("storage: supersedes suggestion (%s -> %s): %w", supersedingID, supersededID, ErrNotFound)
+		}
+
+		if _, err := tx.Exec(ctx,
+			`UPDATE decisions
+			 SET supersedes_id = $1
+			 WHERE id = $2 AND org_id = $3 AND supersedes_id IS NULL`,
+			supersededID, supersedingID, orgID,
+		); err != nil {
+			return fmt.Errorf("storage: set supersedes_id on confirm: %w", err)
+		}
+
+		now := time.Now().UTC()
+		invTag, err := tx.Exec(ctx,
+			`UPDATE decisions
+			 SET valid_to = $1
+			 WHERE id = $2 AND org_id = $3 AND valid_to IS NULL`,
+			now, supersededID, orgID,
+		)
+		if err != nil {
+			return fmt.Errorf("storage: invalidate superseded decision on confirm: %w", err)
+		}
+		if invTag.RowsAffected() > 0 {
+			if err := queueSearchOutbox(ctx, tx, supersededID, orgID, "delete"); err != nil {
+				return fmt.Errorf("storage: queue search outbox delete on confirm: %w", err)
+			}
+			if _, err := AutoResolveSupersededConflictsTx(ctx, tx, orgID, supersededID, supersedingID); err != nil {
+				return fmt.Errorf("storage: auto-resolve conflicts on confirm: %w", err)
+			}
+		}
+		return nil
+	})
+}
+
+// DismissSupersedesSuggestion deletes a pending ('suggested') supersedes link
+// scoped to orgID. Confirmed ('supersedes', 'reconciles') rows are never
+// deleted. Returns ErrNotFound if no matching pending suggestion exists.
+func (db *DB) DismissSupersedesSuggestion(ctx context.Context, orgID, supersedingID, supersededID uuid.UUID) error {
+	tag, err := db.pool.Exec(ctx,
+		`DELETE FROM decision_supersedes
+		 WHERE org_id = $1
+		   AND superseding_id = $2
+		   AND superseded_id = $3
+		   AND relationship = 'suggested'`,
+		orgID, supersedingID, supersededID,
+	)
+	if err != nil {
+		return fmt.Errorf("storage: dismiss supersedes suggestion: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("storage: supersedes suggestion (%s -> %s): %w", supersedingID, supersededID, ErrNotFound)
+	}
+	return nil
 }
 
 // DeleteOldSupersedesSuggestions removes 'suggested' rows older than the

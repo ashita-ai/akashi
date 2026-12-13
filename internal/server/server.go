@@ -261,6 +261,11 @@ func New(cfg ServerConfig) *Server {
 	mux.Handle("POST /v1/conflicts/{id}/adjudicate", writeRole(http.HandlerFunc(h.HandleAdjudicateConflict)))
 	mux.Handle("PATCH /v1/conflicts/{id}", writeRole(http.HandlerFunc(h.HandlePatchConflict)))
 
+	// Supersedes suggestions (reader+ for list, agent+ for confirm/dismiss).
+	mux.Handle("GET /v1/supersedes-suggestions", readRole(http.HandlerFunc(h.HandleListSupersedesSuggestions)))
+	mux.Handle("POST /v1/supersedes-suggestions/{decision_id}/{superseded_id}/confirm", writeRole(http.HandlerFunc(h.HandleConfirmSupersedesSuggestion)))
+	mux.Handle("POST /v1/supersedes-suggestions/{decision_id}/{superseded_id}/dismiss", writeRole(http.HandlerFunc(h.HandleDismissSupersedesSuggestion)))
+
 	// Conflict eval and labeling (admin-only).
 	mux.Handle("POST /v1/admin/conflicts/validate-pair", adminOnly(http.HandlerFunc(h.HandleValidatePair)))
 	mux.Handle("POST /v1/admin/conflicts/eval", adminOnly(http.HandlerFunc(h.HandleConflictEval)))
@@ -393,6 +398,9 @@ func (s *Server) Start() error {
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.logger.Info("http server shutting down")
 	err := s.httpServer.Shutdown(ctx)
+	if waitErr := s.handlers.WaitHooks(ctx); waitErr != nil {
+		s.logger.Warn("timed out waiting for background hook tasks to finish", "error", waitErr)
+	}
 	s.touchPool.Close()
 	return err
 }

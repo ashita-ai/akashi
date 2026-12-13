@@ -189,6 +189,29 @@ func newClaimExtractor(cfg config.Config, logger *slog.Logger) conflicts.ClaimEx
 	return nil
 }
 
+// newBindingExtractor creates a Claimify-style abstaining parameter binding
+// extractor when AKASHI_CONFLICT_BINDING_EXTRACTION=true and OpenAI is configured.
+// Returns nil when disabled or no API key is available.
+func newBindingExtractor(cfg config.Config, logger *slog.Logger) conflicts.BindingExtractor {
+	if !cfg.ConflictBindingExtraction {
+		return nil
+	}
+	if cfg.OpenAIAPIKey == "" {
+		logger.Warn("binding extraction requested (AKASHI_CONFLICT_BINDING_EXTRACTION=true) but OPENAI_API_KEY is not set; disabling")
+		return nil
+	}
+	modelName := cfg.ConflictBindingModel
+	if modelName == "" {
+		modelName = cfg.ConflictScreenModel
+	}
+	if modelName == "" {
+		modelName = "gpt-4o-mini"
+	}
+	logger.Info("binding extractor: openai", "model", modelName, "timeout", cfg.ConflictLLMTimeout)
+	return conflicts.NewOpenAIBindingExtractor(cfg.OpenAIAPIKey.Value(), modelName,
+		conflicts.WithBindingExtractorTimeout(cfg.ConflictLLMTimeout))
+}
+
 func ollamaReachable(baseURL string) bool {
 	c, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
