@@ -416,7 +416,10 @@ func (db *DB) UpdateConflictStatusWithAudit(ctx context.Context, id, orgID uuid.
 		if scanErr := tx.QueryRow(ctx,
 			`SELECT status, decision_a_id, decision_b_id FROM scored_conflicts WHERE id = $1 AND org_id = $2 FOR UPDATE`,
 			id, orgID).Scan(&oldStatus, &decisionAID, &decisionBID); scanErr != nil {
-			return fmt.Errorf("storage: conflict: %w", ErrNotFound)
+			if errors.Is(scanErr, pgx.ErrNoRows) {
+				return fmt.Errorf("storage: conflict: %w", ErrNotFound)
+			}
+			return fmt.Errorf("storage: get conflict for status update: %w", scanErr)
 		}
 
 		// Validate winning_decision_id belongs to this conflict.
@@ -594,9 +597,16 @@ func (db *DB) InsertScoredConflict(ctx context.Context, c model.DecisionConflict
 	// Fallback: find or create a group without embedding similarity.
 	// Reuses the first existing group for the same agent-pair + decision-type
 	// (preserving the old one-group-per-pair behavior when embeddings are unavailable).
+	// Use alphabetically-ordered agent pair and canonical decision_type ONLY for
+	// conflict_groups; scored_conflicts retains UUID-ordered (agentA, agentB) so
+	// positional correspondence with (decision_a_id, decision_b_id) is preserved.
 	grpAgentA, grpAgentB := agentA, agentB
 	if grpAgentA > grpAgentB {
 		grpAgentA, grpAgentB = grpAgentB, grpAgentA
+	}
+	grpType := typeA
+	if grpType == "" || (typeB != "" && typeB < grpType) {
+		grpType = typeB
 	}
 	topicLabel := TruncateOutcome(outcomeA, 120)
 
@@ -612,22 +622,14 @@ func (db *DB) InsertScoredConflict(ctx context.Context, c model.DecisionConflict
 		// CTE step 2: update last_detected_at when reusing an existing group.
 		// CTE step 3: if none exists, create a new one with decision-derived timestamp.
 		// CTE step 4: pick whichever returned a row (existing preferred).
-		// CTE step 0: archive resolution metadata before the upsert overwrites it.
-		// When the existing conflict is resolved, its resolution_by, resolved_at,
-		// resolution_note, and winning_decision_id are copied to the history table.
-		// If no resolved conflict exists for this pair, the CTE inserts zero rows.
-		`WITH archive_resolution AS (
-		     INSERT INTO conflict_resolutions
-		         (conflict_id, org_id, resolved_by, resolved_at, resolution_note, winning_decision_id)
-		     SELECT id, org_id, resolved_by, resolved_at, resolution_note, winning_decision_id
-		     FROM scored_conflicts
-		     WHERE decision_a_id = $1 AND decision_b_id = $2
-		       AND org_id = $3
-		       AND status = 'resolved' AND resolved_by IS NOT NULL
-		 ), existing AS (
+		//
+		// No resurrection (#759): DO UPDATE is guarded so resolved or false_positive
+		// conflicts are never reopened/overwritten, and exact binding_v1 conflicts
+		// are never overwritten by non-binding scoring methods.
+		`WITH existing AS (
 		     SELECT id FROM conflict_groups
-		     WHERE org_id = $3 AND agent_a = $5 AND agent_b = $6
-		       AND conflict_kind = $4 AND decision_type = $8
+		     WHERE org_id = $3 AND agent_a = $29 AND agent_b = $30
+		       AND conflict_kind = $4 AND LOWER(TRIM(decision_type)) = LOWER(TRIM($31))
 		     ORDER BY last_detected_at DESC
 		     LIMIT 1
 		 ), upd AS (
@@ -636,7 +638,7 @@ func (db *DB) InsertScoredConflict(ctx context.Context, c model.DecisionConflict
 		 ), new_grp AS (
 		     INSERT INTO conflict_groups
 		         (org_id, agent_a, agent_b, conflict_kind, decision_type, group_topic, first_detected_at)
-		     SELECT $3, $5, $6, $4, $8, $23, $25
+		     SELECT $3, $29, $30, $4, $31, $23, $25
 		     WHERE NOT EXISTS (SELECT 1 FROM existing)
 		     RETURNING id
 		 ), grp AS (
@@ -658,43 +660,47 @@ func (db *DB) InsertScoredConflict(ctx context.Context, c model.DecisionConflict
 		        $26, $27, $28
 		 FROM grp
 		 ON CONFLICT (decision_a_id, decision_b_id) DO UPDATE SET
-		     topic_similarity    = EXCLUDED.topic_similarity,
-		     outcome_divergence  = EXCLUDED.outcome_divergence,
-		     significance        = EXCLUDED.significance,
-		     scoring_method      = EXCLUDED.scoring_method,
-		     explanation         = EXCLUDED.explanation,
-		     category            = EXCLUDED.category,
-		     severity            = EXCLUDED.severity,
-		     relationship        = EXCLUDED.relationship,
-		     confidence_weight   = EXCLUDED.confidence_weight,
-		     temporal_decay      = EXCLUDED.temporal_decay,
-		     claim_text_a        = EXCLUDED.claim_text_a,
-		     claim_text_b        = EXCLUDED.claim_text_b,
-		     group_id            = EXCLUDED.group_id,
+		     topic_similarity      = EXCLUDED.topic_similarity,
+		     outcome_divergence    = EXCLUDED.outcome_divergence,
+		     significance          = EXCLUDED.significance,
+		     scoring_method        = EXCLUDED.scoring_method,
+		     explanation           = EXCLUDED.explanation,
+		     category              = EXCLUDED.category,
+		     severity              = EXCLUDED.severity,
+		     relationship          = EXCLUDED.relationship,
+		     confidence_weight     = EXCLUDED.confidence_weight,
+		     temporal_decay        = EXCLUDED.temporal_decay,
+		     claim_text_a          = EXCLUDED.claim_text_a,
+		     claim_text_b          = EXCLUDED.claim_text_b,
+		     group_id              = EXCLUDED.group_id,
 		     reopens_resolution_id = EXCLUDED.reopens_resolution_id,
-		     project_a           = EXCLUDED.project_a,
-		     project_b           = EXCLUDED.project_b,
-		     disputed_question   = EXCLUDED.disputed_question,
-		     detected_at         = now(),
-		     status              = CASE WHEN scored_conflicts.status = 'resolved' THEN 'open'
-		                                ELSE scored_conflicts.status END,
-		     resolved_by         = CASE WHEN scored_conflicts.status = 'resolved' THEN NULL
-		                                ELSE scored_conflicts.resolved_by END,
-		     resolved_at         = CASE WHEN scored_conflicts.status = 'resolved' THEN NULL
-		                                ELSE scored_conflicts.resolved_at END,
-		     resolution_note     = CASE WHEN scored_conflicts.status = 'resolved' THEN NULL
-		                                ELSE scored_conflicts.resolution_note END,
-		     winning_decision_id = CASE WHEN scored_conflicts.status = 'resolved' THEN NULL
-		                                ELSE scored_conflicts.winning_decision_id END
+		     project_a             = EXCLUDED.project_a,
+		     project_b             = EXCLUDED.project_b,
+		     disputed_question     = EXCLUDED.disputed_question,
+		     detected_at           = now()
+		 WHERE scored_conflicts.status = 'open'
+		   AND (scored_conflicts.scoring_method <> 'binding_v1' OR EXCLUDED.scoring_method = 'binding_v1')
 		 RETURNING id`,
 		da, dbID, c.OrgID, string(c.ConflictKind),
-		grpAgentA, grpAgentB, typeA, typeB, outcomeA, outcomeB,
+		agentA, agentB, typeA, typeB, outcomeA, outcomeB,
 		topicSim, outcomeDiv, sig, method, c.Explanation,
 		c.Category, c.Severity, c.Relationship, c.ConfidenceWeight, c.TemporalDecay,
 		claimTextA, claimTextB, topicLabel, c.ReopensResolutionID, firstDetected,
 		projectA, projectB, c.DisputedQuestion,
+		grpAgentA, grpAgentB, grpType,
 	).Scan(&id)
 	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			// DO UPDATE ... WHERE skipped an already-resolved, false_positive, or
+			// binding_v1 conflict; return the existing row's ID cleanly.
+			if lookupErr := db.pool.QueryRow(ctx,
+				`SELECT id FROM scored_conflicts WHERE decision_a_id = $1 AND decision_b_id = $2 AND org_id = $3`,
+				da, dbID, c.OrgID,
+			).Scan(&id); lookupErr != nil {
+				return uuid.Nil, fmt.Errorf("storage: lookup skipped conflict: %w", lookupErr)
+			}
+			return id, nil
+		}
 		return uuid.Nil, err
 	}
 	return id, nil
@@ -718,30 +724,6 @@ func (db *DB) insertScoredConflictWithGroup(
 ) (uuid.UUID, error) {
 	var id uuid.UUID
 	err := db.WithTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
-		// Update the group's last_detected_at.
-		if _, err := tx.Exec(ctx,
-			`UPDATE conflict_groups SET last_detected_at = now() WHERE id = $1 AND org_id = $2`,
-			groupID, orgID,
-		); err != nil {
-			return fmt.Errorf("storage: update group timestamp: %w", err)
-		}
-
-		// Archive resolution metadata before the upsert can overwrite it.
-		// If the existing conflict isn't resolved, the WHERE clause matches
-		// zero rows and the INSERT is a no-op.
-		if _, err := tx.Exec(ctx,
-			`INSERT INTO conflict_resolutions
-			     (conflict_id, org_id, resolved_by, resolved_at, resolution_note, winning_decision_id)
-			 SELECT id, org_id, resolved_by, resolved_at, resolution_note, winning_decision_id
-			 FROM scored_conflicts
-			 WHERE decision_a_id = $1 AND decision_b_id = $2
-			   AND org_id = $3
-			   AND status = 'resolved' AND resolved_by IS NOT NULL`,
-			da, dbID, orgID,
-		); err != nil {
-			return fmt.Errorf("storage: archive conflict resolution: %w", err)
-		}
-
 		err := tx.QueryRow(ctx,
 			`INSERT INTO scored_conflicts
 		     (decision_a_id, decision_b_id, org_id, conflict_kind,
@@ -754,34 +736,26 @@ func (db *DB) insertScoredConflictWithGroup(
 		         $11, $12, $13, $14, $15, $16, $17, $18, $19, $20,
 		         $21, $22, $23, $24, $25, $26, $27)
 		 ON CONFLICT (decision_a_id, decision_b_id) DO UPDATE SET
-		     topic_similarity    = EXCLUDED.topic_similarity,
-		     outcome_divergence  = EXCLUDED.outcome_divergence,
-		     significance        = EXCLUDED.significance,
-		     scoring_method      = EXCLUDED.scoring_method,
-		     explanation         = EXCLUDED.explanation,
-		     category            = EXCLUDED.category,
-		     severity            = EXCLUDED.severity,
-		     relationship        = EXCLUDED.relationship,
-		     confidence_weight   = EXCLUDED.confidence_weight,
-		     temporal_decay      = EXCLUDED.temporal_decay,
-		     claim_text_a        = EXCLUDED.claim_text_a,
-		     claim_text_b        = EXCLUDED.claim_text_b,
-		     group_id            = EXCLUDED.group_id,
+		     topic_similarity      = EXCLUDED.topic_similarity,
+		     outcome_divergence    = EXCLUDED.outcome_divergence,
+		     significance          = EXCLUDED.significance,
+		     scoring_method        = EXCLUDED.scoring_method,
+		     explanation           = EXCLUDED.explanation,
+		     category              = EXCLUDED.category,
+		     severity              = EXCLUDED.severity,
+		     relationship          = EXCLUDED.relationship,
+		     confidence_weight     = EXCLUDED.confidence_weight,
+		     temporal_decay        = EXCLUDED.temporal_decay,
+		     claim_text_a          = EXCLUDED.claim_text_a,
+		     claim_text_b          = EXCLUDED.claim_text_b,
+		     group_id              = EXCLUDED.group_id,
 		     reopens_resolution_id = EXCLUDED.reopens_resolution_id,
-		     project_a           = EXCLUDED.project_a,
-		     project_b           = EXCLUDED.project_b,
-		     disputed_question   = EXCLUDED.disputed_question,
-		     detected_at         = now(),
-		     status              = CASE WHEN scored_conflicts.status = 'resolved' THEN 'open'
-		                                ELSE scored_conflicts.status END,
-		     resolved_by         = CASE WHEN scored_conflicts.status = 'resolved' THEN NULL
-		                                ELSE scored_conflicts.resolved_by END,
-		     resolved_at         = CASE WHEN scored_conflicts.status = 'resolved' THEN NULL
-		                                ELSE scored_conflicts.resolved_at END,
-		     resolution_note     = CASE WHEN scored_conflicts.status = 'resolved' THEN NULL
-		                                ELSE scored_conflicts.resolution_note END,
-		     winning_decision_id = CASE WHEN scored_conflicts.status = 'resolved' THEN NULL
-		                                ELSE scored_conflicts.winning_decision_id END
+		     project_a             = EXCLUDED.project_a,
+		     project_b             = EXCLUDED.project_b,
+		     disputed_question     = EXCLUDED.disputed_question,
+		     detected_at           = now()
+		 WHERE scored_conflicts.status = 'open'
+		   AND (scored_conflicts.scoring_method <> 'binding_v1' OR EXCLUDED.scoring_method = 'binding_v1')
 		 RETURNING id`,
 			da, dbID, orgID, string(conflictKind),
 			agentA, agentB, typeA, typeB, outcomeA, outcomeB,
@@ -791,7 +765,26 @@ func (db *DB) insertScoredConflictWithGroup(
 			projectA, projectB, disputedQuestion,
 		).Scan(&id)
 		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				// DO UPDATE ... WHERE skipped an already-resolved, false_positive, or
+				// binding_v1 conflict; return the existing row's ID without touching the group.
+				if lookupErr := tx.QueryRow(ctx,
+					`SELECT id FROM scored_conflicts WHERE decision_a_id = $1 AND decision_b_id = $2 AND org_id = $3`,
+					da, dbID, orgID,
+				).Scan(&id); lookupErr != nil {
+					return fmt.Errorf("storage: lookup skipped conflict: %w", lookupErr)
+				}
+				return nil
+			}
 			return fmt.Errorf("storage: insert scored conflict: %w", err)
+		}
+
+		// Update the group's last_detected_at only when the conflict was inserted or updated.
+		if _, err := tx.Exec(ctx,
+			`UPDATE conflict_groups SET last_detected_at = now() WHERE id = $1 AND org_id = $2`,
+			groupID, orgID,
+		); err != nil {
+			return fmt.Errorf("storage: update group timestamp: %w", err)
 		}
 		return nil
 	})
@@ -807,20 +800,18 @@ func (db *DB) insertScoredConflictWithGroup(
 const TopicGroupSimilarityThreshold = 0.85
 
 // FindOrCreateTopicGroup finds an existing conflict group whose representative
-// conflict's outcome embedding has cosine similarity > 0.85 to the given
-// embedding, or creates a new group. Uses pgvector's cosine distance operator
-// to perform the comparison in SQL. The entire lookup-or-create is wrapped in
-// a serializable transaction to prevent duplicate groups under concurrency.
-// outcomeEmbedding is the outcome embedding of one of the decisions in the
-// new conflict (typically the decision being scored). topicLabel is a
-// human-readable label for newly created groups (truncated outcome text).
+// conflict's topic embedding (checking both decision_a and decision_b) has
+// cosine similarity > 0.85 to the given embedding, or creates a new group.
+// Uses pgvector's cosine distance operator in SQL. The entire lookup-or-create
+// is wrapped in a serializable transaction with retry on serialization failure
+// (SQLSTATE 40001) to prevent duplicate groups under concurrency.
 func (db *DB) FindOrCreateTopicGroup(
 	ctx context.Context,
 	orgID uuid.UUID,
 	agentA, agentB string,
 	conflictKind model.ConflictKind,
 	decisionType string,
-	outcomeEmbedding pgvector.Vector,
+	topicEmbedding pgvector.Vector,
 	topicLabel string,
 	earliestPossibleAt *time.Time,
 ) (uuid.UUID, error) {
@@ -829,80 +820,96 @@ func (db *DB) FindOrCreateTopicGroup(
 		agentA, agentB = agentB, agentA
 	}
 
-	tx, err := db.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
-	if err != nil {
-		return uuid.Nil, fmt.Errorf("storage: begin topic group tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	// Look for an existing group whose representative conflict's decision
-	// has an outcome embedding similar enough to the new conflict. The
-	// serializable transaction ensures no concurrent caller can insert a
-	// duplicate between our SELECT and INSERT.
 	var groupID uuid.UUID
-	err = tx.QueryRow(ctx,
-		`SELECT cg.id
-		 FROM conflict_groups cg
-		 JOIN LATERAL (
-		     SELECT sc.decision_a_id
-		     FROM scored_conflicts sc
-		     WHERE sc.group_id = cg.id
-		     ORDER BY
-		         CASE WHEN sc.status = 'open' THEN 0 ELSE 1 END,
-		         sc.significance DESC NULLS LAST,
-		         sc.detected_at DESC
-		     LIMIT 1
-		 ) rep ON true
-		 JOIN decisions d ON d.id = rep.decision_a_id
-		 WHERE cg.org_id = $1
-		   AND cg.agent_a = $2
-		   AND cg.agent_b = $3
-		   AND cg.conflict_kind = $4
-		   AND cg.decision_type = $5
-		   AND d.outcome_embedding IS NOT NULL
-		   AND 1 - (d.outcome_embedding <=> $6::vector) > $7
-		 ORDER BY 1 - (d.outcome_embedding <=> $6::vector) DESC
-		 LIMIT 1`,
-		orgID, agentA, agentB, string(conflictKind), decisionType,
-		outcomeEmbedding, TopicGroupSimilarityThreshold,
-	).Scan(&groupID)
+	retryErr := WithRetry(ctx, 3, 10*time.Millisecond, func() error {
+		tx, err := db.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
+		if err != nil {
+			return fmt.Errorf("storage: begin topic group tx: %w", err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
 
-	if err == nil {
-		// Found a matching group — update its timestamp.
-		if _, err := tx.Exec(ctx,
-			`UPDATE conflict_groups SET last_detected_at = now() WHERE id = $1 AND org_id = $2`,
-			groupID, orgID,
-		); err != nil {
-			return uuid.Nil, fmt.Errorf("storage: update topic group timestamp: %w", err)
+		// Look for an existing group whose representative conflict's decisions
+		// have a topic embedding similar enough to the new conflict. Check both
+		// sides (da.embedding and db.embedding), falling back safely when one
+		// side's embedding is NULL.
+		var id uuid.UUID
+		err = tx.QueryRow(ctx,
+			`SELECT cg.id
+			 FROM conflict_groups cg
+			 JOIN LATERAL (
+			     SELECT sc.decision_a_id, sc.decision_b_id
+			     FROM scored_conflicts sc
+			     WHERE sc.group_id = cg.id AND sc.org_id = cg.org_id
+			     ORDER BY
+			         CASE WHEN sc.status = 'open' THEN 0 ELSE 1 END,
+			         sc.significance DESC NULLS LAST,
+			         sc.detected_at DESC
+			     LIMIT 1
+			 ) rep ON true
+			 JOIN decisions da ON da.id = rep.decision_a_id AND da.org_id = cg.org_id
+			 JOIN decisions db ON db.id = rep.decision_b_id AND db.org_id = cg.org_id
+			 WHERE cg.org_id = $1
+			   AND cg.agent_a = $2
+			   AND cg.agent_b = $3
+			   AND cg.conflict_kind = $4
+			   AND LOWER(TRIM(cg.decision_type)) = LOWER(TRIM($5))
+			   AND (da.embedding IS NOT NULL OR db.embedding IS NOT NULL)
+			   AND GREATEST(
+			       COALESCE(1 - (da.embedding <=> $6::vector), -1.0),
+			       COALESCE(1 - (db.embedding <=> $6::vector), -1.0)
+			   ) > $7
+			 ORDER BY GREATEST(
+			       COALESCE(1 - (da.embedding <=> $6::vector), -1.0),
+			       COALESCE(1 - (db.embedding <=> $6::vector), -1.0)
+			   ) DESC
+			 LIMIT 1`,
+			orgID, agentA, agentB, string(conflictKind), decisionType,
+			topicEmbedding, TopicGroupSimilarityThreshold,
+		).Scan(&id)
+
+		if err == nil {
+			// Found a matching group — update its timestamp.
+			if _, err := tx.Exec(ctx,
+				`UPDATE conflict_groups SET last_detected_at = now() WHERE id = $1 AND org_id = $2`,
+				id, orgID,
+			); err != nil {
+				return fmt.Errorf("storage: update topic group timestamp: %w", err)
+			}
+			if err := tx.Commit(ctx); err != nil {
+				return fmt.Errorf("storage: commit topic group tx: %w", err)
+			}
+			groupID = id
+			return nil
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("storage: find topic group: %w", err)
+		}
+
+		// No matching group — create a new one. Use the earliest possible detection
+		// time (max of both decisions' transaction_time) instead of now() for
+		// first_detected_at so that backfills produce historically accurate timestamps.
+		firstDetected := time.Now()
+		if earliestPossibleAt != nil && !earliestPossibleAt.IsZero() {
+			firstDetected = *earliestPossibleAt
+		}
+		err = tx.QueryRow(ctx,
+			`INSERT INTO conflict_groups
+			     (org_id, agent_a, agent_b, conflict_kind, decision_type, group_topic, first_detected_at)
+			 VALUES ($1, $2, $3, $4, $5, $6, $7)
+			 RETURNING id`,
+			orgID, agentA, agentB, string(conflictKind), decisionType, topicLabel, firstDetected,
+		).Scan(&id)
+		if err != nil {
+			return fmt.Errorf("storage: create topic group: %w", err)
 		}
 		if err := tx.Commit(ctx); err != nil {
-			return uuid.Nil, fmt.Errorf("storage: commit topic group tx: %w", err)
+			return fmt.Errorf("storage: commit topic group tx: %w", err)
 		}
-		return groupID, nil
-	}
-	if err != pgx.ErrNoRows {
-		return uuid.Nil, fmt.Errorf("storage: find topic group: %w", err)
-	}
-
-	// No matching group — create a new one. Use the earliest possible detection
-	// time (max of both decisions' transaction_time) instead of now() for
-	// first_detected_at so that backfills produce historically accurate timestamps.
-	firstDetected := time.Now()
-	if earliestPossibleAt != nil && !earliestPossibleAt.IsZero() {
-		firstDetected = *earliestPossibleAt
-	}
-	err = tx.QueryRow(ctx,
-		`INSERT INTO conflict_groups
-		     (org_id, agent_a, agent_b, conflict_kind, decision_type, group_topic, first_detected_at)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7)
-		 RETURNING id`,
-		orgID, agentA, agentB, string(conflictKind), decisionType, topicLabel, firstDetected,
-	).Scan(&groupID)
-	if err != nil {
-		return uuid.Nil, fmt.Errorf("storage: create topic group: %w", err)
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return uuid.Nil, fmt.Errorf("storage: commit topic group tx: %w", err)
+		groupID = id
+		return nil
+	})
+	if retryErr != nil {
+		return uuid.Nil, retryErr
 	}
 	return groupID, nil
 }
@@ -950,8 +957,18 @@ func conflictGroupWhere(f ConflictGroupFilters, argOffset int) (string, []any) {
 		argOffset++
 	}
 	if f.Project != nil {
-		clause += fmt.Sprintf(" AND EXISTS (SELECT 1 FROM scored_conflicts sc_p WHERE sc_p.group_id = cg.id AND (sc_p.project_a = $%d OR sc_p.project_b = $%d))", argOffset, argOffset)
+		clause += fmt.Sprintf(" AND EXISTS (SELECT 1 FROM scored_conflicts sc_p WHERE sc_p.group_id = cg.id AND sc_p.org_id = cg.org_id AND (sc_p.project_a = $%d OR sc_p.project_b = $%d))", argOffset, argOffset)
 		args = append(args, *f.Project)
+		argOffset++
+	}
+	if f.Severity != nil {
+		clause += fmt.Sprintf(" AND EXISTS (SELECT 1 FROM scored_conflicts sc_s WHERE sc_s.group_id = cg.id AND sc_s.org_id = cg.org_id AND sc_s.severity = $%d)", argOffset)
+		args = append(args, *f.Severity)
+		argOffset++
+	}
+	if f.Category != nil {
+		clause += fmt.Sprintf(" AND EXISTS (SELECT 1 FROM scored_conflicts sc_c WHERE sc_c.group_id = cg.id AND sc_c.org_id = cg.org_id AND sc_c.category = $%d)", argOffset)
+		args = append(args, *f.Category)
 		argOffset++
 	}
 	if f.DetectedSince != nil {
@@ -1496,18 +1513,26 @@ func (db *DB) ResolveConflictGroup(
 //
 // Returns the number of conflicts auto-resolved.
 func AutoResolveSupersededConflictsTx(ctx context.Context, tx pgx.Tx, orgID, supersededID, revisedID uuid.UUID) (int, error) {
+	resolvedBy := "system:revision"
 	note := fmt.Sprintf("Auto-resolved: decision %s superseded by revision %s", supersededID, revisedID)
+	var resDecisionID *uuid.UUID
+	if revisedID != uuid.Nil {
+		resDecisionID = &revisedID
+	} else {
+		resolvedBy = "system:retraction"
+		note = fmt.Sprintf("Auto-resolved: decision %s retracted", supersededID)
+	}
 	tag, err := tx.Exec(ctx,
 		`UPDATE scored_conflicts
 		 SET status = 'resolved',
-		     resolved_by = 'system:revision',
+		     resolved_by = $1,
 		     resolved_at = now(),
-		     resolution_note = $1,
-		     resolution_decision_id = $2
-		 WHERE org_id = $3
-		   AND (decision_a_id = $4 OR decision_b_id = $4)
+		     resolution_note = $2,
+		     resolution_decision_id = $3
+		 WHERE org_id = $4
+		   AND (decision_a_id = $5 OR decision_b_id = $5)
 		   AND status = 'open'`,
-		note, revisedID, orgID, supersededID,
+		resolvedBy, note, resDecisionID, orgID, supersededID,
 	)
 	if err != nil {
 		return 0, fmt.Errorf("storage: auto-resolve superseded conflicts: %w", err)
@@ -1586,7 +1611,8 @@ func (db *DB) CascadeResolveByOutcome(
 		    END
 		FROM candidates c
 		WHERE sc.id = c.id
-		  AND (c.sim_a >= $6 OR c.sim_b >= $6)`,
+		  AND (c.sim_a >= $6 OR c.sim_b >= $6)
+		  AND ABS(c.sim_a - c.sim_b) >= 0.10`,
 			winningDecisionID, orgID, groupID, triggerID, note, threshold,
 		)
 		if err != nil {
@@ -1641,7 +1667,7 @@ func (db *DB) GetAgentWinRates(ctx context.Context, orgID uuid.UUID, agentIDs []
 			SELECT
 				unnest(ARRAY[
 					CASE WHEN agent_a = ANY($2) THEN agent_a END,
-					CASE WHEN agent_b = ANY($2) THEN agent_b END
+					CASE WHEN agent_b = ANY($2) AND agent_b <> agent_a THEN agent_b END
 				]) AS agent_id,
 				winning_decision_id,
 				decision_a_id, decision_b_id,
@@ -2017,7 +2043,12 @@ func (db *DB) FindReopenedResolution(
 	// orientations: (winner~A AND loser~B) or (winner~B AND loser~A). The best
 	// pair must have both similarities above the threshold.
 	row := db.pool.QueryRow(ctx, `
-		WITH prior AS (
+		WITH target_projects AS (
+			SELECT DISTINCT project
+			FROM decisions
+			WHERE id IN ($4, $5) AND org_id = $1 AND project IS NOT NULL
+		),
+		prior AS (
 			SELECT
 				sc.id,
 				CASE WHEN sc.winning_decision_id = sc.decision_a_id THEN sc.outcome_a ELSE sc.outcome_b END AS winning_outcome,
@@ -2029,17 +2060,26 @@ func (db *DB) FindReopenedResolution(
 				1.0 - (ld.outcome_embedding <=> $2::vector) AS lose_sim_a,
 				1.0 - (ld.outcome_embedding <=> $3::vector) AS lose_sim_b
 			FROM scored_conflicts sc
-			JOIN decisions wd ON wd.id = sc.winning_decision_id
+			JOIN decisions wd ON wd.id = sc.winning_decision_id AND wd.org_id = sc.org_id
 			JOIN decisions ld ON ld.id = CASE
 				WHEN sc.winning_decision_id = sc.decision_a_id THEN sc.decision_b_id
 				ELSE sc.decision_a_id END
+				AND ld.org_id = sc.org_id
 			WHERE sc.org_id = $1
 			  AND sc.status = 'resolved'
 			  AND sc.winning_decision_id IS NOT NULL
+			  AND sc.resolved_at >= now() - interval '90 days'
 			  AND wd.outcome_embedding IS NOT NULL
 			  AND ld.outcome_embedding IS NOT NULL
 			  AND sc.decision_a_id != $4 AND sc.decision_b_id != $4
 			  AND sc.decision_a_id != $5 AND sc.decision_b_id != $5
+			  AND (
+				  NOT EXISTS (SELECT 1 FROM target_projects)
+				  OR sc.project_a IN (SELECT project FROM target_projects)
+				  OR sc.project_b IN (SELECT project FROM target_projects)
+			  )
+			ORDER BY sc.resolved_at DESC
+			LIMIT 200
 		)
 		SELECT id, winning_outcome, winning_agent, explanation, resolution_note,
 			GREATEST(
@@ -2060,7 +2100,7 @@ func (db *DB) FindReopenedResolution(
 	var m PriorResolutionMatch
 	err := row.Scan(&m.ResolutionID, &m.WinningOutcome, &m.WinningAgent,
 		&m.Explanation, &m.ResolutionNote, &m.OutcomeSimilarity)
-	if err == pgx.ErrNoRows {
+	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
@@ -2107,7 +2147,7 @@ func (db *DB) GetConflictResolution(ctx context.Context, id, orgID uuid.UUID) (*
 		&r.WinningAgent, &r.LosingAgent,
 		&r.Explanation, &r.ResolutionNote,
 		&r.ResolvedAt)
-	if err == pgx.ErrNoRows {
+	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {

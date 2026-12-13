@@ -100,6 +100,32 @@ func (db *DB) GetAPIKeyByPrefixAndAgent(ctx context.Context, agentID, prefix str
 	return k, nil
 }
 
+// GetAPIKeysByPrefixAndAgent returns all active API keys matching (prefix, agent_id),
+// optionally scoped to orgID when non-nil. Returns an empty slice when no keys match.
+// When orgID is nil, searches across all orgs (used during auth before org is resolved).
+func (db *DB) GetAPIKeysByPrefixAndAgent(ctx context.Context, agentID, prefix string, orgID *uuid.UUID) ([]model.APIKey, error) {
+	q := `SELECT ` + apiKeyCols + `
+		 FROM api_keys
+		 WHERE agent_id = $1
+		   AND prefix = $2
+		   AND revoked_at IS NULL
+		   AND (expires_at IS NULL OR expires_at > now())`
+	args := []any{agentID, prefix}
+	if orgID != nil {
+		q += ` AND org_id = $3`
+		args = append(args, *orgID)
+	}
+	q += ` ORDER BY created_at ASC`
+
+	rows, err := db.pool.Query(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("storage: get api keys by prefix: %w", err)
+	}
+	defer rows.Close()
+
+	return scanAPIKeys(rows)
+}
+
 // GetAPIKeysByIDs retrieves multiple API keys by their UUIDs, scoped to an org.
 // Used for batch metadata lookup in usage reporting to avoid N+1 queries.
 func (db *DB) GetAPIKeysByIDs(ctx context.Context, orgID uuid.UUID, ids []uuid.UUID) ([]model.APIKey, error) {
@@ -203,7 +229,7 @@ func (db *DB) RevokeAPIKeyWithAudit(ctx context.Context, orgID uuid.UUID, keyID 
 			return fmt.Errorf("storage: get api key for revocation: %w", err)
 		}
 		if before.RevokedAt != nil {
-			return fmt.Errorf("storage: api key %s already revoked", keyID)
+			return fmt.Errorf("storage: api key %s: %w", keyID, ErrAlreadyRevoked)
 		}
 
 		tag, err := tx.Exec(ctx,

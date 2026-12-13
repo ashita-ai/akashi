@@ -4,6 +4,7 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -93,6 +94,9 @@ func (db *DB) GetRetentionPolicy(ctx context.Context, orgID uuid.UUID, retention
 		 LIMIT 1`,
 		orgID,
 	).Scan(&lastStarted, &lastDeleted)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return p, fmt.Errorf("storage: get last retention run: %w", err)
+	}
 	if err == nil {
 		p.LastRunAt = &lastStarted
 		p.LastRunDeleted = &lastDeleted
@@ -178,8 +182,9 @@ func (db *DB) ListHolds(ctx context.Context, orgID uuid.UUID) ([]RetentionHold, 
 		`SELECT id, org_id, reason, hold_from, hold_to, decision_types, agent_ids,
 		        created_by, created_at, released_at
 		 FROM retention_holds
-		 WHERE org_id = $1
-		 ORDER BY created_at DESC`,
+		 WHERE org_id = $1 AND released_at IS NULL
+		 ORDER BY created_at DESC
+		 LIMIT 1000`,
 		orgID,
 	)
 	if err != nil {
@@ -213,6 +218,7 @@ func (db *DB) ActiveHoldsExistForAgent(ctx context.Context, orgID uuid.UUID, age
 		       AND rh.released_at IS NULL
 		       AND d.agent_id = $2
 		       AND d.created_at BETWEEN rh.hold_from AND rh.hold_to
+		       AND (rh.decision_types IS NULL OR d.decision_type = ANY(rh.decision_types))
 		       AND (rh.agent_ids IS NULL OR $2 = ANY(rh.agent_ids))
 		 )`,
 		orgID, agentID,
@@ -404,15 +410,29 @@ func (db *DB) BatchDeleteDecisions(ctx context.Context, orgID uuid.UUID, before 
 		total.Decisions += cnt.Decisions
 	}
 
-	// Drop agent_event chunks older than cutoff (TimescaleDB bulk operation).
-	dropped, err := db.DropEventChunks(ctx, before)
-	if err != nil {
-		// Non-fatal: log the error but don't fail the whole run.
-		// Events will be cleaned up on the next run.
-		_ = dropped
-	} else {
-		total.Events = dropped
+	// Delete org-scoped agent_events older than cutoff, respecting agentID filter
+	// and active legal holds. NEVER call global DropEventChunks here, as dropping
+	// hypertable chunks destroys events belonging to other tenants.
+	evtQ := `DELETE FROM agent_events ae
+	         WHERE ae.org_id = $1
+	           AND ae.created_at < $2
+	           AND NOT EXISTS (
+	               SELECT 1 FROM retention_holds rh
+	               WHERE rh.org_id = ae.org_id
+	                 AND rh.released_at IS NULL
+	                 AND ae.created_at BETWEEN rh.hold_from AND rh.hold_to
+	                 AND (rh.agent_ids IS NULL OR ae.agent_id = ANY(rh.agent_ids))
+	           )`
+	evtArgs := []any{orgID, before}
+	if agentID != nil {
+		evtQ += " AND ae.agent_id = $3"
+		evtArgs = append(evtArgs, *agentID)
 	}
+	evtTag, err := db.pool.Exec(ctx, evtQ, evtArgs...)
+	if err != nil {
+		return total, fmt.Errorf("storage: delete expired agent events: %w", err)
+	}
+	total.Events = evtTag.RowsAffected()
 
 	return total, nil
 }
@@ -518,14 +538,48 @@ func (db *DB) deleteBatch(ctx context.Context, orgID uuid.UUID, ids []uuid.UUID)
 		// 6. Queue Qdrant deletions via search_outbox.
 		if _, err := tx.Exec(ctx,
 			`INSERT INTO search_outbox (decision_id, org_id, operation)
-		 SELECT id, $2, 'delete' FROM decisions WHERE id = ANY($1)
+		 SELECT id, $2, 'delete' FROM decisions WHERE id = ANY($1) AND org_id = $2
 		 ON CONFLICT (decision_id, operation) DO UPDATE SET created_at = now(), attempts = 0, locked_until = NULL`,
 			ids, orgID,
 		); err != nil {
 			return fmt.Errorf("storage: queue outbox deletes batch: %w", err)
 		}
 
-		// 7. Archive and delete scored conflicts referencing these decisions.
+		// 7a. Archive and delete conflict_resolutions BEFORE scored_conflicts.
+		// conflict_resolutions.conflict_id uses ON DELETE RESTRICT (migration 085),
+		// so resolutions must be explicitly archived and removed first.
+		if _, err := tx.Exec(ctx,
+			`INSERT INTO deletion_audit_log (org_id, agent_id, table_name, record_id, record_data)
+		 SELECT $2, 'system', 'conflict_resolutions', cr.id::text, to_jsonb(cr)
+		 FROM conflict_resolutions cr
+		 WHERE cr.org_id = $2
+		   AND cr.conflict_id IN (
+		       SELECT sc.id FROM scored_conflicts sc
+		       WHERE (sc.decision_a_id = ANY($1) OR sc.decision_b_id = ANY($1)) AND sc.org_id = $2
+		   )`,
+			ids, orgID,
+		); err != nil {
+			return fmt.Errorf("storage: archive conflict resolutions batch: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `SET LOCAL akashi.allow_conflict_resolution_delete = 'true'`); err != nil {
+			return fmt.Errorf("storage: set conflict resolution delete flag: %w", err)
+		}
+		if _, err := tx.Exec(ctx,
+			`DELETE FROM conflict_resolutions
+		 WHERE org_id = $2
+		   AND conflict_id IN (
+		       SELECT sc.id FROM scored_conflicts sc
+		       WHERE (sc.decision_a_id = ANY($1) OR sc.decision_b_id = ANY($1)) AND sc.org_id = $2
+		   )`,
+			ids, orgID,
+		); err != nil {
+			return fmt.Errorf("storage: delete conflict resolutions batch: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `SET LOCAL akashi.allow_conflict_resolution_delete = 'false'`); err != nil {
+			return fmt.Errorf("storage: reset conflict resolution delete flag: %w", err)
+		}
+
+		// 7b. Archive and delete scored conflicts referencing these decisions.
 		if _, err := tx.Exec(ctx,
 			`INSERT INTO deletion_audit_log (org_id, agent_id, table_name, record_id, record_data)
 		 SELECT $2,

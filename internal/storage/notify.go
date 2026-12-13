@@ -53,6 +53,9 @@ func (db *DB) WaitForNotification(ctx context.Context) (channel, payload string,
 
 	notification, err := conn.WaitForNotification(ctx)
 	if err != nil {
+		if ctx.Err() != nil {
+			return "", "", ctx.Err()
+		}
 		db.notifyMu.Lock()
 		if db.notifyGen != gen {
 			// Connection was replaced by a concurrent reconnect.

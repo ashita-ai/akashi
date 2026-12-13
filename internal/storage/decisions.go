@@ -258,11 +258,11 @@ func (db *DB) RetractDecision(ctx context.Context, orgID, decisionID uuid.UUID, 
 	return db.WithTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		now := time.Now().UTC()
 
-		// Fetch the decision's run_id and agent_id for the retraction event.
+		// Fetch and lock the decision's run_id and agent_id for the retraction event.
 		var runID uuid.UUID
 		var agentID string
 		err := tx.QueryRow(ctx,
-			`SELECT run_id, agent_id FROM decisions WHERE id = $1 AND org_id = $2 AND valid_to IS NULL`,
+			`SELECT run_id, agent_id FROM decisions WHERE id = $1 AND org_id = $2 AND valid_to IS NULL FOR UPDATE`,
 			decisionID, orgID,
 		).Scan(&runID, &agentID)
 		if err != nil {
@@ -273,12 +273,20 @@ func (db *DB) RetractDecision(ctx context.Context, orgID, decisionID uuid.UUID, 
 		}
 
 		// Soft-delete: set valid_to on the decision.
-		_, err = tx.Exec(ctx,
+		tag, err := tx.Exec(ctx,
 			`UPDATE decisions SET valid_to = $1 WHERE id = $2 AND org_id = $3 AND valid_to IS NULL`,
 			now, decisionID, orgID,
 		)
 		if err != nil {
 			return fmt.Errorf("storage: retract decision: %w", err)
+		}
+		if tag.RowsAffected() == 0 {
+			return fmt.Errorf("storage: decision %s: %w", decisionID, ErrNotFound)
+		}
+
+		// Auto-resolve any open conflicts involving the retracted decision.
+		if _, err := AutoResolveSupersededConflictsTx(ctx, tx, orgID, decisionID, uuid.Nil); err != nil {
+			return fmt.Errorf("storage: auto-resolve conflicts in retraction: %w", err)
 		}
 
 		// Queue search index deletion.
@@ -366,18 +374,18 @@ func (db *DB) EraseDecision(
 		}
 
 		// Fetch the decision. Must exist and belong to org.
+		// Do not select raw outcome/reasoning so PII is never copied into immutable audit logs.
 		var runID uuid.UUID
-		var agentID, oldOutcome, oldContentHash string
-		var oldReasoning *string
+		var agentID, oldContentHash string
 		var decisionType string
 		var confidence float32
 		var validFrom time.Time
 		err := tx.QueryRow(ctx,
-			`SELECT run_id, agent_id, outcome, reasoning, decision_type, confidence,
+			`SELECT run_id, agent_id, decision_type, confidence,
 		        content_hash, valid_from
 		 FROM decisions WHERE id = $1 AND org_id = $2`,
 			decisionID, orgID,
-		).Scan(&runID, &agentID, &oldOutcome, &oldReasoning, &decisionType,
+		).Scan(&runID, &agentID, &decisionType,
 			&confidence, &oldContentHash, &validFrom)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
@@ -405,16 +413,24 @@ func (db *DB) EraseDecision(
 			decisionID, decisionType, ErasedSentinel, confidence, &erasedReasoning, validFrom,
 		)
 
-		// Scrub the decision row.
+		// Scrub the decision row (including precedent_reason which may contain PII).
 		_, err = tx.Exec(ctx,
 			`UPDATE decisions
-		 SET outcome = $1, reasoning = $2, content_hash = $3,
+		 SET outcome = $1, reasoning = $2, precedent_reason = NULL, content_hash = $3,
 		     embedding = NULL, outcome_embedding = NULL
 		 WHERE id = $4 AND org_id = $5`,
 			ErasedSentinel, ErasedSentinel, newHash, decisionID, orgID,
 		)
 		if err != nil {
 			return fmt.Errorf("storage: scrub decision: %w", err)
+		}
+
+		// Scrub bindings (parameter/value pairs may contain PII).
+		if _, err := tx.Exec(ctx,
+			`DELETE FROM decision_bindings WHERE decision_id = $1 AND org_id = $2`,
+			decisionID, orgID,
+		); err != nil {
+			return fmt.Errorf("storage: scrub bindings: %w", err)
 		}
 
 		// Scrub alternatives.
@@ -494,15 +510,15 @@ func (db *DB) EraseDecision(
 			return fmt.Errorf("storage: insert erasure event: %w", err)
 		}
 
-		// Insert mutation audit entry.
+		// Insert mutation audit entry. Never persist raw PII (outcome/reasoning)
+		// into the immutable mutation_audit_log — record only the hash and marker.
 		if audit != nil {
 			audit.Operation = "decision_erased"
 			audit.ResourceType = "decision"
 			audit.ResourceID = decisionID.String()
 			audit.BeforeData = map[string]any{
-				"outcome":      oldOutcome,
-				"reasoning":    oldReasoning,
 				"content_hash": oldContentHash,
+				"erased":       true,
 			}
 			audit.AfterData = map[string]any{
 				"outcome":      ErasedSentinel,
@@ -638,10 +654,10 @@ func (db *DB) QueryDecisionsTemporal(ctx context.Context, orgID uuid.UUID, req m
 	// Add temporal conditions.
 	argIdx := len(args) + 1
 	where += fmt.Sprintf(
-		" AND transaction_time <= $%d AND (valid_to IS NULL OR valid_to > $%d)",
-		argIdx, argIdx+1,
+		" AND transaction_time <= $%d AND valid_from <= $%d AND (valid_to IS NULL OR valid_to > $%d)",
+		argIdx, argIdx+1, argIdx+2,
 	)
-	args = append(args, req.AsOf, req.AsOf)
+	args = append(args, req.AsOf, req.AsOf, req.AsOf)
 
 	// Enforce a result cap to prevent unbounded memory allocation.
 	limit := req.Limit
@@ -1021,12 +1037,15 @@ func (db *DB) GetDecisionTimeline(ctx context.Context, orgID uuid.UUID, granular
 
 	where := " WHERE " + strings.Join(conditions, " AND ")
 
-	// Get all matching decisions with minimal columns, aggregate in Go.
+	// Get matching decisions with minimal columns, aggregate in Go.
+	// Safety limit prevents unbounded memory consumption on very large ranges.
+	const maxTimelineDecisions = 50000
 	selectQuery := fmt.Sprintf(
 		`SELECT id, agent_id, decision_type, outcome, confidence, project, valid_from
 		 FROM decisions%s
-		 ORDER BY valid_from DESC`,
-		where,
+		 ORDER BY valid_from DESC
+		 LIMIT %d`,
+		where, maxTimelineDecisions,
 	)
 
 	rows, err := db.pool.Query(ctx, selectQuery, args...)
@@ -1089,30 +1108,32 @@ func (db *DB) GetDecisionTimeline(ctx context.Context, orgID uuid.UUID, granular
 		b.Agents[d.AgentID]++
 
 		// Keep top N by confidence for each bucket.
-		td := model.TimelineDecision{
-			ID:           d.ID,
-			AgentID:      d.AgentID,
-			DecisionType: d.DecisionType,
-			Outcome:      d.Outcome,
-			Confidence:   d.Confidence,
-			Project:      d.Project,
-			CreatedAt:    d.ValidFrom,
-		}
-		if len(b.TopDecisions) < topN {
-			b.TopDecisions = append(b.TopDecisions, td)
-			// Sort to keep highest confidence first.
-			sort.Slice(b.TopDecisions, func(i, j int) bool {
-				return b.TopDecisions[i].Confidence > b.TopDecisions[j].Confidence
-			})
-		} else if d.Confidence > b.TopDecisions[topN-1].Confidence {
-			b.TopDecisions[topN-1] = td
-			sort.Slice(b.TopDecisions, func(i, j int) bool {
-				return b.TopDecisions[i].Confidence > b.TopDecisions[j].Confidence
-			})
+		if topN > 0 {
+			td := model.TimelineDecision{
+				ID:           d.ID,
+				AgentID:      d.AgentID,
+				DecisionType: d.DecisionType,
+				Outcome:      d.Outcome,
+				Confidence:   d.Confidence,
+				Project:      d.Project,
+				CreatedAt:    d.ValidFrom,
+			}
+			if len(b.TopDecisions) < topN {
+				b.TopDecisions = append(b.TopDecisions, td)
+				// Sort to keep highest confidence first.
+				sort.Slice(b.TopDecisions, func(i, j int) bool {
+					return b.TopDecisions[i].Confidence > b.TopDecisions[j].Confidence
+				})
+			} else if d.Confidence > b.TopDecisions[topN-1].Confidence {
+				b.TopDecisions[topN-1] = td
+				sort.Slice(b.TopDecisions, func(i, j int) bool {
+					return b.TopDecisions[i].Confidence > b.TopDecisions[j].Confidence
+				})
+			}
 		}
 	}
 
-	// Finalize averages and truncate outcomes.
+	// Finalize averages and truncate outcomes (rune-safe).
 	const maxOutcomeLen = 200
 	for _, key := range bucketOrder {
 		b := bucketMap[key]
@@ -1120,8 +1141,9 @@ func (db *DB) GetDecisionTimeline(ctx context.Context, orgID uuid.UUID, granular
 			b.AvgConfidence /= float64(b.DecisionCount)
 		}
 		for i := range b.TopDecisions {
-			if len(b.TopDecisions[i].Outcome) > maxOutcomeLen {
-				b.TopDecisions[i].Outcome = b.TopDecisions[i].Outcome[:maxOutcomeLen] + "..."
+			truncated := TruncateOutcome(b.TopDecisions[i].Outcome, maxOutcomeLen)
+			if len(truncated) < len(b.TopDecisions[i].Outcome) {
+				b.TopDecisions[i].Outcome = truncated + "..."
 			}
 		}
 	}
@@ -1179,6 +1201,9 @@ func (db *DB) GetDecisionTimeline(ctx context.Context, orgID uuid.UUID, granular
 		if b, ok := bucketMap[bucketKey]; ok {
 			b.ConflictCount = count
 		}
+	}
+	if err := conflictRows.Err(); err != nil {
+		return nil, fmt.Errorf("storage: timeline conflict rows: %w", err)
 	}
 
 	// Build result slice in order.
@@ -1371,25 +1396,29 @@ func (db *DB) GetRevisionChainIDs(ctx context.Context, id, orgID uuid.UUID) ([]u
 		UNION
 		SELECT superseding_id, superseded_id, org_id
 		FROM decision_supersedes
-		WHERE org_id = $2
+		WHERE org_id = $2 AND relationship <> 'suggested'
 	),
 	forward_chain AS (
-		SELECT id, supersedes_id, 0 AS depth FROM decisions WHERE id = $1 AND org_id = $2
+		SELECT id, 0 AS depth, ARRAY[id] AS visited
+		FROM decisions
+		WHERE id = $1 AND org_id = $2
 		UNION ALL
-		SELECT d.id, d.supersedes_id, fc.depth + 1
+		SELECT d.id, fc.depth + 1, fc.visited || d.id
 		FROM edges e
 		INNER JOIN decisions d ON d.id = e.superseding_id AND d.org_id = e.org_id
 		INNER JOIN forward_chain fc ON e.superseded_id = fc.id
-		WHERE e.org_id = $2 AND fc.depth < 100
+		WHERE e.org_id = $2 AND fc.depth < 100 AND NOT (d.id = ANY(fc.visited))
 	),
 	backward_chain AS (
-		SELECT id, supersedes_id, 0 AS depth FROM decisions WHERE id = $1 AND org_id = $2
+		SELECT id, 0 AS depth, ARRAY[id] AS visited
+		FROM decisions
+		WHERE id = $1 AND org_id = $2
 		UNION ALL
-		SELECT d.id, d.supersedes_id, bc.depth + 1
+		SELECT d.id, bc.depth + 1, bc.visited || d.id
 		FROM edges e
 		INNER JOIN decisions d ON d.id = e.superseded_id AND d.org_id = e.org_id
 		INNER JOIN backward_chain bc ON e.superseding_id = bc.id
-		WHERE e.org_id = $2 AND bc.depth < 100
+		WHERE e.org_id = $2 AND bc.depth < 100 AND NOT (d.id = ANY(bc.visited))
 	)
 	SELECT DISTINCT id FROM (
 		SELECT id FROM forward_chain WHERE id != $1
@@ -1464,10 +1493,14 @@ func (db *DB) FindUnembeddedDecisions(ctx context.Context, limit int) ([]Unembed
 		limit = 100
 	}
 	rows, err := db.pool.Query(ctx,
-		`SELECT id, org_id, decision_type, outcome, reasoning
-		 FROM decisions
-		 WHERE embedding IS NULL AND valid_to IS NULL
-		 ORDER BY valid_from ASC
+		`SELECT d.id, d.org_id, d.decision_type, d.outcome, d.reasoning
+		 FROM decisions d
+		 WHERE d.embedding IS NULL AND d.valid_to IS NULL
+		   AND NOT EXISTS (
+		       SELECT 1 FROM decision_erasures de
+		       WHERE de.decision_id = d.id AND de.org_id = d.org_id
+		   )
+		 ORDER BY d.valid_from ASC
 		 LIMIT $1`, limit)
 	if err != nil {
 		return nil, fmt.Errorf("storage: find unembedded decisions: %w", err)
@@ -1515,10 +1548,14 @@ func (db *DB) FindDecisionsMissingOutcomeEmbedding(ctx context.Context, limit in
 		limit = 100
 	}
 	rows, err := db.pool.Query(ctx,
-		`SELECT id, org_id, decision_type, outcome, reasoning
-		 FROM decisions
-		 WHERE embedding IS NOT NULL AND outcome_embedding IS NULL AND valid_to IS NULL
-		 ORDER BY valid_from ASC
+		`SELECT d.id, d.org_id, d.decision_type, d.outcome, d.reasoning
+		 FROM decisions d
+		 WHERE d.embedding IS NOT NULL AND d.outcome_embedding IS NULL AND d.valid_to IS NULL
+		   AND NOT EXISTS (
+		       SELECT 1 FROM decision_erasures de
+		       WHERE de.decision_id = d.id AND de.org_id = d.org_id
+		   )
+		 ORDER BY d.valid_from ASC
 		 LIMIT $1`, limit)
 	if err != nil {
 		return nil, fmt.Errorf("storage: find decisions missing outcome embedding: %w", err)
@@ -1809,19 +1846,25 @@ func (db *DB) ResetConflictScoredAt(ctx context.Context) (int64, error) {
 	return tag.RowsAffected(), nil
 }
 
-// CountUnvalidatedConflicts returns the number of scored_conflicts that were
-// not scored by the current LLM classifier (llm_v2). This includes embedding-only
-// conflicts and old binary-verdict 'llm' conflicts, both of which are stale.
+// CountUnvalidatedConflicts returns the number of open scored_conflicts that were
+// not scored by the current LLM classifier (llm_v2), exact binding detector
+// (binding_v1), or external scorers, and are not protected by gold labels.
 // Used to decide whether to clear old conflicts at startup when transitioning
-// to LLM validation. Returns 0 once all conflicts are llm_v2, so subsequent
-// restarts skip the migration entirely.
+// to LLM validation. Returns 0 once all eligible open conflicts are validated,
+// so subsequent restarts skip the migration cleanly.
 // SECURITY: Intentionally global — startup check that determines whether the
 // LLM migration path should fire. A non-zero count anywhere triggers the
 // migration for all orgs.
 func (db *DB) CountUnvalidatedConflicts(ctx context.Context) (int, error) {
 	var count int
 	err := db.pool.QueryRow(ctx,
-		`SELECT COUNT(*) FROM scored_conflicts WHERE scoring_method NOT IN ('llm_v2')`).Scan(&count)
+		`SELECT COUNT(*) FROM scored_conflicts
+		 WHERE status = 'open'
+		   AND scoring_method NOT IN ('llm_v2', 'binding_v1', 'external')
+		   AND NOT EXISTS (
+		       SELECT 1 FROM conflict_gold_labels g
+		       WHERE g.scored_conflict_id = scored_conflicts.id
+		   )`).Scan(&count)
 	if err != nil {
 		return 0, fmt.Errorf("storage: count unvalidated conflicts: %w", err)
 	}
@@ -1944,12 +1987,14 @@ func (db *DB) GetDecisionForScoring(ctx context.Context, id, orgID uuid.UUID) (m
 	var d model.Decision
 	err := db.pool.QueryRow(ctx,
 		`SELECT id, run_id, agent_id, org_id, decision_type, outcome, confidence, reasoning,
-		 valid_from, embedding, outcome_embedding, session_id, agent_context, project, transaction_time
+		 valid_from, embedding, outcome_embedding, session_id, agent_context, project, transaction_time,
+		 precedent_ref, supersedes_id
 		 FROM decisions WHERE id = $1 AND org_id = $2 AND valid_to IS NULL`,
 		id, orgID,
 	).Scan(
 		&d.ID, &d.RunID, &d.AgentID, &d.OrgID, &d.DecisionType, &d.Outcome, &d.Confidence, &d.Reasoning,
 		&d.ValidFrom, &d.Embedding, &d.OutcomeEmbedding, &d.SessionID, &d.AgentContext, &d.Project, &d.TransactionTime,
+		&d.PrecedentRef, &d.SupersedesID,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {

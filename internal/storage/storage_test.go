@@ -3809,10 +3809,16 @@ func TestRetentionHoldLifecycle(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, released2)
 
-	// After release, hold should no longer affect the agent.
+	// After release, hold should no longer affect the agent or appear in ListHolds.
 	hasHold2, err := testDB.ActiveHoldsExistForAgent(ctx, uuid.Nil, agentID)
 	require.NoError(t, err)
 	assert.False(t, hasHold2, "released hold should not block agent")
+
+	holdsAfterRelease, err := testDB.ListHolds(ctx, uuid.Nil)
+	require.NoError(t, err)
+	for _, h := range holdsAfterRelease {
+		assert.NotEqual(t, hold.ID, h.ID, "released hold should not appear in ListHolds")
+	}
 }
 
 func TestActiveHoldsExistForDecision(t *testing.T) {
@@ -4207,15 +4213,15 @@ func TestUpdateConflictResolutionNoteWithAudit(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Tests: Conflict reopening archives resolution metadata
+// Tests: Conflict upsert no-resurrection (#759) & binding_v1 protection
 // ---------------------------------------------------------------------------
 
 func TestInsertScoredConflict_ReopenArchivesResolution(t *testing.T) {
 	ctx := context.Background()
 	suffix := uuid.New().String()[:8]
 
-	agentA := "reopen-a-" + suffix
-	agentB := "reopen-b-" + suffix
+	agentA := "reopen-z-" + suffix // deliberately sorts after agentB to verify no agent scrambling
+	agentB := "reopen-a-" + suffix
 
 	runA, err := testDB.CreateRun(ctx, model.CreateRunRequest{AgentID: agentA})
 	require.NoError(t, err)
@@ -4247,6 +4253,17 @@ func TestInsertScoredConflict_ReopenArchivesResolution(t *testing.T) {
 	})
 	require.NoError(t, err)
 
+	// Verify agent_a matches decision_a_id's agent (no scrambling on fallback path).
+	initial, err := testDB.GetConflict(ctx, conflictID, uuid.Nil)
+	require.NoError(t, err)
+	if initial.DecisionAID == dA.ID {
+		assert.Equal(t, agentA, initial.AgentA)
+		assert.Equal(t, agentB, initial.AgentB)
+	} else {
+		assert.Equal(t, agentB, initial.AgentA)
+		assert.Equal(t, agentA, initial.AgentB)
+	}
+
 	// Step 2: Resolve the conflict with a winner.
 	resNote := "Redis preferred — already running in prod."
 	_, err = testDB.UpdateConflictStatusWithAudit(ctx, conflictID, uuid.Nil,
@@ -4275,38 +4292,23 @@ func TestInsertScoredConflict_ReopenArchivesResolution(t *testing.T) {
 		DecisionTypeA: "reopen_test", DecisionTypeB: "reopen_test",
 		OutcomeA: "use Redis", OutcomeB: "use Memcached",
 		TopicSimilarity: &topicSim, OutcomeDivergence: &outcomeDiv,
-		Significance: &newSig, ScoringMethod: "text",
+		Significance: &newSig, ScoringMethod: "llm_v2",
 	})
 	require.NoError(t, err)
-	assert.Equal(t, conflictID, conflictID2, "upsert should return the same conflict ID")
+	assert.Equal(t, conflictID, conflictID2, "skipped upsert should return the existing conflict ID")
 
-	// Step 4: Verify the conflict is reopened with NULLed resolution fields.
-	reopened, err := testDB.GetConflict(ctx, conflictID, uuid.Nil)
+	// Step 4: Verify the conflict was NOT resurrected (#759) — resolution metadata preserved.
+	after, err := testDB.GetConflict(ctx, conflictID, uuid.Nil)
 	require.NoError(t, err)
-	assert.Equal(t, "open", reopened.Status, "conflict should be reopened")
-	assert.Nil(t, reopened.ResolvedBy, "resolved_by should be NULL after reopening")
-	assert.Nil(t, reopened.ResolvedAt, "resolved_at should be NULL after reopening")
-	assert.Nil(t, reopened.ResolutionNote, "resolution_note should be NULL after reopening")
-	assert.Nil(t, reopened.WinningDecisionID, "winning_decision_id should be NULL after reopening")
-
-	// Step 5: Verify the resolution was archived in conflict_resolutions.
-	var archivedResolvedBy string
-	var archivedResNote *string
-	var archivedWinner *uuid.UUID
-	var archivedResolvedAt time.Time
-	err = testDB.Pool().QueryRow(ctx,
-		`SELECT resolved_by, resolution_note, winning_decision_id, resolved_at
-		 FROM conflict_resolutions
-		 WHERE conflict_id = $1 AND org_id = $2`,
-		conflictID, uuid.Nil,
-	).Scan(&archivedResolvedBy, &archivedResNote, &archivedWinner, &archivedResolvedAt)
-	require.NoError(t, err, "should find archived resolution in conflict_resolutions")
-	assert.Equal(t, "human-reviewer", archivedResolvedBy)
-	require.NotNil(t, archivedResNote)
-	assert.Equal(t, "Redis preferred — already running in prod.", *archivedResNote)
-	require.NotNil(t, archivedWinner)
-	assert.Equal(t, dA.ID, *archivedWinner)
-	assert.False(t, archivedResolvedAt.IsZero(), "archived resolved_at should be non-zero")
+	assert.Equal(t, "resolved", after.Status, "resolved conflict must not be resurrected")
+	require.NotNil(t, after.ResolvedBy)
+	assert.Equal(t, "human-reviewer", *after.ResolvedBy)
+	require.NotNil(t, after.ResolvedAt)
+	require.NotNil(t, after.ResolutionNote)
+	assert.Equal(t, resNote, *after.ResolutionNote)
+	require.NotNil(t, after.WinningDecisionID)
+	assert.Equal(t, dA.ID, *after.WinningDecisionID)
+	assert.Equal(t, "text", after.ScoringMethod, "resolved conflict scoring_method must not be overwritten")
 }
 
 func TestInsertScoredConflict_ReopenWithGroupIDArchivesResolution(t *testing.T) {
@@ -4342,7 +4344,7 @@ func TestInsertScoredConflict_ReopenWithGroupIDArchivesResolution(t *testing.T) 
 	).Scan(&groupID)
 	require.NoError(t, err)
 
-	// Insert conflict with pre-computed group_id.
+	// Insert conflict with pre-computed group_id as binding_v1 first.
 	topicSim := 0.88
 	outcomeDiv := 0.9
 	sig := topicSim * outcomeDiv
@@ -4352,10 +4354,26 @@ func TestInsertScoredConflict_ReopenWithGroupIDArchivesResolution(t *testing.T) 
 		DecisionTypeA: "reopen_grp_test", DecisionTypeB: "reopen_grp_test",
 		OutcomeA: "use Postgres", OutcomeB: "use MySQL",
 		TopicSimilarity: &topicSim, OutcomeDivergence: &outcomeDiv,
-		Significance: &sig, ScoringMethod: "text",
+		Significance: &sig, ScoringMethod: "binding_v1",
 		GroupID: &groupID,
 	})
 	require.NoError(t, err)
+
+	// Attempting to overwrite binding_v1 with a non-binding method while still open must be ignored.
+	conflictIDBind, err := testDB.InsertScoredConflict(ctx, model.DecisionConflict{
+		ConflictKind: model.ConflictKindCrossAgent, DecisionAID: dA.ID, DecisionBID: dB.ID,
+		OrgID: uuid.Nil, AgentA: agentA, AgentB: agentB,
+		DecisionTypeA: "reopen_grp_test", DecisionTypeB: "reopen_grp_test",
+		OutcomeA: "use Postgres", OutcomeB: "use MySQL",
+		TopicSimilarity: &topicSim, OutcomeDivergence: &outcomeDiv,
+		Significance: &sig, ScoringMethod: "llm_v2",
+		GroupID: &groupID,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, conflictID, conflictIDBind)
+	stillBinding, err := testDB.GetConflict(ctx, conflictID, uuid.Nil)
+	require.NoError(t, err)
+	assert.Equal(t, "binding_v1", stillBinding.ScoringMethod, "non-binding method must not overwrite binding_v1")
 
 	// Resolve it.
 	resNote := "Postgres wins — better JSON support."
@@ -4375,31 +4393,18 @@ func TestInsertScoredConflict_ReopenWithGroupIDArchivesResolution(t *testing.T) 
 		DecisionTypeA: "reopen_grp_test", DecisionTypeB: "reopen_grp_test",
 		OutcomeA: "use Postgres", OutcomeB: "use MySQL",
 		TopicSimilarity: &topicSim, OutcomeDivergence: &outcomeDiv,
-		Significance: &sig, ScoringMethod: "text",
+		Significance: &sig, ScoringMethod: "binding_v1",
 		GroupID: &groupID,
 	})
 	require.NoError(t, err)
 	assert.Equal(t, conflictID, conflictID2)
 
-	// Verify reopened.
-	reopened, err := testDB.GetConflict(ctx, conflictID, uuid.Nil)
+	// Verify NOT reopened (#759).
+	after, err := testDB.GetConflict(ctx, conflictID, uuid.Nil)
 	require.NoError(t, err)
-	assert.Equal(t, "open", reopened.Status)
-	assert.Nil(t, reopened.WinningDecisionID)
-
-	// Verify archive.
-	var archivedResolvedBy string
-	var archivedWinner *uuid.UUID
-	err = testDB.Pool().QueryRow(ctx,
-		`SELECT resolved_by, winning_decision_id
-		 FROM conflict_resolutions
-		 WHERE conflict_id = $1 AND org_id = $2`,
-		conflictID, uuid.Nil,
-	).Scan(&archivedResolvedBy, &archivedWinner)
-	require.NoError(t, err, "should find archived resolution for group-path reopening")
-	assert.Equal(t, "tech-lead", archivedResolvedBy)
-	require.NotNil(t, archivedWinner)
-	assert.Equal(t, dA.ID, *archivedWinner)
+	assert.Equal(t, "resolved", after.Status, "resolved conflict must not be resurrected on group path")
+	require.NotNil(t, after.WinningDecisionID)
+	assert.Equal(t, dA.ID, *after.WinningDecisionID)
 }
 
 func TestInsertScoredConflict_NoArchiveWhenNotResolved(t *testing.T) {
@@ -4969,11 +4974,24 @@ func TestEraseDecision(t *testing.T) {
 	assert.Equal(t, int64(1), result.EvidenceErased)
 	assert.Equal(t, int64(2), result.ClaimsErased)
 
-	// Verify decision outcome is scrubbed.
+	// Verify decision outcome and precedent_reason are scrubbed.
 	got, err := testDB.GetDecision(ctx, uuid.Nil, d.ID, storage.GetDecisionOpts{})
 	require.NoError(t, err)
 	assert.Equal(t, storage.ErasedSentinel, got.Outcome)
 	assert.Equal(t, storage.ErasedSentinel, *got.Reasoning)
+	assert.Nil(t, got.PrecedentReason)
+
+	// Verify mutation_audit_log.before_data does not retain raw PII.
+	var beforeJSON string
+	err = testDB.Pool().QueryRow(ctx,
+		`SELECT before_data::text FROM mutation_audit_log
+		 WHERE request_id = $1 AND org_id = $2 AND resource_id = $3`,
+		"erase-"+suffix, uuid.Nil, d.ID.String(),
+	).Scan(&beforeJSON)
+	require.NoError(t, err)
+	assert.NotContains(t, beforeJSON, "sensitive outcome")
+	assert.NotContains(t, beforeJSON, "sensitive data here")
+	assert.Contains(t, beforeJSON, `"erased": true`)
 
 	// Verify claims are scrubbed (claim_text replaced, embedding nulled).
 	claims, err := testDB.FindClaimsByDecision(ctx, d.ID, uuid.Nil)
@@ -5456,6 +5474,16 @@ func TestCreateOrgWithOwnerAndKeyTx(t *testing.T) {
 	gotOrg, err := testDB.GetOrganization(ctx, org.ID)
 	require.NoError(t, err)
 	assert.Equal(t, org.Name, gotOrg.Name)
+
+	// Verify all three signup audit rows recorded the new org's ID.
+	var auditCount int
+	err = testDB.Pool().QueryRow(ctx,
+		`SELECT COUNT(*) FROM mutation_audit_log
+		 WHERE org_id = $1 AND request_id IN ($2, $3, $4)`,
+		org.ID, "org-"+suffix, "org-agent-"+suffix, "org-key-"+suffix,
+	).Scan(&auditCount)
+	require.NoError(t, err)
+	assert.Equal(t, 3, auditCount, "all 3 signup audit entries should carry org.ID")
 }
 
 // ---------------------------------------------------------------------------
@@ -9753,10 +9781,11 @@ func TestRevokeAPIKeyWithAudit_AlreadyRevoked(t *testing.T) {
 	err = testDB.RevokeAPIKeyWithAudit(ctx, uuid.Nil, key.ID, audit)
 	require.NoError(t, err)
 
-	// Second revocation should fail with "already revoked".
+	// Second revocation should fail with ErrAlreadyRevoked.
 	audit.RequestID = "req-revoke2-" + suffix
 	err = testDB.RevokeAPIKeyWithAudit(ctx, uuid.Nil, key.ID, audit)
 	require.Error(t, err)
+	assert.ErrorIs(t, err, storage.ErrAlreadyRevoked)
 	assert.Contains(t, err.Error(), "already revoked")
 }
 

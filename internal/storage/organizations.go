@@ -90,6 +90,11 @@ func (db *DB) CreateOrgWithOwnerAndKeyTx(
 	key.OrgID = org.ID
 	key.CreatedAt = now
 
+	// Ensure all signup audit entries record the newly created org ID.
+	orgAudit.OrgID = org.ID
+	agentAudit.OrgID = org.ID
+	keyAudit.OrgID = org.ID
+
 	err := db.WithTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx,
 			`INSERT INTO organizations (id, name, slug, plan, created_at, updated_at)
