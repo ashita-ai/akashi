@@ -129,15 +129,42 @@ func newEmbeddingProvider(cfg config.Config, logger *slog.Logger) embedding.Prov
 	}
 }
 
+// resolveEmbeddingModelProfile returns the embedding model profile name for
+// conflict threshold calibration. An explicit AKASHI_EMBEDDING_MODEL_PROFILE
+// override always wins; otherwise the model reported by the selected embedding
+// provider is used (e.g. text-embedding-3-small when AKASHI_EMBEDDING_PROVIDER=auto
+// falls back to OpenAI instead of Ollama's mxbai-embed-large).
+func resolveEmbeddingModelProfile(cfg config.Config, embedder embedding.Provider) string {
+	if cfg.EmbeddingModelProfileExplicit() {
+		return cfg.EmbeddingModelProfile
+	}
+	if embedder != nil {
+		if modelName := embedding.ProviderModelName(embedder); modelName != "" && modelName != "noop" && modelName != "unknown" {
+			return modelName
+		}
+	}
+	return cfg.EmbeddingModelProfile
+}
+
 func newConflictValidator(cfg config.Config, logger *slog.Logger) conflicts.Validator {
 	if cfg.ConflictLLMModel != "" {
 		logger.Info("conflict validator: ollama", "model", cfg.ConflictLLMModel, "url", cfg.OllamaURL, "num_threads", cfg.ConflictLLMThreads)
 		return conflicts.NewOllamaValidator(cfg.OllamaURL, cfg.ConflictLLMModel, cfg.ConflictLLMThreads)
 	}
 	if cfg.OpenAIAPIKey != "" {
-		logger.Info("conflict validator: openai", "model", cfg.ConflictOpenAIModel, "timeout", cfg.ConflictLLMTimeout)
-		return conflicts.NewOpenAIValidator(cfg.OpenAIAPIKey.Value(), cfg.ConflictOpenAIModel,
+		confirm := conflicts.NewOpenAIValidator(cfg.OpenAIAPIKey.Value(), cfg.ConflictOpenAIModel,
 			conflicts.WithRequestTimeout(cfg.ConflictLLMTimeout))
+		if cfg.ConflictScreenModel != "" {
+			screen := conflicts.NewOpenAIValidator(cfg.OpenAIAPIKey.Value(), cfg.ConflictScreenModel,
+				conflicts.WithRequestTimeout(cfg.ConflictLLMTimeout))
+			logger.Info("conflict validator: openai two-stage cascade",
+				"screen_model", cfg.ConflictScreenModel,
+				"confirm_model", cfg.ConflictOpenAIModel,
+				"timeout", cfg.ConflictLLMTimeout)
+			return conflicts.NewCascadingValidator(screen, confirm)
+		}
+		logger.Info("conflict validator: openai", "model", cfg.ConflictOpenAIModel, "timeout", cfg.ConflictLLMTimeout)
+		return confirm
 	}
 	logger.Info("conflict validator: noop (no LLM configured, embedding-only conflicts)")
 	return conflicts.NoopValidator{}
@@ -154,8 +181,9 @@ func newClaimExtractor(cfg config.Config, logger *slog.Logger) conflicts.ClaimEx
 		return conflicts.NewOllamaExtractor(cfg.OllamaURL, cfg.ConflictLLMModel, cfg.ConflictLLMThreads)
 	}
 	if cfg.OpenAIAPIKey != "" {
-		logger.Info("claim extractor: openai (gpt-4o-mini)")
-		return conflicts.NewOpenAIExtractor(cfg.OpenAIAPIKey.Value(), "gpt-4o-mini")
+		logger.Info("claim extractor: openai (gpt-4o-mini)", "timeout", cfg.ConflictLLMTimeout)
+		return conflicts.NewOpenAIExtractor(cfg.OpenAIAPIKey.Value(), "gpt-4o-mini",
+			conflicts.WithExtractorTimeout(cfg.ConflictLLMTimeout))
 	}
 	logger.Warn("claim extraction LLM requested but no LLM configured, using regex fallback")
 	return nil

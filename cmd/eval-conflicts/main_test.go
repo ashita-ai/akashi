@@ -1,10 +1,12 @@
 package main
 
 import (
+	"context"
 	"io"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -166,4 +168,10 @@ func TestReportGold_ZeroBaseRateExplainsTheSkip(t *testing.T) {
 	assert.Contains(t, out, "label-noise correction: SKIPPED")
 	assert.Contains(t, out, "none are labelled")
 	assert.Contains(t, out, "500 pairs")
+}
+
+func TestRunGoldMode_RejectsNonPositiveConcurrency(t *testing.T) {
+	ctx := context.Background()
+	assert.Equal(t, 1, runGoldMode(ctx, 10, 0, "gpt-4o-mini", time.Second, "", false, nil))
+	assert.Equal(t, 1, runGoldMode(ctx, 10, -2, "gpt-4o-mini", time.Second, "", false, nil))
 }

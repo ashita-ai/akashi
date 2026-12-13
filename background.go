@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"runtime/debug"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -47,6 +48,48 @@ func (a *App) safeRun(ctx context.Context, name string, fn func(ctx context.Cont
 		}
 	}()
 	fn(ctx)
+}
+
+// startupEmbeddingBackfill runs the non-fatal startup backfills (decision
+// embeddings, outcome embeddings, and claims) inside a cancellable background
+// goroutine tracked by bgLoops rather than blocking New() indefinitely.
+func (a *App) startupEmbeddingBackfill(ctx context.Context) {
+	a.safeRun(ctx, "startupEmbeddingBackfill", func(ctx context.Context) {
+		const stepTimeout = 30 * time.Second
+
+		if ctx.Err() != nil {
+			return
+		}
+		embCtx, embCancel := context.WithTimeout(ctx, stepTimeout)
+		if n, err := a.decisionSvc.BackfillEmbeddings(embCtx, 500); err != nil {
+			a.logger.Warn("embedding backfill failed", "error", err)
+		} else if n > 0 {
+			a.logger.Info("embedding backfill complete", "count", n)
+		}
+		embCancel()
+
+		if ctx.Err() != nil {
+			return
+		}
+		outCtx, outCancel := context.WithTimeout(ctx, stepTimeout)
+		if n, err := a.decisionSvc.BackfillOutcomeEmbeddings(outCtx, 500); err != nil {
+			a.logger.Warn("outcome embedding backfill failed", "error", err)
+		} else if n > 0 {
+			a.logger.Info("outcome embedding backfill complete", "count", n)
+		}
+		outCancel()
+
+		if ctx.Err() != nil {
+			return
+		}
+		claimCtx, claimCancel := context.WithTimeout(ctx, stepTimeout)
+		if n, err := a.decisionSvc.BackfillClaims(claimCtx, 500); err != nil {
+			a.logger.Warn("claims backfill failed", "error", err)
+		} else if n > 0 {
+			a.logger.Info("claims backfill complete", "count", n)
+		}
+		claimCancel()
+	})
 }
 
 func (a *App) conflictBackfillLoop(ctx context.Context) {
@@ -128,94 +171,109 @@ func drainConflictBackfill(ctx context.Context, s backfillScorer, batchSize, max
 	return total
 }
 
+const maxConcurrentConflictHooks = 8
+
 func (a *App) conflictRefreshLoop(ctx context.Context) {
-	ticker := time.NewTicker(a.cfg.ConflictRefreshInterval)
-	defer ticker.Stop()
-
 	lastNotifiedAt := make(map[uuid.UUID]time.Time)
+	hookSem := make(chan struct{}, maxConcurrentConflictHooks)
+	var hookWG sync.WaitGroup
+	defer hookWG.Wait()
 
-	for {
-		select {
-		case <-ctx.Done():
+	a.runLoop(ctx, "conflictRefresh", a.cfg.ConflictRefreshInterval, func(ctx context.Context) {
+		opCtx, cancel := context.WithTimeout(ctx, conflictRefreshTimeout(a.cfg.ConflictRefreshInterval))
+		defer cancel()
+
+		if err := a.db.RefreshConflicts(opCtx); err != nil {
+			a.logger.Warn("conflict refresh failed", "error", err)
 			return
-		case <-ticker.C:
-			opCtx, cancel := context.WithTimeout(ctx, conflictRefreshTimeout(a.cfg.ConflictRefreshInterval))
-			if err := a.db.RefreshConflicts(opCtx); err != nil {
-				cancel()
-				a.logger.Warn("conflict refresh failed", "error", err)
-				continue
-			}
-			if err := a.db.RefreshAgentState(opCtx); err != nil {
-				a.logger.Warn("agent state refresh failed", "error", err)
+		}
+		if err := a.db.RefreshAgentState(opCtx); err != nil {
+			a.logger.Warn("agent state refresh failed", "error", err)
+		}
+
+		orgIDs, err := a.db.ListOrganizationIDs(opCtx)
+		if err != nil {
+			a.logger.Warn("conflict org list failed", "error", err)
+			return
+		}
+
+		var totalNotified int
+		for _, orgID := range orgIDs {
+			since, ok := lastNotifiedAt[orgID]
+			if !ok {
+				since = time.Now().UTC()
+				lastNotifiedAt[orgID] = since
 			}
 
-			orgIDs, err := a.db.ListOrganizationIDs(opCtx)
+			newConflicts, err := a.db.NewConflictsSinceByOrg(opCtx, orgID, since, 1000)
 			if err != nil {
-				cancel()
-				a.logger.Warn("conflict org list failed", "error", err)
+				a.logger.Warn("new conflicts query failed", "error", err, "org_id", orgID)
 				continue
 			}
 
-			var totalNotified int
-			for _, orgID := range orgIDs {
-				since, ok := lastNotifiedAt[orgID]
-				if !ok {
-					since = time.Now().UTC()
-					lastNotifiedAt[orgID] = since
-				}
-
-				newConflicts, err := a.db.NewConflictsSinceByOrg(opCtx, orgID, since, 1000)
+			for _, c := range newConflicts {
+				payload, err := json.Marshal(map[string]any{
+					"org_id":        c.OrgID,
+					"conflict_kind": c.ConflictKind,
+					"decision_a_id": c.DecisionAID,
+					"decision_b_id": c.DecisionBID,
+					"agent_a":       c.AgentA,
+					"agent_b":       c.AgentB,
+					"decision_type": c.DecisionType,
+				})
 				if err != nil {
-					a.logger.Warn("new conflicts query failed", "error", err, "org_id", orgID)
+					a.logger.Warn("conflict notify marshal failed", "error", err)
 					continue
 				}
+				if err := a.db.Notify(opCtx, storage.ChannelConflicts, string(payload)); err != nil {
+					a.logger.Warn("conflict notify failed", "error", err)
+					// Stop advancing this org's cursor so failed conflicts are
+					// retried in detected_at order on the next tick.
+					break
+				}
+				if c.DetectedAt.After(lastNotifiedAt[orgID]) {
+					lastNotifiedAt[orgID] = c.DetectedAt
+				}
+				totalNotified++
 
-				for _, c := range newConflicts {
-					// Fire OnConflictDetected hooks asynchronously.
-					if len(a.decisionHooks) > 0 {
+				// Fire OnConflictDetected hooks asynchronously with bounded concurrency.
+				if len(a.decisionHooks) > 0 {
+					select {
+					case hookSem <- struct{}{}:
 						conflict := c
 						hooks := a.decisionHooks
 						logger := a.logger
+						hookWG.Add(1)
 						go func() {
-							hookCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-							defer cancel()
+							defer hookWG.Done()
+							defer func() { <-hookSem }()
+							defer func() {
+								if r := recover(); r != nil {
+									logger.Error("panic in OnConflictDetected hook",
+										"panic", r,
+										"stack", string(debug.Stack()),
+									)
+								}
+							}()
+							hookCtx, hookCancel := context.WithTimeout(ctx, 10*time.Second)
+							defer hookCancel()
 							for _, h := range hooks {
 								if err := h.OnConflictDetected(hookCtx, conflict); err != nil {
 									logger.Warn("event hook OnConflictDetected failed", "error", err)
 								}
 							}
 						}()
+					case <-ctx.Done():
+						return
 					}
-
-					payload, err := json.Marshal(map[string]any{
-						"org_id":        c.OrgID,
-						"conflict_kind": c.ConflictKind,
-						"decision_a_id": c.DecisionAID,
-						"decision_b_id": c.DecisionBID,
-						"agent_a":       c.AgentA,
-						"agent_b":       c.AgentB,
-						"decision_type": c.DecisionType,
-					})
-					if err != nil {
-						a.logger.Warn("conflict notify marshal failed", "error", err)
-						continue
-					}
-					if err := a.db.Notify(opCtx, storage.ChannelConflicts, string(payload)); err != nil {
-						a.logger.Warn("conflict notify failed", "error", err)
-					}
-					if c.DetectedAt.After(lastNotifiedAt[orgID]) {
-						lastNotifiedAt[orgID] = c.DetectedAt
-					}
-					totalNotified++
 				}
 			}
-			cancel()
-
-			if totalNotified > 0 {
-				a.logger.Info("conflict notifications sent", "count", totalNotified)
-			}
 		}
-	}
+
+		if totalNotified > 0 {
+			a.logger.Info("conflict notifications sent", "count", totalNotified)
+		}
+	})
 }
 
 func (a *App) idempotencyCleanupLoop(ctx context.Context) {
@@ -273,19 +331,8 @@ func (a *App) percentileRefreshLoop(ctx context.Context) {
 	}
 
 	// Refresh immediately on startup to populate the cache before the first search.
-	a.refreshPercentiles(ctx)
-
-	ticker := time.NewTicker(a.cfg.PercentileRefreshInterval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			a.refreshPercentiles(ctx)
-		}
-	}
+	a.safeRun(ctx, "percentileRefresh", a.refreshPercentiles)
+	a.runLoop(ctx, "percentileRefresh", a.cfg.PercentileRefreshInterval, a.refreshPercentiles)
 }
 
 func (a *App) refreshPercentiles(ctx context.Context) {

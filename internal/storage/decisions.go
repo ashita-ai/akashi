@@ -1848,10 +1848,12 @@ func (db *DB) ResetConflictScoredAt(ctx context.Context) (int64, error) {
 
 // CountUnvalidatedConflicts returns the number of open scored_conflicts that were
 // not scored by the current LLM classifier (llm_v2), exact binding detector
-// (binding_v1), or external scorers, and are not protected by gold labels.
+// (binding_v1), or external scorers, and are not protected by gold labels or
+// referenced by conflict_resolutions.
 // Used to decide whether to clear old conflicts at startup when transitioning
-// to LLM validation. Returns 0 once all eligible open conflicts are validated,
-// so subsequent restarts skip the migration cleanly.
+// to LLM validation. Matches ClearUnvalidatedConflicts's predicate 1:1 so it
+// returns 0 once all eligible open conflicts are validated or protected,
+// ensuring subsequent restarts skip the migration cleanly.
 // SECURITY: Intentionally global — startup check that determines whether the
 // LLM migration path should fire. A non-zero count anywhere triggers the
 // migration for all orgs.
@@ -1864,6 +1866,10 @@ func (db *DB) CountUnvalidatedConflicts(ctx context.Context) (int, error) {
 		   AND NOT EXISTS (
 		       SELECT 1 FROM conflict_gold_labels g
 		       WHERE g.scored_conflict_id = scored_conflicts.id
+		   )
+		   AND NOT EXISTS (
+		       SELECT 1 FROM conflict_resolutions cr
+		       WHERE cr.conflict_id = scored_conflicts.id
 		   )`).Scan(&count)
 	if err != nil {
 		return 0, fmt.Errorf("storage: count unvalidated conflicts: %w", err)
