@@ -8609,25 +8609,15 @@ func TestDeleteAgentData_WithResolvedConflicts(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	// Re-insert the same conflict pair. The CTE in InsertScoredConflict archives
-	// the resolution to conflict_resolutions before the ON CONFLICT DO UPDATE
-	// reopens it. This is the only codepath that creates conflict_resolutions rows.
-	_, err = testDB.InsertScoredConflict(ctx, model.DecisionConflict{
-		ConflictKind:      model.ConflictKindCrossAgent,
-		DecisionAID:       dA.ID,
-		DecisionBID:       dB.ID,
-		OrgID:             uuid.Nil,
-		AgentA:            agentA,
-		AgentB:            agentB,
-		DecisionTypeA:     "delete_cr_test",
-		DecisionTypeB:     "delete_cr_test",
-		OutcomeA:          "approach A",
-		OutcomeB:          "approach B",
-		TopicSimilarity:   &topicSim,
-		OutcomeDivergence: &outcomeDiv,
-		Significance:      &sig,
-		ScoringMethod:     "text",
-	})
+	// Seed an archived conflict_resolutions row directly to exercise DeleteAgentData's
+	// ON DELETE RESTRICT cleanup path (InsertScoredConflict no longer reopens resolved
+	// conflicts on re-scoring; see #759).
+	_, err = testDB.Pool().Exec(ctx,
+		`INSERT INTO conflict_resolutions
+		     (conflict_id, org_id, resolved_by, resolved_at, resolution_note, winning_decision_id)
+		 VALUES ($1, $2, $3, now(), $4, $5)`,
+		conflictID, uuid.Nil, "admin-"+suffix, resNote, dA.ID,
+	)
 	require.NoError(t, err)
 
 	// Verify the conflict_resolutions row exists before deletion.

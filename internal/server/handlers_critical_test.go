@@ -146,9 +146,10 @@ func TestHandlersCritical_PurgeRespectsLegalHolds(t *testing.T) {
 	defer func() { _ = holdResp.Body.Close() }()
 	require.Equal(t, http.StatusCreated, holdResp.StatusCode)
 
-	// Purge with a cutoff in the future — without holds, this would delete everything.
+	// Purge with a cutoff right now — without holds, this would delete the just-created decision.
+	// Use RFC3339Nano so the cutoff is strictly after decision creation while not in the future.
 	purgeResp, err := authedRequest("POST", testSrv.URL+"/v1/retention/purge", adminToken, map[string]any{
-		"before":  time.Now().Add(time.Hour).Format(time.RFC3339),
+		"before":  time.Now().UTC().Format(time.RFC3339Nano),
 		"dry_run": false,
 	})
 	require.NoError(t, err)
@@ -202,7 +203,7 @@ func TestHandlersCritical_PurgeCreatesDeletionLog(t *testing.T) {
 
 func TestHandlersCritical_PurgeDryRunReturnsCounts(t *testing.T) {
 	resp, err := authedRequest("POST", testSrv.URL+"/v1/retention/purge", adminToken, map[string]any{
-		"before":  time.Now().Add(time.Hour).Format(time.RFC3339),
+		"before":  time.Now().UTC().Format(time.RFC3339Nano),
 		"dry_run": true,
 	})
 	require.NoError(t, err)
