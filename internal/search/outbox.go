@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -38,6 +39,7 @@ type DecisionForIndex struct {
 	Confidence        float32
 	CompletenessScore float32
 	ValidFrom         time.Time
+	ValidTo           *time.Time // non-nil when the decision has been superseded
 	Embedding         []float32
 	SessionID         *uuid.UUID
 	AgentContext      map[string]any
@@ -58,7 +60,8 @@ type OutboxWorker struct {
 	once        sync.Once // guards close(done)
 	drainOnce   sync.Once // guards Drain to prevent double-drain panics
 	lastCleanup time.Time
-	drainCh     chan context.Context // carries the drain context to pollLoop for the final poll
+	cleanupFn   func(context.Context) // test hook; nil uses w.cleanupDeadLetters
+	drainCh     chan context.Context  // carries the drain context to pollLoop for the final poll
 }
 
 // NewOutboxWorker creates a new outbox worker.
@@ -92,6 +95,9 @@ func (w *OutboxWorker) Start(ctx context.Context) {
 // poll so it respects the caller's deadline. Safe to call multiple times;
 // only the first call triggers the drain.
 func (w *OutboxWorker) Drain(ctx context.Context) {
+	if !w.started.Load() {
+		return
+	}
 	w.drainOnce.Do(func() {
 		// Send the drain context to pollLoop via channel (race-free).
 		// Must be sent before cancelLoop so pollLoop can receive it on ctx.Done().
@@ -115,6 +121,16 @@ func (w *OutboxWorker) Drain(ctx context.Context) {
 }
 
 func (w *OutboxWorker) pollLoop(ctx context.Context) {
+	defer func() {
+		if r := recover(); r != nil {
+			w.logger.Error("search outbox: pollLoop panicked",
+				"panic", r,
+				"stack", string(debug.Stack()),
+			)
+		}
+		w.once.Do(func() { close(w.done) })
+	}()
+
 	ticker := time.NewTicker(w.pollInterval)
 	defer ticker.Stop()
 
@@ -137,7 +153,6 @@ func (w *OutboxWorker) pollLoop(ctx context.Context) {
 			// Loop until no more pending entries or deadline exceeded (#67).
 			// A single processBatch only handles batchSize rows; there may be more.
 			w.drainOutbox(drainCtx)
-			w.once.Do(func() { close(w.done) })
 			return
 		case <-ticker.C:
 			batchCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -214,6 +229,11 @@ func (w *OutboxWorker) processBatchCount(ctx context.Context) int {
 		return 0
 	}
 	if len(entries) == 0 {
+		// Release the read transaction before running periodic dead-letter
+		// cleanup so an idle queue (or one containing only exhausted entries)
+		// still archives and prunes old dead letters.
+		_ = tx.Rollback(ctx)
+		w.maybeCleanupDeadLetters(ctx)
 		return 0
 	}
 
@@ -257,12 +277,26 @@ func (w *OutboxWorker) processBatchCount(ctx context.Context) int {
 	}
 
 	// Periodically clean up dead-letter entries (attempts >= max, older than 7 days).
-	if time.Since(w.lastCleanup) > time.Hour {
-		w.cleanupDeadLetters(ctx)
-		w.lastCleanup = time.Now()
-	}
+	w.maybeCleanupDeadLetters(ctx)
 
 	return len(entries)
+}
+
+// maybeCleanupDeadLetters runs dead-letter archival at most once per hour.
+func (w *OutboxWorker) maybeCleanupDeadLetters(ctx context.Context) {
+	if time.Since(w.lastCleanup) <= time.Hour {
+		return
+	}
+	if w.cleanupFn != nil {
+		w.cleanupFn(ctx)
+		w.lastCleanup = time.Now()
+		return
+	}
+	if w.pool == nil {
+		return
+	}
+	w.cleanupDeadLetters(ctx)
+	w.lastCleanup = time.Now()
 }
 
 // cleanupDeadLetters archives exhausted outbox entries (attempts >= max, older
@@ -363,7 +397,15 @@ func (w *OutboxWorker) processUpserts(ctx context.Context, entries []outboxEntry
 		return
 	}
 
-	readyEntries, readyDecisions, pendingEntries := partitionUpsertEntries(entries, decisions)
+	readyEntries, readyDecisions, pendingEntries, supersededEntries := partitionUpsertEntries(entries, decisions)
+
+	if len(supersededEntries) > 0 {
+		// Superseded decisions (valid_to IS NOT NULL) no longer belong in the
+		// active vector index; delete their obsolete upsert outbox entries
+		// immediately instead of deferring 10 times into dead letters.
+		w.succeedEntries(ctx, supersededEntries)
+		w.logger.Info("search outbox: skipped superseded upsert entries", "count", len(supersededEntries))
+	}
 
 	if len(readyEntries) > 0 {
 		// Build Qdrant points from fetched decisions.
@@ -505,16 +547,18 @@ func (w *OutboxWorker) fetchDecisionsForIndex(ctx context.Context, ids, orgIDs [
 		return nil, nil
 	}
 
-	// Fetch decisions regardless of embedding status so that entries for
-	// not-yet-embedded decisions are deferred rather than treated as missing
-	// rows (issue #60). partitionUpsertEntries splits by embedding presence.
+	// Fetch decisions regardless of embedding status or valid_to so that:
+	//   - not-yet-embedded active decisions are deferred for backfill (#60),
+	//   - superseded decisions (valid_to IS NOT NULL) are distinguished from
+	//     missing rows and have their obsolete upsert entries completed
+	//     immediately rather than deferring into dead letters.
+	// Scoped strictly by (id, org_id) for multi-tenancy isolation.
 	rows, err := w.pool.Query(ctx,
-		`SELECT d.id, d.org_id, d.agent_id, d.decision_type, d.confidence, d.completeness_score, d.valid_from, d.embedding,
+		`SELECT d.id, d.org_id, d.agent_id, d.decision_type, d.confidence, d.completeness_score, d.valid_from, d.valid_to, d.embedding,
 		        d.session_id, d.agent_context, d.project
 		 FROM decisions d
 		 JOIN unnest($1::uuid[], $2::uuid[]) AS pair(did, oid)
-		   ON d.id = pair.did AND d.org_id = pair.oid
-		 WHERE d.valid_to IS NULL`,
+		   ON d.id = pair.did AND d.org_id = pair.oid`,
 		ids, orgIDs,
 	)
 	if err != nil {
@@ -528,7 +572,7 @@ func (w *OutboxWorker) fetchDecisionsForIndex(ctx context.Context, ids, orgIDs [
 		var emb *pgvector.Vector
 		if err := rows.Scan(
 			&d.ID, &d.OrgID, &d.AgentID, &d.DecisionType,
-			&d.Confidence, &d.CompletenessScore, &d.ValidFrom, &emb,
+			&d.Confidence, &d.CompletenessScore, &d.ValidFrom, &d.ValidTo, &emb,
 			&d.SessionID, &d.AgentContext, &d.Project,
 		); err != nil {
 			return nil, fmt.Errorf("search outbox: scan decision: %w", err)
@@ -548,6 +592,9 @@ func (w *OutboxWorker) registerMetrics() {
 	_, _ = meter.Int64ObservableGauge("akashi.outbox.depth",
 		metric.WithDescription("Estimated pending entries in the search outbox (via pg_class.reltuples)"),
 		metric.WithInt64Callback(func(ctx context.Context, o metric.Int64Observer) error {
+			if w.pool == nil {
+				return nil
+			}
 			// Use pg_class.reltuples for an O(1) estimate instead of SELECT COUNT(*),
 			// which requires a full table scan and becomes expensive under sustained
 			// Qdrant outages when the outbox table grows.
@@ -596,30 +643,48 @@ func agentContextString(ctx map[string]any, namespace, key string) string {
 	return ""
 }
 
-// partitionUpsertEntries splits outbox entries by whether the backing decision row
-// is ready for indexing. Returns:
-//   - readyEntries: outbox rows that have a matching decision with embedding
+// partitionUpsertEntries splits outbox entries by the state of the backing decision row.
+// Returns:
+//   - readyEntries: outbox rows that have an active decision with embedding
 //   - readyDecisions: decisions in the same order as readyEntries
-//   - pendingEntries: outbox rows with no matching decision (yet)
-func partitionUpsertEntries(entries []outboxEntry, decisions []DecisionForIndex) ([]outboxEntry, []DecisionForIndex, []outboxEntry) {
+//   - pendingEntries: outbox rows whose decision is not yet visible or lacks an embedding
+//   - supersededEntries: outbox rows whose decision has valid_to IS NOT NULL (obsolete upsert)
+func partitionUpsertEntries(entries []outboxEntry, decisions []DecisionForIndex) (
+	readyEntries []outboxEntry,
+	readyDecisions []DecisionForIndex,
+	pendingEntries []outboxEntry,
+	supersededEntries []outboxEntry,
+) {
 	byID := make(map[uuid.UUID]DecisionForIndex, len(decisions))
 	for _, d := range decisions {
 		byID[d.ID] = d
 	}
 
-	readyEntries := make([]outboxEntry, 0, len(entries))
-	readyDecisions := make([]DecisionForIndex, 0, len(entries))
-	pendingEntries := make([]outboxEntry, 0)
+	readyEntries = make([]outboxEntry, 0, len(entries))
+	readyDecisions = make([]DecisionForIndex, 0, len(entries))
+	pendingEntries = make([]outboxEntry, 0)
+	supersededEntries = make([]outboxEntry, 0)
 	for _, e := range entries {
 		d, ok := byID[e.DecisionID]
-		if !ok || d.Embedding == nil {
-			// Decision not found (possibly not yet visible) or lacks an embedding
-			// (noop embedder, transient failure). Defer for later retry.
+		if !ok {
+			// Decision not found (possibly not yet visible). Defer for later retry.
+			pendingEntries = append(pendingEntries, e)
+			continue
+		}
+		if d.ValidTo != nil {
+			// Decision has already been superseded; obsolete upsert should be
+			// completed/deleted immediately instead of deferring into dead letters.
+			supersededEntries = append(supersededEntries, e)
+			continue
+		}
+		if d.Embedding == nil {
+			// Active decision lacks an embedding (noop embedder, transient failure).
+			// Defer for later retry.
 			pendingEntries = append(pendingEntries, e)
 			continue
 		}
 		readyEntries = append(readyEntries, e)
 		readyDecisions = append(readyDecisions, d)
 	}
-	return readyEntries, readyDecisions, pendingEntries
+	return readyEntries, readyDecisions, pendingEntries, supersededEntries
 }

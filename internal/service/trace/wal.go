@@ -70,12 +70,15 @@ type WAL struct {
 	dir      string
 	syncMode string
 
-	mu          sync.Mutex // guards segment writes
-	current     *os.File   // current open segment
-	segmentNum  uint64     // current segment number
-	segmentSize int64      // bytes written to current segment
-	segmentRecs int        // records written to current segment
-	nextLSN     atomic.Uint64
+	mu             sync.Mutex        // guards segment writes, checkpointing, and segment metadata
+	current        *os.File          // current open segment
+	currentPath    string            // path of current open segment (never deleted by cleanup)
+	currentMaxLSN  uint64            // highest LSN written to current segment
+	closedSegments map[string]uint64 // closed segment path -> highest LSN in that segment
+	segmentNum     uint64            // next segment number to allocate
+	segmentSize    int64             // bytes written to current segment
+	segmentRecs    int               // records written to current segment
+	nextLSN        atomic.Uint64
 
 	maxSegSize int64
 	maxSegRecs int
@@ -83,8 +86,9 @@ type WAL struct {
 	logger *slog.Logger
 
 	// Batch sync goroutine.
-	syncCancel context.CancelFunc
-	syncDone   chan struct{}
+	syncStopOnce sync.Once
+	syncCancel   context.CancelFunc
+	syncDone     chan struct{}
 }
 
 // checkpoint tracks the last flushed position.
@@ -138,19 +142,44 @@ func NewWAL(logger *slog.Logger, cfg WALConfig) (*WAL, error) {
 	_ = os.Remove(probe)
 
 	w := &WAL{
-		dir:        cfg.Dir,
-		syncMode:   cfg.SyncMode,
-		maxSegSize: cfg.MaxSegmentSize,
-		maxSegRecs: cfg.MaxSegmentRecs,
-		logger:     logger,
+		dir:            cfg.Dir,
+		syncMode:       cfg.SyncMode,
+		closedSegments: make(map[string]uint64),
+		maxSegSize:     cfg.MaxSegmentSize,
+		maxSegRecs:     cfg.MaxSegmentRecs,
+		logger:         logger,
 	}
 
-	// Load checkpoint to determine next LSN and segment number.
+	// Load checkpoint to determine baseline next LSN and segment number.
 	cp, err := w.loadCheckpoint()
 	if err != nil {
 		return nil, fmt.Errorf("wal: load checkpoint: %w", err)
 	}
-	w.nextLSN.Store(cp.FlushedLSN + 1)
+	w.advanceNextLSN(cp.FlushedLSN + 1)
+
+	// Scan existing segments once at startup to populate closed-segment LSN
+	// metadata (avoiding re-reading segments on every flush) and ensure nextLSN
+	// is strictly greater than any existing record on disk (preventing LSN
+	// reuse after crash recovery).
+	existingSegs, err := w.listSegments()
+	if err != nil {
+		return nil, fmt.Errorf("wal: list existing segments: %w", err)
+	}
+	var maxExistingLSN uint64
+	for _, seg := range existingSegs {
+		_, highLSN, readErr := w.readSegment(seg)
+		if readErr != nil {
+			logger.Warn("wal: startup scan: skipping unreadable segment", "segment", seg, "error", readErr)
+			continue
+		}
+		w.closedSegments[seg] = highLSN
+		if highLSN > maxExistingLSN {
+			maxExistingLSN = highLSN
+		}
+	}
+	if maxExistingLSN > 0 {
+		w.advanceNextLSN(maxExistingLSN + 1)
+	}
 
 	// Find the highest existing segment number.
 	highSeg, err := w.highestSegment()
@@ -188,10 +217,13 @@ func NewWAL(logger *slog.Logger, cfg WALConfig) (*WAL, error) {
 // Returns the highest LSN assigned to the written events. The caller should
 // track this value and pass it to CheckpointLSN after a successful flush.
 func (w *WAL) Write(events []model.AgentEvent) (uint64, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
+	if len(events) == 0 {
+		return 0, nil
+	}
 
-	var maxLSN uint64
+	// Pre-marshal and validate the full batch before acquiring w.mu or writing
+	// to disk so a late failure never leaves phantom partial records in the WAL.
+	payloads := make([][]byte, len(events))
 	for i := range events {
 		payload, err := json.Marshal(&events[i])
 		if err != nil {
@@ -200,7 +232,18 @@ func (w *WAL) Write(events []model.AgentEvent) (uint64, error) {
 		if len(payload) > walMaxPayload {
 			return 0, fmt.Errorf("wal: event payload too large (%d bytes, max %d)", len(payload), walMaxPayload)
 		}
+		payloads[i] = payload
+	}
 
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if w.current == nil {
+		return 0, errors.New("wal: no active segment open")
+	}
+
+	var maxLSN uint64
+	for _, payload := range payloads {
 		lsn := w.nextLSN.Add(1) - 1
 		maxLSN = lsn
 
@@ -227,6 +270,9 @@ func (w *WAL) Write(events []model.AgentEvent) (uint64, error) {
 			return 0, fmt.Errorf("wal: write crc: %w", err)
 		}
 
+		if lsn > w.currentMaxLSN {
+			w.currentMaxLSN = lsn
+		}
 		recordSize := int64(walRecordHead + len(payload) + walCRCSize)
 		w.segmentSize += recordSize
 		w.segmentRecs++
@@ -239,7 +285,7 @@ func (w *WAL) Write(events []model.AgentEvent) (uint64, error) {
 		}
 	}
 
-	if w.syncMode == "full" {
+	if w.syncMode == "full" && w.current != nil {
 		if err := w.current.Sync(); err != nil {
 			return 0, fmt.Errorf("wal: fsync: %w", err)
 		}
@@ -249,12 +295,17 @@ func (w *WAL) Write(events []model.AgentEvent) (uint64, error) {
 }
 
 // CheckpointLSN advances the flushed position to the given LSN and deletes
-// old segments. Call after a successful COPY flush to Postgres, passing the
-// max LSN returned by Write for the flushed batch.
+// old closed segments. Call after a successful COPY flush to Postgres, passing
+// the max LSN returned by Write for the flushed batch.
 func (w *WAL) CheckpointLSN(flushedLSN uint64) error {
 	if flushedLSN == 0 {
 		return nil
 	}
+
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	w.advanceNextLSN(flushedLSN + 1)
 
 	newCP := checkpoint{
 		FlushedLSN: flushedLSN,
@@ -266,14 +317,17 @@ func (w *WAL) CheckpointLSN(flushedLSN uint64) error {
 		return err
 	}
 
-	// Delete segments whose records are all below the flushed LSN.
-	return w.cleanupSegments(flushedLSN)
+	// Delete closed segments whose records are all at or below the flushed LSN.
+	return w.cleanupSegmentsLocked(flushedLSN)
 }
 
 // Recover reads un-flushed events from WAL files. Returns events that were
 // written to the WAL but not yet confirmed flushed to Postgres, along with
 // the highest LSN among recovered events (for passing to CheckpointLSN).
 func (w *WAL) Recover() ([]model.AgentEvent, uint64, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
 	cp, err := w.loadCheckpoint()
 	if err != nil {
 		return nil, 0, fmt.Errorf("wal: load checkpoint for recovery: %w", err)
@@ -286,12 +340,16 @@ func (w *WAL) Recover() ([]model.AgentEvent, uint64, error) {
 
 	var recovered []model.AgentEvent
 	var maxLSN uint64
+	var maxSeenLSN uint64
 	for _, seg := range segments {
-		events, _, err := w.readSegment(seg)
+		events, highLSN, err := w.readSegment(seg)
 		if err != nil {
 			w.logger.Warn("wal: recovery: error reading segment, skipping to next",
 				"segment", seg, "error", err, "recovered_so_far", len(recovered))
 			continue
+		}
+		if highLSN > maxSeenLSN {
+			maxSeenLSN = highLSN
 		}
 		for _, e := range events {
 			if e.lsn > cp.FlushedLSN {
@@ -303,15 +361,25 @@ func (w *WAL) Recover() ([]model.AgentEvent, uint64, error) {
 		}
 	}
 
+	// Ensure future writes always get LSNs strictly above both the checkpoint
+	// and any records seen during recovery.
+	w.advanceNextLSN(cp.FlushedLSN + 1)
+	if maxSeenLSN > 0 {
+		w.advanceNextLSN(maxSeenLSN + 1)
+	}
+
 	return recovered, maxLSN, nil
 }
 
 // Close syncs and closes the current segment file. Stops the batch sync goroutine.
+// Safe to call multiple times (idempotent).
 func (w *WAL) Close() error {
-	if w.syncCancel != nil {
-		w.syncCancel()
-		<-w.syncDone
-	}
+	w.syncStopOnce.Do(func() {
+		if w.syncCancel != nil {
+			w.syncCancel()
+			<-w.syncDone
+		}
+	})
 
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -320,9 +388,26 @@ func (w *WAL) Close() error {
 		if err := w.current.Sync(); err != nil {
 			w.logger.Warn("wal: final sync failed", "error", err)
 		}
-		return w.current.Close()
+		err := w.current.Close()
+		w.current = nil
+		w.currentPath = ""
+		w.currentMaxLSN = 0
+		return err
 	}
 	return nil
+}
+
+// advanceNextLSN atomically raises nextLSN to at least minNext.
+func (w *WAL) advanceNextLSN(minNext uint64) {
+	for {
+		cur := w.nextLSN.Load()
+		if cur >= minNext {
+			return
+		}
+		if w.nextLSN.CompareAndSwap(cur, minNext) {
+			return
+		}
+	}
 }
 
 // PendingBytes returns the approximate bytes in un-flushed WAL segments.
@@ -431,7 +516,12 @@ func (w *WAL) rotateSegment() error {
 			// silently accumulating leaked FDs.
 			return fmt.Errorf("wal: close segment before rotation: %w", err)
 		}
+		if w.currentPath != "" {
+			w.closedSegments[w.currentPath] = w.currentMaxLSN
+		}
 		w.current = nil // clear so a subsequent failure doesn't double-close
+		w.currentPath = ""
+		w.currentMaxLSN = 0
 	}
 
 	path := w.segmentPath(w.segmentNum)
@@ -454,6 +544,8 @@ func (w *WAL) rotateSegment() error {
 	}
 
 	w.current = f
+	w.currentPath = path
+	w.currentMaxLSN = 0
 	w.segmentSize = walHeaderSize
 	w.segmentRecs = 0
 	w.segmentNum++
@@ -580,19 +672,37 @@ func (w *WAL) readSegment(path string) ([]walRecord, uint64, error) {
 }
 
 func (w *WAL) cleanupSegments(flushedLSN uint64) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.cleanupSegmentsLocked(flushedLSN)
+}
+
+// cleanupSegmentsLocked deletes closed segments whose records are all at or
+// below flushedLSN. Must be called with w.mu held. Never deletes the currently
+// active write segment (w.currentPath).
+func (w *WAL) cleanupSegmentsLocked(flushedLSN uint64) error {
 	segments, err := w.listSegments()
 	if err != nil {
 		return err
 	}
 
 	for _, seg := range segments {
-		_, highLSN, err := w.readSegment(seg)
-		if err != nil {
-			continue // skip unreadable segments
+		if seg == w.currentPath {
+			continue // never unlink the active write segment out from under w.current
+		}
+		highLSN, known := w.closedSegments[seg]
+		if !known {
+			_, highLSN, err = w.readSegment(seg)
+			if err != nil {
+				continue // skip unreadable segments
+			}
+			w.closedSegments[seg] = highLSN
 		}
 		if highLSN > 0 && highLSN <= flushedLSN {
 			if err := os.Remove(seg); err != nil {
 				w.logger.Warn("wal: failed to delete flushed segment", "path", seg, "error", err)
+			} else {
+				delete(w.closedSegments, seg)
 			}
 		}
 	}

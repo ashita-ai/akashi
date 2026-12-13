@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/ashita-ai/akashi/internal/service/quality"
 )
 
 // Secret wraps a sensitive string value. Its String and GoString methods
@@ -84,12 +86,14 @@ type Config struct {
 	// Conflict LLM validation.
 	ConflictLLMModel              string        // Text generation model for conflict validation (e.g. "qwen3.5:9b" for Ollama).
 	ConflictOpenAIModel           string        // OpenAI model for conflict validation (default: "gpt-4o-mini"). Judge capability dominates precision: on the blind gold set, gpt-4o projects to 27% queue precision vs 8% for gpt-4o-mini.
+	ConflictScreenModel           string        // Optional stage-1 screening model for ADR-017's two-stage cascade (default: "" = disabled). When set (e.g. "gpt-5-mini"), screens candidates before confirming with AKASHI_CONFLICT_OPENAI_MODEL.
 	ConflictLLMTimeout            time.Duration // Per-call deadline for one conflict-validation request (default: 15s). Reasoning models exceed this; a timeout is fail-safe (candidate skipped), so too low a value silently drops detections.
 	ConflictLLMThreads            int           // CPU threads Ollama may use per inference call (default: floor(NumCPU/3), min 1). 0 = let Ollama decide.
 	ConflictCandidateLimit        int           // Max candidates retrieved from Qdrant per decision for conflict scoring (default: 20).
 	ConflictBackfillWorkers       int           // Parallel workers for conflict scoring backfill (default: 4).
 	ConflictBackfillBatchSize     int           // Decisions per conflict-scoring backfill batch (default: 500).
 	ConflictDecayLambda           float64       // Temporal decay rate for conflict significance (default: 0.01, 0 disables).
+	ConflictMaxGap                time.Duration // Max allowed |valid_from_a - valid_from_b| for pre-LLM conflict candidate pairs per ADR-017 Decision 5 (default: 0 = disabled; e.g. 72h).
 	ConflictClaimTopicSimFloor    float64       // Min cosine similarity for two claims to be "about the same thing" (default: 0.60).
 	ConflictClaimDivFloor         float64       // Min outcome divergence for claims to count as disagreeing (default: 0.15).
 	ConflictDecisionTopicSimFloor float64       // Min decision-level topic similarity to activate claim-level scoring (default: 0.70).
@@ -160,6 +164,8 @@ type Config struct {
 	// to agents for each decision type. Scoring is always uniform. Example:
 	//   {"security":{"min_evidence":3,"alternatives_expected":true,"max_confidence_no_evidence":0.70}}
 	CompletenessProfilesJSON string
+	// CompletenessProfiles is the parsed and validated form of CompletenessProfilesJSON.
+	CompletenessProfiles map[string]quality.CompletenessProfile
 
 	// Standard decision types override.
 	// Comma-separated list of types considered "standard" for suggestion tips.
@@ -237,6 +243,7 @@ func Load() (Config, error) {
 		QdrantCollection:         envStr("QDRANT_COLLECTION", "akashi_decisions"),
 		ConflictLLMModel:         envStr("AKASHI_CONFLICT_LLM_MODEL", ""),
 		ConflictOpenAIModel:      envStr("AKASHI_CONFLICT_OPENAI_MODEL", "gpt-4o-mini"),
+		ConflictScreenModel:      envStr("AKASHI_CONFLICT_SCREEN_MODEL", ""),
 		CrossEncoderURL:          envStr("AKASHI_CONFLICT_CROSS_ENCODER_URL", ""),
 		NLIURL:                   envStr("AKASHI_CONFLICT_NLI_URL", ""),
 		WALDir:                   envStr("AKASHI_WAL_DIR", "./data/wal"),
@@ -322,6 +329,15 @@ func Load() (Config, error) {
 	minCompletenessF64, errs = collectFloat64(errs, "AKASHI_MIN_COMPLETENESS", 0.0)
 	cfg.MinCompleteness = float32(minCompletenessF64)
 
+	if cfg.CompletenessProfilesJSON != "" {
+		parsedProfiles, err := quality.ParseCompletenessProfiles(cfg.CompletenessProfilesJSON)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("config: AKASHI_COMPLETENESS_PROFILES: %w", err))
+		} else {
+			cfg.CompletenessProfiles = parsedProfiles
+		}
+	}
+
 	byTypeJSON := envStr("AKASHI_MIN_COMPLETENESS_BY_TYPE", "")
 	if byTypeJSON != "" {
 		parsed, err := parseMinCompletenessByType(byTypeJSON)
@@ -354,6 +370,7 @@ func Load() (Config, error) {
 	cfg.ConflictRefreshInterval, errs = collectDuration(errs, "AKASHI_CONFLICT_REFRESH_INTERVAL", 30*time.Second)
 	cfg.ConflictBackfillInterval, errs = collectDuration(errs, "AKASHI_CONFLICT_BACKFILL_INTERVAL", 5*time.Minute)
 	cfg.ConflictBackfillWindow, errs = collectDuration(errs, "AKASHI_CONFLICT_BACKFILL_WINDOW", 0)
+	cfg.ConflictMaxGap, errs = collectDuration(errs, "AKASHI_CONFLICT_MAX_GAP", 0)
 	cfg.ConflictLLMTimeout, errs = collectDuration(errs, "AKASHI_CONFLICT_LLM_TIMEOUT", 15*time.Second)
 	cfg.IntegrityProofInterval, errs = collectDuration(errs, "AKASHI_INTEGRITY_PROOF_INTERVAL", 5*time.Minute)
 	cfg.IntegrityAuditInterval, errs = collectDuration(errs, "AKASHI_INTEGRITY_AUDIT_INTERVAL", 15*time.Minute)
@@ -510,6 +527,9 @@ func (c Config) Validate() error {
 	if c.ConflictBackfillWindow < 0 {
 		errs = append(errs, errors.New("config: AKASHI_CONFLICT_BACKFILL_WINDOW must not be negative (0 = unbounded)"))
 	}
+	if c.ConflictMaxGap < 0 {
+		errs = append(errs, errors.New("config: AKASHI_CONFLICT_MAX_GAP must be >= 0 (0 disables)"))
+	}
 	// A non-positive batch size would make FindEmbeddedDecisionIDs fall back to its
 	// own default of 1000, so the drain would silently run at a size the operator
 	// never chose and never terminate on the short-batch check.
@@ -557,6 +577,11 @@ func (c Config) Validate() error {
 	}
 	if c.ConflictSuppressionSampleRate < 0 || c.ConflictSuppressionSampleRate > 1 {
 		errs = append(errs, errors.New("config: AKASHI_CONFLICT_SUPPRESSION_SAMPLE_RATE must be between 0.0 and 1.0 (0 disables sampling)"))
+	}
+	if c.CompletenessProfilesJSON != "" {
+		if _, err := quality.ParseCompletenessProfiles(c.CompletenessProfilesJSON); err != nil {
+			errs = append(errs, fmt.Errorf("config: AKASHI_COMPLETENESS_PROFILES: %w", err))
+		}
 	}
 	if c.MinCompleteness < 0 || c.MinCompleteness > 1 {
 		errs = append(errs, errors.New("config: AKASHI_MIN_COMPLETENESS must be between 0.0 and 1.0"))

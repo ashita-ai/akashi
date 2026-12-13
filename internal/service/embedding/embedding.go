@@ -105,6 +105,12 @@ func (a *PublicProviderAdapter) ModelName() string {
 // a clear error in that case. This is a first-pass safety net, not an exact guarantee.
 const openAIMaxInputChars = 30000
 
+// openAIMaxBatchSize caps the number of texts sent in a single OpenAI
+// /v1/embeddings HTTP request. At 64 items × 1536 floats (~15 bytes/float in
+// JSON), each response is ~1.5 MB — safely below the 10 MB maxResponseBody
+// cap and OpenAI's per-request token limit (300K tokens).
+const openAIMaxBatchSize = 64
+
 // OpenAIProvider generates embeddings using the OpenAI API.
 type OpenAIProvider struct {
 	apiKey        string
@@ -112,6 +118,7 @@ type OpenAIProvider struct {
 	httpClient    *http.Client
 	dimensions    int
 	maxInputChars int
+	maxBatchSize  int
 }
 
 // NewOpenAIProvider creates a new OpenAI embedding provider.
@@ -133,6 +140,7 @@ func NewOpenAIProvider(apiKey, model string, dimensions int) (*OpenAIProvider, e
 		},
 		dimensions:    dimensions,
 		maxInputChars: openAIMaxInputChars,
+		maxBatchSize:  openAIMaxBatchSize,
 	}, nil
 }
 
@@ -174,13 +182,40 @@ func (p *OpenAIProvider) Embed(ctx context.Context, text string) (pgvector.Vecto
 	return vecs[0], nil
 }
 
-// EmbedBatch generates embeddings for multiple texts in a single API call.
+// EmbedBatch generates embeddings for multiple texts, automatically sub-batching
+// large inputs into chunks of at most maxBatchSize texts per HTTP call so large
+// backfills never exceed maxResponseBody or OpenAI's per-request token limit.
 // Texts exceeding maxInputChars are truncated at a word boundary before sending.
 func (p *OpenAIProvider) EmbedBatch(ctx context.Context, texts []string) ([]pgvector.Vector, error) {
 	if len(texts) == 0 {
 		return nil, nil
 	}
 
+	chunkSize := p.maxBatchSize
+	if chunkSize <= 0 {
+		chunkSize = openAIMaxBatchSize
+	}
+	if len(texts) <= chunkSize {
+		return p.embedBatchChunk(ctx, texts)
+	}
+
+	out := make([]pgvector.Vector, 0, len(texts))
+	for start := 0; start < len(texts); start += chunkSize {
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("embedding: batch cancelled: %w", err)
+		}
+		end := min(start+chunkSize, len(texts))
+		chunkVecs, err := p.embedBatchChunk(ctx, texts[start:end])
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, chunkVecs...)
+	}
+	return out, nil
+}
+
+// embedBatchChunk sends a single bounded batch to OpenAI's embeddings API.
+func (p *OpenAIProvider) embedBatchChunk(ctx context.Context, texts []string) ([]pgvector.Vector, error) {
 	truncated := make([]string, len(texts))
 	for i, t := range texts {
 		truncated[i] = truncateText(t, p.maxInputChars)

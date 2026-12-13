@@ -14,6 +14,9 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
 
 // mockRows implements pgx.Rows for unit testing scanOutboxEntries.
@@ -113,11 +116,12 @@ func TestPartitionUpsertEntries(t *testing.T) {
 		{ID: idReady2, OrgID: uuid.New(), AgentID: "b", DecisionType: "t", ValidFrom: time.Now(), Embedding: []float32{0.2}},
 	}
 
-	readyEntries, readyDecisions, pendingEntries := partitionUpsertEntries(entries, decisions)
+	readyEntries, readyDecisions, pendingEntries, supersededEntries := partitionUpsertEntries(entries, decisions)
 
 	assert.Len(t, readyEntries, 2)
 	assert.Len(t, readyDecisions, 2)
 	assert.Len(t, pendingEntries, 1)
+	assert.Empty(t, supersededEntries)
 
 	assert.Equal(t, idReady1, readyEntries[0].DecisionID)
 	assert.Equal(t, idReady2, readyEntries[1].DecisionID)
@@ -143,10 +147,11 @@ func TestPartitionUpsertEntries_AllMissing(t *testing.T) {
 		{ID: unrelatedID, OrgID: uuid.New(), AgentID: "x", DecisionType: "t", ValidFrom: time.Now(), Embedding: []float32{0.5}},
 	}
 
-	readyEntries, readyDecisions, pendingEntries := partitionUpsertEntries(entries, decisions)
+	readyEntries, readyDecisions, pendingEntries, supersededEntries := partitionUpsertEntries(entries, decisions)
 
 	assert.Empty(t, readyEntries)
 	assert.Empty(t, readyDecisions)
+	assert.Empty(t, supersededEntries)
 	require.Len(t, pendingEntries, 3)
 	assert.Equal(t, idA, pendingEntries[0].DecisionID)
 	assert.Equal(t, idB, pendingEntries[1].DecisionID)
@@ -169,9 +174,10 @@ func TestPartitionUpsertEntries_AllReady(t *testing.T) {
 		{ID: id3, OrgID: uuid.New(), AgentID: "agent-c", DecisionType: "trade_off", ValidFrom: time.Now(), Embedding: []float32{0.5, 0.6}},
 	}
 
-	readyEntries, readyDecisions, pendingEntries := partitionUpsertEntries(entries, decisions)
+	readyEntries, readyDecisions, pendingEntries, supersededEntries := partitionUpsertEntries(entries, decisions)
 
 	assert.Empty(t, pendingEntries)
+	assert.Empty(t, supersededEntries)
 	require.Len(t, readyEntries, 3)
 	require.Len(t, readyDecisions, 3)
 
@@ -185,11 +191,12 @@ func TestPartitionUpsertEntries_AllReady(t *testing.T) {
 }
 
 func TestPartitionUpsertEntries_EmptyInputs(t *testing.T) {
-	readyEntries, readyDecisions, pendingEntries := partitionUpsertEntries(nil, nil)
+	readyEntries, readyDecisions, pendingEntries, supersededEntries := partitionUpsertEntries(nil, nil)
 
 	assert.Empty(t, readyEntries)
 	assert.Empty(t, readyDecisions)
 	assert.Empty(t, pendingEntries)
+	assert.Empty(t, supersededEntries)
 }
 
 func TestPointConversion_FlatContext(t *testing.T) {
@@ -532,10 +539,11 @@ func TestPartitionUpsertEntries_NilEmbedding(t *testing.T) {
 		{ID: id, OrgID: uuid.New(), AgentID: "a", DecisionType: "t", ValidFrom: time.Now(), Embedding: nil},
 	}
 
-	readyEntries, readyDecisions, pendingEntries := partitionUpsertEntries(entries, decisions)
+	readyEntries, readyDecisions, pendingEntries, supersededEntries := partitionUpsertEntries(entries, decisions)
 
 	assert.Empty(t, readyEntries, "nil-embedding decisions should not be ready")
 	assert.Empty(t, readyDecisions)
+	assert.Empty(t, supersededEntries)
 	require.Len(t, pendingEntries, 1)
 	assert.Equal(t, id, pendingEntries[0].DecisionID)
 }
@@ -555,11 +563,12 @@ func TestPartitionUpsertEntries_MixedNilAndReady(t *testing.T) {
 		{ID: idNilEmb, OrgID: uuid.New(), AgentID: "b", DecisionType: "t", ValidFrom: time.Now(), Embedding: nil},
 	}
 
-	readyEntries, readyDecisions, pendingEntries := partitionUpsertEntries(entries, decisions)
+	readyEntries, readyDecisions, pendingEntries, supersededEntries := partitionUpsertEntries(entries, decisions)
 
 	require.Len(t, readyEntries, 1)
 	require.Len(t, readyDecisions, 1)
 	require.Len(t, pendingEntries, 1)
+	assert.Empty(t, supersededEntries)
 	assert.Equal(t, idReady, readyEntries[0].DecisionID)
 	assert.Equal(t, idReady, readyDecisions[0].ID)
 	assert.Equal(t, idNilEmb, pendingEntries[0].DecisionID)
@@ -727,12 +736,13 @@ func TestPartitionUpsertEntries_EmptySliceEmbedding(t *testing.T) {
 			ValidFrom: time.Now(), Embedding: []float32{}},
 	}
 
-	readyEntries, readyDecisions, pendingEntries := partitionUpsertEntries(entries, decisions)
+	readyEntries, readyDecisions, pendingEntries, supersededEntries := partitionUpsertEntries(entries, decisions)
 
 	// Empty slice is not nil, so the code treats it as ready.
 	assert.Len(t, readyEntries, 1)
 	assert.Len(t, readyDecisions, 1)
 	assert.Empty(t, pendingEntries)
+	assert.Empty(t, supersededEntries)
 }
 
 // TestOutboxWorker_DrainOutbox_ExitsOnZeroBatch verifies that drainOutbox
@@ -776,18 +786,23 @@ func TestOutboxWorker_DrainTimeout(t *testing.T) {
 }
 
 // TestOutboxWorker_DrainWithoutStart verifies that calling Drain on a worker
-// that was never started does not panic or hang.
+// that was never started returns immediately without hanging or panicking.
 func TestOutboxWorker_DrainWithoutStart(t *testing.T) {
 	w := NewOutboxWorker(nil, nil, slog.Default(), time.Second, 10)
 
-	// Drain without Start: cancelLoop is nil, but drainOnce should still run.
-	drainCtx, drainCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-	defer drainCancel()
+	// Even with context.Background() (no timeout), Drain must return immediately
+	// because Start was never called.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		w.Drain(context.Background())
+	}()
 
-	// This should not panic. It will block on <-w.done until drainCtx expires
-	// because the poll loop was never started (no goroutine to close w.done).
-	w.Drain(drainCtx)
-	// If we reach here without panic or hang, the test passes.
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("Drain without Start hung instead of returning immediately")
+	}
 }
 
 // TestFetchDecisionsForIndex_EmptyIDs verifies the early return for empty inputs.
@@ -825,11 +840,12 @@ func TestPartitionUpsertEntries_DuplicateDecisionIDs(t *testing.T) {
 			ValidFrom: time.Now(), Embedding: []float32{0.1}},
 	}
 
-	readyEntries, readyDecisions, pendingEntries := partitionUpsertEntries(entries, decisions)
+	readyEntries, readyDecisions, pendingEntries, supersededEntries := partitionUpsertEntries(entries, decisions)
 
 	assert.Len(t, readyEntries, 2, "both entries should be ready since they match the same decision")
 	assert.Len(t, readyDecisions, 2, "each ready entry gets its own copy of the decision")
 	assert.Empty(t, pendingEntries)
+	assert.Empty(t, supersededEntries)
 }
 
 // TestOutboxWorker_StartContextCancelImmediately verifies that starting a worker
@@ -866,4 +882,115 @@ func TestOutboxWorker_RegisterMetrics_Idempotent(t *testing.T) {
 		w.registerMetrics()
 		w.registerMetrics()
 	}, "registerMetrics should be idempotent")
+}
+
+// TestPartitionUpsertEntries_SupersededDecisions verifies that decisions with
+// valid_to IS NOT NULL are routed to supersededEntries (for immediate completion)
+// rather than pendingEntries (which would defer 30m x 10 into dead letters),
+// regardless of whether they have an embedding.
+func TestPartitionUpsertEntries_SupersededDecisions(t *testing.T) {
+	now := time.Now().UTC()
+	idReady := uuid.New()
+	idNoEmb := uuid.New()
+	idMissing := uuid.New()
+	idSupersededWithEmb := uuid.New()
+	idSupersededNoEmb := uuid.New()
+
+	entries := []outboxEntry{
+		{ID: 1, DecisionID: idReady, Operation: "upsert"},
+		{ID: 2, DecisionID: idNoEmb, Operation: "upsert"},
+		{ID: 3, DecisionID: idMissing, Operation: "upsert"},
+		{ID: 4, DecisionID: idSupersededWithEmb, Operation: "upsert"},
+		{ID: 5, DecisionID: idSupersededNoEmb, Operation: "upsert"},
+	}
+	decisions := []DecisionForIndex{
+		{ID: idReady, ValidFrom: now, Embedding: []float32{0.1, 0.2}},
+		{ID: idNoEmb, ValidFrom: now, Embedding: nil},
+		{ID: idSupersededWithEmb, ValidFrom: now, ValidTo: &now, Embedding: []float32{0.3, 0.4}},
+		{ID: idSupersededNoEmb, ValidFrom: now, ValidTo: &now, Embedding: nil},
+	}
+
+	readyEntries, readyDecisions, pendingEntries, supersededEntries := partitionUpsertEntries(entries, decisions)
+
+	require.Len(t, readyEntries, 1)
+	require.Len(t, readyDecisions, 1)
+	assert.Equal(t, idReady, readyEntries[0].DecisionID)
+
+	require.Len(t, pendingEntries, 2)
+	assert.Equal(t, idNoEmb, pendingEntries[0].DecisionID)
+	assert.Equal(t, idMissing, pendingEntries[1].DecisionID)
+
+	require.Len(t, supersededEntries, 2)
+	assert.Equal(t, idSupersededWithEmb, supersededEntries[0].DecisionID)
+	assert.Equal(t, idSupersededNoEmb, supersededEntries[1].DecisionID)
+}
+
+// TestOutboxWorker_PollLoopPanicRecovery verifies that a panic inside pollLoop
+// is recovered and closes w.done so Drain never hangs.
+func TestOutboxWorker_PollLoopPanicRecovery(t *testing.T) {
+	// A non-positive pollInterval causes time.NewTicker inside pollLoop to panic.
+	w := NewOutboxWorker(nil, nil, slog.Default(), 0, 10)
+	w.Start(context.Background())
+
+	select {
+	case <-w.done:
+		// Panic was recovered and w.done was closed.
+	case <-time.After(2 * time.Second):
+		t.Fatal("pollLoop panic should have been recovered and closed w.done")
+	}
+
+	// Drain must return promptly instead of hanging.
+	drainDone := make(chan struct{})
+	go func() {
+		defer close(drainDone)
+		w.Drain(context.Background())
+	}()
+	select {
+	case <-drainDone:
+	case <-time.After(time.Second):
+		t.Fatal("Drain hung after pollLoop panic")
+	}
+}
+
+// TestOutboxWorker_MaybeCleanupDeadLetters verifies periodic cleanup throttling.
+func TestOutboxWorker_MaybeCleanupDeadLetters(t *testing.T) {
+	w := NewOutboxWorker(nil, nil, slog.Default(), time.Second, 10)
+	var calls int
+	w.cleanupFn = func(context.Context) {
+		calls++
+	}
+
+	// Initial call (zero lastCleanup) should trigger cleanup.
+	w.maybeCleanupDeadLetters(context.Background())
+	assert.Equal(t, 1, calls, "initial call should run dead-letter cleanup")
+
+	// Immediate second call within 1 hour should be skipped.
+	w.maybeCleanupDeadLetters(context.Background())
+	assert.Equal(t, 1, calls, "second call within 1h window should be skipped")
+
+	// After advancing past 1 hour, cleanup runs again.
+	w.lastCleanup = time.Now().Add(-2 * time.Hour)
+	w.maybeCleanupDeadLetters(context.Background())
+	assert.Equal(t, 2, calls, "call after >1h should run cleanup again")
+}
+
+// TestOutboxWorker_RegisterMetrics_NilPoolCallbackSafe verifies that invoking
+// the OTEL gauge callback when w.pool == nil returns nil instead of panicking.
+func TestOutboxWorker_RegisterMetrics_NilPoolCallbackSafe(t *testing.T) {
+	reader := sdkmetric.NewManualReader()
+	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	original := otel.GetMeterProvider()
+	otel.SetMeterProvider(provider)
+	defer func() {
+		otel.SetMeterProvider(original)
+		_ = provider.Shutdown(context.Background())
+	}()
+
+	w := NewOutboxWorker(nil, nil, slog.Default(), time.Second, 10)
+	w.registerMetrics()
+
+	var rm metricdata.ResourceMetrics
+	require.NotPanics(t, func() {
+		require.NoError(t, reader.Collect(context.Background(), &rm))
+	})
 }

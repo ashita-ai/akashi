@@ -8,7 +8,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
@@ -974,4 +977,195 @@ func TestOllamaProvider_EmbedBatch_EmptyEmbeddingInBatch(t *testing.T) {
 	vecs, err := p.EmbedBatch(context.Background(), []string{"a", "b"})
 	require.NoError(t, err)
 	assert.Len(t, vecs, 2)
+}
+
+func TestOpenAIProvider_EmbedBatch_SubBatching(t *testing.T) {
+	const dims = 8
+	var (
+		mu         sync.Mutex
+		chunkSizes []int
+	)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req openAIRequest
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+
+		mu.Lock()
+		chunkSizes = append(chunkSizes, len(req.Input))
+		mu.Unlock()
+
+		// Return embeddings in reverse index order to verify per-chunk reordering,
+		// encoding each text's numeric label in element 0.
+		n := len(req.Input)
+		data := make([]struct {
+			Embedding []float32 `json:"embedding"`
+			Index     int       `json:"index"`
+		}, n)
+		for i := range n {
+			revIdx := n - 1 - i
+			var id int
+			_, _ = fmt.Sscanf(req.Input[revIdx], "item-%d", &id)
+			vec := make([]float32, dims)
+			vec[0] = float32(id)
+			data[i] = struct {
+				Embedding []float32 `json:"embedding"`
+				Index     int       `json:"index"`
+			}{Embedding: vec, Index: revIdx}
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		require.NoError(t, json.NewEncoder(w).Encode(openAIResponse{Data: data}))
+	}))
+	defer server.Close()
+
+	p, err := NewOpenAIProvider("sk-test", "text-embedding-3-small", dims)
+	require.NoError(t, err)
+	p.httpClient.Transport = &urlRewriter{target: server.URL, wrapped: server.Client().Transport}
+
+	t.Run("150 texts split into 64+64+22", func(t *testing.T) {
+		mu.Lock()
+		chunkSizes = nil
+		mu.Unlock()
+
+		texts := make([]string, 150)
+		for i := range texts {
+			texts[i] = fmt.Sprintf("item-%d", i)
+		}
+
+		vecs, err := p.EmbedBatch(context.Background(), texts)
+		require.NoError(t, err)
+		require.Len(t, vecs, len(texts))
+
+		mu.Lock()
+		gotSizes := append([]int(nil), chunkSizes...)
+		mu.Unlock()
+		assert.Equal(t, []int{64, 64, 22}, gotSizes, "150 texts should sub-batch into 64, 64, 22")
+
+		for i, vec := range vecs {
+			slice := vec.Slice()
+			require.Len(t, slice, dims)
+			assert.InDelta(t, float32(i), slice[0], 0.001, "global index %d preserved across chunks", i)
+		}
+	})
+
+	t.Run("exact multiple 128 texts split into 64+64", func(t *testing.T) {
+		mu.Lock()
+		chunkSizes = nil
+		mu.Unlock()
+
+		texts := make([]string, 128)
+		for i := range texts {
+			texts[i] = fmt.Sprintf("item-%d", i)
+		}
+
+		vecs, err := p.EmbedBatch(context.Background(), texts)
+		require.NoError(t, err)
+		require.Len(t, vecs, 128)
+
+		mu.Lock()
+		gotSizes := append([]int(nil), chunkSizes...)
+		mu.Unlock()
+		assert.Equal(t, []int{64, 64}, gotSizes)
+	})
+
+	t.Run("cancelled context stops before remaining chunks", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		var calls atomic.Int32
+		cancelServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req openAIRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if calls.Add(1) == 1 {
+				cancel() // cancel after first chunk completes
+			}
+			data := make([]struct {
+				Embedding []float32 `json:"embedding"`
+				Index     int       `json:"index"`
+			}, len(req.Input))
+			for i := range req.Input {
+				data[i] = struct {
+					Embedding []float32 `json:"embedding"`
+					Index     int       `json:"index"`
+				}{Embedding: make([]float32, dims), Index: i}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(openAIResponse{Data: data})
+		}))
+		defer cancelServer.Close()
+
+		cp, err := NewOpenAIProvider("sk-test", "text-embedding-3-small", dims)
+		require.NoError(t, err)
+		cp.httpClient.Transport = &urlRewriter{target: cancelServer.URL, wrapped: cancelServer.Client().Transport}
+
+		texts := make([]string, 150)
+		for i := range texts {
+			texts[i] = fmt.Sprintf("item-%d", i)
+		}
+
+		_, err = cp.EmbedBatch(ctx, texts)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, context.Canceled)
+		assert.Equal(t, int32(1), calls.Load(), "should stop after first chunk once context is cancelled")
+	})
+}
+
+func TestOllamaProvider_EmbedBatchConcurrent_ContextCancelled(t *testing.T) {
+	var inFlight atomic.Int32
+	allSlotsFull := make(chan struct{})
+	release := make(chan struct{})
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if inFlight.Add(1) == ollamaMaxConcurrency {
+			select {
+			case <-allSlotsFull:
+			default:
+				close(allSlotsFull)
+			}
+		}
+		select {
+		case <-r.Context().Done():
+			return
+		case <-release:
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(ollamaEmbedResponse{Embeddings: [][]float32{{0.1, 0.2}}})
+	}))
+	defer func() {
+		close(release)
+		server.Close()
+	}()
+
+	p := NewOllamaProvider(server.URL, "test-model", 2)
+
+	// Queue more items than ollamaMaxConcurrency so some goroutines wait on sem.
+	texts := make([]string, ollamaMaxConcurrency*3)
+	for i := range texts {
+		texts[i] = fmt.Sprintf("text-%d", i)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := p.embedBatchConcurrent(ctx, texts)
+		errCh <- err
+	}()
+
+	// Wait until all semaphore slots are occupied, then cancel ctx.
+	select {
+	case <-allSlotsFull:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for semaphore slots to fill")
+	}
+	cancel()
+
+	select {
+	case err := <-errCh:
+		require.Error(t, err)
+		assert.ErrorIs(t, err, context.Canceled)
+	case <-time.After(2 * time.Second):
+		t.Fatal("embedBatchConcurrent did not exit promptly after context cancellation")
+	}
+
+	// Verify queued goroutines did not fire HTTP requests after cancellation.
+	assert.LessOrEqual(t, inFlight.Load(), int32(ollamaMaxConcurrency),
+		"cancelled waiters must not acquire semaphore and send extra HTTP requests")
 }
