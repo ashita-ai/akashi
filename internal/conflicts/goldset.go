@@ -5,10 +5,13 @@ package conflicts
 import (
 	"context"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/ashita-ai/akashi/internal/model"
 )
 
 // goldQuerier is the subset of pgx.Tx / pgxpool.Pool needed to read gold
@@ -80,7 +83,10 @@ SELECT sc.id, g.label,
        COALESCE(da.reasoning, ''), COALESCE(db.reasoning, ''),
        COALESCE(sc.project_a, ''), COALESCE(sc.project_b, ''),
        COALESCE(da.session_id::text, ''), COALESCE(db.session_id::text, ''),
-       COALESCE(sc.topic_similarity, 0)
+       COALESCE(sc.topic_similarity, 0),
+       da.agent_context, db.agent_context,
+       (COALESCE(da.precedent_ref = db.id, false) OR COALESCE(db.precedent_ref = da.id, false)),
+       COALESCE(sc.outcome_divergence, -1)
 FROM conflict_gold_labels g
 JOIN scored_conflicts sc ON sc.id = g.scored_conflict_id
 JOIN decisions da ON da.id = sc.decision_a_id
@@ -102,14 +108,17 @@ ORDER BY sc.detected_at`
 	var pairs []EvalPair
 	for rows.Next() {
 		var (
-			id, label     string
-			in            ValidateInput
-			createdA      time.Time
-			createdB      time.Time
-			topicSim      float64
-			sessA, sessB  string
-			projA, projB  string
-			reasonA, reaB string
+			id, label       string
+			in              ValidateInput
+			createdA        time.Time
+			createdB        time.Time
+			topicSim        float64
+			sessA, sessB    string
+			projA, projB    string
+			reasonA, reaB   string
+			ctxA, ctxB      map[string]any
+			precedentLinked bool
+			outcomeDiv      float64
 		)
 		if err := rows.Scan(&id, &label,
 			&in.OutcomeA, &in.OutcomeB,
@@ -120,6 +129,9 @@ ORDER BY sc.detected_at`
 			&projA, &projB,
 			&sessA, &sessB,
 			&topicSim,
+			&ctxA, &ctxB,
+			&precedentLinked,
+			&outcomeDiv,
 		); err != nil {
 			return nil, fmt.Errorf("load gold pairs: scan: %w", err)
 		}
@@ -134,9 +146,23 @@ ORDER BY sc.detected_at`
 		in.ProjectA, in.ProjectB = projA, projB
 		in.SessionIDA, in.SessionIDB = sessA, sessB
 		in.TopicSimilarity = topicSim
+		in.TaskA = nestedContextString(ctxA, "task")
+		in.TaskB = nestedContextString(ctxB, "task")
+		in.BranchA = extractGitBranch(ctxA)
+		in.BranchB = extractGitBranch(ctxB)
+		in.TicketRefsA = extractTicketRefs(model.Decision{Outcome: in.OutcomeA, AgentContext: ctxA})
+		in.TicketRefsB = extractTicketRefs(model.Decision{Outcome: in.OutcomeB, AgentContext: ctxB})
+		in.PrecedentLinked = precedentLinked
+		if outcomeDiv >= 0 {
+			in.OutcomeSimilarity = math.Max(0, 1.0-outcomeDiv)
+		}
 
+		shortID := id
+		if len(shortID) > 8 {
+			shortID = shortID[:8]
+		}
 		pairs = append(pairs, EvalPair{
-			Label:                fmt.Sprintf("gold/%s/%s", label, id[:8]),
+			Label:                fmt.Sprintf("gold/%s/%s", label, shortID),
 			Input:                in,
 			ExpectedRelationship: expected,
 		})

@@ -90,6 +90,21 @@ func TestParseValidatorResponse_PlaceholderReplacesDoesNotSatisfyContract(t *tes
 		"A: no explicit replacement language found",
 		"A. Actually neither, they are complementary",
 		"B: none found",
+		"B: not a supersession",
+		"B: cannot determine which decision is newer",
+		"B: unable to determine replacement",
+		"B: neither decision retires the other",
+		"B: not applicable",
+		"B: no supersession found",
+		"B: no retirement language",
+		// Ambiguous two-side enumerations inside evidence.
+		"B: A/B",
+		"B: B/A",
+		"B: Decision A/B",
+		"B: Decision A and Decision B",
+		"B: both A and B",
+		"B, A",
+		"A, Decision B",
 		// The English article, not a side label.
 		"a bit unclear", "a little of both",
 	} {
@@ -214,4 +229,149 @@ func TestParseValidatorResponse_ContradictionContractUnaffectedByReplaces(t *tes
 		"a REPLACES line is not a substitute for the disputed question")
 	assert.Empty(t, result.SupersedingSide)
 	assert.Contains(t, result.Explanation, "no disputed question")
+}
+
+// Regression tests for P0-4: English indefinite article "a", legitimate
+// references to the retired side ("replaces Decision A"), and everyday negation
+// words ("no longer", "do not", "cannot") in replacement evidence must NOT be
+// falsely rejected as ambiguous enumerations or retractions.
+func TestParseValidatorResponse_ReplacesAllowsProseNegationAndRetiredSide(t *testing.T) {
+	cases := []struct {
+		name             string
+		replaces         string
+		expectedSide     string
+		expectedEvidence string
+	}{
+		{
+			name:             "indefinite article 'a' in B evidence",
+			replaces:         "B: replaced a REST endpoint with gRPC",
+			expectedSide:     "B",
+			expectedEvidence: "replaced a REST endpoint with gRPC",
+		},
+		{
+			name:             "legitimate 'no longer' in evidence",
+			replaces:         "B: no longer using Redis",
+			expectedSide:     "B",
+			expectedEvidence: "no longer using Redis",
+		},
+		{
+			name:             "legitimate 'do not' in evidence",
+			replaces:         "B: do not run CreateFieldIndex on startup",
+			expectedSide:     "B",
+			expectedEvidence: "do not run CreateFieldIndex on startup",
+		},
+		{
+			name:             "legitimate 'cannot' in evidence",
+			replaces:         "B: cannot run migrations during readiness probe",
+			expectedSide:     "B",
+			expectedEvidence: "cannot run migrations during readiness probe",
+		},
+		{
+			name:             "B explicitly names retired Decision A",
+			replaces:         "B: replaces Decision A with Caddy",
+			expectedSide:     "B",
+			expectedEvidence: "replaces Decision A with Caddy",
+		},
+		{
+			name:             "B explicitly supersedes Decision A",
+			replaces:         "B: supersedes Decision A",
+			expectedSide:     "B",
+			expectedEvidence: "supersedes Decision A",
+		},
+		{
+			name:             "A explicitly replaces Decision B",
+			replaces:         "A: replaces Decision B with Postgres",
+			expectedSide:     "A",
+			expectedEvidence: "replaces Decision B with Postgres",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			result, err := ParseValidatorResponse(fmt.Sprintf(
+				"RELATIONSHIP: supersession\nREPLACES: %s\nEXPLANATION: x", tc.replaces))
+			require.NoError(t, err)
+			assert.Equal(t, "supersession", result.Relationship)
+			assert.Equal(t, tc.expectedSide, result.SupersedingSide)
+			assert.Equal(t, tc.expectedEvidence, result.ReplacementEvidence)
+			assert.Empty(t, result.DowngradedBy)
+		})
+	}
+}
+
+func TestParseValidatorResponse_MarkdownBulletsAndNumberedPrefixes(t *testing.T) {
+	cases := []struct {
+		name         string
+		raw          string
+		wantRel      string
+		wantQuestion string
+		wantSide     string
+		wantCat      string
+		wantSev      string
+		wantExpl     string
+	}{
+		{
+			name: "dash bullets",
+			raw: "- RELATIONSHIP: contradiction\n" +
+				"- DISPUTED_QUESTION: whether to run CreateFieldIndex at startup\n" +
+				"- CATEGORY: factual\n" +
+				"- SEVERITY: high\n" +
+				"- EXPLANATION: agent-a enables it while agent-b disables it.",
+			wantRel:      "contradiction",
+			wantQuestion: "whether to run CreateFieldIndex at startup",
+			wantCat:      "factual",
+			wantSev:      "high",
+			wantExpl:     "agent-a enables it while agent-b disables it.",
+		},
+		{
+			name: "asterisk bullets with bold headers",
+			raw: "* **RELATIONSHIP:** supersession\n" +
+				"* **REPLACES:** B: replaced a REST endpoint with gRPC\n" +
+				"* **CATEGORY:** strategic\n" +
+				"* **SEVERITY:** medium\n" +
+				"* **EXPLANATION:** agent-b retired REST in favor of gRPC.",
+			wantRel:  "supersession",
+			wantSide: "B",
+			wantCat:  "strategic",
+			wantSev:  "medium",
+			wantExpl: "agent-b retired REST in favor of gRPC.",
+		},
+		{
+			name: "unicode bullet prefix",
+			raw: "• RELATIONSHIP: complementary\n" +
+				"• CATEGORY: assessment\n" +
+				"• SEVERITY: low\n" +
+				"• EXPLANATION: compatible findings.",
+			wantRel:  "complementary",
+			wantCat:  "assessment",
+			wantSev:  "low",
+			wantExpl: "compatible findings.",
+		},
+		{
+			name: "numbered dot and paren prefixes",
+			raw: "1. RELATIONSHIP: contradiction\n" +
+				"2) QUESTION: which cache backend to deploy\n" +
+				"3. CATEGORY: strategic\n" +
+				"4) SEVERITY: high\n" +
+				"5. EXPLANATION: Redis vs Memcached.",
+			wantRel:      "contradiction",
+			wantQuestion: "which cache backend to deploy",
+			wantCat:      "strategic",
+			wantSev:      "high",
+			wantExpl:     "Redis vs Memcached.",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := ParseValidatorResponse(tc.raw)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantRel, res.Relationship)
+			assert.Equal(t, tc.wantQuestion, res.SharedQuestion)
+			assert.Equal(t, tc.wantSide, res.SupersedingSide)
+			assert.Equal(t, tc.wantCat, res.Category)
+			assert.Equal(t, tc.wantSev, res.Severity)
+			assert.Equal(t, tc.wantExpl, res.Explanation)
+		})
+	}
 }

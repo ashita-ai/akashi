@@ -1,3 +1,5 @@
+//go:build !lite
+
 package conflicts
 
 import (
@@ -7,11 +9,29 @@ import (
 	"github.com/ashita-ai/akashi/internal/model"
 )
 
-// ticketRefPattern matches ticket references like ARD-958, ENG-42, RFC-7234.
-// The 3-letter prefix floor avoids accidental matches on HTTP-2, IPv4-4, and
-// other version-style strings; this still admits the conventional 3+ letter
-// project keys used by Linear, Jira, GitHub, and most issue trackers.
+// ticketRefPattern matches ticket references like ARD-958, ENG-42.
+// The 3-letter prefix floor avoids accidental matches on 2-letter prefixes, and
+// ticketPrefixDenyList excludes standard technical acronyms (SHA-256, UTF-8,
+// GPT-5, ADR-017, RFC-7234, EAST-2, etc.) that look superficially like tickets.
 var ticketRefPattern = regexp.MustCompile(`(?i)\b([A-Z]{3,10})-(\d+)\b`)
+
+// ticketPrefixDenyList contains standard technical acronyms, protocol names,
+// cloud/region prefixes, and document series that must never be extracted as
+// Jira/Linear ticket IDs.
+var ticketPrefixDenyList = map[string]bool{
+	"UTF": true, "SHA": true, "ISO": true, "RFC": true, "ADR": true,
+	"GPT": true, "AES": true, "RSA": true, "TLS": true, "ARM": true,
+	"AMD": true, "HTTP": true, "HTTPS": true, "ERR": true, "CVE": true,
+	"TCP": true, "UDP": true, "DNS": true, "SQL": true, "AWS": true,
+	"GCP": true, "IAM": true, "KMS": true, "EBS": true, "RDS": true,
+	"VPC": true, "EKS": true, "ECS": true, "SSH": true, "SSL": true,
+	"JWT": true, "API": true, "URL": true, "URI": true, "SDK": true,
+	"CLI": true, "CPU": true, "GPU": true, "RAM": true, "SSD": true,
+	"ENV": true, "LOG": true, "UTC": true, "EOF": true, "OOM": true,
+	"WAL": true, "LSN": true, "EAST": true, "WEST": true, "NORTH": true,
+	"SOUTH": true, "BASE": true, "UUID": true, "JSON": true, "YAML": true,
+	"HTML": true, "CSS": true, "GRPC": true, "OTEL": true,
+}
 
 // extractTicketRef returns the canonical ticket reference for a decision, or
 // "" if none can be inferred. Checks three sources in priority order:
@@ -68,8 +88,9 @@ func extractTicketRefs(d model.Decision) []string {
 }
 
 // allTicketRefs returns every canonical ticket reference found in s, in the
-// order they appear. Duplicates within a single string are preserved here —
-// callers that want set semantics should dedupe across sources.
+// order they appear, excluding technical acronyms in ticketPrefixDenyList.
+// Duplicates within a single string are preserved here — callers that want set
+// semantics should dedupe across sources.
 func allTicketRefs(s string) []string {
 	if s == "" {
 		return nil
@@ -78,37 +99,80 @@ func allTicketRefs(s string) []string {
 	if len(matches) == 0 {
 		return nil
 	}
-	out := make([]string, 0, len(matches))
+	var out []string
 	for _, m := range matches {
-		out = append(out, strings.ToUpper(m[1])+"-"+m[2])
+		prefix := strings.ToUpper(m[1])
+		if ticketPrefixDenyList[prefix] {
+			continue
+		}
+		out = append(out, prefix+"-"+m[2])
 	}
 	return out
 }
 
-// matchTicketRef applies ticketRefPattern to s and returns the canonical
-// uppercase ticket reference (e.g. "ARD-958"), or "" if none found.
-// Returns only the first match; callers that need every match should use
-// allTicketRefs.
+// matchTicketRef applies ticketRefPattern to s and returns the first canonical
+// uppercase ticket reference (e.g. "ARD-958") that is not in
+// ticketPrefixDenyList, or "" if none found.
 func matchTicketRef(s string) string {
-	if s == "" {
+	refs := allTicketRefs(s)
+	if len(refs) == 0 {
 		return ""
 	}
-	m := ticketRefPattern.FindStringSubmatch(s)
-	if m == nil {
-		return ""
-	}
-	return strings.ToUpper(m[1]) + "-" + m[2]
+	return refs[0]
 }
 
-// prRefPattern matches pull-request / issue references embedded in free text,
-// e.g. "#1539", "PR #1539", "(#1543)". The leading "#" is required so the
-// pattern does not swallow unrelated numbers that saturate decision outcomes
-// (migration timestamps "20260623000001", counts like "573 unit tests", LSNs).
-// The 2-digit floor skips single-digit enumerations ("(1)", "finding #3") and
-// the trailing \b prevents partial matches inside alphanumeric runs (hex
-// colors "#1a2b", ids). Numbers are canonicalized to "PR-<n>" so PR refs share
-// the disjoint-set namespace with ticket refs ("ARD-958") without colliding.
-var prRefPattern = regexp.MustCompile(`#(\d{2,7})\b`)
+// explicitPRRefPattern matches explicitly labeled PR/issue references such as
+// "PR #1539", "pull #42", "issue #123456".
+var explicitPRRefPattern = regexp.MustCompile(`(?i)\b(?:pr|pull|merge|issue)\s*#([1-9]\d{1,6})\b`)
+
+// prRefPattern matches bare pull-request / issue references embedded in free
+// text, e.g. "#1539", "(#1543)", "#42". Guards against CSS hex colors and URL
+// fragments:
+//   - Requires start-of-string, whitespace, or opening/grouping punctuation
+//     before "#" (rejects "color:#000000", "https://host#1234").
+//   - Requires a non-zero leading digit and 2-5 digits total (rejects "#000",
+//     "#000000", 6-digit numeric hex colors like "#123456", and single-digit
+//     enumerations like "finding #3").
+//   - Trailing \b rejects alphanumeric hex tokens like "#1a2b3c".
+var prRefPattern = regexp.MustCompile(`(?:^|[\s(\[/,])#([1-9]\d{1,4})\b`)
+
+// cssColorContextWords are immediately preceding tokens that indicate a bare
+// "#NNN" token is a CSS hex color rather than a PR/issue number.
+var cssColorContextWords = map[string]bool{
+	"color": true, "background": true, "background-color": true,
+	"border": true, "border-color": true, "fill": true, "stroke": true,
+	"hex": true, "palette": true, "swatch": true,
+}
+
+func extractPRRefsFromText(s string) []string {
+	if s == "" {
+		return nil
+	}
+	var out []string
+	for _, m := range explicitPRRefPattern.FindAllStringSubmatch(s, -1) {
+		out = append(out, "PR-"+m[1])
+	}
+	for _, idx := range prRefPattern.FindAllStringSubmatchIndex(s, -1) {
+		matchStart := idx[0]
+		digits := s[idx[2]:idx[3]]
+		// Skip bare 3-digit numbers immediately following CSS color property words
+		// (e.g., "color: #333", "background: #555").
+		if len(digits) == 3 && precededByCSSColorWord(s[:matchStart]) {
+			continue
+		}
+		out = append(out, "PR-"+digits)
+	}
+	return out
+}
+
+func precededByCSSColorWord(prefix string) bool {
+	fields := strings.Fields(strings.ToLower(prefix))
+	if len(fields) == 0 {
+		return false
+	}
+	last := strings.Trim(fields[len(fields)-1], ":;,()[]{}\"'")
+	return cssColorContextWords[last]
+}
 
 // prNumberDigits extracts the numeric run from the structured
 // agent_context.pr_number field, which agents may send as "1539", "#1539", or
@@ -163,8 +227,8 @@ func extractWorkItemRefs(d model.Decision) []string {
 		nestedContextString(d.AgentContext, "task"),
 		d.Outcome,
 	} {
-		for _, m := range prRefPattern.FindAllStringSubmatch(src, -1) {
-			add("PR-" + m[1])
+		for _, ref := range extractPRRefsFromText(src) {
+			add(ref)
 		}
 	}
 	return out

@@ -12,13 +12,26 @@ import (
 )
 
 func TestClassifyTier(t *testing.T) {
-	t.Run("P0: previously resolved conflict", func(t *testing.T) {
-		resolvedBy := "human"
+	t.Run("P0: conflict reopening a prior resolution", func(t *testing.T) {
+		priorID := uuid.New()
 		c := model.DecisionConflict{
-			ResolvedBy: &resolvedBy,
-			Status:     "open",
+			ReopensResolutionID: &priorID,
+			Status:              "open",
 		}
 		assert.Equal(t, TierP0, ClassifyTier(c))
+	})
+
+	t.Run("ResolvedBy alone does not classify as P0 without ReopensResolutionID", func(t *testing.T) {
+		resolvedBy := "human"
+		sev := "medium"
+		sig := 0.50
+		c := model.DecisionConflict{
+			ResolvedBy:   &resolvedBy,
+			Severity:     &sev,
+			Significance: &sig,
+			Status:       "open",
+		}
+		assert.Equal(t, TierP2, ClassifyTier(c))
 	})
 
 	t.Run("P1: high confidence both sides + critical severity", func(t *testing.T) {
@@ -100,8 +113,9 @@ func TestShouldAutoResolve(t *testing.T) {
 	}
 
 	t.Run("P0 never resolves", func(t *testing.T) {
-		resolvedBy := "human"
-		c := model.DecisionConflict{ResolvedBy: &resolvedBy, Status: "open"}
+		priorID := uuid.New()
+		sev := "low"
+		c := model.DecisionConflict{ReopensResolutionID: &priorID, Severity: &sev, Status: "open"}
 		assert.False(t, ShouldAutoResolve(c, policy))
 	})
 
@@ -158,7 +172,7 @@ func TestShouldAutoResolve(t *testing.T) {
 		assert.False(t, ShouldAutoResolve(c, p))
 	})
 
-	t.Run("nil severity allows resolution", func(t *testing.T) {
+	t.Run("nil severity blocks auto-resolution", func(t *testing.T) {
 		sig := 0.50
 		c := model.DecisionConflict{
 			ConfidenceA:  0.5,
@@ -166,7 +180,20 @@ func TestShouldAutoResolve(t *testing.T) {
 			Significance: &sig,
 			Status:       "open",
 		}
-		assert.True(t, ShouldAutoResolve(c, policy))
+		assert.False(t, ShouldAutoResolve(c, policy), "unscored/nil-severity conflicts must never auto-resolve")
+	})
+
+	t.Run("empty severity blocks auto-resolution", func(t *testing.T) {
+		sig := 0.50
+		empty := ""
+		c := model.DecisionConflict{
+			ConfidenceA:  0.5,
+			ConfidenceB:  0.5,
+			Significance: &sig,
+			Severity:     &empty,
+			Status:       "open",
+		}
+		assert.False(t, ShouldAutoResolve(c, policy))
 	})
 }
 

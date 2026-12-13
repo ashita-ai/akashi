@@ -3,6 +3,7 @@ package conflicts
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -290,7 +291,7 @@ func (s *LiteScorer) findOrCreateGroup(ctx context.Context, orgID uuid.UUID, a, 
 		return id, nil
 	}
 
-	if err != sql.ErrNoRows {
+	if !errors.Is(err, sql.ErrNoRows) {
 		return uuid.Nil, err
 	}
 
@@ -414,6 +415,7 @@ func queryRevisionChainIDs(ctx context.Context, db *sql.DB, id, orgID uuid.UUID)
 		SELECT superseding_id, superseded_id, org_id
 		FROM decision_supersedes
 		WHERE org_id = ?
+		  AND relationship <> 'suggested'
 	),
 	forward_chain(id, supersedes_id, depth) AS (
 		SELECT id, supersedes_id, 0 FROM decisions WHERE id = ? AND org_id = ?

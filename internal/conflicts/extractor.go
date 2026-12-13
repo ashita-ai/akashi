@@ -34,7 +34,12 @@ func ConflictRelevantCategory(category *string) bool {
 	if category == nil {
 		return true // uncategorized claims (regex-extracted) always participate
 	}
-	return *category == string(ClaimFinding) || *category == string(ClaimAssessment)
+	switch *category {
+	case string(ClaimFinding), string(ClaimAssessment), string(ClaimRecommendation):
+		return true
+	default:
+		return false
+	}
 }
 
 // ExtractedClaim is a structured claim extracted by the LLM.
@@ -145,25 +150,49 @@ func (e *OllamaExtractor) ExtractClaims(ctx context.Context, outcome string) ([]
 type OpenAIExtractor struct {
 	apiKey     string
 	model      string
+	timeout    time.Duration
 	httpClient *http.Client
 }
 
+// OpenAIExtractorOption customizes an OpenAIExtractor.
+type OpenAIExtractorOption func(*OpenAIExtractor)
+
+// WithExtractorTimeout overrides the per-call deadline for claim extraction.
+// Non-positive durations are ignored and the default perCallTimeout is preserved.
+func WithExtractorTimeout(d time.Duration) OpenAIExtractorOption {
+	return func(e *OpenAIExtractor) {
+		if d > 0 {
+			e.timeout = d
+			e.httpClient.Timeout = d + 5*time.Second
+		}
+	}
+}
+
 // NewOpenAIExtractor creates a claim extractor backed by OpenAI.
-func NewOpenAIExtractor(apiKey, model string) *OpenAIExtractor {
+func NewOpenAIExtractor(apiKey, model string, opts ...OpenAIExtractorOption) *OpenAIExtractor {
 	if model == "" {
 		model = "gpt-4o-mini"
 	}
-	return &OpenAIExtractor{
-		apiKey: apiKey,
-		model:  model,
+	e := &OpenAIExtractor{
+		apiKey:  apiKey,
+		model:   model,
+		timeout: perCallTimeout,
 		httpClient: &http.Client{
 			Timeout: perCallTimeout + 5*time.Second,
 		},
 	}
+	for _, opt := range opts {
+		opt(e)
+	}
+	return e
 }
 
 func (e *OpenAIExtractor) ExtractClaims(ctx context.Context, outcome string) ([]ExtractedClaim, error) {
-	callCtx, cancel := context.WithTimeout(ctx, perCallTimeout)
+	timeout := e.timeout
+	if timeout <= 0 {
+		timeout = perCallTimeout
+	}
+	callCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	body, err := json.Marshal(openAIChatRequest{

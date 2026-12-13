@@ -1,3 +1,5 @@
+//go:build !lite
+
 // Package autoresolve implements the background auto-resolution of conflicts
 // based on org-configurable policies.
 package autoresolve
@@ -15,14 +17,26 @@ import (
 	"github.com/ashita-ai/akashi/internal/storage"
 )
 
+type autoResolveStore interface {
+	GetOrgsWithAutoResolution(ctx context.Context) ([]storage.OrgAutoResolveConfig, error)
+	AutoResolvableConflicts(ctx context.Context, orgID uuid.UUID, maxSeverity string, neverSeverities []string, afterDays int) ([]model.DecisionConflict, error)
+	UpdateConflictStatusWithAudit(ctx context.Context, id, orgID uuid.UUID, status, resolvedBy string, resolutionNote *string, winningDecisionID *uuid.UUID, resolutionLabel *string, audit storage.MutationAuditEntry) (string, error)
+	GetAgentWinRates(ctx context.Context, orgID uuid.UUID, agentIDs []string, decisionType string) (map[string]storage.AgentWinRate, error)
+	GetRevisionDepth(ctx context.Context, id, orgID uuid.UUID) (int, error)
+}
+
 // Service runs one round of auto-resolution across all configured orgs.
 type Service struct {
-	db     *storage.DB
+	db     autoResolveStore
 	logger *slog.Logger
 }
 
 // New creates an auto-resolution service.
 func New(db *storage.DB, logger *slog.Logger) *Service {
+	return &Service{db: db, logger: logger}
+}
+
+func newWithStore(db autoResolveStore, logger *slog.Logger) *Service {
 	return &Service{db: db, logger: logger}
 }
 

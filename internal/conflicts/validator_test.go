@@ -691,26 +691,42 @@ func TestTicketRefsOverlap(t *testing.T) {
 }
 
 func TestIsWorkflowPair(t *testing.T) {
-	// Positive cases: review/analysis types followed by fix/implementation types.
-	assert.True(t, isWorkflowPair("code_review", "bug_fix"))
-	assert.True(t, isWorkflowPair("code_review", "fix"))
-	assert.True(t, isWorkflowPair("assessment", "bug_fix"))
-	assert.True(t, isWorkflowPair("assessment", "implementation"))
-	assert.True(t, isWorkflowPair("audit", "refactor"))
-	assert.True(t, isWorkflowPair("analysis", "architecture"))
+	earlier := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
+	later := earlier.Add(time.Hour)
 
-	// Symmetric: order doesn't matter (the function checks both directions).
-	assert.True(t, isWorkflowPair("bug_fix", "code_review"))
-	assert.True(t, isWorkflowPair("fix", "assessment"))
+	// Positive cases: earlier review/investigation/planning followed by later fix/implementation.
+	assert.True(t, isWorkflowPair("code_review", "bug_fix", earlier, later))
+	assert.True(t, isWorkflowPair("code_review", "fix", earlier, later))
+	assert.True(t, isWorkflowPair("assessment", "bug_fix", earlier, later))
+	assert.True(t, isWorkflowPair("assessment", "implementation", earlier, later))
+	assert.True(t, isWorkflowPair("audit", "refactor", earlier, later))
+	assert.True(t, isWorkflowPair("investigation", "bug_fix", earlier, later))
+	assert.True(t, isWorkflowPair("planning", "implementation", earlier, later))
+
+	// Argument order does not matter when timestamps establish review → fix.
+	assert.True(t, isWorkflowPair("bug_fix", "code_review", later, earlier))
+	assert.True(t, isWorkflowPair("fix", "assessment", later, earlier))
+
+	// Reverse temporal order (implementation BEFORE review) must NOT match:
+	// a review challenging an earlier fix can be a genuine contradiction.
+	assert.False(t, isWorkflowPair("bug_fix", "code_review", earlier, later))
+	assert.False(t, isWorkflowPair("fix", "assessment", earlier, later))
+	assert.False(t, isWorkflowPair("implementation", "planning", earlier, later))
+
+	// ADR-019: architecture × code_review is the #1 contradiction cell (4.62x lift).
+	// "architecture" must never trigger workflow suppression/hinting.
+	assert.False(t, isWorkflowPair("code_review", "architecture", earlier, later))
+	assert.False(t, isWorkflowPair("analysis", "architecture", earlier, later))
+	assert.False(t, isWorkflowPair("assessment", "architecture", earlier, later))
 
 	// Case insensitive.
-	assert.True(t, isWorkflowPair("Code_Review", "Bug_Fix"))
+	assert.True(t, isWorkflowPair("Code_Review", "Bug_Fix", earlier, later))
 
 	// Negative cases: same type, or unrelated pairs.
-	assert.False(t, isWorkflowPair("architecture", "architecture"))
-	assert.False(t, isWorkflowPair("code_review", "code_review"))
-	assert.False(t, isWorkflowPair("architecture", "security"))
-	assert.False(t, isWorkflowPair("trade_off", "deployment"))
+	assert.False(t, isWorkflowPair("architecture", "architecture", earlier, later))
+	assert.False(t, isWorkflowPair("code_review", "code_review", earlier, later))
+	assert.False(t, isWorkflowPair("architecture", "security", earlier, later))
+	assert.False(t, isWorkflowPair("trade_off", "deployment", earlier, later))
 }
 
 func TestFormatPrompt_WorkflowPair(t *testing.T) {
@@ -2188,84 +2204,24 @@ func (rt *rewriteTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	return base.RoundTrip(req)
 }
 
-func TestFormatPrompt_HighOutcomeSimilarity(t *testing.T) {
+// ADR-017 proved outcome_divergence has an inverted AUC (0.434): genuine
+// contradictions frequently have high outcome embedding similarity. formatPrompt
+// must NOT emit the inverted HIGH OUTCOME SIMILARITY hint regardless of value.
+func TestFormatPrompt_HighOutcomeSimilarityRemoved(t *testing.T) {
 	now := time.Now()
-	prompt := formatPrompt(ValidateInput{
-		OutcomeA:          "replace acknowledged/wont_fix with open/resolved/false_positive in Go model",
-		OutcomeB:          "replace acknowledged/wont_fix with open/resolved/false_positive in React UI",
-		TypeA:             "architecture",
-		TypeB:             "architecture",
-		AgentA:            "agent-a",
-		AgentB:            "agent-b",
-		CreatedA:          now,
-		CreatedB:          now.Add(time.Hour),
-		OutcomeSimilarity: 0.92,
-	})
-	assert.Contains(t, prompt, "HIGH OUTCOME SIMILARITY")
-	assert.Contains(t, prompt, "92%")
-	assert.Contains(t, prompt, "COMPLEMENTARY")
-}
-
-func TestFormatPrompt_LowOutcomeSimilarity(t *testing.T) {
-	now := time.Now()
-	prompt := formatPrompt(ValidateInput{
-		OutcomeA:          "use Redis for caching",
-		OutcomeB:          "use Memcached for caching",
-		TypeA:             "architecture",
-		TypeB:             "architecture",
-		AgentA:            "agent-a",
-		AgentB:            "agent-b",
-		CreatedA:          now,
-		CreatedB:          now.Add(time.Hour),
-		OutcomeSimilarity: 0.65,
-	})
-	assert.NotContains(t, prompt, "HIGH OUTCOME SIMILARITY")
-}
-
-func TestFormatPrompt_ZeroOutcomeSimilarity(t *testing.T) {
-	now := time.Now()
-	prompt := formatPrompt(ValidateInput{
-		OutcomeA: "use Redis",
-		OutcomeB: "use Memcached",
-		TypeA:    "architecture",
-		TypeB:    "architecture",
-		AgentA:   "agent-a",
-		AgentB:   "agent-b",
-		CreatedA: now,
-		CreatedB: now.Add(time.Hour),
-		// OutcomeSimilarity defaults to 0
-	})
-	assert.NotContains(t, prompt, "HIGH OUTCOME SIMILARITY")
-}
-
-func TestFormatPrompt_OutcomeSimilarityBoundary(t *testing.T) {
-	now := time.Now()
-
-	// Exactly 0.80 → should include the hint.
-	prompt80 := formatPrompt(ValidateInput{
-		OutcomeA:          "decision A",
-		OutcomeB:          "decision B",
-		TypeA:             "architecture",
-		TypeB:             "architecture",
-		AgentA:            "a",
-		AgentB:            "b",
-		CreatedA:          now,
-		CreatedB:          now.Add(time.Hour),
-		OutcomeSimilarity: 0.80,
-	})
-	assert.Contains(t, prompt80, "HIGH OUTCOME SIMILARITY")
-
-	// Just below 0.80 → should not include.
-	prompt79 := formatPrompt(ValidateInput{
-		OutcomeA:          "decision A",
-		OutcomeB:          "decision B",
-		TypeA:             "architecture",
-		TypeB:             "architecture",
-		AgentA:            "a",
-		AgentB:            "b",
-		CreatedA:          now,
-		CreatedB:          now.Add(time.Hour),
-		OutcomeSimilarity: 0.79,
-	})
-	assert.NotContains(t, prompt79, "HIGH OUTCOME SIMILARITY")
+	for _, sim := range []float64{0, 0.65, 0.79, 0.80, 0.92, 0.99} {
+		prompt := formatPrompt(ValidateInput{
+			OutcomeA:          "use Redis for caching",
+			OutcomeB:          "avoid Redis for caching",
+			TypeA:             "architecture",
+			TypeB:             "architecture",
+			AgentA:            "agent-a",
+			AgentB:            "agent-b",
+			CreatedA:          now,
+			CreatedB:          now.Add(time.Hour),
+			OutcomeSimilarity: sim,
+		})
+		assert.NotContains(t, prompt, "HIGH OUTCOME SIMILARITY",
+			"ADR-017: HIGH OUTCOME SIMILARITY hint must not be emitted (sim=%.2f)", sim)
+	}
 }

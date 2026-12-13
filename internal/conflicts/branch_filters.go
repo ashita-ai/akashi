@@ -59,21 +59,22 @@ func isCrossBranchMechanical(d, cand model.Decision) bool {
 }
 
 // isSameBranchSelfCorrection returns true when the same agent made two
-// sequential decisions on the same branch — a self-correction pattern, not a
-// contradiction. The later decision supersedes the earlier one as part of
-// iterative work on the same branch.
+// sequential decisions on the same non-default feature branch within the same
+// project — a self-correction pattern, not a contradiction.
 //
-// Requires both decisions to have branch metadata, be from the same agent,
-// and be on the same branch. The temporal order doesn't matter — the fact
-// that the same agent revised their own decision on the same branch is
-// sufficient to classify this as a self-correction.
+// Requires both decisions to carry a non-empty, equal project, non-empty equal
+// non-default branch metadata (excluding main/master/develop/HEAD), and be from
+// the same agent.
 func isSameBranchSelfCorrection(d, cand model.Decision) bool {
 	if d.AgentID != cand.AgentID {
 		return false
 	}
+	if !hasSameProject(d.Project, cand.Project) {
+		return false
+	}
 
-	branchA := nestedContextString(d.AgentContext, "git_branch")
-	branchB := nestedContextString(cand.AgentContext, "git_branch")
+	branchA := extractGitBranch(d.AgentContext)
+	branchB := extractGitBranch(cand.AgentContext)
 
-	return branchA != "" && branchB != "" && branchA == branchB
+	return branchA != "" && !isDefaultBranch(branchA) && branchA == branchB
 }

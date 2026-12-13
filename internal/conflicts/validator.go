@@ -232,17 +232,9 @@ func formatPrompt(input ValidateInput) string {
 			input.TopicSimilarity*100)
 	}
 
-	// --- Outcome similarity signal ---
-	// When outcome embeddings are highly similar, the decisions likely agree.
-	// This is distinct from topic similarity (which measures domain overlap):
-	// high outcome similarity means the conclusions themselves are close.
-	if input.OutcomeSimilarity >= 0.80 {
-		fmt.Fprintf(&b, "HIGH OUTCOME SIMILARITY: Outcome embeddings show %.0f%% similarity. "+
-			"When outcomes are this similar, the decisions likely AGREE on their conclusions "+
-			"even if they address different aspects or layers. "+
-			"Classify as COMPLEMENTARY unless they make genuinely incompatible claims.\n",
-			input.OutcomeSimilarity*100)
-	}
+	// Note: HIGH OUTCOME SIMILARITY hint was removed per ADR-017 — empirical
+	// evaluation showed outcome_divergence has an inverted AUC (0.434), meaning
+	// real contradictions often have high outcome embedding similarity.
 
 	// --- Precedent chain supersession hint (#452) ---
 	// When one decision explicitly cites the other via precedent_ref and
@@ -257,14 +249,16 @@ func formatPrompt(input ValidateInput) string {
 	}
 
 	// --- Decision type workflow hint ---
-	// When decision types suggest a sequential workflow (e.g., a review followed
-	// by a fix), inject a strong hint to reduce false positives from the LLM
-	// misclassifying cause-and-effect pairs as contradictions.
-	if isWorkflowPair(input.TypeA, input.TypeB) {
+	// When decision types suggest a sequential workflow (earlier review/
+	// investigation/planning followed by later implementation/fix), inject a
+	// hint to reduce false positives from cause-and-effect pairs. Checked
+	// directionally in temporal order; excludes "architecture" per ADR-019
+	// (architecture × code_review is the #1 contradiction cell at 4.62x lift).
+	if earlierType, laterType, ok := workflowPairOrder(input.TypeA, input.TypeB, input.CreatedA, input.CreatedB); ok {
 		fmt.Fprintf(&b, "WORKFLOW PATTERN: Decision types %q → %q suggest a sequential workflow (analysis/review followed by implementation/fix). "+
 			"These are almost always REFINEMENT or COMPLEMENTARY — one decision identifies issues, the other resolves them. "+
 			"Only classify as CONTRADICTION if they make genuinely incompatible claims about the same question.\n",
-			input.TypeA, input.TypeB)
+			earlierType, laterType)
 	}
 
 	// --- Temporal re-measurement hint (#705) ---
@@ -354,38 +348,46 @@ func ticketRefsOverlap(a, b []string) bool {
 }
 
 // workflowPairs maps decision type pairs that represent sequential workflows
-// (analysis/review followed by implementation/fix). When both types in a pair
-// appear, the decisions are almost certainly cause-and-effect rather than
-// contradictions. The key is the "earlier" type, the values are the "later" types.
+// (earlier analysis/review/investigation/planning followed by later
+// implementation/fix). "architecture" is deliberately excluded per ADR-019:
+// architecture × code_review is the #1 contradiction cell (4.62x lift).
 var workflowPairs = map[string][]string{
-	"code_review": {"bug_fix", "fix", "implementation", "refactor"},
-	"assessment":  {"bug_fix", "fix", "implementation", "refactor", "architecture"},
-	"review":      {"bug_fix", "fix", "implementation", "refactor"},
-	"analysis":    {"bug_fix", "fix", "implementation", "architecture"},
-	"audit":       {"bug_fix", "fix", "implementation", "refactor"},
+	"code_review":   {"bug_fix", "fix", "implementation", "refactor"},
+	"assessment":    {"bug_fix", "fix", "implementation", "refactor"},
+	"review":        {"bug_fix", "fix", "implementation", "refactor"},
+	"analysis":      {"bug_fix", "fix", "implementation", "refactor"},
+	"audit":         {"bug_fix", "fix", "implementation", "refactor"},
+	"investigation": {"bug_fix", "fix", "implementation", "refactor"},
+	"planning":      {"bug_fix", "fix", "implementation", "refactor"},
 }
 
-// isWorkflowPair returns true if the two decision types suggest a sequential
-// workflow (e.g., code_review → bug_fix) in either direction. This is used
-// to inject a strong hint into the LLM prompt to reduce false positives.
-func isWorkflowPair(typeA, typeB string) bool {
-	a := strings.ToLower(typeA)
-	b := strings.ToLower(typeB)
-	if followers, ok := workflowPairs[a]; ok {
-		for _, f := range followers {
-			if b == f {
-				return true
-			}
+// isWorkflowPair returns true if the temporally earlier decision is a
+// review/investigation/planning type and the later decision is an
+// implementation/fix type. Reverse temporal order (implementation followed by
+// review) does not match because a review challenging an earlier fix can be a
+// genuine contradiction. When timestamps are equal or zero, A is treated as
+// earlier and B as later.
+func isWorkflowPair(typeA, typeB string, createdA, createdB time.Time) bool {
+	_, _, ok := workflowPairOrder(typeA, typeB, createdA, createdB)
+	return ok
+}
+
+func workflowPairOrder(typeA, typeB string, createdA, createdB time.Time) (earlierType, laterType string, ok bool) {
+	earlierType, laterType = typeA, typeB
+	if !createdA.IsZero() && !createdB.IsZero() && createdB.Before(createdA) {
+		earlierType, laterType = typeB, typeA
+	}
+	followers, exists := workflowPairs[strings.ToLower(earlierType)]
+	if !exists {
+		return "", "", false
+	}
+	laterLower := strings.ToLower(laterType)
+	for _, f := range followers {
+		if laterLower == f {
+			return earlierType, laterType, true
 		}
 	}
-	if followers, ok := workflowPairs[b]; ok {
-		for _, f := range followers {
-			if a == f {
-				return true
-			}
-		}
-	}
-	return false
+	return "", "", false
 }
 
 // formatDuration produces a human-readable duration string.
@@ -414,7 +416,7 @@ func ParseValidatorResponse(response string) (ValidationResult, error) {
 	// not be applied to them — it would silently downgrade every legacy result.
 	var legacyVerdict bool
 	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
+		trimmed := stripListPrefix(strings.TrimSpace(line))
 		// Strip leading markdown bold/italic markers that some LLMs add.
 		// e.g. "**RELATIONSHIP:** CONTRADICTION" → "RELATIONSHIP:** CONTRADICTION"
 		trimmed = strings.TrimLeft(trimmed, "*_")
@@ -445,6 +447,10 @@ func ParseValidatorResponse(response string) (ValidationResult, error) {
 			explanation = strings.TrimLeft(strings.TrimSpace(trimmed[len("explanation:"):]), "*_ ")
 		case strings.HasPrefix(lower, "question:"):
 			question = strings.TrimLeft(strings.TrimSpace(trimmed[len("question:"):]), "*_ ")
+		case strings.HasPrefix(lower, "disputed_question:"):
+			if question == "" {
+				question = strings.TrimLeft(strings.TrimSpace(trimmed[len("disputed_question:"):]), "*_ ")
+			}
 		case strings.HasPrefix(lower, "replaces:"):
 			// TrimLeft only — the value is a side token followed by free text.
 			replaces = strings.TrimLeft(strings.TrimSpace(trimmed[len("replaces:"):]), "*_ ")
@@ -605,14 +611,47 @@ var replacesCoordinators = map[string]bool{
 	"then": true, "vs": true, "versus": true, "plus": true,
 }
 
-// replacesRetractions are standalone words by which a model takes back the
-// finding it just made. "A: no explicit replacement language found" names a side
-// and then withdraws it; storing that as the justification for a durable link is
-// worse than storing nothing.
+// stripListPrefix removes an optional leading markdown list bullet ("- ", "* ",
+// "• ") or numbered prefix ("1. ", "2) ") from a trimmed line so formatted LLM
+// responses still match structured field headers. It deliberately leaves
+// bold/italic wrappers like "**RELATIONSHIP:**" intact (no space after "*").
+func stripListPrefix(s string) string {
+	for _, bullet := range []string{"- ", "-\t", "* ", "*\t", "• ", "•\t"} {
+		if strings.HasPrefix(s, bullet) {
+			return strings.TrimSpace(s[len(bullet):])
+		}
+	}
+	i := 0
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	if i > 0 && i+1 < len(s) && (s[i] == '.' || s[i] == ')') && (s[i+1] == ' ' || s[i+1] == '\t') {
+		return strings.TrimSpace(s[i+2:])
+	}
+	return s
+}
+
+// replacesRetractions are unambiguous standalone words by which a model takes
+// back a side selection. Everyday negation words ("no", "not", "cannot") are
+// deliberately excluded so genuine replacement evidence like "no longer using
+// Redis" or "do not run CreateFieldIndex on startup" is not rejected.
 var replacesRetractions = map[string]bool{
 	"neither": true, "none": true, "n/a": true, "na": true, "nothing": true,
-	"unclear": true, "ambiguous": true, "unknown": true, "no": true,
-	"not": true, "cannot": true,
+	"unclear": true, "ambiguous": true, "unknown": true,
+}
+
+// replacesRetractionPhrases are multi-word withdrawal phrases checked against
+// normalized evidence text.
+var replacesRetractionPhrases = []string{
+	"no explicit replacement",
+	"not a supersession",
+	"cannot determine",
+	"unable to determine",
+	"neither decision",
+	"not applicable",
+	"no supersession",
+	"no retirement",
+	"no replacement",
 }
 
 // replacesWords splits evidence into comparable words, trimming the punctuation
@@ -626,25 +665,92 @@ func replacesWords(evidence string) []string {
 	return out
 }
 
-// namesOppositeSide reports whether the evidence names the side that was NOT
-// selected as a standalone word. The value's job is to pick one of two
-// decisions, so a remainder that names the other one is an enumeration
-// ("A, B", "A or B"), not a selection.
+// namesOppositeSide reports whether the replacement evidence enumerates BOTH
+// sides ambiguously (e.g. "A/B", "A and B", "both A and B", "Decision A and
+// Decision B", or leading "A, B" / "B, A") instead of selecting one side.
+//
+// Deliberately does NOT reject the English indefinite article "a" in prose
+// ("B: replaced a REST endpoint with gRPC") or legitimate references to the
+// retired side ("B: replaces Decision A with Caddy").
 func namesOppositeSide(evidence, side string) bool {
+	trimmed := strings.TrimSpace(evidence)
+	if trimmed == "" {
+		return false
+	}
 	other := "b"
+	otherUpper := "B"
 	if strings.EqualFold(side, "B") {
 		other = "a"
+		otherUpper = "A"
 	}
-	words := replacesWords(evidence)
-	for i, w := range words {
-		if w != other {
-			continue
+
+	words := replacesWords(trimmed)
+	if len(words) == 0 {
+		return false
+	}
+
+	// Exact opposite side alone: e.g. "A, B" → evidence="B" or "Decision B".
+	if len(words) == 1 && words[0] == other {
+		return true
+	}
+	if len(words) == 2 && words[0] == "decision" && words[1] == other {
+		return true
+	}
+
+	// Leading opposite-side enumeration: e.g. "A, B, both..." or "B, A — ..."
+	// or "Decision A, ..." (when side == "B"). Check raw first token so a
+	// lowercase English article ("B: a REST endpoint was replaced") is never
+	// mistaken for side A unless followed immediately by an enumeration separator
+	// (comma/slash) or coordinator ("a and b", "a or b").
+	rawFields := strings.Fields(trimmed)
+	if len(rawFields) > 0 {
+		firstRaw := strings.TrimLeft(rawFields[0], "*_[]\"'`(")
+		firstClean := strings.TrimRight(firstRaw, "*_[]\"'`,.;:!?()—–-")
+		if firstClean == otherUpper || (strings.EqualFold(firstClean, other) && strings.HasSuffix(firstRaw, ",")) {
+			// Leading "B," / "B ..." / "A," when opposite side is listed as a second superseder.
+			if len(rawFields) == 1 || strings.HasSuffix(firstRaw, ",") || strings.Contains(firstRaw, "/") ||
+				(len(words) > 1 && replacesCoordinators[words[1]]) {
+				return true
+			}
 		}
-		// "decision b" is the same claim spelled longer.
-		if i > 0 && words[i-1] == "decision" {
+		if len(words) >= 2 && words[0] == "decision" && words[1] == other {
+			// Leading "Decision B, ..." or "Decision B and ..." is an enumeration;
+			// "replaces Decision A" does not start with "Decision".
+			secondRaw := rawFields[1]
+			if strings.HasSuffix(secondRaw, ",") || strings.Contains(secondRaw, "/") ||
+				(len(words) > 2 && replacesCoordinators[words[2]]) {
+				return true
+			}
+		}
+	}
+
+	// Explicit two-side ambiguity patterns anywhere in evidence:
+	// "A/B", "B/A", "Decision A/B", "A and B", "B and A", "A or B",
+	// "both A and B", "Decision A and Decision B", "both decisions", "both sides".
+	for _, w := range words {
+		if w == "a/b" || w == "b/a" {
 			return true
 		}
-		return true
+	}
+	norm := strings.Join(words, " ")
+	for _, pat := range []string{
+		"a / b", "b / a",
+		"decision a / decision b", "decision b / decision a",
+		"both a and b", "both b and a",
+		"both decisions", "both sides",
+		"decision a and decision b", "decision b and decision a",
+		"decision a or decision b", "decision b or decision a",
+	} {
+		if strings.Contains(norm, pat) {
+			return true
+		}
+	}
+	for i := 0; i+2 < len(words); i++ {
+		if (words[i] == "a" && words[i+2] == "b") || (words[i] == "b" && words[i+2] == "a") {
+			if replacesCoordinators[words[i+1]] {
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -661,6 +767,12 @@ func enumeratesOrRetracts(evidence string) bool {
 	}
 	for _, w := range words {
 		if replacesRetractions[w] {
+			return true
+		}
+	}
+	norm := strings.Join(words, " ")
+	for _, phrase := range replacesRetractionPhrases {
+		if strings.Contains(norm, phrase) {
 			return true
 		}
 	}
