@@ -16,6 +16,7 @@ import type {
   DecisionFacets,
   DecisionLineage,
   ConflictGroup,
+  FalsePositiveLabel,
   Grant,
   GrantsList,
   PaginatedDecisions,
@@ -25,6 +26,7 @@ import type {
   SearchResponse,
   SearchResult,
   SessionView,
+  SupersedesSuggestion,
   TraceHealth,
   AgentRun,
   DecisionEnrichments,
@@ -380,7 +382,12 @@ export async function getConflictDetail(id: string): Promise<ConflictDetail> {
 // Patch conflict status
 export async function patchConflict(
   id: string,
-  body: { status: string; resolution_note?: string; winning_decision_id?: string },
+  body: {
+    status: string;
+    resolution_note?: string;
+    winning_decision_id?: string;
+    false_positive_label?: FalsePositiveLabel;
+  },
 ): Promise<DecisionConflict> {
   return request<DecisionConflict>(`/v1/conflicts/${id}`, {
     method: "PATCH",
@@ -388,15 +395,81 @@ export async function patchConflict(
   });
 }
 
+// Batch-resolve all open conflicts in a conflict group
+export async function resolveConflictGroup(
+  groupId: string,
+  body: {
+    status: string;
+    resolution_note?: string;
+    winning_agent?: string;
+    false_positive_label?: FalsePositiveLabel;
+  },
+): Promise<{ group_id: string; status: string; resolved: number }> {
+  return request<{ group_id: string; status: string; resolved: number }>(
+    `/v1/conflict-groups/${groupId}/resolve`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    },
+  );
+}
+
 // Adjudicate conflict — creates a decision trace and links it to the conflict
 export async function adjudicateConflict(
   id: string,
-  body: { outcome: string; reasoning?: string; decision_type?: string; winning_decision_id?: string },
+  body: {
+    outcome: string;
+    reasoning?: string;
+    decision_type?: string;
+    winning_decision_id?: string;
+    supersedes?: string[];
+  },
 ): Promise<DecisionConflict> {
   return request<DecisionConflict>(`/v1/conflicts/${id}/adjudicate`, {
     method: "POST",
     body: JSON.stringify(body),
   });
+}
+
+// Supersedes suggestions
+export async function listSupersedesSuggestions(): Promise<SupersedesSuggestion[]> {
+  const res = await fetch("/v1/supersedes-suggestions", {
+    headers: buildRequestHeaders(),
+  });
+  if (res.status === 404) {
+    return [];
+  }
+  await throwOnError(res);
+  const json = (await res.json()) as { data?: SupersedesSuggestion[] | null };
+  return Array.isArray(json.data) ? json.data : [];
+}
+
+export async function confirmSupersedesSuggestion(
+  decisionId: string,
+  supersededId: string,
+): Promise<void> {
+  const res = await fetch(
+    `/v1/supersedes-suggestions/${encodeURIComponent(decisionId)}/${encodeURIComponent(supersededId)}/confirm`,
+    {
+      method: "POST",
+      headers: buildRequestHeaders(),
+    },
+  );
+  await throwOnError(res);
+}
+
+export async function dismissSupersedesSuggestion(
+  decisionId: string,
+  supersededId: string,
+): Promise<void> {
+  const res = await fetch(
+    `/v1/supersedes-suggestions/${encodeURIComponent(decisionId)}/${encodeURIComponent(supersededId)}/dismiss`,
+    {
+      method: "POST",
+      headers: buildRequestHeaders(),
+    },
+  );
+  await throwOnError(res);
 }
 
 // Trace health

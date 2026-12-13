@@ -1,21 +1,24 @@
 import { useParams, Link } from "react-router";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { getConflictDetail, patchConflict, ApiError } from "@/lib/api";
+import type { FalsePositiveLabel } from "@/types/api";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge, decisionTypeBadgeVariant } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
+import { ReconcileConflictDialog } from "@/components/ReconcileConflictDialog";
 import { formatDate, formatRelativeTime } from "@/lib/utils";
 import {
   ArrowLeft,
   CheckCircle2,
+  GitMerge,
   HelpCircle,
   Lightbulb,
   Swords,
   XCircle,
 } from "lucide-react";
-import { ScoringMethodBadge } from "./Conflicts";
+import { FALSE_POSITIVE_LABEL_OPTIONS, ScoringMethodBadge } from "./Conflicts";
 import { useState } from "react";
 
 function truncate(text: string, maxLen: number): string {
@@ -100,6 +103,9 @@ export default function ConflictDetail() {
   const queryClient = useQueryClient();
   const [resolveNote, setResolveNote] = useState("");
   const [resolveWinner, setResolveWinner] = useState<string | null>(null);
+  const [falsePositiveLabel, setFalsePositiveLabel] =
+    useState<FalsePositiveLabel>("related_not_contradicting");
+  const [reconcileOpen, setReconcileOpen] = useState(false);
   const [resolveError, setResolveError] = useState<string | null>(null);
 
   const { data: conflict, isPending, error } = useQuery({
@@ -109,8 +115,12 @@ export default function ConflictDetail() {
   });
 
   const resolveMutation = useMutation({
-    mutationFn: (params: { status: string; resolution_note?: string; winning_decision_id?: string }) =>
-      patchConflict(conflictId!, params),
+    mutationFn: (params: {
+      status: string;
+      resolution_note?: string;
+      winning_decision_id?: string;
+      false_positive_label?: FalsePositiveLabel;
+    }) => patchConflict(conflictId!, params),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["conflict-detail", conflictId] });
       queryClient.invalidateQueries({ queryKey: ["conflict-groups"] });
@@ -118,6 +128,7 @@ export default function ConflictDetail() {
       queryClient.invalidateQueries({ queryKey: ["dashboard"] });
       setResolveNote("");
       setResolveWinner(null);
+      setFalsePositiveLabel("related_not_contradicting");
       setResolveError(null);
     },
     onError: (err) => {
@@ -341,6 +352,28 @@ export default function ConflictDetail() {
               </div>
             </div>
             <div>
+              <label
+                htmlFor="detail-fp-label"
+                className="text-xs text-muted-foreground mb-1 block"
+              >
+                False positive reason
+              </label>
+              <select
+                id="detail-fp-label"
+                value={falsePositiveLabel}
+                onChange={(e) =>
+                  setFalsePositiveLabel(e.target.value as FalsePositiveLabel)
+                }
+                className="flex h-9 w-full max-w-xs rounded-md border border-input bg-background px-3 py-1 text-sm shadow-sm focus:outline-none focus:ring-2 focus:ring-ring"
+              >
+                {FALSE_POSITIVE_LABEL_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
               <label className="text-xs text-muted-foreground mb-1 block">Resolution note</label>
               <Textarea
                 value={resolveNote}
@@ -353,7 +386,7 @@ export default function ConflictDetail() {
             {resolveError && (
               <p className="text-xs text-destructive">{resolveError}</p>
             )}
-            <div className="flex gap-2">
+            <div className="flex flex-wrap gap-2">
               <Button
                 size="sm"
                 onClick={() =>
@@ -369,11 +402,21 @@ export default function ConflictDetail() {
                 Resolve
               </Button>
               <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => setReconcileOpen(true)}
+                disabled={resolveMutation.isPending}
+              >
+                <GitMerge className="h-3 w-3 mr-1" />
+                Reconcile
+              </Button>
+              <Button
                 variant="outline"
                 size="sm"
                 onClick={() =>
                   resolveMutation.mutate({
                     status: "false_positive",
+                    false_positive_label: falsePositiveLabel,
                     ...(resolveNote.trim() ? { resolution_note: resolveNote.trim() } : {}),
                   })
                 }
@@ -386,6 +429,12 @@ export default function ConflictDetail() {
           </CardContent>
         </Card>
       )}
+
+      <ReconcileConflictDialog
+        conflict={conflict}
+        open={reconcileOpen}
+        onOpenChange={setReconcileOpen}
+      />
 
       {/* Metadata */}
       <Card>
