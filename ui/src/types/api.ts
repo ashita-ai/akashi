@@ -315,14 +315,11 @@ export type ConflictStatus = "open" | "resolved" | "false_positive";
 export type ConflictCategory = "factual" | "assessment" | "strategic" | "temporal";
 export type ConflictSeverity = "critical" | "high" | "medium" | "low";
 export type FalsePositiveLabel =
-  | "related_not_contradicting"
-  | "superseded"
-  | "different_scope"
-  | "wrong_agent"
-  | "other";
+  | "unrelated_false_positive"
+  | "related_not_contradicting";
 
 // Supersedes suggestion — mirrors model.SupersedesSuggestion from Go
-// with optional enriched decision fields when returned by GET /v1/supersedes-suggestions.
+// with enriched decision metadata returned by GET /v1/supersedes-suggestions.
 export interface SupersedesSuggestion {
   superseding_id: string;
   superseded_id: string;
@@ -334,6 +331,10 @@ export interface SupersedesSuggestion {
   recorded_at: string;
   agent_id?: string;
   decision_type?: string;
+  superseding_agent_id?: string;
+  superseded_agent_id?: string;
+  superseding_decision_type?: string;
+  superseded_decision_type?: string;
   superseding_outcome?: string;
   superseded_outcome?: string;
   superseding_run_id?: string;

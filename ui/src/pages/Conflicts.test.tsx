@@ -408,14 +408,14 @@ describe("Conflicts page", () => {
     await user.click(screen.getByRole("button", { name: /False Positive/i }));
 
     const labelSelect = screen.getByLabelText("False positive reason");
-    expect(labelSelect).toHaveValue("related_not_contradicting");
-    await user.selectOptions(labelSelect, "superseded");
+    expect(labelSelect).toHaveValue("unrelated_false_positive");
+    await user.selectOptions(labelSelect, "related_not_contradicting");
     await user.click(screen.getByRole("button", { name: /Save/i }));
 
     await waitFor(() => {
       expect(patchBody).toEqual({
         status: "false_positive",
-        false_positive_label: "superseded",
+        false_positive_label: "related_not_contradicting",
       });
     });
   });

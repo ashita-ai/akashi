@@ -127,14 +127,14 @@ describe("ConflictDetail page", () => {
     });
 
     const select = screen.getByLabelText("False positive reason");
-    expect(select).toHaveValue("related_not_contradicting");
-    await user.selectOptions(select, "different_scope");
+    expect(select).toHaveValue("unrelated_false_positive");
+    await user.selectOptions(select, "related_not_contradicting");
     await user.click(screen.getByRole("button", { name: /False Positive/i }));
 
     await waitFor(() => {
       expect(patchBody).toEqual({
         status: "false_positive",
-        false_positive_label: "different_scope",
+        false_positive_label: "related_not_contradicting",
       });
     });
   });

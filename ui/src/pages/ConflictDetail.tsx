@@ -104,7 +104,7 @@ export default function ConflictDetail() {
   const [resolveNote, setResolveNote] = useState("");
   const [resolveWinner, setResolveWinner] = useState<string | null>(null);
   const [falsePositiveLabel, setFalsePositiveLabel] =
-    useState<FalsePositiveLabel>("related_not_contradicting");
+    useState<FalsePositiveLabel>("unrelated_false_positive");
   const [reconcileOpen, setReconcileOpen] = useState(false);
   const [resolveError, setResolveError] = useState<string | null>(null);
 
@@ -128,7 +128,7 @@ export default function ConflictDetail() {
       queryClient.invalidateQueries({ queryKey: ["dashboard"] });
       setResolveNote("");
       setResolveWinner(null);
-      setFalsePositiveLabel("related_not_contradicting");
+      setFalsePositiveLabel("unrelated_false_positive");
       setResolveError(null);
     },
     onError: (err) => {

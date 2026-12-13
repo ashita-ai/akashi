@@ -121,6 +121,7 @@ func run() int {
 
 	// nil grantCache: no caching needed for single-user local mode.
 	mcpSrv := mcp.New(db, decisionSvc, nil, logger, version, 0.85, nil)
+	mcpSrv.SetAllowLocalGit(true)
 	mcpSrv.SetAutoAssessor(assessor)
 	mcpSrv.SetPendingAssessor(pendingAssess)
 

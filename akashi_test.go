@@ -236,3 +236,34 @@ func TestAppShutdown_ContinuesPhase3WhenBufferDrainFails(t *testing.T) {
 	assert.True(t, limiter.closed.Load(), "limiter.Close must still run after buffer drain error")
 	assert.True(t, otelClosed.Load(), "otelShutdown must still run after buffer drain error")
 }
+
+func TestNewBindingExtractor(t *testing.T) {
+	logger := discardLogger()
+
+	t.Run("disabled returns nil", func(t *testing.T) {
+		be := newBindingExtractor(config.Config{
+			ConflictBindingExtraction: false,
+			OpenAIAPIKey:              "sk-test",
+		}, logger)
+		assert.Nil(t, be)
+	})
+
+	t.Run("enabled without api key returns nil", func(t *testing.T) {
+		be := newBindingExtractor(config.Config{
+			ConflictBindingExtraction: true,
+		}, logger)
+		assert.Nil(t, be)
+	})
+
+	t.Run("enabled with api key returns OpenAI extractor", func(t *testing.T) {
+		be := newBindingExtractor(config.Config{
+			ConflictBindingExtraction: true,
+			ConflictBindingModel:      "gpt-5-mini",
+			ConflictLLMTimeout:        30 * time.Second,
+			OpenAIAPIKey:              "sk-test",
+		}, logger)
+		require.NotNil(t, be)
+		_, ok := be.(*conflicts.OpenAIBindingExtractor)
+		assert.True(t, ok)
+	})
+}

@@ -97,11 +97,8 @@ export const FALSE_POSITIVE_LABEL_OPTIONS: {
   value: FalsePositiveLabel;
   label: string;
 }[] = [
+  { value: "unrelated_false_positive", label: "Unrelated false positive" },
   { value: "related_not_contradicting", label: "Related, not contradicting" },
-  { value: "superseded", label: "Superseded" },
-  { value: "different_scope", label: "Different scope" },
-  { value: "wrong_agent", label: "Wrong agent" },
-  { value: "other", label: "Other" },
 ];
 
 export function ScoringMethodBadge({ method }: { method?: string | null }) {
@@ -638,6 +635,14 @@ function SupersedesSuggestionCard({
 }) {
   const decisionId = suggestion.superseding_id || suggestion.decision_id || "";
   const source = suggestion.suggested_by || suggestion.source || "detector";
+  const displayAgent =
+    suggestion.superseding_agent_id ||
+    suggestion.superseded_agent_id ||
+    suggestion.agent_id;
+  const displayDecisionType =
+    suggestion.superseding_decision_type ||
+    suggestion.superseded_decision_type ||
+    suggestion.decision_type;
 
   return (
     <Card>
@@ -645,17 +650,24 @@ function SupersedesSuggestionCard({
         <div className="flex items-start justify-between gap-4">
           <div className="space-y-1.5 min-w-0">
             <div className="flex items-center gap-2 flex-wrap">
-              {suggestion.agent_id && (
+              {displayAgent && (
                 <Badge variant="outline" className="font-mono text-xs">
-                  {suggestion.agent_id}
+                  {displayAgent}
                 </Badge>
               )}
-              {suggestion.decision_type && (
+              {suggestion.superseded_agent_id &&
+                suggestion.superseding_agent_id &&
+                suggestion.superseded_agent_id !== suggestion.superseding_agent_id && (
+                  <Badge variant="outline" className="font-mono text-xs">
+                    {suggestion.superseded_agent_id}
+                  </Badge>
+                )}
+              {displayDecisionType && (
                 <Badge
-                  variant={decisionTypeBadgeVariant(suggestion.decision_type)}
+                  variant={decisionTypeBadgeVariant(displayDecisionType)}
                   className="font-mono text-xs"
                 >
-                  {suggestion.decision_type}
+                  {displayDecisionType}
                 </Badge>
               )}
               <Badge
@@ -806,7 +818,7 @@ export default function Conflicts() {
   const [adjudicateNote, setAdjudicateNote] = useState("");
   const [adjudicateWinner, setAdjudicateWinner] = useState<string | null>(null);
   const [falsePositiveLabel, setFalsePositiveLabel] =
-    useState<FalsePositiveLabel>("related_not_contradicting");
+    useState<FalsePositiveLabel>("unrelated_false_positive");
   const [adjudicateError, setAdjudicateError] = useState<string | null>(null);
 
   const [reconcileTarget, setReconcileTarget] =
@@ -958,7 +970,7 @@ export default function Conflicts() {
     setAdjudicateStatus("resolved");
     setAdjudicateNote("");
     setAdjudicateWinner(null);
-    setFalsePositiveLabel("related_not_contradicting");
+    setFalsePositiveLabel("unrelated_false_positive");
     setAdjudicateError(null);
   }
 

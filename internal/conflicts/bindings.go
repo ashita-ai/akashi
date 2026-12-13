@@ -4,6 +4,7 @@ package conflicts
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -261,10 +262,16 @@ func (s *Scorer) scoreBindingsWithStore(ctx context.Context, store bindingStore,
 		if s.metrics.bindingConflicts != nil {
 			s.metrics.bindingConflicts.Add(ctx, 1)
 		}
-		notifyPayload := fmt.Sprintf(`{"source":"binding","org_id":"%s","conflict_id":"%s"}`,
-			orgID.String(), conflictID.String())
-		if err := store.Notify(ctx, storage.ChannelConflicts, notifyPayload); err != nil {
-			s.logger.Debug("conflict scorer: binding notify failed", "error", err)
+		if payloadBytes, err := json.Marshal(map[string]string{
+			"source":      "binding",
+			"org_id":      orgID.String(),
+			"conflict_id": conflictID.String(),
+			"agent_a":     conflict.AgentA,
+			"agent_b":     conflict.AgentB,
+		}); err == nil {
+			if err := store.Notify(ctx, storage.ChannelConflicts, string(payloadBytes)); err != nil {
+				s.logger.Debug("conflict scorer: binding notify failed", "error", err)
+			}
 		}
 		s.logger.Info("conflict scorer: binding conflict",
 			"scoring_method", conflict.ScoringMethod,

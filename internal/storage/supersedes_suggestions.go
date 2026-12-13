@@ -122,8 +122,8 @@ func (db *DB) ListPendingSupersedesSuggestions(ctx context.Context, orgID uuid.U
 	rows, err := db.pool.Query(ctx,
 		`SELECT ds.superseding_id, ds.superseded_id, ds.suggested_by,
 		        ds.suggested_confidence, ds.suggested_reason, ds.recorded_at,
-		        d_new.outcome, d_new.agent_id, d_new.decision_type,
-		        d_old.outcome, d_old.agent_id, d_old.decision_type
+		        d_new.outcome, d_new.agent_id, d_new.decision_type, d_new.run_id::text,
+		        d_old.outcome, d_old.agent_id, d_old.decision_type, d_old.run_id::text
 		 FROM decision_supersedes ds
 		 JOIN decisions d_new ON d_new.id = ds.superseding_id AND d_new.org_id = ds.org_id
 		 JOIN decisions d_old ON d_old.id = ds.superseded_id AND d_old.org_id = ds.org_id
@@ -147,8 +147,8 @@ func (db *DB) ListPendingSupersedesSuggestions(ctx context.Context, orgID uuid.U
 		if err := rows.Scan(
 			&s.SupersedingID, &s.SupersededID, &s.SuggestedBy,
 			&s.Confidence, &reason, &s.RecordedAt,
-			&s.SupersedingOutcome, &s.SupersedingAgentID, &s.SupersedingDecisionType,
-			&s.SupersededOutcome, &s.SupersededAgentID, &s.SupersededDecisionType,
+			&s.SupersedingOutcome, &s.SupersedingAgentID, &s.SupersedingDecisionType, &s.SupersedingRunID,
+			&s.SupersededOutcome, &s.SupersededAgentID, &s.SupersededDecisionType, &s.SupersededRunID,
 		); err != nil {
 			return nil, fmt.Errorf("storage: scan pending supersedes suggestion: %w", err)
 		}

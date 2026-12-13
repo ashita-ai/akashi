@@ -143,9 +143,11 @@ type SupersedesSuggestion struct {
 	SupersedingOutcome      string `json:"superseding_outcome,omitempty"`
 	SupersedingAgentID      string `json:"superseding_agent_id,omitempty"`
 	SupersedingDecisionType string `json:"superseding_decision_type,omitempty"`
+	SupersedingRunID        string `json:"superseding_run_id,omitempty"`
 	SupersededOutcome       string `json:"superseded_outcome,omitempty"`
 	SupersededAgentID       string `json:"superseded_agent_id,omitempty"`
 	SupersededDecisionType  string `json:"superseded_decision_type,omitempty"`
+	SupersededRunID         string `json:"superseded_run_id,omitempty"`
 }
 
 // CheckResponse is the response for POST /v1/check.

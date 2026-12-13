@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"strings"
 
@@ -95,8 +96,14 @@ func (h *Handlers) HandleAssessDecision(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
-	_ = h.db.Notify(r.Context(), storage.ChannelDecisions,
-		`{"source":"assess","decision_id":"`+decisionID.String()+`","org_id":"`+orgID.String()+`"}`)
+	if payloadBytes, err := json.Marshal(map[string]string{
+		"source":      "assess",
+		"decision_id": decisionID.String(),
+		"agent_id":    d.AgentID,
+		"org_id":      orgID.String(),
+	}); err == nil {
+		_ = h.db.Notify(r.Context(), storage.ChannelDecisions, string(payloadBytes))
+	}
 
 	writeJSON(w, r, http.StatusOK, result)
 }

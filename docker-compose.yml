@@ -73,6 +73,9 @@ services:
       # Max allowed |valid_from_a - valid_from_b| for pre-LLM conflict candidate pairs
       # per ADR-017 Decision 5 (0 = disabled; e.g. 72h).
       AKASHI_CONFLICT_MAX_GAP: ${AKASHI_CONFLICT_MAX_GAP:-0}
+      # Optional Claimify-style automatic write-time parameter binding extraction (#772).
+      AKASHI_CONFLICT_BINDING_EXTRACTION: ${AKASHI_CONFLICT_BINDING_EXTRACTION:-false}
+      AKASHI_CONFLICT_BINDING_MODEL: ${AKASHI_CONFLICT_BINDING_MODEL:-}
       # One-shot: clears open, non-gold-labelled conflicts and re-scores every
       # decision pair. Resolved/false_positive rows are preserved. Unset after use.
       AKASHI_FORCE_CONFLICT_RESCORE: ${AKASHI_FORCE_CONFLICT_RESCORE:-false}

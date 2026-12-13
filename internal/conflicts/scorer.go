@@ -6,6 +6,7 @@ package conflicts
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/fnv"
@@ -1397,14 +1398,21 @@ func (s *Scorer) persistConflictVerdict(
 	))
 	s.metrics.significanceDist.Record(ctx, sc.bestSig)
 
-	notifyPayload := `{"source":"scorer","org_id":"` + orgID.String() + `"}`
-	if c.ReopensResolutionID != nil {
-		notifyPayload = `{"source":"scorer","org_id":"` + orgID.String() +
-			`","event":"conflict_reopened","conflict_id":"` + conflictID.String() +
-			`","reopens_resolution_id":"` + c.ReopensResolutionID.String() + `"}`
+	notifyFields := map[string]string{
+		"source":      "scorer",
+		"org_id":      orgID.String(),
+		"conflict_id": conflictID.String(),
+		"agent_a":     c.AgentA,
+		"agent_b":     c.AgentB,
 	}
-	if err := s.db.Notify(ctx, storage.ChannelConflicts, notifyPayload); err != nil {
-		s.logger.Debug("conflict scorer: notify failed", "error", err)
+	if c.ReopensResolutionID != nil {
+		notifyFields["event"] = "conflict_reopened"
+		notifyFields["reopens_resolution_id"] = c.ReopensResolutionID.String()
+	}
+	if payloadBytes, err := json.Marshal(notifyFields); err == nil {
+		if err := s.db.Notify(ctx, storage.ChannelConflicts, string(payloadBytes)); err != nil {
+			s.logger.Debug("conflict scorer: notify failed", "error", err)
+		}
 	}
 	return true
 }

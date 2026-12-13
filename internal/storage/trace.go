@@ -344,7 +344,7 @@ func (db *DB) createTraceInTx(ctx context.Context, tx pgx.Tx, params CreateTrace
 	// A binding that outlived a rolled-back trace would claim a parameter no
 	// decision set, and would then conflict with real decisions forever.
 	if len(params.Bindings) > 0 {
-		columns := []string{"id", "decision_id", "org_id", "parameter", "parameter_key", "value", "value_key", "created_at"}
+		columns := []string{"id", "decision_id", "org_id", "parameter", "parameter_key", "value", "value_key", "provenance", "created_at"}
 		rows := make([][]any, len(params.Bindings))
 		for i, b := range params.Bindings {
 			if b.ParameterKey == "" || b.ValueKey == "" {
@@ -355,7 +355,11 @@ func (db *DB) createTraceInTx(ctx context.Context, tx pgx.Tx, params CreateTrace
 			if id == uuid.Nil {
 				id = uuid.New()
 			}
-			rows[i] = []any{id, d.ID, params.OrgID, b.Parameter, b.ParameterKey, b.Value, b.ValueKey, now}
+			provenance := b.Provenance
+			if provenance == "" {
+				provenance = model.BindingProvenanceDeclared
+			}
+			rows[i] = []any{id, d.ID, params.OrgID, b.Parameter, b.ParameterKey, b.Value, b.ValueKey, provenance, now}
 		}
 		copyCtx, copyCancel := context.WithTimeout(ctx, 30*time.Second)
 		_, err := tx.CopyFrom(copyCtx, pgx.Identifier{"decision_bindings"}, columns, pgx.CopyFromRows(rows))

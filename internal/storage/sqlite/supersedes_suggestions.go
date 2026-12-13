@@ -148,8 +148,8 @@ func (l *LiteDB) ListPendingSupersedesSuggestions(ctx context.Context, orgID uui
 	rows, err := l.db.QueryContext(ctx,
 		`SELECT ds.superseding_id, ds.superseded_id, ds.suggested_by,
 		        ds.suggested_confidence, ds.suggested_reason, ds.recorded_at,
-		        d_new.outcome, d_new.agent_id, d_new.decision_type,
-		        d_old.outcome, d_old.agent_id, d_old.decision_type
+		        d_new.outcome, d_new.agent_id, d_new.decision_type, d_new.run_id,
+		        d_old.outcome, d_old.agent_id, d_old.decision_type, d_old.run_id
 		 FROM decision_supersedes ds
 		 JOIN decisions d_new ON d_new.id = ds.superseding_id AND d_new.org_id = ds.org_id
 		 JOIN decisions d_old ON d_old.id = ds.superseded_id AND d_old.org_id = ds.org_id
@@ -176,8 +176,8 @@ func (l *LiteDB) ListPendingSupersedesSuggestions(ctx context.Context, orgID uui
 		)
 		if err := rows.Scan(
 			&supID, &subID, &suggestedBy, &conf, &reason, &recordedAt,
-			&s.SupersedingOutcome, &s.SupersedingAgentID, &s.SupersedingDecisionType,
-			&s.SupersededOutcome, &s.SupersededAgentID, &s.SupersededDecisionType,
+			&s.SupersedingOutcome, &s.SupersedingAgentID, &s.SupersedingDecisionType, &s.SupersedingRunID,
+			&s.SupersededOutcome, &s.SupersededAgentID, &s.SupersededDecisionType, &s.SupersededRunID,
 		); err != nil {
 			return nil, fmt.Errorf("sqlite: scan pending supersedes suggestion: %w", err)
 		}
