@@ -257,12 +257,14 @@ func (s *Scorer) registerMetrics() {
 	if err != nil {
 		s.logger.Warn("conflicts: failed to create akashi.conflicts.supersession_suppressed metric", "error", err)
 		s.metrics.supersessionSuppressed, _ = meter.Int64Counter("akashi.conflicts.supersession_suppressed.fallback")
+	}
 
-		s.metrics.bindingConflicts, err = meter.Int64Counter("akashi.conflicts.binding_conflicts",
-			metric.WithDescription("Conflicts found by joining declared parameter bindings rather than by scoring text. These carry no false-positive rate, so they are counted separately from judge verdicts."))
-		if err != nil {
-			s.metrics.bindingConflicts, _ = meter.Int64Counter("akashi.conflicts.binding_conflicts.fallback")
-		}
+	s.metrics.bindingConflicts, err = meter.Int64Counter("akashi.conflicts.binding_conflicts",
+		metric.WithDescription("Conflicts found by joining declared parameter bindings rather than by scoring text. These carry no false-positive rate, so they are counted separately from judge verdicts."),
+	)
+	if err != nil {
+		s.logger.Warn("conflicts: failed to create akashi.conflicts.binding_conflicts metric", "error", err)
+		s.metrics.bindingConflicts, _ = meter.Int64Counter("akashi.conflicts.binding_conflicts.fallback")
 	}
 
 	s.metrics.supersessionSideMissing, err = meter.Int64Counter("akashi.conflicts.supersession_side_missing",
