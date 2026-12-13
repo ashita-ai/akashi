@@ -1419,15 +1419,33 @@ func TestResolveProjectFilter(t *testing.T) {
 		assert.Nil(t, result)
 	})
 
+	t.Run("default remote server ignores cwd and falls through to repo_url", func(t *testing.T) {
+		ctx := adminCtx()
+		dir := makeGitRepo(t, "git@github.com:cwd-ignored/cwd-repo.git")
+		req := mcplib.CallToolRequest{
+			Params: mcplib.CallToolParams{
+				Arguments: map[string]any{
+					"cwd":      dir,
+					"repo_url": "https://github.com/ArdentAILabs/url-repo.git",
+				},
+			},
+		}
+		result := testServer.resolveProjectFilter(ctx, req)
+		require.NotNil(t, result)
+		assert.Equal(t, "url-repo", *result, "remote server with allowLocalGit=false must not probe cwd")
+	})
+
 	t.Run("cwd fallback when no explicit project or roots", func(t *testing.T) {
 		ctx := adminCtx()
+		localServer := New(testDB, testSvc, nil, testutil.TestLogger(), "test", 0.85, nil)
+		localServer.SetAllowLocalGit(true)
 		dir := makeGitRepo(t, "git@github.com:ArdentAILabs/mono.git")
 		req := mcplib.CallToolRequest{
 			Params: mcplib.CallToolParams{
 				Arguments: map[string]any{"cwd": dir},
 			},
 		}
-		result := testServer.resolveProjectFilter(ctx, req)
+		result := localServer.resolveProjectFilter(ctx, req)
 		require.NotNil(t, result)
 		assert.Equal(t, "mono", *result)
 	})
@@ -1446,8 +1464,10 @@ func TestResolveProjectFilter(t *testing.T) {
 		assert.Equal(t, "mono", *result)
 	})
 
-	t.Run("cwd takes precedence over repo_url", func(t *testing.T) {
+	t.Run("cwd takes precedence over repo_url when local git enabled", func(t *testing.T) {
 		ctx := adminCtx()
+		localServer := New(testDB, testSvc, nil, testutil.TestLogger(), "test", 0.85, nil)
+		localServer.SetAllowLocalGit(true)
 		dir := makeGitRepo(t, "git@github.com:cwd-wins/cwd-repo.git")
 		req := mcplib.CallToolRequest{
 			Params: mcplib.CallToolParams{
@@ -1457,9 +1477,9 @@ func TestResolveProjectFilter(t *testing.T) {
 				},
 			},
 		}
-		result := testServer.resolveProjectFilter(ctx, req)
+		result := localServer.resolveProjectFilter(ctx, req)
 		require.NotNil(t, result)
-		assert.Equal(t, "cwd-repo", *result, "cwd should beat repo_url when both are set")
+		assert.Equal(t, "cwd-repo", *result, "cwd should beat repo_url when both are set and local git is enabled")
 	})
 
 	t.Run("non-git cwd falls through to repo_url", func(t *testing.T) {
@@ -4032,7 +4052,10 @@ func TestHandleTrace_CwdRescuesHallucinatedProject(t *testing.T) {
 	hallucinated := "wrong-" + uuid.New().String()[:8]
 	dir := makeGitRepo(t, "git@github.com:ArdentAILabs/"+canonical+".git")
 
-	result, err := testServer.handleTrace(ctx, traceRequest(map[string]any{
+	localServer := New(testDB, testSvc, nil, testutil.TestLogger(), "test", 0.85, nil)
+	localServer.SetAllowLocalGit(true)
+
+	result, err := localServer.handleTrace(ctx, traceRequest(map[string]any{
 		"agent_id":      agentID,
 		"decision_type": "architecture",
 		"outcome":       "cwd rescue test decision",
@@ -4102,11 +4125,12 @@ func TestHandleTrace_UnknownProjectErrorSuggestsCwd(t *testing.T) {
 	agentID := "unk-err-" + uuid.New().String()[:8]
 	_, _ = testSvc.ResolveOrCreateAgent(ctx, uuid.Nil, agentID, model.RoleAdmin, nil)
 
-	// Seed via cwd so the org has at least one known project regardless of
-	// test ordering. mustTrace would fail here because its default project
-	// "test-project" isn't guaranteed to exist as a canonical name yet.
+	// Seed via cwd on a local-git-enabled server so the org has at least one
+	// known project regardless of test ordering.
+	localServer := New(testDB, testSvc, nil, testutil.TestLogger(), "test", 0.85, nil)
+	localServer.SetAllowLocalGit(true)
 	seedDir := makeGitRepo(t, "git@github.com:seed-org/seedrepo.git")
-	seedResp, seedErr := testServer.handleTrace(ctx, mcplib.CallToolRequest{
+	seedResp, seedErr := localServer.handleTrace(ctx, mcplib.CallToolRequest{
 		Params: mcplib.CallToolParams{
 			Name: "akashi_trace",
 			Arguments: map[string]any{
@@ -4148,10 +4172,11 @@ func TestHandleTrace_UnknownProjectErrorSuggestsCanonical(t *testing.T) {
 	_, _ = testSvc.ResolveOrCreateAgent(ctx, uuid.Nil, agentID, model.RoleAdmin, nil)
 
 	// Seed a canonical project named exactly "mono" (the basename the
-	// suggester should derive from "ardent-mono"). We fake-create the
-	// repo so the cwd path establishes "mono" as a known project.
+	// suggester should derive from "ardent-mono").
+	localServer := New(testDB, testSvc, nil, testutil.TestLogger(), "test", 0.85, nil)
+	localServer.SetAllowLocalGit(true)
 	seedDir := makeGitRepo(t, "git@github.com:seed-org/mono.git")
-	seedResp, seedErr := testServer.handleTrace(ctx, mcplib.CallToolRequest{
+	seedResp, seedErr := localServer.handleTrace(ctx, mcplib.CallToolRequest{
 		Params: mcplib.CallToolParams{
 			Name: "akashi_trace",
 			Arguments: map[string]any{

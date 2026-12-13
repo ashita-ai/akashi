@@ -591,16 +591,19 @@ func (s *Server) resolveProjectFilter(ctx context.Context, request mcplib.CallTo
 		return &explicit
 	}
 	// Auto-detect: MCP roots first (server-initiated), then client-provided
-	// cwd (server runs git), then repo_url (server parses the URL). All three
-	// are server-verified — none trusts a raw project string from the agent.
-	if roots := s.requestRoots(ctx); len(roots) > 0 {
-		if project := inferProjectFromRootsWithGit(roots); project != "" {
-			return &project
+	// cwd (server runs git only when local git probing is enabled), then
+	// repo_url (server parses the URL). All three are server-verified — none
+	// trusts a raw project string from the agent.
+	if s.allowLocalGit {
+		if roots := s.requestRoots(ctx); len(roots) > 0 {
+			if project := s.localInferProjectFromRootsWithGit(ctx, roots); project != "" {
+				return &project
+			}
 		}
-	}
-	if cwd := request.GetString("cwd", ""); cwd != "" {
-		if project := gitRepoName(cwd); project != "" {
-			return &project
+		if cwd := request.GetString("cwd", ""); cwd != "" {
+			if project := s.localGitRepoName(ctx, cwd); project != "" {
+				return &project
+			}
 		}
 	}
 	if repoURL := request.GetString("repo_url", ""); repoURL != "" {
@@ -1182,10 +1185,10 @@ func (s *Server) buildTraceContext(ctx context.Context, orgID uuid.UUID, claims 
 		if uris := rootURIs(roots); len(uris) > 0 {
 			serverCtx["roots"] = uris
 		}
-		if project := inferProjectFromRootsWithGit(roots); project != "" {
+		if project := s.localInferProjectFromRootsWithGit(ctx, roots); project != "" {
 			serverCtx["project"] = project
 		}
-		if branch := gitBranchFromRoots(roots); branch != "" {
+		if branch := s.localGitBranchFromRoots(ctx, roots); branch != "" {
 			serverCtx["git_branch"] = branch
 		}
 	}
@@ -1193,11 +1196,11 @@ func (s *Server) buildTraceContext(ctx context.Context, orgID uuid.UUID, claims 
 	// Fallback inference when MCP roots didn't yield a project.
 	if _, hasProject := serverCtx["project"]; !hasProject {
 		if cwd := request.GetString("cwd", ""); cwd != "" {
-			if project := gitRepoName(cwd); project != "" {
+			if project := s.localGitRepoName(ctx, cwd); project != "" {
 				serverCtx["project"] = project
 			}
 			if _, hasBranch := serverCtx["git_branch"]; !hasBranch {
-				if branch := gitBranch(cwd); branch != "" {
+				if branch := s.localGitBranch(ctx, cwd); branch != "" {
 					serverCtx["git_branch"] = branch
 				}
 			}
