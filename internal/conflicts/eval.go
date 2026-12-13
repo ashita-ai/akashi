@@ -13,11 +13,13 @@ type EvalPair struct {
 	Label                string        // Human-readable label for this pair.
 	Input                ValidateInput // The input to the validator.
 	ExpectedRelationship string        // Expected classification: contradiction, complementary, refinement, supersession, unrelated.
+	ScoringMethod        string        // Optional originating scoring_method channel (e.g. llm_v2, binding_v1, binding_extracted_v1).
 }
 
 // EvalResult holds the outcome of evaluating a single pair.
 type EvalResult struct {
 	Label                string `json:"label"`
+	ScoringMethod        string `json:"scoring_method,omitempty"`
 	ExpectedRelationship string `json:"expected_relationship"`
 	ActualRelationship   string `json:"actual_relationship"`
 	Correct              bool   `json:"correct"`

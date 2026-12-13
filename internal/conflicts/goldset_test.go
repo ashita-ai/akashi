@@ -90,6 +90,7 @@ func TestLoadGoldPairs_PopulatesProductionEnrichmentFields(t *testing.T) {
 					ctxB,
 					true,
 					0.25, // outcome_divergence → OutcomeSimilarity = 0.75
+					"binding_extracted_v1",
 				},
 			},
 		},
@@ -110,4 +111,5 @@ func TestLoadGoldPairs_PopulatesProductionEnrichmentFields(t *testing.T) {
 	assert.Equal(t, []string{"ARD-1001"}, in.TicketRefsB)
 	assert.True(t, in.PrecedentLinked)
 	assert.InDelta(t, 0.75, in.OutcomeSimilarity, 1e-9)
+	assert.Equal(t, "binding_extracted_v1", pairs[0].ScoringMethod)
 }

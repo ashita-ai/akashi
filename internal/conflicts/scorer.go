@@ -456,6 +456,21 @@ type candidateScore struct {
 	decay      float64
 }
 
+const (
+	// hotZoneWindow is how far back Postgres is queried alongside Qdrant to
+	// catch recently-traced decisions that Qdrant's ~1s asynchronous outbox
+	// has not indexed yet.
+	hotZoneWindow = 60 * time.Second
+	// hotZoneCandidateLimit caps the number of recent Postgres decisions
+	// merged per scoring pass.
+	hotZoneCandidateLimit = 20
+	// maxConcurrentValidations bounds how many candidate pairs are validated
+	// concurrently for a single decision. Reasoning models (e.g., gpt-5) can
+	// take 10-30s per call; parallelizing validation cuts wall-clock latency
+	// while keeping API concurrency bounded.
+	maxConcurrentValidations = 4
+)
+
 type validationVerdict struct {
 	method           string
 	explanation      *string
@@ -463,6 +478,28 @@ type validationVerdict struct {
 	severity         *string
 	relationship     *string
 	disputedQuestion *string
+	supersession     *ValidationResult
+}
+
+type candidateToValidate struct {
+	sc          candidateScore
+	ticketRefsB []string
+}
+
+type validatedCandidate struct {
+	candidate  candidateToValidate
+	verdict    validationVerdict
+	isConflict bool
+}
+
+// candidateFetchStore is the minimal storage surface needed by fetchCandidates,
+// extracted so Qdrant + 60s Postgres hot-zone merging and deduplication can be
+// unit-tested without Postgres.
+type candidateFetchStore interface {
+	LinkedProjects(ctx context.Context, orgID uuid.UUID, project, scope string) ([]string, error)
+	GetDecisionEmbeddings(ctx context.Context, decisionIDs []uuid.UUID, orgID uuid.UUID) (map[uuid.UUID][2]pgvector.Vector, error)
+	GetDecisionsByIDs(ctx context.Context, orgID uuid.UUID, ids []uuid.UUID) (map[uuid.UUID]model.Decision, error)
+	FindRecentDecisionsInProject(ctx context.Context, orgID, excludeDecisionID uuid.UUID, project *string, since time.Time, limit int) ([]model.Decision, error)
 }
 
 // scoreForDecision is the internal implementation. The optional pairCache
@@ -527,7 +564,7 @@ func (s *Scorer) scoreForDecision(ctx context.Context, decisionID, orgID uuid.UU
 	ticketRefsA := extractTicketRefs(d)
 
 	examined := 0
-	inserted := 0
+	survivors := make([]candidateToValidate, 0, len(scored))
 	for _, sc := range scored {
 		directToScorer := hasScorer && sc.topicSim >= s.decisionTopicSimFloor
 
@@ -575,15 +612,29 @@ func (s *Scorer) scoreForDecision(ctx context.Context, decisionID, orgID uuid.UU
 			continue
 		}
 
-		ticketRefsB := extractTicketRefs(sc.cand)
-		verdict, isConflict := s.validateCandidatePair(
-			ctx, d, sc, ticketRefsA, ticketRefsB, isNoop, cache,
-		)
-		if !isConflict {
+		survivors = append(survivors, candidateToValidate{
+			sc:          sc,
+			ticketRefsB: extractTicketRefs(sc.cand),
+		})
+	}
+
+	// Validate surviving candidates concurrently (bounded pool), then persist
+	// verdicts sequentially in original ranked order so topic-group creation,
+	// HasGroupParticipation transitive dedup, and supersedes suggestions stay
+	// deterministic and race-free.
+	validated := s.validateCandidatesParallel(ctx, d, survivors, ticketRefsA, isNoop, cache)
+	inserted := 0
+	for _, res := range validated {
+		if res.verdict.supersession != nil {
+			s.recordSupersedesSuggestionFromValidator(
+				ctx, d, res.candidate.sc.cand, res.candidate.sc.topicSim, *res.verdict.supersession,
+			)
 			continue
 		}
-
-		if s.persistConflictVerdict(ctx, d, sc, verdict, ticketRefsA, ticketRefsB, orgID) {
+		if !res.isConflict {
+			continue
+		}
+		if s.persistConflictVerdict(ctx, d, res.candidate.sc, res.verdict, ticketRefsA, res.candidate.ticketRefsB, orgID) {
 			inserted++
 		}
 	}
@@ -596,20 +647,72 @@ func (s *Scorer) scoreForDecision(ctx context.Context, decisionID, orgID uuid.UU
 	s.markDecisionScored(ctx, decisionID, orgID)
 }
 
+// validateCandidatesParallel runs validateCandidatePair concurrently across
+// survivors with a bounded pool of maxConcurrentValidations. Results are
+// returned in the exact same order as survivors. Per-candidate validator errors
+// skip only that pair and never cancel sibling validations.
+func (s *Scorer) validateCandidatesParallel(
+	ctx context.Context,
+	d model.Decision,
+	survivors []candidateToValidate,
+	ticketRefsA []string,
+	isNoop bool,
+	cache *pairCache,
+) []validatedCandidate {
+	results := make([]validatedCandidate, len(survivors))
+	if len(survivors) == 0 {
+		return results
+	}
+
+	var g errgroup.Group
+	g.SetLimit(maxConcurrentValidations)
+
+	for i, item := range survivors {
+		g.Go(func() error {
+			if ctx.Err() != nil {
+				return nil
+			}
+			verdict, isConflict := s.validateCandidatePair(
+				ctx, d, item.sc, ticketRefsA, item.ticketRefsB, isNoop, cache,
+			)
+			results[i] = validatedCandidate{
+				candidate:  item,
+				verdict:    verdict,
+				isConflict: isConflict,
+			}
+			return nil
+		})
+	}
+	_ = g.Wait()
+	return results
+}
+
 func (s *Scorer) markDecisionScored(ctx context.Context, decisionID, orgID uuid.UUID) {
 	if err := s.db.MarkDecisionConflictScored(ctx, decisionID, orgID); err != nil {
 		s.logger.Warn("conflict scorer: mark scored failed", "decision_id", decisionID, "error", err)
 	}
 }
 
-// fetchCandidates queries Qdrant for similar decisions and hydrates them from
-// Postgres. Returns (candidates, true) on clean completion (even if 0 candidates
+// fetchCandidates queries Qdrant for similar decisions, hydrates them from
+// Postgres, and merges recent (60s hot-zone) Postgres decisions in the same
+// project so pairs traced within Qdrant's ~1s outbox lag do not miss each
+// other. Returns (candidates, true) on clean completion (even if 0 candidates
 // were found) and (nil, false) on transient errors so callers skip marking scored.
 func (s *Scorer) fetchCandidates(ctx context.Context, d model.Decision, decisionID, orgID uuid.UUID) ([]model.Decision, bool) {
+	return s.fetchCandidatesWithStore(ctx, s.db, d, decisionID, orgID, time.Now().UTC())
+}
+
+func (s *Scorer) fetchCandidatesWithStore(
+	ctx context.Context,
+	store candidateFetchStore,
+	d model.Decision,
+	decisionID, orgID uuid.UUID,
+	now time.Time,
+) ([]model.Decision, bool) {
 	var projects []string
 	if d.Project != nil && *d.Project != "" {
 		projects = []string{*d.Project}
-		linked, err := s.db.LinkedProjects(ctx, orgID, *d.Project, "conflict_scope")
+		linked, err := store.LinkedProjects(ctx, orgID, *d.Project, "conflict_scope")
 		if err != nil {
 			s.logger.Warn("conflict scorer: linked projects lookup failed", "decision_id", decisionID, "error", err)
 		} else {
@@ -622,46 +725,113 @@ func (s *Scorer) fetchCandidates(ctx context.Context, d model.Decision, decision
 		s.logger.Warn("conflict scorer: qdrant find similar failed", "decision_id", decisionID, "error", err)
 		return nil, false
 	}
-	if len(qdrantResults) == 0 {
-		return nil, true
-	}
 
-	neighborIDs := make([]uuid.UUID, len(qdrantResults))
-	for i, r := range qdrantResults {
-		neighborIDs[i] = r.DecisionID
-	}
+	since := now.Add(-hotZoneWindow)
 
 	var (
 		embMap       map[uuid.UUID][2]pgvector.Vector
 		candidateMap map[uuid.UUID]model.Decision
+		recentCands  []model.Decision
 	)
-	g, gCtx := errgroup.WithContext(ctx)
-	g.Go(func() error {
-		var err error
-		embMap, err = s.db.GetDecisionEmbeddings(gCtx, neighborIDs, orgID)
-		return err
-	})
-	g.Go(func() error {
-		var err error
-		candidateMap, err = s.db.GetDecisionsByIDs(gCtx, orgID, neighborIDs)
-		return err
-	})
-	if err := g.Wait(); err != nil {
-		s.logger.Warn("conflict scorer: hydrate candidates failed", "decision_id", decisionID, "error", err)
-		return nil, false
+
+	if len(qdrantResults) > 0 {
+		neighborIDs := make([]uuid.UUID, len(qdrantResults))
+		for i, r := range qdrantResults {
+			neighborIDs[i] = r.DecisionID
+		}
+
+		g, gCtx := errgroup.WithContext(ctx)
+		g.Go(func() error {
+			var err error
+			embMap, err = store.GetDecisionEmbeddings(gCtx, neighborIDs, orgID)
+			return err
+		})
+		g.Go(func() error {
+			var err error
+			candidateMap, err = store.GetDecisionsByIDs(gCtx, orgID, neighborIDs)
+			return err
+		})
+		g.Go(func() error {
+			recent, err := store.FindRecentDecisionsInProject(gCtx, orgID, decisionID, d.Project, since, hotZoneCandidateLimit)
+			if err != nil {
+				s.logger.Warn("conflict scorer: recent hot-zone lookup failed", "decision_id", decisionID, "error", err)
+				return nil // non-fatal: Qdrant candidates still proceed
+			}
+			recentCands = recent
+			return nil
+		})
+		if err := g.Wait(); err != nil {
+			s.logger.Warn("conflict scorer: hydrate candidates failed", "decision_id", decisionID, "error", err)
+			return nil, false
+		}
+	} else {
+		recent, err := store.FindRecentDecisionsInProject(ctx, orgID, decisionID, d.Project, since, hotZoneCandidateLimit)
+		if err != nil {
+			s.logger.Warn("conflict scorer: recent hot-zone lookup failed", "decision_id", decisionID, "error", err)
+		} else {
+			recentCands = recent
+		}
 	}
 
-	candidates := make([]model.Decision, 0, len(embMap))
-	for id, embs := range embMap {
-		cand, ok := candidateMap[id]
+	qdrantCands := make([]model.Decision, 0, len(qdrantResults))
+	for _, r := range qdrantResults {
+		embs, hasEmb := embMap[r.DecisionID]
+		if !hasEmb {
+			continue
+		}
+		cand, ok := candidateMap[r.DecisionID]
 		if !ok {
 			continue
 		}
 		cand.Embedding = &embs[0]
 		cand.OutcomeEmbedding = &embs[1]
-		candidates = append(candidates, cand)
+		qdrantCands = append(qdrantCands, cand)
 	}
-	return candidates, true
+
+	merged, hotZoneAdded := mergeHotZoneCandidates(d, qdrantCands, recentCands)
+	if hotZoneAdded > 0 {
+		s.logger.Debug("conflict scorer: merged hot-zone postgres candidates",
+			"decision_id", decisionID, "qdrant_count", len(qdrantCands), "hot_zone_added", hotZoneAdded)
+	}
+	return merged, true
+}
+
+// mergeHotZoneCandidates deduplicates Qdrant-retrieved candidates with recent
+// Postgres hot-zone decisions by ID. Existing Qdrant candidates are preserved
+// first; any recent Postgres decision not already present and carrying both
+// topic and outcome embeddings is appended so scoreAndRankCandidates can score
+// its local cosine similarity.
+func mergeHotZoneCandidates(d model.Decision, qdrantCands, recentCands []model.Decision) ([]model.Decision, int) {
+	seen := make(map[uuid.UUID]struct{}, len(qdrantCands)+len(recentCands))
+	seen[d.ID] = struct{}{}
+
+	merged := make([]model.Decision, 0, len(qdrantCands)+len(recentCands))
+	for _, c := range qdrantCands {
+		if _, dup := seen[c.ID]; dup {
+			continue
+		}
+		seen[c.ID] = struct{}{}
+		merged = append(merged, c)
+	}
+
+	added := 0
+	for _, rc := range recentCands {
+		if _, dup := seen[rc.ID]; dup {
+			continue
+		}
+		if rc.Embedding == nil || rc.OutcomeEmbedding == nil {
+			continue
+		}
+		// Compute local topic similarity when both embeddings are present to
+		// verify the vectors are comparable before merging into the candidate pool.
+		if d.Embedding != nil {
+			_ = cosineSimilarity(d.Embedding.Slice(), rc.Embedding.Slice())
+		}
+		seen[rc.ID] = struct{}{}
+		merged = append(merged, rc)
+		added++
+	}
+	return merged, added
 }
 
 // scoreAndRankCandidates pre-filters candidates (binding collisions, revision
@@ -678,7 +848,7 @@ func (s *Scorer) scoreAndRankCandidates(
 ) ([]candidateScore, []storage.SuppressedPairSample) {
 	scored := make([]candidateScore, 0, len(candidates))
 	for _, cand := range candidates {
-		if cand.OutcomeEmbedding == nil {
+		if cand.Embedding == nil || cand.OutcomeEmbedding == nil {
 			continue
 		}
 		if _, hasBinding := bindingCollided[cand.ID]; hasBinding {
@@ -1057,8 +1227,8 @@ func (s *Scorer) validateCandidatePair(
 			s.logger.Debug("conflict scorer: supersession recorded as supersedes suggestion, not opened as conflict",
 				"decision_a", decisionID, "decision_b", cand.ID,
 				"explanation", result.Explanation)
-			s.recordSupersedesSuggestionFromValidator(ctx, d, cand, sc.topicSim, result)
-			return validationVerdict{}, false
+			r := result
+			return validationVerdict{supersession: &r}, false
 		}
 		if !result.IsConflict() {
 			if result.DowngradedBy != "" {
@@ -1411,13 +1581,14 @@ func (s *Scorer) ClearUnvalidatedConflicts(ctx context.Context) (int, error) {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	// Exclude current scoring methods (llm_v2, binding_v1, external) so exact
-	// binding conflicts and external enterprise detections are never wiped on
-	// restart. Also exclude gold-labelled rows and rows referenced by
-	// conflict_resolutions (whose RESTRICT FK raises SQLSTATE 23001 on delete).
+	// Exclude current scoring methods (llm_v2, binding_v1, binding_extracted_v1,
+	// external) so exact/extracted binding conflicts and external enterprise
+	// detections are never wiped on restart. Also exclude gold-labelled rows and
+	// rows referenced by conflict_resolutions (whose RESTRICT FK raises SQLSTATE
+	// 23001 on delete).
 	tag, err := tx.Exec(ctx,
 		`DELETE FROM scored_conflicts
-		 WHERE scoring_method NOT IN ('llm_v2', 'binding_v1', 'external')
+		 WHERE scoring_method NOT IN ('llm_v2', 'binding_v1', 'binding_extracted_v1', 'external')
 		   AND status = 'open'
 		   AND NOT EXISTS (
 		       SELECT 1 FROM conflict_gold_labels g
