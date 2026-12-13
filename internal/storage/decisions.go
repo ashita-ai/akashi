@@ -1502,7 +1502,8 @@ func containsStr(slice []string, s string) bool {
 }
 
 // FindUnembeddedDecisions returns active decisions that have no embedding vector,
-// ordered oldest-first so the backfill processes them chronologically.
+// ordered newest-first so recent decisions become searchable and conflict-scorable
+// immediately even while draining a large outage backlog.
 // SECURITY: Intentionally global — background backfill across all orgs. Each
 // returned row includes OrgID for downstream scoping (BackfillEmbedding).
 func (db *DB) FindUnembeddedDecisions(ctx context.Context, limit int) ([]UnembeddedDecision, error) {
@@ -1517,7 +1518,7 @@ func (db *DB) FindUnembeddedDecisions(ctx context.Context, limit int) ([]Unembed
 		       SELECT 1 FROM decision_erasures de
 		       WHERE de.decision_id = d.id AND de.org_id = d.org_id
 		   )
-		 ORDER BY d.valid_from ASC
+		 ORDER BY d.valid_from DESC
 		 LIMIT $1`, limit)
 	if err != nil {
 		return nil, fmt.Errorf("storage: find unembedded decisions: %w", err)
@@ -1557,7 +1558,7 @@ func (db *DB) BackfillEmbedding(ctx context.Context, id, orgID uuid.UUID, emb pg
 }
 
 // FindDecisionsMissingOutcomeEmbedding returns active decisions that have
-// embedding but no outcome_embedding (for backfilling Option B).
+// embedding but no outcome_embedding (for backfilling Option B), ordered newest-first.
 // SECURITY: Intentionally global — background backfill across all orgs. Each
 // returned row includes OrgID for downstream scoping (BackfillOutcomeEmbedding).
 func (db *DB) FindDecisionsMissingOutcomeEmbedding(ctx context.Context, limit int) ([]UnembeddedDecision, error) {
@@ -1572,7 +1573,7 @@ func (db *DB) FindDecisionsMissingOutcomeEmbedding(ctx context.Context, limit in
 		       SELECT 1 FROM decision_erasures de
 		       WHERE de.decision_id = d.id AND de.org_id = d.org_id
 		   )
-		 ORDER BY d.valid_from ASC
+		 ORDER BY d.valid_from DESC
 		 LIMIT $1`, limit)
 	if err != nil {
 		return nil, fmt.Errorf("storage: find decisions missing outcome embedding: %w", err)

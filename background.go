@@ -50,46 +50,47 @@ func (a *App) safeRun(ctx context.Context, name string, fn func(ctx context.Cont
 	fn(ctx)
 }
 
-// startupEmbeddingBackfill runs the non-fatal startup backfills (decision
-// embeddings, outcome embeddings, and claims) inside a cancellable background
-// goroutine tracked by bgLoops rather than blocking New() indefinitely.
+// startupEmbeddingBackfill drains pending decision embeddings, outcome
+// embeddings, and claims in bounded batches at startup, then sweeps periodically
+// so an outage or API-key-rotation backlog drains to zero without blocking New().
 func (a *App) startupEmbeddingBackfill(ctx context.Context) {
-	a.safeRun(ctx, "startupEmbeddingBackfill", func(ctx context.Context) {
-		const stepTimeout = 30 * time.Second
+	a.safeRun(ctx, "embeddingBackfill", a.sweepEmbeddingBackfill)
+	a.runLoop(ctx, "embeddingBackfill", 5*time.Minute, a.sweepEmbeddingBackfill)
+}
 
-		if ctx.Err() != nil {
-			return
-		}
-		embCtx, embCancel := context.WithTimeout(ctx, stepTimeout)
-		if n, err := a.decisionSvc.BackfillEmbeddings(embCtx, 500); err != nil {
-			a.logger.Warn("embedding backfill failed", "error", err)
-		} else if n > 0 {
-			a.logger.Info("embedding backfill complete", "count", n)
-		}
-		embCancel()
+func (a *App) sweepEmbeddingBackfill(ctx context.Context) {
+	const (
+		batchSize    = 100
+		maxBatches   = 100
+		batchTimeout = 2 * time.Minute
+	)
 
-		if ctx.Err() != nil {
-			return
+	drain := func(label string, fn func(context.Context, int) (int, error)) {
+		total := 0
+		for range maxBatches {
+			if ctx.Err() != nil {
+				return
+			}
+			bCtx, cancel := context.WithTimeout(ctx, batchTimeout)
+			n, err := fn(bCtx, batchSize)
+			cancel()
+			if err != nil {
+				a.logger.Warn(label+" backfill failed", "error", err, "processed_so_far", total)
+				return
+			}
+			total += n
+			if n < batchSize {
+				break
+			}
 		}
-		outCtx, outCancel := context.WithTimeout(ctx, stepTimeout)
-		if n, err := a.decisionSvc.BackfillOutcomeEmbeddings(outCtx, 500); err != nil {
-			a.logger.Warn("outcome embedding backfill failed", "error", err)
-		} else if n > 0 {
-			a.logger.Info("outcome embedding backfill complete", "count", n)
+		if total > 0 {
+			a.logger.Info(label+" backfill complete", "count", total)
 		}
-		outCancel()
+	}
 
-		if ctx.Err() != nil {
-			return
-		}
-		claimCtx, claimCancel := context.WithTimeout(ctx, stepTimeout)
-		if n, err := a.decisionSvc.BackfillClaims(claimCtx, 500); err != nil {
-			a.logger.Warn("claims backfill failed", "error", err)
-		} else if n > 0 {
-			a.logger.Info("claims backfill complete", "count", n)
-		}
-		claimCancel()
-	})
+	drain("embedding", a.decisionSvc.BackfillEmbeddings)
+	drain("outcome embedding", a.decisionSvc.BackfillOutcomeEmbeddings)
+	drain("claims", a.decisionSvc.BackfillClaims)
 }
 
 func (a *App) conflictBackfillLoop(ctx context.Context) {
