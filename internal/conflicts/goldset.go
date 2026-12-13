@@ -86,7 +86,8 @@ SELECT sc.id, g.label,
        COALESCE(sc.topic_similarity, 0),
        da.agent_context, db.agent_context,
        (COALESCE(da.precedent_ref = db.id, false) OR COALESCE(db.precedent_ref = da.id, false)),
-       COALESCE(sc.outcome_divergence, -1)
+       COALESCE(sc.outcome_divergence, -1),
+       COALESCE(sc.scoring_method, '')
 FROM conflict_gold_labels g
 JOIN scored_conflicts sc ON sc.id = g.scored_conflict_id
 JOIN decisions da ON da.id = sc.decision_a_id
@@ -119,6 +120,7 @@ ORDER BY sc.detected_at`
 			ctxA, ctxB      map[string]any
 			precedentLinked bool
 			outcomeDiv      float64
+			scoringMethod   string
 		)
 		if err := rows.Scan(&id, &label,
 			&in.OutcomeA, &in.OutcomeB,
@@ -132,6 +134,7 @@ ORDER BY sc.detected_at`
 			&ctxA, &ctxB,
 			&precedentLinked,
 			&outcomeDiv,
+			&scoringMethod,
 		); err != nil {
 			return nil, fmt.Errorf("load gold pairs: scan: %w", err)
 		}
@@ -165,6 +168,7 @@ ORDER BY sc.detected_at`
 			Label:                fmt.Sprintf("gold/%s/%s", label, shortID),
 			Input:                in,
 			ExpectedRelationship: expected,
+			ScoringMethod:        scoringMethod,
 		})
 	}
 	if err := rows.Err(); err != nil {

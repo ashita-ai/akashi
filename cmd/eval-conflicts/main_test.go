@@ -175,3 +175,108 @@ func TestRunGoldMode_RejectsNonPositiveConcurrency(t *testing.T) {
 	assert.Equal(t, 1, runGoldMode(ctx, 10, 0, "gpt-4o-mini", time.Second, "", false, nil))
 	assert.Equal(t, 1, runGoldMode(ctx, 10, -2, "gpt-4o-mini", time.Second, "", false, nil))
 }
+
+func TestReportGold_SeparatesBindingAndBindingExtractedChannels(t *testing.T) {
+	results := []conflicts.EvalResult{
+		{
+			Label:                "gold/contradiction/b1",
+			ScoringMethod:        "binding_v1",
+			ExpectedRelationship: conflicts.GoldContradiction,
+			ActualRelationship:   conflicts.GoldContradiction,
+			Correct:              true,
+			ConflictExpected:     true,
+			ConflictActual:       true,
+		},
+		{
+			Label:                "gold/contradiction/be1",
+			ScoringMethod:        "binding_extracted_v1",
+			ExpectedRelationship: conflicts.GoldContradiction,
+			ActualRelationship:   conflicts.GoldContradiction,
+			Correct:              true,
+			ConflictExpected:     true,
+			ConflictActual:       true,
+		},
+		{
+			Label:                "gold/related/be2",
+			ScoringMethod:        "binding_extracted_v1",
+			ExpectedRelationship: conflicts.GoldRelated,
+			ActualRelationship:   conflicts.GoldContradiction,
+			Correct:              false,
+			ConflictExpected:     false,
+			ConflictActual:       true,
+		},
+		{
+			Label:                "gold/related/llm1",
+			ScoringMethod:        "llm_v2",
+			ExpectedRelationship: conflicts.GoldRelated,
+			ActualRelationship:   "complementary",
+			Correct:              true,
+			ConflictExpected:     false,
+			ConflictActual:       false,
+		},
+	}
+
+	var err error
+	out := captureStdout(t, func() {
+		err = reportGold(results, "gpt-5", akashiCorpus(), nil)
+	})
+	require.NoError(t, err)
+
+	assert.Contains(t, out, "by scoring_method (channels reported separately):")
+
+	var bindingLine, extractedLine, llmLine string
+	for _, line := range strings.Split(out, "\n") {
+		trimmed := strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(trimmed, "binding_v1 "):
+			bindingLine = trimmed
+		case strings.HasPrefix(trimmed, "binding_extracted_v1 "):
+			extractedLine = trimmed
+		case strings.HasPrefix(trimmed, "llm_v2 "):
+			llmLine = trimmed
+		}
+	}
+
+	require.NotEmpty(t, bindingLine, "binding_v1 must have its own row")
+	require.NotEmpty(t, extractedLine, "binding_extracted_v1 must have its own row")
+	require.NotEmpty(t, llmLine, "llm_v2 must have its own row")
+
+	// binding_v1: 1 TP, 0 FP -> 100.0% precision; must never be pooled with
+	// binding_extracted_v1 (1 TP, 1 FP -> 50.0% precision).
+	assert.Contains(t, bindingLine, "n=1")
+	assert.Contains(t, bindingLine, "precision=100.0%")
+	assert.Contains(t, extractedLine, "n=2")
+	assert.Contains(t, extractedLine, "precision= 50.0%")
+	assert.Contains(t, llmLine, "n=1")
+}
+
+func TestPrintScorerEvalResult_SeparatesBindingChannels(t *testing.T) {
+	out := captureStdout(t, func() {
+		printScorerEvalResult(scorerEvalResult{
+			Precision:      0.75,
+			TruePositives:  3,
+			FalsePositives: 1,
+			TotalLabeled:   4,
+			ByScoringMethod: map[string]scorerMethodResult{
+				"binding_v1": {
+					Precision:      1.0,
+					TruePositives:  2,
+					FalsePositives: 0,
+					TotalLabeled:   2,
+				},
+				"binding_extracted_v1": {
+					Precision:      0.5,
+					TruePositives:  1,
+					FalsePositives: 1,
+					TotalLabeled:   2,
+				},
+			},
+		})
+	})
+
+	assert.Contains(t, out, "by scoring_method (channels reported separately):")
+	assert.Contains(t, out, "binding_v1")
+	assert.Contains(t, out, "100.0% (2 TP, 0 FP, 2 labeled)")
+	assert.Contains(t, out, "binding_extracted_v1")
+	assert.Contains(t, out, "50.0% (1 TP, 1 FP, 2 labeled)")
+}

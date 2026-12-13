@@ -1,0 +1,385 @@
+//go:build !lite
+
+package conflicts
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/pgvector/pgvector-go"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/ashita-ai/akashi/internal/model"
+	"github.com/ashita-ai/akashi/internal/search"
+)
+
+type mockCandidateFinder struct {
+	results []search.Result
+	err     error
+}
+
+func (m *mockCandidateFinder) FindSimilar(_ context.Context, _ uuid.UUID, _ []float32, _ uuid.UUID, _ []string, _ int) ([]search.Result, error) {
+	if m.err != nil {
+		return nil, m.err
+	}
+	return m.results, nil
+}
+
+type mockCandidateFetchStore struct {
+	linkedProjects []string
+	linkedErr      error
+
+	embMap map[uuid.UUID][2]pgvector.Vector
+	embErr error
+
+	candMap map[uuid.UUID]model.Decision
+	candErr error
+
+	recentCands []model.Decision
+	recentErr   error
+
+	mu            sync.Mutex
+	recentCalled  bool
+	capturedSince time.Time
+	capturedLimit int
+	capturedProj  *string
+}
+
+func (m *mockCandidateFetchStore) LinkedProjects(_ context.Context, _ uuid.UUID, _, _ string) ([]string, error) {
+	return m.linkedProjects, m.linkedErr
+}
+
+func (m *mockCandidateFetchStore) GetDecisionEmbeddings(_ context.Context, _ []uuid.UUID, _ uuid.UUID) (map[uuid.UUID][2]pgvector.Vector, error) {
+	if m.embErr != nil {
+		return nil, m.embErr
+	}
+	return m.embMap, nil
+}
+
+func (m *mockCandidateFetchStore) GetDecisionsByIDs(_ context.Context, _ uuid.UUID, _ []uuid.UUID) (map[uuid.UUID]model.Decision, error) {
+	if m.candErr != nil {
+		return nil, m.candErr
+	}
+	return m.candMap, nil
+}
+
+func (m *mockCandidateFetchStore) FindRecentDecisionsInProject(_ context.Context, _, _ uuid.UUID, project *string, since time.Time, limit int) ([]model.Decision, error) {
+	m.mu.Lock()
+	m.recentCalled = true
+	m.capturedSince = since
+	m.capturedLimit = limit
+	m.capturedProj = project
+	m.mu.Unlock()
+	if m.recentErr != nil {
+		return nil, m.recentErr
+	}
+	return m.recentCands, nil
+}
+
+func TestFetchCandidatesWithStore_MergesAndDeduplicates60sHotZone(t *testing.T) {
+	ctx := context.Background()
+	orgID := uuid.New()
+	decID := uuid.New()
+	qdrantOnlyID := uuid.New()
+	overlapID := uuid.New()
+	hotZoneOnlyID := uuid.New()
+	nilEmbID := uuid.New()
+	proj := "akashi"
+	now := time.Date(2026, 12, 13, 15, 0, 0, 0, time.UTC)
+
+	topicVec := pgvector.NewVector([]float32{1, 0, 0, 0})
+	outVecA := pgvector.NewVector([]float32{1, 0, 0, 0})
+	outVecB := pgvector.NewVector([]float32{0, 1, 0, 0})
+	hotTopicVec := pgvector.NewVector([]float32{0.8, 0.6, 0, 0})
+
+	d := model.Decision{
+		ID:               decID,
+		OrgID:            orgID,
+		AgentID:          "agent-a",
+		DecisionType:     "architecture",
+		Outcome:          "Use Redis for session store",
+		Confidence:       0.9,
+		Project:          &proj,
+		ValidFrom:        now,
+		Embedding:        &topicVec,
+		OutcomeEmbedding: &outVecA,
+	}
+
+	store := &mockCandidateFetchStore{
+		embMap: map[uuid.UUID][2]pgvector.Vector{
+			qdrantOnlyID: {topicVec, outVecB},
+			overlapID:    {topicVec, outVecB},
+		},
+		candMap: map[uuid.UUID]model.Decision{
+			qdrantOnlyID: {
+				ID: qdrantOnlyID, AgentID: "agent-b", DecisionType: "architecture",
+				Outcome: "From Qdrant only", Confidence: 0.9, ValidFrom: now,
+			},
+			overlapID: {
+				ID: overlapID, AgentID: "agent-b", DecisionType: "architecture",
+				Outcome: "From Qdrant version", Confidence: 0.9, ValidFrom: now,
+			},
+		},
+		recentCands: []model.Decision{
+			{
+				// Duplicate of overlapID — Qdrant version must be kept.
+				ID: overlapID, AgentID: "agent-b", DecisionType: "architecture",
+				Outcome: "From Postgres duplicate", Confidence: 0.9, ValidFrom: now,
+				Embedding: &topicVec, OutcomeEmbedding: &outVecB,
+			},
+			{
+				// Fresh Postgres decision not yet in Qdrant outbox.
+				ID: hotZoneOnlyID, AgentID: "agent-c", DecisionType: "architecture",
+				Outcome: "Use Memcached for session store", Confidence: 0.9, ValidFrom: now,
+				Embedding: &hotTopicVec, OutcomeEmbedding: &outVecB,
+			},
+			{
+				// Not yet embedded — must be safely skipped without panicking.
+				ID: nilEmbID, AgentID: "agent-d", DecisionType: "architecture",
+				Outcome: "Unembedded decision", Confidence: 0.9, ValidFrom: now,
+			},
+		},
+	}
+
+	finder := &mockCandidateFinder{
+		results: []search.Result{
+			{DecisionID: qdrantOnlyID, Score: 0.95},
+			{DecisionID: overlapID, Score: 0.90},
+		},
+	}
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	scorer := NewScorer(nil, logger, 0.3, NoopValidator{}, 1, 0).WithCandidateFinder(finder)
+
+	cands, ok := scorer.fetchCandidatesWithStore(ctx, store, d, decID, orgID, now)
+	require.True(t, ok)
+	require.True(t, store.recentCalled)
+	assert.Equal(t, now.Add(-60*time.Second), store.capturedSince, "hot-zone query must look back 60s")
+	assert.Equal(t, 20, store.capturedLimit, "hot-zone query limit must be 20")
+	require.NotNil(t, store.capturedProj)
+	assert.Equal(t, proj, *store.capturedProj)
+
+	require.Len(t, cands, 3)
+	assert.Equal(t, qdrantOnlyID, cands[0].ID)
+	assert.Equal(t, overlapID, cands[1].ID)
+	assert.Equal(t, "From Qdrant version", cands[1].Outcome, "Qdrant candidate must win on ID deduplication")
+	assert.Equal(t, hotZoneOnlyID, cands[2].ID)
+	assert.Equal(t, "Use Memcached for session store", cands[2].Outcome)
+
+	// Verify scoreAndRankCandidates computes local cosine similarity for the
+	// hot-zone decision cleanly.
+	ranked, _ := scorer.scoreAndRankCandidates(ctx, d, orgID, cands, nil, nil, nil)
+	require.Len(t, ranked, 3)
+	var foundHotZone bool
+	for _, r := range ranked {
+		if r.cand.ID == hotZoneOnlyID {
+			foundHotZone = true
+			assert.InDelta(t, 0.8, r.topicSim, 1e-6, "hot-zone topic cosine similarity must be computed locally")
+		}
+	}
+	assert.True(t, foundHotZone)
+}
+
+func TestFetchCandidatesWithStore_EmptyQdrantStillReturnsHotZone(t *testing.T) {
+	ctx := context.Background()
+	orgID := uuid.New()
+	decID := uuid.New()
+	hotID := uuid.New()
+	proj := "akashi"
+	now := time.Date(2026, 12, 13, 15, 0, 0, 0, time.UTC)
+
+	topicVec := pgvector.NewVector([]float32{1, 0, 0, 0})
+	outVecA := pgvector.NewVector([]float32{1, 0, 0, 0})
+	outVecB := pgvector.NewVector([]float32{0, 1, 0, 0})
+
+	d := model.Decision{
+		ID: decID, OrgID: orgID, Project: &proj,
+		Embedding: &topicVec, OutcomeEmbedding: &outVecA,
+	}
+
+	store := &mockCandidateFetchStore{
+		recentCands: []model.Decision{
+			{
+				ID: hotID, AgentID: "agent-b", DecisionType: "architecture",
+				Outcome: "Contradicting decision traced 500ms ago", Confidence: 0.9,
+				ValidFrom: now, Embedding: &topicVec, OutcomeEmbedding: &outVecB,
+			},
+		},
+	}
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	scorer := NewScorer(nil, logger, 0.3, NoopValidator{}, 1, 0).
+		WithCandidateFinder(&mockCandidateFinder{results: nil})
+
+	cands, ok := scorer.fetchCandidatesWithStore(ctx, store, d, decID, orgID, now)
+	require.True(t, ok)
+	require.Len(t, cands, 1, "recent Postgres candidate must be returned even when Qdrant returns 0 results")
+	assert.Equal(t, hotID, cands[0].ID)
+}
+
+func TestFetchCandidatesWithStore_HotZoneErrorIsNonFatal(t *testing.T) {
+	ctx := context.Background()
+	orgID := uuid.New()
+	decID := uuid.New()
+	qdrantID := uuid.New()
+	now := time.Date(2026, 12, 13, 15, 0, 0, 0, time.UTC)
+
+	topicVec := pgvector.NewVector([]float32{1, 0, 0, 0})
+	outVec := pgvector.NewVector([]float32{0, 1, 0, 0})
+	d := model.Decision{ID: decID, OrgID: orgID, Embedding: &topicVec, OutcomeEmbedding: &outVec}
+
+	store := &mockCandidateFetchStore{
+		embMap:    map[uuid.UUID][2]pgvector.Vector{qdrantID: {topicVec, outVec}},
+		candMap:   map[uuid.UUID]model.Decision{qdrantID: {ID: qdrantID, Outcome: "Qdrant result"}},
+		recentErr: errors.New("temporary postgres timeout"),
+	}
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	scorer := NewScorer(nil, logger, 0.3, NoopValidator{}, 1, 0).
+		WithCandidateFinder(&mockCandidateFinder{results: []search.Result{{DecisionID: qdrantID, Score: 0.9}}})
+
+	cands, ok := scorer.fetchCandidatesWithStore(ctx, store, d, decID, orgID, now)
+	require.True(t, ok, "hot-zone query failure must be non-fatal")
+	require.Len(t, cands, 1)
+	assert.Equal(t, qdrantID, cands[0].ID)
+}
+
+type parallelTestValidator struct {
+	validate func(ctx context.Context, in ValidateInput) (ValidationResult, error)
+}
+
+func (v *parallelTestValidator) Validate(ctx context.Context, in ValidateInput) (ValidationResult, error) {
+	return v.validate(ctx, in)
+}
+
+func TestValidateCandidatesParallel_ConcurrentBoundedAndDeterministicOrder(t *testing.T) {
+	const total = 8
+
+	var inFlight atomic.Int32
+	var maxInFlight atomic.Int32
+	var started atomic.Int32
+	barrier := make(chan struct{})
+	var closeOnce sync.Once
+
+	validator := &parallelTestValidator{
+		validate: func(_ context.Context, in ValidateInput) (ValidationResult, error) {
+			cur := inFlight.Add(1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer inFlight.Add(-1)
+
+			// Wait until at least 2 goroutines are concurrently inside Validate
+			// (proving parallel execution without flaky wall-clock sleeps), then
+			// release the barrier.
+			if started.Add(1) >= 2 {
+				closeOnce.Do(func() { close(barrier) })
+			}
+			select {
+			case <-barrier:
+			case <-time.After(2 * time.Second):
+			}
+
+			// Make earlier-ranked candidates finish SLOWER than later-ranked
+			// candidates to verify output order still matches input order.
+			if in.OutcomeB == "cand-0" {
+				time.Sleep(40 * time.Millisecond)
+			}
+			// Inject a transient error on cand-2: must skip ONLY cand-2 and
+			// never cancel sibling validations.
+			if in.OutcomeB == "cand-2" {
+				return ValidationResult{}, errors.New("transient LLM 503")
+			}
+			// Return a supersession on cand-4: must populate verdict.supersession
+			// without touching DB inside the parallel pool.
+			if in.OutcomeB == "cand-4" {
+				return ValidationResult{
+					Relationship:        "supersession",
+					SupersedingSide:     "A",
+					ReplacementEvidence: "replaces older policy",
+					Explanation:         "A replaces B",
+				}, nil
+			}
+			return ValidationResult{
+				Relationship:   "contradiction",
+				SharedQuestion: "which value for " + in.OutcomeB,
+				Explanation:    "conflict on " + in.OutcomeB,
+				Category:       "factual",
+				Severity:       "high",
+			}, nil
+		},
+	}
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	scorer := NewScorer(nil, logger, 0.3, validator, 1, 0)
+
+	now := time.Now().UTC()
+	d := model.Decision{
+		ID:           uuid.New(),
+		AgentID:      "agent-a",
+		DecisionType: "architecture",
+		Outcome:      "Use Redis",
+		ValidFrom:    now,
+	}
+
+	survivors := make([]candidateToValidate, total)
+	for i := range total {
+		name := fmt.Sprintf("cand-%d", i)
+		survivors[i] = candidateToValidate{
+			sc: candidateScore{
+				cand: model.Decision{
+					ID:           uuid.New(),
+					AgentID:      "agent-b",
+					DecisionType: "architecture",
+					Outcome:      name,
+					ValidFrom:    now,
+				},
+				topicSim: 0.9,
+				bestSig:  float64(total-i) * 0.1,
+				bestOutA: d.Outcome,
+				bestOutB: name,
+			},
+		}
+	}
+
+	results := scorer.validateCandidatesParallel(context.Background(), d, survivors, nil, false, nil)
+	require.Len(t, results, total)
+
+	peak := maxInFlight.Load()
+	assert.GreaterOrEqual(t, peak, int32(2), "candidate validation must execute concurrently")
+	assert.LessOrEqual(t, peak, int32(maxConcurrentValidations), "concurrency must be bounded by maxConcurrentValidations")
+
+	// Verify exact deterministic ranked ordering is preserved despite cand-0
+	// finishing last and cand-2 failing.
+	for i, res := range results {
+		wantName := fmt.Sprintf("cand-%d", i)
+		assert.Equal(t, wantName, res.candidate.sc.cand.Outcome, "result %d must preserve original ranked order", i)
+		switch i {
+		case 2:
+			assert.False(t, res.isConflict, "transient validator error must skip only that pair")
+			assert.Nil(t, res.verdict.supersession)
+		case 4:
+			assert.False(t, res.isConflict)
+			require.NotNil(t, res.verdict.supersession, "supersession verdict must be returned for sequential persistence")
+			assert.Equal(t, "supersession", res.verdict.supersession.Relationship)
+			assert.Equal(t, "A", res.verdict.supersession.SupersedingSide)
+		default:
+			assert.True(t, res.isConflict, "sibling candidate %d must succeed despite cand-2 error", i)
+			assert.Equal(t, "llm_v2", res.verdict.method)
+			require.NotNil(t, res.verdict.disputedQuestion)
+			assert.Equal(t, "which value for "+wantName, *res.verdict.disputedQuestion)
+		}
+	}
+}
