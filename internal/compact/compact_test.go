@@ -1,0 +1,562 @@
+package compact_test
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/ashita-ai/akashi/internal/compact"
+	"github.com/ashita-ai/akashi/internal/model"
+)
+
+func strPtr(s string) *string        { return &s }
+func f64Ptr(v float64) *float64      { return &v }
+func uuidPtr(u uuid.UUID) *uuid.UUID { return &u }
+
+func TestTruncate(t *testing.T) {
+	tests := []struct {
+		name   string
+		in     string
+		maxLen int
+		want   string
+	}{
+		{"empty", "", 10, ""},
+		{"shorter than max", "hello", 10, "hello"},
+		{"exact length", "hello", 5, "hello"},
+		{"ascii truncated", "hello world", 5, "hello..."},
+		{"cjk runes never split mid-byte", "日本語のテスト文字列", 4, "日本語の..."},
+		{"emoji runes never split mid-byte", "🚀🔥🎯✅⚠️", 3, "🚀🔥🎯..."},
+		{"zero maxLen non-empty", "abc", 0, "..."},
+		{"zero maxLen empty", "", 0, ""},
+		{"negative maxLen clamped to zero", "abc", -5, "..."},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := compact.Truncate(tt.in, tt.maxLen)
+			assert.Equal(t, tt.want, got)
+			assert.True(t, utf8.ValidString(got), "truncated output must be valid UTF-8")
+		})
+	}
+}
+
+func TestDecision(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	id := uuid.New()
+	precID := uuid.New()
+	sessID := uuid.New()
+	longReasoning := strings.Repeat("あ", compact.MaxCompactReasoning+25)
+
+	d := model.Decision{
+		ID:              id,
+		AgentID:         "agent-1",
+		DecisionType:    "architecture",
+		Outcome:         "use PostgreSQL",
+		Confidence:      0.92,
+		CreatedAt:       now,
+		AgreementCount:  3,
+		ConflictCount:   1,
+		Reasoning:       &longReasoning,
+		PrecedentRef:    &precID,
+		PrecedentReason: strPtr("matches existing stack"),
+		SessionID:       &sessID,
+		AgentContext: map[string]any{
+			"tool":  "planner",
+			"model": "claude-opus",
+			"task":  "db-selection",
+		},
+		AssessmentSummary: &model.AssessmentSummary{
+			Total:            3,
+			Correct:          2,
+			Incorrect:        0,
+			PartiallyCorrect: 1,
+		},
+	}
+
+	m := compact.Decision(d)
+	assert.Equal(t, id, m["id"])
+	assert.Equal(t, "agent-1", m["agent_id"])
+	assert.Equal(t, "architecture", m["decision_type"])
+	assert.Equal(t, "use PostgreSQL", m["outcome"])
+	assert.Equal(t, float32(0.92), m["confidence"])
+	assert.Equal(t, now, m["created_at"])
+	assert.Equal(t, 3, m["agreement_count"])
+	assert.Equal(t, 1, m["conflict_count"])
+	assert.Equal(t, &precID, m["precedent_ref"])
+	assert.Equal(t, "matches existing stack", m["precedent_reason"])
+	assert.Equal(t, sessID, m["session_id"])
+	assert.Equal(t, "planner", m["tool"])
+	assert.Equal(t, "claude-opus", m["model"])
+	assert.Equal(t, "db-selection", m["task"])
+	assert.Contains(t, m, "consensus_weight")
+	assert.Contains(t, m, "assessment_summary")
+	assert.Equal(t, "Assessed correct by 2 of 3 agent(s).", m["context_note"])
+
+	reasoning, ok := m["reasoning"].(string)
+	require.True(t, ok)
+	assert.True(t, strings.HasSuffix(reasoning, "..."))
+	assert.True(t, utf8.ValidString(reasoning))
+	assert.Equal(t, compact.MaxCompactReasoning+3, len([]rune(reasoning)))
+}
+
+func TestDecision_MinimalOmitsOptionalFields(t *testing.T) {
+	d := model.Decision{
+		ID:           uuid.New(),
+		AgentID:      "agent-min",
+		DecisionType: "deploy",
+		Outcome:      "ship",
+		Confidence:   0.8,
+		Reasoning:    strPtr(""),
+	}
+	m := compact.Decision(d)
+	for _, key := range []string{
+		"reasoning", "precedent_ref", "precedent_reason", "session_id",
+		"tool", "model", "task", "consensus_weight", "assessment_summary", "context_note",
+	} {
+		_, exists := m[key]
+		assert.False(t, exists, "expected %s to be omitted", key)
+	}
+}
+
+func TestGenerateContextNote(t *testing.T) {
+	tests := []struct {
+		name string
+		d    model.Decision
+		want string
+	}{
+		{
+			name: "majority assessed correct",
+			d: model.Decision{
+				AssessmentSummary: &model.AssessmentSummary{Total: 3, Correct: 2},
+			},
+			want: "Assessed correct by 2 of 3 agent(s).",
+		},
+		{
+			name: "majority assessed incorrect",
+			d: model.Decision{
+				AssessmentSummary: &model.AssessmentSummary{Total: 3, Incorrect: 2},
+			},
+			want: "Assessed incorrect by 2 of 3 agent(s) — review carefully.",
+		},
+		{
+			name: "revised quickly and never cited",
+			d: model.Decision{
+				SupersessionVelocityHours: f64Ptr(12),
+				PrecedentCitationCount:    0,
+			},
+			want: "Revised within 12h and never cited as precedent — treat with caution.",
+		},
+		{
+			name: "never superseded and cited twice",
+			d: model.Decision{
+				PrecedentCitationCount: 3,
+			},
+			want: "Never superseded. Cited as precedent 3 times.",
+		},
+		{
+			name: "never superseded and won conflict",
+			d: model.Decision{
+				ConflictFate: model.ConflictFate{Won: 2},
+			},
+			want: "Never superseded. Won 2 conflict resolution(s).",
+		},
+		{
+			name: "stood over 30 days before revision",
+			d: model.Decision{
+				SupersessionVelocityHours: f64Ptr(960), // 40 days
+			},
+			want: "Stood for 40 days before revision.",
+		},
+		{
+			name: "overridden in conflict without wins",
+			d: model.Decision{
+				SupersessionVelocityHours: f64Ptr(100),
+				ConflictFate:              model.ConflictFate{Lost: 2, Won: 0},
+			},
+			want: "Overridden in 2 conflict resolution(s).",
+		},
+		{
+			name: "no signal fires",
+			d:    model.Decision{},
+			want: "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, compact.GenerateContextNote(tt.d))
+		})
+	}
+}
+
+func TestConflict(t *testing.T) {
+	now := time.Now().UTC()
+	id := uuid.New()
+	winID := uuid.New()
+	reopenID := uuid.New()
+
+	c := model.DecisionConflict{
+		ID:                  id,
+		AgentA:              "planner",
+		AgentB:              "coder",
+		Status:              "open",
+		DetectedAt:          now,
+		Category:            strPtr("strategic"),
+		Severity:            strPtr("high"),
+		Explanation:         strPtr("incompatible cache choices"),
+		DisputedQuestion:    strPtr("Which cache backend should service sessions?"),
+		ScoringMethod:       "llm",
+		OutcomeA:            "use Redis",
+		OutcomeB:            "use Memcached",
+		WinningDecisionID:   uuidPtr(winID),
+		ReopensResolutionID: uuidPtr(reopenID),
+	}
+
+	m := compact.Conflict(c, "Decision A has 3 corroborating decisions.")
+	assert.Equal(t, id, m["id"])
+	assert.Equal(t, "planner", m["agent_a"])
+	assert.Equal(t, "coder", m["agent_b"])
+	assert.Equal(t, "open", m["status"])
+	assert.Equal(t, now, m["detected_at"])
+	assert.Equal(t, "strategic", m["category"])
+	assert.Equal(t, "high", m["severity"])
+	assert.Equal(t, "incompatible cache choices", m["explanation"])
+	assert.Equal(t, "Which cache backend should service sessions?", m["disputed_question"])
+	assert.Equal(t, "use Redis", m["outcome_a"])
+	assert.Equal(t, "use Memcached", m["outcome_b"])
+	assert.Equal(t, winID, m["winning_decision_id"])
+	assert.Equal(t, "Decision A has 3 corroborating decisions.", m["consensus_note"])
+	assert.Equal(t, reopenID, m["reopens_resolution_id"])
+
+	// Scoring internals remain dropped on compact.Conflict.
+	_, hasMethod := m["scoring_method"]
+	assert.False(t, hasMethod)
+
+	// Empty disputed_question / explanation omitted.
+	cEmpty := model.DecisionConflict{
+		ID:               uuid.New(),
+		Explanation:      strPtr(""),
+		DisputedQuestion: strPtr(""),
+		Status:           "open",
+	}
+	mEmpty := compact.Conflict(cEmpty, "")
+	_, hasExpl := mEmpty["explanation"]
+	_, hasDQ := mEmpty["disputed_question"]
+	_, hasNote := mEmpty["consensus_note"]
+	assert.False(t, hasExpl)
+	assert.False(t, hasDQ)
+	assert.False(t, hasNote)
+}
+
+func TestConflictGroup(t *testing.T) {
+	now := time.Now().UTC()
+	groupID := uuid.New()
+	conflictID := uuid.New()
+	decAID := uuid.New()
+	decBID := uuid.New()
+
+	t.Run("includes representative conflict_id, decision IDs, disputed_question, and scoring_method", func(t *testing.T) {
+		longTopic := strings.Repeat("🔥", compact.MaxCompactReasoning+10)
+		g := model.ConflictGroup{
+			ID:              groupID,
+			AgentA:          "agent-a",
+			AgentB:          "agent-b",
+			ConflictKind:    model.ConflictKindCrossAgent,
+			DecisionType:    "architecture",
+			GroupTopic:      &longTopic,
+			ConflictCount:   4,
+			OpenCount:       2,
+			TimesReopened:   1,
+			FirstDetectedAt: now.Add(-time.Hour),
+			LastDetectedAt:  now,
+			Representative: &model.DecisionConflict{
+				ID:               conflictID,
+				DecisionAID:      decAID,
+				DecisionBID:      decBID,
+				Severity:         strPtr("critical"),
+				Category:         strPtr("factual"),
+				Explanation:      strPtr("contradictory persistence choices"),
+				DisputedQuestion: strPtr("Should we store sessions in Postgres or Redis?"),
+				ScoringMethod:    "llm",
+				OutcomeA:         "Store sessions in Postgres",
+				OutcomeB:         "Store sessions in Redis",
+				Status:           "open",
+			},
+		}
+
+		m := compact.ConflictGroup(g)
+		assert.Equal(t, groupID, m["id"])
+		assert.Equal(t, conflictID.String(), m["conflict_id"])
+		assert.Equal(t, decAID.String(), m["decision_a_id"])
+		assert.Equal(t, decBID.String(), m["decision_b_id"])
+		assert.Equal(t, "Should we store sessions in Postgres or Redis?", m["disputed_question"])
+		assert.Equal(t, "llm", m["scoring_method"])
+		assert.Equal(t, "critical", m["severity"])
+		assert.Equal(t, "factual", m["category"])
+		assert.Equal(t, "contradictory persistence choices", m["explanation"])
+		assert.Equal(t, "Store sessions in Postgres", m["outcome_a"])
+		assert.Equal(t, "Store sessions in Redis", m["outcome_b"])
+		assert.Equal(t, "open", m["status"])
+		assert.Equal(t, 1, m["times_reopened"])
+
+		topic, ok := m["group_topic"].(string)
+		require.True(t, ok)
+		assert.True(t, utf8.ValidString(topic))
+		assert.True(t, strings.HasSuffix(topic, "..."))
+		assert.Equal(t, compact.MaxCompactReasoning+3, len([]rune(topic)))
+
+		// Verify clean JSON serialization.
+		raw, err := json.Marshal(m)
+		require.NoError(t, err)
+		var decoded map[string]any
+		require.NoError(t, json.Unmarshal(raw, &decoded))
+		assert.Equal(t, groupID.String(), decoded["id"])
+		assert.Equal(t, conflictID.String(), decoded["conflict_id"])
+		assert.Equal(t, decAID.String(), decoded["decision_a_id"])
+		assert.Equal(t, decBID.String(), decoded["decision_b_id"])
+		assert.Equal(t, "Should we store sessions in Postgres or Redis?", decoded["disputed_question"])
+		assert.Equal(t, "llm", decoded["scoring_method"])
+	})
+
+	t.Run("omits optional representative fields when unset or empty", func(t *testing.T) {
+		g := model.ConflictGroup{
+			ID:           groupID,
+			AgentA:       "a",
+			AgentB:       "b",
+			ConflictKind: model.ConflictKindSelfContradiction,
+			DecisionType: "deploy",
+			GroupTopic:   strPtr(""),
+			Representative: &model.DecisionConflict{
+				DisputedQuestion: strPtr(""),
+				Explanation:      strPtr(""),
+				OutcomeA:         "roll forward",
+				OutcomeB:         "roll back",
+				Status:           "open",
+			},
+		}
+
+		m := compact.ConflictGroup(g)
+		for _, key := range []string{
+			"conflict_id", "decision_a_id", "decision_b_id",
+			"disputed_question", "scoring_method", "explanation",
+			"severity", "category", "group_topic", "times_reopened",
+		} {
+			_, exists := m[key]
+			assert.False(t, exists, "expected %s to be omitted", key)
+		}
+	})
+
+	t.Run("without representative omits all representative fields", func(t *testing.T) {
+		g := model.ConflictGroup{
+			ID:           groupID,
+			AgentA:       "a",
+			AgentB:       "b",
+			ConflictKind: model.ConflictKindCrossAgent,
+			DecisionType: "security",
+		}
+		m := compact.ConflictGroup(g)
+		for _, key := range []string{
+			"conflict_id", "decision_a_id", "decision_b_id",
+			"disputed_question", "scoring_method", "status", "outcome_a", "outcome_b",
+		} {
+			_, exists := m[key]
+			assert.False(t, exists, "expected %s to be omitted", key)
+		}
+	})
+}
+
+func TestSearchResult(t *testing.T) {
+	d := model.Decision{
+		ID:           uuid.New(),
+		AgentID:      "agent-s",
+		DecisionType: "architecture",
+		Outcome:      "use gRPC",
+		Confidence:   0.9,
+	}
+	m := compact.SearchResult(model.SearchResult{Decision: d, SimilarityScore: 0.91})
+	assert.Equal(t, d.ID, m["id"])
+	assert.Equal(t, float32(0.91), m["similarity_score"])
+}
+
+func TestBuildConsensusNote(t *testing.T) {
+	idA, idB := uuid.New(), uuid.New()
+	c := model.DecisionConflict{
+		DecisionAID: idA,
+		DecisionBID: idB,
+		OutcomeA:    "use Redis",
+		OutcomeB:    "use Memcached",
+	}
+
+	// Difference < 2 yields empty string.
+	assert.Equal(t, "", compact.BuildConsensusNote(c, map[[16]byte]int{
+		[16]byte(idA): 2,
+		[16]byte(idB): 1,
+	}))
+
+	// Side A ahead by >= 2.
+	noteA := compact.BuildConsensusNote(c, map[[16]byte]int{
+		[16]byte(idA): 4,
+		[16]byte(idB): 1,
+	})
+	assert.Contains(t, noteA, "Decision A (use Redis) has 4")
+	assert.Contains(t, noteA, "Decision B (use Memcached) has 1")
+
+	// Side B ahead by >= 2.
+	noteB := compact.BuildConsensusNote(c, map[[16]byte]int{
+		[16]byte(idA): 0,
+		[16]byte(idB): 3,
+	})
+	assert.Contains(t, noteB, "Decision B (use Memcached) has 3")
+	assert.Contains(t, noteB, "Decision A (use Redis) has 0")
+}
+
+func TestGenerateCheckSummaryAndHelpers(t *testing.T) {
+	t.Run("no decisions and no conflicts", func(t *testing.T) {
+		assert.Equal(t, "No prior decisions found.", compact.GenerateCheckSummary(nil, nil))
+	})
+
+	t.Run("multiple types with signals and resolved conflicts with winner", func(t *testing.T) {
+		winID := uuid.New()
+		decs := []model.Decision{
+			{
+				ID:                     uuid.New(),
+				DecisionType:           "architecture",
+				Outcome:                "use PostgreSQL",
+				Confidence:             0.9,
+				PrecedentCitationCount: 3,
+				AssessmentSummary:      &model.AssessmentSummary{Total: 2, Correct: 2},
+			},
+			{
+				ID:           uuid.New(),
+				DecisionType: "security",
+				Outcome:      "enable mTLS",
+				Confidence:   0.85,
+			},
+		}
+		conflicts := []model.DecisionConflict{
+			{Status: "resolved", WinningDecisionID: &winID},
+		}
+		summary := compact.GenerateCheckSummary(decs, conflicts)
+		assert.Contains(t, summary, "2 prior decisions across 2 types.")
+		assert.Contains(t, summary, "never superseded")
+		assert.Contains(t, summary, "cited 3 times")
+		assert.Contains(t, summary, "assessed correct 2/2")
+		assert.Contains(t, summary, "1 conflict(s) resolved with winner declared.")
+	})
+
+	t.Run("resolved conflict without winner", func(t *testing.T) {
+		summary := compact.GenerateCheckSummary(nil, []model.DecisionConflict{{Status: "false_positive"}})
+		assert.Contains(t, summary, "1 conflict(s) resolved.")
+	})
+
+	t.Run("open conflict with consensus asymmetry", func(t *testing.T) {
+		idA, idB := uuid.New(), uuid.New()
+		decs := []model.Decision{
+			{ID: idA, DecisionType: "architecture", Outcome: "use Redis", Confidence: 0.9, AgreementCount: 5},
+			{ID: idB, DecisionType: "architecture", Outcome: "use Memcached", Confidence: 0.7, AgreementCount: 1},
+		}
+		conflicts := []model.DecisionConflict{
+			{Status: "open", DecisionAID: idA, DecisionBID: idB, OutcomeA: "use Redis", OutcomeB: "use Memcached", Severity: strPtr("high")},
+		}
+		summary := compact.GenerateCheckSummary(decs, conflicts)
+		assert.Contains(t, summary, `5-to-1 in favor of "use Redis".`)
+
+		// Flip agreement counts to exercise side B winning.
+		decs[0].AgreementCount = 1
+		decs[1].AgreementCount = 4
+		summaryB := compact.BuildOpenConflictSummary(1, "medium", decs, conflicts)
+		assert.Contains(t, summaryB, `4-to-1 in favor of "use Memcached".`)
+	})
+
+	t.Run("open conflict without severity or asymmetry", func(t *testing.T) {
+		got := compact.BuildOpenConflictSummary(2, "", nil, []model.DecisionConflict{
+			{Status: "resolved"},
+			{Status: "open"},
+		})
+		assert.Equal(t, "2 open conflict(s).", got)
+
+		gotSev := compact.BuildOpenConflictSummary(2, "critical", nil, nil)
+		assert.Equal(t, "2 open conflict(s), highest severity: critical.", gotSev)
+	})
+
+	t.Run("DecisionAgreementCount", func(t *testing.T) {
+		id := uuid.New()
+		decs := []model.Decision{{ID: id, AgreementCount: 7}}
+		assert.Equal(t, 7, compact.DecisionAgreementCount(decs, id))
+		assert.Equal(t, 0, compact.DecisionAgreementCount(decs, uuid.New()))
+	})
+}
+
+func TestResolutionAndActionNeeded(t *testing.T) {
+	now := time.Now().UTC()
+	winID := uuid.New()
+	res := model.ConflictResolution{
+		DecisionType:      "architecture",
+		WinningDecisionID: winID,
+		WinningAgent:      "agent-a",
+		WinningOutcome:    "use Redis",
+		LosingAgent:       "agent-b",
+		LosingOutcome:     "use Memcached",
+		ResolvedAt:        now,
+		Explanation:       strPtr("Redis supports persistence"),
+		ResolutionNote:    strPtr("adopted in Q4"),
+	}
+	m := compact.Resolution(res)
+	assert.Equal(t, "architecture", m["decision_type"])
+	assert.Equal(t, winID, m["winning_decision_id"])
+	assert.Equal(t, "agent-a", m["winning_agent"])
+	assert.Equal(t, "use Redis", m["winning_outcome"])
+	assert.Equal(t, "agent-b", m["losing_agent"])
+	assert.Equal(t, "use Memcached", m["losing_outcome"])
+	assert.Equal(t, now, m["resolved_at"])
+	assert.Equal(t, "Redis supports persistence", m["explanation"])
+	assert.Equal(t, "adopted in Q4", m["resolution_note"])
+
+	assert.False(t, compact.ActionNeeded(nil))
+	assert.False(t, compact.ActionNeeded([]model.DecisionConflict{{Status: "resolved", Severity: strPtr("critical")}}))
+	assert.False(t, compact.ActionNeeded([]model.DecisionConflict{{Status: "open", Severity: strPtr("medium")}}))
+	assert.True(t, compact.ActionNeeded([]model.DecisionConflict{{Status: "open", Severity: strPtr("high")}}))
+	assert.True(t, compact.ActionNeeded([]model.DecisionConflict{{Status: "open", Severity: strPtr("critical")}}))
+}
+
+func TestCheckResult(t *testing.T) {
+	idOverCited := uuid.New()
+	idHint := uuid.New()
+	resp := model.CheckResponse{
+		HasPrecedent:         true,
+		ConflictsUnavailable: true,
+		Decisions: []model.Decision{
+			{ID: idOverCited, AgentID: "a", DecisionType: "arch", Outcome: "old", Confidence: 0.9, PrecedentCitationCount: 6},
+			{ID: idHint, AgentID: "b", DecisionType: "arch", Outcome: "new", Confidence: 0.8, PrecedentCitationCount: 2},
+		},
+		Conflicts: []model.DecisionConflict{
+			{ID: uuid.New(), DecisionAID: idOverCited, DecisionBID: idHint, Status: "open", Severity: strPtr("low")},
+		},
+		PriorResolutions: []model.ConflictResolution{
+			{DecisionType: "arch", WinningDecisionID: idHint, WinningAgent: "b", WinningOutcome: "new"},
+		},
+	}
+
+	out := compact.CheckResult(resp, true)
+	assert.Equal(t, true, out["has_precedent"])
+	assert.Equal(t, true, out["action_needed"], "ConflictsUnavailable should force action_needed=true")
+	assert.Equal(t, true, out["conflicts_unavailable"])
+	assert.Equal(t, 2, out["relevant_count"])
+	assert.Equal(t, idHint.String(), out["precedent_ref_hint"], "should skip decisions with >= 5 citations")
+
+	summary, ok := out["summary"].(string)
+	require.True(t, ok)
+	assert.Contains(t, summary, "Conflict data unavailable")
+	assert.Contains(t, summary, "1 prior conflict(s) for this decision type were formally resolved")
+
+	// canSuggestPrecedent=false omits precedent_ref_hint.
+	outNoHint := compact.CheckResult(resp, false)
+	_, hasHint := outNoHint["precedent_ref_hint"]
+	assert.False(t, hasHint)
+}

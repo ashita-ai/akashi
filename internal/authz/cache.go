@@ -1,6 +1,7 @@
 package authz
 
 import (
+	"strings"
 	"sync"
 	"time"
 )
@@ -79,6 +80,24 @@ func (c *GrantCache) Invalidate(key string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	delete(c.entries, key)
+}
+
+// InvalidateOrg removes all cache entries belonging to orgID (keys prefixed
+// with "orgID:"). Call this when org-wide membership or tag overlap changes
+// (for example, updating agent tags or deleting an agent) so stale tag-overlap
+// sets are not served for other callers in the same org.
+func (c *GrantCache) InvalidateOrg(orgID string) {
+	if orgID == "" {
+		return
+	}
+	prefix := orgID + ":"
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for k := range c.entries {
+		if strings.HasPrefix(k, prefix) {
+			delete(c.entries, k)
+		}
+	}
 }
 
 // Close stops the background eviction goroutine.

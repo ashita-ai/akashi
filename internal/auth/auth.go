@@ -179,6 +179,8 @@ func (m *JWTManager) ValidateToken(tokenStr string) (*Claims, error) {
 			return m.publicKey, nil
 		},
 		jwt.WithAudience("akashi"),
+		jwt.WithIssuer("akashi"),
+		jwt.WithExpirationRequired(),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("auth: validate token: %w", err)
@@ -187,10 +189,6 @@ func (m *JWTManager) ValidateToken(tokenStr string) (*Claims, error) {
 	claims, ok := token.Claims.(*Claims)
 	if !ok || !token.Valid {
 		return nil, fmt.Errorf("auth: invalid token claims")
-	}
-
-	if claims.Issuer != "akashi" {
-		return nil, fmt.Errorf("auth: invalid issuer: %s", claims.Issuer)
 	}
 
 	if _, err := uuid.Parse(claims.Subject); err != nil {
