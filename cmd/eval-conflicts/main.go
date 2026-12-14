@@ -4,6 +4,7 @@
 //
 //	--mode=validator  (default) Runs the hardcoded eval dataset through the LLM validator.
 //	--mode=scorer     Computes scorer precision from adjudication labels.
+//	--mode=ollama     Checks open contradictions directly against a configured Ollama judge.
 //	--mode=lite       Measures Lite on labeled pairs locally, without a server or API keys.
 //	--mode=benchmark  Runs the local scoring benchmark; no server or auth needed.
 //	--mode=gold       Runs blind gold labels through the LLM validator. Talks to the
@@ -40,7 +41,6 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -59,13 +59,14 @@ func main() {
 }
 
 func run() int {
-	mode := flag.String("mode", "validator", "evaluation mode: validator, scorer, lite, benchmark, or gold")
+	mode := flag.String("mode", "validator", "evaluation mode: validator, scorer, lite, ollama, benchmark, or gold")
+	checkOrder := flag.Bool("check-order", false, "ollama mode: repeat each pair in reverse order (twice the calls)")
 	goldLimit := flag.Int("gold-limit", 200, "gold mode: max labeled pairs to evaluate (0 = all)")
 	goldConc := flag.Int("gold-conc", 8, "gold mode: concurrent validator calls")
 	goldModel := flag.String("gold-model", "gpt-4o-mini", "gold mode: OpenAI model to evaluate")
 	goldTimeout := flag.Duration("gold-timeout", 15*time.Second, "gold mode: per-call deadline (raise for reasoning models)")
 	goldClasses := flag.String("gold-classes", "", "gold mode: comma-separated expected relationships to evaluate (default: stratified across all). Use to measure the false-positive rate on the majority class, which is what bounds precision at a low base rate.")
-	save := flag.Bool("save", false, "save results to ./eval-results/{timestamp}.json")
+	save := flag.Bool("save", false, "save results in a new private JSON file in ./eval-results/")
 	costRatio := flag.Float64("cost-ratio", 0, "cost of a missed contradiction relative to one false alarm. When set with --prevalence, reports normalized expected cost, which answers whether the detector beats not running it at all.")
 	prevalence := flag.Float64("prevalence", 0, "share of evaluated pairs that are genuine contradictions IN PRODUCTION (not in the eval sample). Required with --cost-ratio; precision moves with prevalence and a stratified sample's own rate would flatter the detector.")
 	labelSens := flag.Float64("label-sensitivity", 0, "gold mode: measured sensitivity of the blind labeller that produced the gold corpus. Set together with --label-specificity to report a misclassification-corrected base rate. There is no default and there must not be one: these constants are a property of your labelling protocol, and a borrowed one silently rewrites every precision figure downstream.")
@@ -88,6 +89,13 @@ func run() int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	if *checkOrder && *mode != "ollama" {
+		fmt.Fprintln(os.Stderr, "--check-order requires --mode=ollama")
+		return 1
+	}
+	if *mode == "ollama" {
+		return runOllama(ctx, *checkOrder, *save, *costRatio, *prevalence)
+	}
 	if *mode == "lite" {
 		return runLiteEval(*save, *costRatio, *prevalence)
 	}
@@ -131,7 +139,7 @@ func run() int {
 	case "scorer":
 		return runScorerEval(ctx, baseURL, token, *save)
 	default:
-		fmt.Fprintf(os.Stderr, "unknown mode: %s (use 'validator', 'scorer', 'lite', 'benchmark', or 'gold')\n", *mode)
+		fmt.Fprintf(os.Stderr, "unknown mode: %s (use 'validator', 'scorer', 'lite', 'ollama', 'benchmark', or 'gold')\n", *mode)
 		return 1
 	}
 }
@@ -242,18 +250,24 @@ func saveResults(mode string, data any) error {
 		return fmt.Errorf("create dir: %w", err)
 	}
 
-	filename := fmt.Sprintf("%s_%s.json", mode, time.Now().Format("2006-01-02T15-04-05"))
-	path := filepath.Join(dir, filename)
-
 	out, err := json.MarshalIndent(data, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal: %w", err)
 	}
 
-	if err := os.WriteFile(path, out, 0o600); err != nil {
+	// Two comparisons can finish in the same second. Create owner-only
+	// files exclusively so neither can replace the other's evidence.
+	pattern := fmt.Sprintf("%s_%s_*.json", mode, time.Now().Format("2006-01-02T15-04-05"))
+	f, err := os.CreateTemp(dir, pattern)
+	if err != nil {
+		return fmt.Errorf("create results file: %w", err)
+	}
+	_, writeErr := f.Write(out)
+	if err := errors.Join(writeErr, f.Close()); err != nil {
+		_ = os.Remove(f.Name())
 		return fmt.Errorf("write: %w", err)
 	}
-	fmt.Fprintf(os.Stderr, "results saved to %s\n", path)
+	fmt.Fprintf(os.Stderr, "results saved to %s\n", f.Name())
 	return nil
 }
 

@@ -25,6 +25,9 @@ func providerVersion(provider any) string {
 	case *OpenAIValidator:
 		return "openai:" + v.model
 	case *OllamaValidator:
+		if v.think != nil {
+			return fmt.Sprintf("ollama(think=%t):%s", *v.think, v.model)
+		}
 		return "ollama:" + v.model
 	case interface{ ScorerVersion() string }:
 		return fmt.Sprintf("%T:%s", v, v.ScorerVersion())
@@ -52,7 +55,7 @@ func validatorBudget(v Validator) time.Duration {
 	case *OpenAIValidator:
 		return provider.timeout
 	case *OllamaValidator:
-		return ollamaPerCallTimeout
+		return provider.timeout
 	case *CascadingValidator:
 		return validatorBudget(provider.screen) + validatorBudget(provider.confirm)
 	default:

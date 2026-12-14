@@ -31,3 +31,18 @@ func TestScoringLeaseAccommodatesConfiguredCascade(t *testing.T) {
 	scorer := NewScorer(nil, slog.Default(), 0.1, NewCascadingValidator(stage, stage), 1, 0)
 	assert.Equal(t, 8*time.Minute, scorer.validationBudget())
 }
+
+func TestOllamaJudgeSettingsVersionAndBudget(t *testing.T) {
+	t.Parallel()
+	baseline := NewOllamaValidator("", "judge", 0)
+	assert.Equal(t, 90*time.Second, validatorBudget(baseline))
+	assert.Nil(t, baseline.think)
+	opts := OllamaJudgeOptions{Model: "judge", Timeout: 7 * time.Minute}
+	long := NewOllamaJudge(opts)
+	assert.Equal(t, 7*time.Minute, validatorBudget(long))
+	assert.Greater(t, long.httpClient.Timeout, validatorBudget(long))
+	assert.Equal(t, providerVersion(baseline), providerVersion(long), "a longer deadline cannot invalidate completed calls")
+	opts.DisableThinking = true
+	fast := NewOllamaJudge(opts)
+	assert.NotEqual(t, providerVersion(long), providerVersion(fast))
+}

@@ -882,6 +882,8 @@ const ollamaPerCallTimeout = 90 * time.Second
 // Reuses the existing OLLAMA_URL configuration. The model should be a text
 // generation model (e.g., qwen3.5:9b), not an embedding model.
 type OllamaValidator struct {
+	timeout    time.Duration
+	think      *bool
 	baseURL    string
 	model      string
 	numThreads int // 0 = let Ollama decide; >0 = cap inference to this many CPU threads
@@ -892,18 +894,36 @@ type OllamaValidator struct {
 // numThreads caps the CPU threads Ollama uses per inference call (0 = Ollama default).
 // Recommended: floor(runtime.NumCPU()/3) to leave headroom for the server and embeddings.
 func NewOllamaValidator(baseURL, model string, numThreads int) *OllamaValidator {
-	if baseURL == "" {
-		baseURL = "http://localhost:11434"
+	return NewOllamaJudge(OllamaJudgeOptions{URL: baseURL, Model: model, NumThreads: numThreads})
+}
+
+// OllamaJudgeOptions applies only to the conflict judge. Omitting the think
+// field preserves model defaults, including models that reject the option.
+type OllamaJudgeOptions struct {
+	URL             string
+	Model           string
+	NumThreads      int
+	Timeout         time.Duration
+	DisableThinking bool
+}
+
+func NewOllamaJudge(opts OllamaJudgeOptions) *OllamaValidator {
+	if opts.URL == "" {
+		opts.URL = "http://localhost:11434"
+	}
+	if opts.Timeout <= 0 {
+		opts.Timeout = ollamaPerCallTimeout
+	}
+	var think *bool
+	if opts.DisableThinking {
+		think = new(bool)
 	}
 	return &OllamaValidator{
-		baseURL:    baseURL,
-		model:      model,
-		numThreads: numThreads,
-		httpClient: &http.Client{
-			// HTTP timeout must exceed ollamaPerCallTimeout to avoid a
-			// transport-level close before the context deadline fires.
-			Timeout: ollamaPerCallTimeout + 5*time.Second,
-		},
+		baseURL: opts.URL, model: opts.Model, numThreads: opts.NumThreads,
+		timeout: opts.Timeout, think: think,
+		// The context owns the request deadline. Keep the transport alive
+		// long enough to preserve context deadline classification.
+		httpClient: &http.Client{Timeout: opts.Timeout + 5*time.Second},
 	}
 }
 
@@ -921,7 +941,7 @@ func (v *OllamaValidator) ollamaOpts() *ollamaOptions {
 // penalty (model load from disk) which can exceed 60s on CPU. Warmup sends a
 // minimal prompt; the response is discarded. It is non-fatal if it fails.
 func (v *OllamaValidator) Warmup(ctx context.Context) error {
-	warmCtx, cancel := context.WithTimeout(ctx, ollamaPerCallTimeout)
+	warmCtx, cancel := context.WithTimeout(ctx, v.timeout)
 	defer cancel()
 
 	body, _ := json.Marshal(ollamaChatRequest{
@@ -930,6 +950,7 @@ func (v *OllamaValidator) Warmup(ctx context.Context) error {
 		Stream:    false,
 		KeepAlive: "72h",
 		Options:   v.ollamaOpts(),
+		Think:     v.think,
 	})
 	req, err := http.NewRequestWithContext(warmCtx, http.MethodPost, v.baseURL+"/api/chat", bytes.NewReader(body))
 	if err != nil {
@@ -949,6 +970,7 @@ func (v *OllamaValidator) Warmup(ctx context.Context) error {
 }
 
 type ollamaChatRequest struct {
+	Think     *bool               `json:"think,omitempty"`
 	Model     string              `json:"model"`
 	Messages  []ollamaChatMessage `json:"messages"`
 	Stream    bool                `json:"stream"`
@@ -972,7 +994,7 @@ type ollamaChatResponse struct {
 }
 
 func (v *OllamaValidator) Validate(ctx context.Context, input ValidateInput) (ValidationResult, error) {
-	callCtx, cancel := context.WithTimeout(ctx, ollamaPerCallTimeout)
+	callCtx, cancel := context.WithTimeout(ctx, v.timeout)
 	defer cancel()
 
 	prompt := formatPrompt(input)
@@ -985,6 +1007,7 @@ func (v *OllamaValidator) Validate(ctx context.Context, input ValidateInput) (Va
 		Stream:    false,
 		KeepAlive: "72h", // Keep model loaded in RAM between calls; avoids cold-start penalty.
 		Options:   v.ollamaOpts(),
+		Think:     v.think,
 	})
 	if err != nil {
 		return ValidationResult{}, fmt.Errorf("ollama validator: marshal: %w", err)

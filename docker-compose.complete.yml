@@ -176,6 +176,8 @@ services:
       OLLAMA_URL: http://ollama:11434
       <<: *ollama-models
 
+      AKASHI_CONFLICT_OLLAMA_TIMEOUT: ${AKASHI_CONFLICT_OLLAMA_TIMEOUT:-90s}
+      AKASHI_CONFLICT_OLLAMA_NO_THINK: ${AKASHI_CONFLICT_OLLAMA_NO_THINK:-false}
       # NLI sidecar for stance-aware pre-filtering.
       AKASHI_CONFLICT_NLI_URL: http://nli:5000
 

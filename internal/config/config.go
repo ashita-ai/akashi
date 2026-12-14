@@ -89,7 +89,9 @@ type Config struct {
 	ConflictScreenModel           string        // Optional stage-1 screening model for ADR-017's two-stage cascade (default: "" = disabled). When set (e.g. "gpt-5-mini"), screens candidates before confirming with AKASHI_CONFLICT_OPENAI_MODEL.
 	ConflictBindingExtraction     bool          // Extract parameter bindings from decision prose via LLM for binding conflict detection (default: false).
 	ConflictBindingModel          string        // Optional OpenAI model for binding extraction (default: "" = falls back to ConflictScreenModel or gpt-4o-mini).
-	ConflictLLMTimeout            time.Duration // Per-call deadline for one conflict-validation request (default: 15s). Reasoning models exceed this; a timeout is fail-safe (candidate skipped), so too low a value silently drops detections.
+	ConflictLLMTimeout            time.Duration // OpenAI conflict-validation deadline.
+	ConflictOllamaTimeout         time.Duration // Ollama conflict-validation deadline.
+	ConflictOllamaNoThink         bool          // Ask the conflict judge for a direct response.
 	ConflictLLMThreads            int           // CPU threads Ollama may use per inference call (default: floor(NumCPU/3), min 1). 0 = let Ollama decide.
 	ConflictCandidateLimit        int           // Max candidates retrieved from Qdrant per decision for conflict scoring (default: 20).
 	ConflictBackfillWorkers       int           // Parallel workers for conflict scoring backfill (default: 4).
@@ -431,6 +433,12 @@ func LoadUnvalidated() (Config, error) {
 	cfg.ConflictBackfillWindow, errs = collectDuration(errs, "AKASHI_CONFLICT_BACKFILL_WINDOW", 0)
 	cfg.ConflictMaxGap, errs = collectDuration(errs, "AKASHI_CONFLICT_MAX_GAP", 0)
 	cfg.ConflictLLMTimeout, errs = collectDuration(errs, "AKASHI_CONFLICT_LLM_TIMEOUT", 15*time.Second)
+	cfg.ConflictOllamaTimeout, errs = collectDuration(errs, "AKASHI_CONFLICT_OLLAMA_TIMEOUT", 90*time.Second)
+	cfg.ConflictOllamaNoThink, errs = collectBool(errs, "AKASHI_CONFLICT_OLLAMA_NO_THINK", false)
+	// The durable scorer lease adds five minutes for the write and recovery.
+	if cfg.ConflictOllamaTimeout <= 0 || cfg.ConflictOllamaTimeout > math.MaxInt64-5*time.Minute {
+		errs = append(errs, errors.New("AKASHI_CONFLICT_OLLAMA_TIMEOUT must be positive and leave room for the scoring lease"))
+	}
 	cfg.IntegrityProofInterval, errs = collectDuration(errs, "AKASHI_INTEGRITY_PROOF_INTERVAL", 5*time.Minute)
 	cfg.IntegrityAuditInterval, errs = collectDuration(errs, "AKASHI_INTEGRITY_AUDIT_INTERVAL", 15*time.Minute)
 	cfg.IntegrityAuditTimeout, errs = collectDuration(errs, "AKASHI_INTEGRITY_AUDIT_TIMEOUT", 5*time.Minute)

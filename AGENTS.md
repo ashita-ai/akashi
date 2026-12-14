@@ -57,7 +57,8 @@ make ci                                  # full local CI mirror
 cmd/akashi/          Server entrypoint. Config loading, dependency wiring, signal handling.
 cmd/akashi-local/    Local-lite MCP server (SQLite, stdio transport, zero-infra). See ADR-009.
 cmd/eval-conflicts/  Evaluation harness for conflict detection precision/recall.
-                     --mode=lite and --mode=benchmark run locally. --mode=validator and --mode=scorer
+                     --mode=lite and --mode=benchmark run locally. --mode=ollama talks
+                     to Ollama directly. --mode=validator and --mode=scorer
                      need a running server, and --mode=gold needs AKASHI_DB_DSN plus a
                      populated conflict_gold_labels table. See docs/conflict-detection.md.
 internal/

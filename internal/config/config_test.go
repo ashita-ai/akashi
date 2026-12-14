@@ -1635,3 +1635,23 @@ func TestLoad_ConflictBindingExtraction_InvalidBool(t *testing.T) {
 		t.Fatalf("error should mention AKASHI_CONFLICT_BINDING_EXTRACTION, got: %s", err.Error())
 	}
 }
+
+func TestOllamaJudgeSettings(t *testing.T) {
+	t.Setenv("AKASHI_CONFLICT_OLLAMA_TIMEOUT", "")
+	t.Setenv("AKASHI_CONFLICT_OLLAMA_NO_THINK", "")
+	cfg, err := LoadUnvalidated()
+	require.NoError(t, err)
+	require.Equal(t, 90*time.Second, cfg.ConflictOllamaTimeout)
+	require.False(t, cfg.ConflictOllamaNoThink)
+	t.Setenv("AKASHI_CONFLICT_OLLAMA_TIMEOUT", "120s")
+	t.Setenv("AKASHI_CONFLICT_OLLAMA_NO_THINK", "true")
+	cfg, err = LoadUnvalidated()
+	require.NoError(t, err)
+	require.Equal(t, 2*time.Minute, cfg.ConflictOllamaTimeout)
+	require.True(t, cfg.ConflictOllamaNoThink)
+	for _, bad := range []string{"-1s", "0", "invalid"} {
+		t.Setenv("AKASHI_CONFLICT_OLLAMA_TIMEOUT", bad)
+		_, err = LoadUnvalidated()
+		require.ErrorContains(t, err, "AKASHI_CONFLICT_OLLAMA_TIMEOUT")
+	}
+}

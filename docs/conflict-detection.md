@@ -267,6 +267,37 @@ older window admits only explicit opposites. Test the [Lite study](conflict-stud
 on an authorized snapshot to see what the queue missed. Synthetic precision
 and recall cannot predict production performance.
 
+### Test the Ollama judge directly
+
+A slow local model can outlive an HTTP evaluation request. Run the judge
+directly from a terminal to check the built-in pairs one request at a time.
+The only model endpoint used is `OLLAMA_URL`. No database or Akashi API
+credentials are needed. Use a model already available to that Ollama server.
+
+```sh
+export OLLAMA_URL=http://localhost:11434
+export AKASHI_CONFLICT_LLM_MODEL=qwen3.5:9b
+export AKASHI_CONFLICT_OLLAMA_TIMEOUT=90s
+AKASHI_CONFLICT_OLLAMA_NO_THINK=false go run ./cmd/eval-conflicts --mode=ollama --check-order --save
+AKASHI_CONFLICT_OLLAMA_NO_THINK=true go run ./cmd/eval-conflicts --mode=ollama --check-order --save
+```
+
+Each command with `--check-order` makes two passes, swapping the decisions
+and their context in the second pass. At 122 pairs that means 244 calls per
+command. Omit the flag for a single pass. The second command requests direct
+answers with `think: false`. Confirm that your model accepts this option.
+
+As in Lite mode, only contradictions count as positive for the open queue.
+The server's validator benchmark also counts supersessions as actionable.
+Compare equivalent targets. The CLI displays precision, recall and the number
+of paired successful calls whose alert or relationship changed. Sampling
+variation can also cause differences between calls. Failed calls are excluded
+from the denominators and give the command a nonzero exit. With `--save`, the
+private report in `eval-results/` includes the model, settings, verdicts and
+per-call milliseconds in dataset order. Inspect timeouts and invalid responses
+before interpreting partial results. Interrupting a run stops further requests
+and saves available results when requested.
+
 ### 3.1 Run the gold eval
 
 ```bash
@@ -282,7 +313,7 @@ go run ./cmd/eval-conflicts --mode=gold \
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--mode` | `validator` | `validator`, `scorer`, `lite`, `benchmark`, `gold` |
+| `--mode` | `validator` | `validator`, `scorer`, `lite`, `ollama`, `benchmark`, `gold` |
 | `--gold-limit` | `200` | Max labeled pairs; `0` = all |
 | `--gold-conc` | `8` | Concurrent validator calls |
 | `--gold-model` | `gpt-4o-mini` | OpenAI model under test |
