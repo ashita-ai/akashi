@@ -238,6 +238,7 @@ const (
 	ErrCodeForbidden                  = "FORBIDDEN"
 	ErrCodeNotFound                   = "NOT_FOUND"
 	ErrCodeConflict                   = "CONFLICT"
+	ErrCodeReviewScopeConflict        = "REVIEW_SCOPE_CONFLICT"
 	ErrCodeInternalError              = "INTERNAL_ERROR"
 	ErrCodeRateLimited                = "RATE_LIMITED"
 	ErrCodeNotImplemented             = "NOT_IMPLEMENTED"

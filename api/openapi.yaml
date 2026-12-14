@@ -1666,7 +1666,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/APIResponse_DecisionConflict"
         "409":
-          description: Reviewed conflict or impact has changed. Refresh the preview and confirm again.
+          $ref: "#/components/responses/ReviewConflict"
         "400":
           $ref: "#/components/responses/BadRequest"
         "404":
@@ -1723,7 +1723,7 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
-          description: Conflict is no longer open or a decision is no longer active.
+          $ref: "#/components/responses/ReviewConflict"
 
   /v1/resolution-batches:
     get:
@@ -1810,7 +1810,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/APIResponse_DecisionConflict"
         "409":
-          description: Reviewed conflict or impact has changed. Refresh the preview and confirm again.
+          $ref: "#/components/responses/ReviewConflict"
         "400":
           $ref: "#/components/responses/BadRequest"
         "404":
@@ -3305,6 +3305,16 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/APIError"
+    ReviewConflict:
+      description: |
+        `CONFLICT` means the conflict, decision or impact changed. Reload before
+        confirming a fresh preview. `REVIEW_SCOPE_CONFLICT` means the requested
+        cascade or replacement cannot be applied to this set of decisions.
+        Review the pair directly or reconcile without replacing the originals.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/APIError"
     Conflict:
       description: Resource already exists.
       content:
@@ -3457,6 +3467,7 @@ components:
             - FORBIDDEN
             - NOT_FOUND
             - CONFLICT
+            - REVIEW_SCOPE_CONFLICT
             - COMPLETENESS_BELOW_THRESHOLD
             - RATE_LIMITED
             - NOT_IMPLEMENTED

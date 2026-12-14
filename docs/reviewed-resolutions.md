@@ -19,6 +19,14 @@ Replacing both retires them and closes other open conflicts involving either one
 including conflicts outside the current group. The preview lists these closures
 without assigning winners. You can cancel without changing the decisions.
 
+A project link lets the detector compare decisions across projects. Reviewed
+cascades and replacements require one project across the affected pairs.
+Two unscoped decisions count as a match. If only one side has a project,
+resolve the pair directly, dismiss it, or reconcile while keeping both
+originals. The same options work for linked projects. A reconciliation inherits
+the current project when both sides agree or only one has a project. If the
+two named projects differ, the reconciliation stays unscoped.
+
 If another reviewer changes the impact or is editing an affected pair, refresh
 the preview and read it again. If any pair is inaccessible, the server blocks
 the batch. You can still resolve the original pair alone if you have access.
@@ -35,6 +43,8 @@ Confirm **Undo** in **My reviews**. Only the original reviewer can do this.
   any originals retired by that review and reopens the affected conflicts together.
   A later dependency such as another conflict, revision, assessment or precedent
   can block the whole operation. The audit trail retains both actions.
+- A later retirement of either side marks a pair as changed. History omits
+  reviews involving an erased decision or an erased reconciliation.
 - If nothing is safe to undo, the server declines the request. The version checks
   are conservative. Even a later database update that writes the same value can
   invalidate a guard. Refresh history to check the current state.
@@ -71,7 +81,11 @@ body to `POST /v1/conflicts/{id}/adjudicate`.
 ```
 
 The server checks the token and permissions again on save. HTTP 409 means the
-review is stale or unsafe to apply. A successful save returns
+review is stale or unsafe to apply. For `REVIEW_SCOPE_CONFLICT`, switch to a
+direct review. The requested batch spans projects, includes a retired
+dependent decision, or the cascade no longer matches the original owners.
+For a stale preview, refresh it and check the changes before saving.
+A successful save returns
 `data.resolution_batch_id`. List receipts with `GET /v1/resolution-batches`.
 Send `POST /v1/resolution-batches/{batch}/undo` to undo a review and inspect
 `data.reopened` and `data.skipped`. See the [OpenAPI contract](../api/openapi.yaml).

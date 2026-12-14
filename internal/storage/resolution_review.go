@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -15,6 +16,10 @@ import (
 )
 
 var ErrReviewChanged = errors.New("conflict review is out of date")
+
+// ErrReviewScopeConflict identifies a batch that cannot safely be applied
+// even with a fresh preview. The caller can still review one pair.
+var ErrReviewScopeConflict = fmt.Errorf("%w: incompatible resolution scope", ErrReviewChanged)
 
 const CascadeThreshold = 0.80
 
@@ -43,6 +48,7 @@ type reviewPlan struct {
 	org, root uuid.UUID
 	hadLabel  bool
 	retired   []uuid.UUID
+	project   string
 }
 
 func (p *reviewPlan) annotate(audit *MutationAuditEntry) {
@@ -51,6 +57,41 @@ func (p *reviewPlan) annotate(audit *MutationAuditEntry) {
 	}
 	audit.Metadata["resolution_batch_id"] = p.review.ID
 	audit.Metadata["affected_conflicts"] = p.ids()
+}
+
+// Resolve the project from the two locked decisions. Older conflicts can
+// carry missing or stale project hints. Preserve unrelated trace context and
+// clear all project fallbacks used by the generated column (migration 052).
+func (p *reviewPlan) applySynthesisProject(params *CreateTraceParams) {
+	src := params.AgentContext
+	if src == nil {
+		src = params.Decision.AgentContext
+	}
+	ctx := maps.Clone(src)
+	if ctx == nil {
+		ctx = make(map[string]any)
+	}
+	delete(ctx, "project")
+	delete(ctx, "repo")
+	for _, key := range []string{"client", "server"} {
+		if fields, ok := ctx[key].(map[string]any); ok {
+			cloned := maps.Clone(fields)
+			delete(cloned, "project")
+			delete(cloned, "repo")
+			ctx[key] = cloned
+		}
+	}
+	params.Decision.Project = nil
+	if p.project != "" {
+		server, _ := ctx["server"].(map[string]any)
+		if server == nil {
+			server = make(map[string]any)
+			ctx["server"] = server
+		}
+		server["project"] = p.project
+		params.Decision.Project = &p.project
+	}
+	params.AgentContext = ctx
 }
 
 func (p *reviewPlan) ids() []uuid.UUID {
@@ -62,8 +103,10 @@ func (p *reviewPlan) ids() []uuid.UUID {
 }
 
 func (db *DB) PreviewResolution(ctx context.Context, org, root uuid.UUID, winner *uuid.UUID, review *ResolutionReview) (ReviewPreview, error) {
+	// The root, related pairs and labels must come from the same snapshot.
 	var out ReviewPreview
-	err := db.WithTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+	opts := pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}
+	err := pgx.BeginTxFunc(ctx, db.pool, opts, func(tx pgx.Tx) error {
 		p, err := loadReviewPlan(ctx, tx, org, root, winner, review, false)
 		if err == nil {
 			out = p.ReviewPreview
@@ -101,11 +144,14 @@ func loadReviewPlan(ctx context.Context, tx pgx.Tx, org, root uuid.UUID, winner 
 	p := &reviewPlan{org: org, root: root, review: r, retired: []uuid.UUID{}, ReviewPreview: ReviewPreview{Related: []ReviewImpact{}}}
 	var a, b uuid.UUID
 	var group *uuid.UUID
-	var agentA, agentB, version string
+	var agentA, agentB, projectA, projectB, version string
+	var sameOwners bool
 	// Lock originals before discovering dependents. A concurrent scorer takes
 	// shared locks on these rows before it can publish a new conflict.
 	q := `
 		SELECT sc.decision_a_id, sc.decision_b_id, sc.group_id, da.agent_id, db.agent_id,
+		coalesce(da.project,''), coalesce(db.project,''),
+		(da.agent_id,db.agent_id) IN ((sc.agent_a,sc.agent_b),(sc.agent_b,sc.agent_a)),
 		concat_ws(':', sc.xmin, da.xmin, db.xmin)
 		FROM scored_conflicts sc
 		JOIN decisions da ON da.org_id=sc.org_id AND da.id=sc.decision_a_id AND da.valid_to IS NULL
@@ -115,7 +161,7 @@ func loadReviewPlan(ctx context.Context, tx pgx.Tx, org, root uuid.UUID, winner 
 	if lock {
 		q += " FOR UPDATE OF da,db,sc NOWAIT"
 	}
-	err := tx.QueryRow(ctx, q, org, root).Scan(&a, &b, &group, &agentA, &agentB, &version)
+	err := tx.QueryRow(ctx, q, org, root).Scan(&a, &b, &group, &agentA, &agentB, &projectA, &projectB, &sameOwners, &version)
 	if errors.Is(err, pgx.ErrNoRows) {
 		var exists bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM scored_conflicts WHERE org_id=$1 AND id=$2)`, org, root).Scan(&exists); err != nil {
@@ -137,6 +183,18 @@ func loadReviewPlan(ctx context.Context, tx pgx.Tx, org, root uuid.UUID, winner 
 	}
 	if winner != nil && *winner != a && *winner != b {
 		return nil, ErrWinningDecisionNotInConflict
+	}
+	// The group can outlive project corrections or changes to a decision
+	// link. A direct review is still possible, but propagation must stay
+	// within the actual pair's project and (for cascades) its two owners.
+	if ((r.Cascade || r.Replace) && projectA != projectB) || (r.Cascade && !sameOwners) {
+		return nil, ErrReviewScopeConflict
+	}
+	switch {
+	case projectA == projectB || projectB == "":
+		p.project = projectA
+	case projectA == "":
+		p.project = projectB
 	}
 	if r.Replace {
 		p.retired = []uuid.UUID{a, b}
@@ -162,7 +220,9 @@ func loadReviewPlan(ctx context.Context, tx pgx.Tx, org, root uuid.UUID, winner 
 		sql := `
 			SELECT sc.id, sc.decision_a_id, sc.decision_b_id, da.agent_id, db.agent_id,
 			da.outcome, db.outcome, coalesce(sc.disputed_question,''), concat_ws(':', sc.xmin, da.xmin, db.xmin),
-			NULL::float8,NULL::float8 FROM scored_conflicts sc
+			NULL::float8,NULL::float8,
+			da.valid_to IS NULL AND db.valid_to IS NULL AND coalesce(da.project,'')=coalesce(db.project,'')
+			FROM scored_conflicts sc
 			JOIN decisions da ON da.org_id=sc.org_id AND da.id=sc.decision_a_id
 			JOIN decisions db ON db.org_id=sc.org_id AND db.id=sc.decision_b_id
 			WHERE sc.org_id=$1 AND sc.id<>$2 AND sc.status='open'
@@ -171,7 +231,7 @@ func loadReviewPlan(ctx context.Context, tx pgx.Tx, org, root uuid.UUID, winner 
 		if r.Cascade {
 			sql = cascadeCandidatesSQL + `
 				SELECT sc.id, sc.decision_a_id, sc.decision_b_id, da.agent_id, db.agent_id,
-				da.outcome,db.outcome,coalesce(sc.disputed_question,''),concat_ws(':', sc.xmin, da.xmin, db.xmin), c.sim_a, c.sim_b
+				da.outcome,db.outcome,coalesce(sc.disputed_question,''),concat_ws(':', sc.xmin, da.xmin, db.xmin), c.sim_a, c.sim_b, true
 				FROM candidates c JOIN scored_conflicts sc ON sc.id=c.id AND sc.org_id=$2
 				JOIN decisions da ON da.org_id=sc.org_id AND da.id=sc.decision_a_id AND da.valid_to IS NULL
 				JOIN decisions db ON db.org_id=sc.org_id AND db.id=sc.decision_b_id AND db.valid_to IS NULL
@@ -190,11 +250,17 @@ func loadReviewPlan(ctx context.Context, tx pgx.Tx, org, root uuid.UUID, winner 
 		defer rows.Close()
 		for rows.Next() {
 			var m ReviewImpact
-			if err := rows.Scan(&m.ID, &m.A, &m.B, &m.AgentA, &m.AgentB, &m.OutcomeA, &m.OutcomeB, &m.Question, &version, &m.SimilarityA, &m.SimilarityB); err != nil {
+			var eligible bool
+			if err := rows.Scan(&m.ID, &m.A, &m.B, &m.AgentA, &m.AgentB, &m.OutcomeA, &m.OutcomeB, &m.Question, &version, &m.SimilarityA, &m.SimilarityB, &eligible); err != nil {
 				return nil, err
 			}
 			if !r.canRead(m.AgentA, m.AgentB) {
 				return nil, ErrReviewAccess
+			}
+			// Replacement closes every open reference to either original.
+			// Omitting an unsafe pair from the preview would hide that write.
+			if !eligible {
+				return nil, ErrReviewScopeConflict
 			}
 			if r.Cascade {
 				m.Winner = &m.A
@@ -217,6 +283,21 @@ func loadReviewPlan(ctx context.Context, tx pgx.Tx, org, root uuid.UUID, winner 
 	labels := `SELECT scored_conflict_id, xmin::text FROM conflict_labels
 		WHERE org_id=$1 AND scored_conflict_id=ANY($2) ORDER BY scored_conflict_id`
 	if lock {
+		// At READ COMMITTED an erasure can commit after a query takes
+		// its snapshot but before it locks the decision. Check again
+		// once all affected decisions are locked, including single saves
+		// without a preview token.
+		var erased bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (
+			SELECT 1 FROM scored_conflicts sc
+			JOIN decision_erasures e ON e.org_id=sc.org_id AND e.decision_id IN(sc.decision_a_id,sc.decision_b_id)
+			WHERE sc.org_id=$1 AND sc.id=ANY($2)
+		)`, org, p.ids()).Scan(&erased); err != nil {
+			return nil, err
+		}
+		if erased {
+			return nil, ErrReviewChanged
+		}
 		labels += " FOR UPDATE NOWAIT"
 	}
 	rows, err := tx.Query(ctx, labels, org, p.ids())

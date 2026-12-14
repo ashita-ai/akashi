@@ -62,6 +62,7 @@ func (db *DB) CreateTraceAndAdjudicateConflictTx(ctx context.Context, traceParam
 		}
 		if plan != nil {
 			plan.annotate(&conflictParams.Audit)
+			plan.applySynthesisProject(&traceParams)
 		}
 		if len(supersedesIDs) > 0 {
 			if err := validateAdjudicationSupersedes(ctx, tx, traceParams.OrgID, conflictParams.ConflictID, supersedesIDs); err != nil {

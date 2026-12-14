@@ -13,6 +13,9 @@ import (
 
 func (h *Handlers) reviewError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
+	case errors.Is(err, storage.ErrReviewScopeConflict):
+		writeError(w, r, http.StatusConflict, model.ErrCodeReviewScopeConflict,
+			"Related changes require active decisions in the same project and matching owners for cascades. Save only this pair or reconcile without replacing the originals.")
 	case errors.Is(err, storage.ErrReviewChanged):
 		writeError(w, r, http.StatusConflict, model.ErrCodeConflict, "The conflict or its impact changed. Refresh and review again.")
 	case errors.Is(err, storage.ErrReviewAccess):

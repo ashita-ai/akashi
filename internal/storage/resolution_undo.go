@@ -18,6 +18,14 @@ type UndoResult struct {
 	Skipped  int `json:"skipped"`
 }
 
+// History should not offer undo for a pair whose decisions have since
+// retired. A replacement may restore only the originals it retired itself.
+const unchangedReviewMember = `
+	m.conflict_version=sc.xmin::text AND m.label_version=coalesce(l.xmin::text,'')
+	AND sc.status<>'open'
+	AND CASE WHEN da.id=ANY(b.retired_ids) THEN da.valid_to IS NOT NULL AND da.xmin=b.xmin ELSE da.valid_to IS NULL END
+	AND CASE WHEN db.id=ANY(b.retired_ids) THEN db.valid_to IS NOT NULL AND db.xmin=b.xmin ELSE db.valid_to IS NULL END`
+
 func (db *DB) UndoReview(ctx context.Context, org, batch uuid.UUID, actor string, granted map[string]bool, audit MutationAuditEntry) (UndoResult, error) {
 	var result UndoResult
 	err := db.WithTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
@@ -45,6 +53,13 @@ func (db *DB) UndoReview(ctx context.Context, org, batch uuid.UUID, actor string
 			`
 				SELECT l.scored_conflict_id FROM resolution_members m JOIN conflict_labels l ON l.org_id=m.org_id AND l.scored_conflict_id=m.conflict_id
 				WHERE m.org_id=$1 AND m.batch_id=$2 ORDER BY l.scored_conflict_id FOR UPDATE OF l NOWAIT`,
+			// A separate statement below sees erasures committed while
+			// acquiring the decision locks.
+			`SELECT sc.id FROM resolution_members m
+				JOIN scored_conflicts sc ON sc.org_id=m.org_id AND sc.id=m.conflict_id
+				JOIN decisions da ON da.org_id=sc.org_id AND da.id=sc.decision_a_id
+				JOIN decisions db ON db.org_id=sc.org_id AND db.id=sc.decision_b_id
+				WHERE m.org_id=$1 AND m.batch_id=$2 ORDER BY sc.id FOR UPDATE OF da,db NOWAIT`,
 		} {
 			if _, err := tx.Exec(ctx, q, org, batch); err != nil {
 				return err
@@ -58,16 +73,15 @@ func (db *DB) UndoReview(ctx context.Context, org, batch uuid.UUID, actor string
 		// revoked grant must not silently turn a review into a partial undo.
 		rows, err := tx.Query(ctx, `
 			SELECT sc.id,da.agent_id,db.agent_id,m.created_label,
-				m.conflict_version=sc.xmin::text AND m.label_version=coalesce(l.xmin::text,'')
-				AND sc.status<>'open' AND (da.valid_to IS NULL OR da.id=ANY($3))
-				AND (db.valid_to IS NULL OR db.id=ANY($3))
+				`+unchangedReviewMember+`
 				AND NOT EXISTS(SELECT 1 FROM decision_erasures e WHERE e.org_id=m.org_id AND e.decision_id IN (da.id,db.id))
 			FROM resolution_members m JOIN scored_conflicts sc ON sc.org_id=m.org_id AND sc.id=m.conflict_id
+			JOIN resolution_batches b ON b.org_id=m.org_id AND b.id=m.batch_id
 			JOIN decisions da ON da.org_id=sc.org_id AND da.id=sc.decision_a_id
 			JOIN decisions db ON db.org_id=sc.org_id AND db.id=sc.decision_b_id
 			LEFT JOIN conflict_labels l ON l.org_id=sc.org_id AND l.scored_conflict_id=sc.id
 			WHERE m.org_id=$1 AND m.batch_id=$2
-			ORDER BY sc.id FOR UPDATE OF da,db NOWAIT`, org, batch, retired)
+			ORDER BY sc.id`, org, batch)
 		if err != nil {
 			return err
 		}
@@ -215,7 +229,10 @@ type ReviewRecord struct {
 func (db *DB) ReviewHistory(ctx context.Context, org uuid.UUID, actor string, granted map[string]bool) ([]ReviewRecord, error) {
 	rows, err := db.pool.Query(ctx, `
 		SELECT b.id,b.conflict_id,b.mode,b.active_ms,b.reviewed_at,b.undone_at,
-		count(*),count(*) FILTER (WHERE m.conflict_version<>sc.xmin::text OR m.label_version<>coalesce(l.xmin::text,'')),
+		count(*),count(*) FILTER (WHERE NOT (`+unchangedReviewMember+`)
+			OR (b.synthesis_id IS NOT NULL AND NOT EXISTS (
+				SELECT 1 FROM decisions s WHERE s.org_id=b.org_id AND s.id=b.synthesis_id
+				  AND s.agent_id=b.actor AND s.valid_to IS NULL))),
 		bool_or(EXISTS(SELECT 1 FROM scored_conflicts newer
 		 JOIN decisions na ON na.org_id=newer.org_id AND na.id=newer.decision_a_id
 		 JOIN decisions nb ON nb.org_id=newer.org_id AND nb.id=newer.decision_b_id
@@ -233,6 +250,7 @@ func (db *DB) ReviewHistory(ctx context.Context, org uuid.UUID, actor string, gr
 		LEFT JOIN decisions db ON db.id=sc.decision_b_id AND db.org_id=sc.org_id
 		LEFT JOIN conflict_labels l ON l.org_id=m.org_id AND l.scored_conflict_id=m.conflict_id
 		WHERE b.org_id=$1 AND b.actor=$2
+		  AND NOT EXISTS(SELECT 1 FROM decision_erasures e WHERE e.org_id=b.org_id AND e.decision_id=b.synthesis_id)
 		GROUP BY b.id HAVING bool_and(sc.id IS NOT NULL AND da.id IS NOT NULL AND db.id IS NOT NULL
 		AND NOT EXISTS(SELECT 1 FROM decision_erasures e WHERE e.org_id=b.org_id AND e.decision_id IN(sc.decision_a_id,sc.decision_b_id))
 		AND ($3::text[] IS NULL OR (da.agent_id=ANY($3) AND db.agent_id=ANY($3))))
