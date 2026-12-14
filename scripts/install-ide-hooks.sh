@@ -17,169 +17,162 @@
 #   or:  bash scripts/install-ide-hooks.sh
 
 set -euo pipefail
+: "${HOME:?Set HOME before installing hooks}"
 
 PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-HOOKS_SRC="$PROJECT_DIR/.claude/hooks"
-HOOKS_DST="$HOME/.claude/hooks"
-SETTINGS="$HOME/.claude/settings.json"
-KEY_DIR="$HOME/.akashi"
-KEY_FILE="$KEY_DIR/hooks.key"
+umask 077
 
 echo "Installing akashi IDE hooks..."
 
-# -- 0. Generate hooks API key ------------------------------------------------
-#
-# The server's /hooks/* endpoints are protected by localhostOnly. When akashi
-# runs in Docker, the hook script calls localhost:8080 from the host but Docker
-# translates it — the server sees the Docker bridge gateway IP, not 127.0.0.1.
-# The localhostOnly middleware rejects that with 403. A shared key in
-# ~/.akashi/hooks.key (hook script) + .env (server) solves this without
-# requiring any manual env var configuration.
+# Keep the key out of shell traces, process arguments and installation logs.
+python3 -I - "$PROJECT_DIR" <<'PYEOF'
+import copy
+import json
+import os
+import re
+import secrets
+import shlex
+import sys
+import tempfile
+from pathlib import Path
 
-mkdir -p "$KEY_DIR"
-chmod 700 "$KEY_DIR"
+project = Path(sys.argv[1])
+home = Path.home()
+key_path = home / ".akashi/hooks.key"
+env_path = project / ".env"
+settings_path = home / ".claude/settings.json"
+hooks_dir = home / ".claude/hooks"
+script = hooks_dir / "akashi-hook.sh"
+stale = [hooks_dir / f"akashi-{name}.sh" for name in ("trace-reminder", "precheck-gate", "check-marker")]
 
-if [ -f "$KEY_FILE" ]; then
-  HOOKS_KEY=$(cat "$KEY_FILE")
-  echo "  [akashi] hooks key exists -> $KEY_FILE"
-else
-  if command -v openssl >/dev/null 2>&1; then
-    HOOKS_KEY=$(openssl rand -hex 32)
-  else
-    HOOKS_KEY=$(python3 -c "import secrets; print(secrets.token_hex(32))")
-  fi
-  printf '%s' "$HOOKS_KEY" > "$KEY_FILE"
-  chmod 600 "$KEY_FILE"
-  echo "  [akashi] generated hooks key -> $KEY_FILE"
-fi
 
-# Write / update AKASHI_HOOKS_API_KEY in .env so the server picks it up on the
-# next `docker compose up`. Skip if .env doesn't exist (e.g. CI / bare binary).
-ENV_FILE="$PROJECT_DIR/.env"
-if [ -f "$ENV_FILE" ]; then
-  if grep -q "^AKASHI_HOOKS_API_KEY=" "$ENV_FILE"; then
-    if [ "$(uname)" = "Darwin" ]; then
-      sed -i '' "s|^AKASHI_HOOKS_API_KEY=.*|AKASHI_HOOKS_API_KEY=${HOOKS_KEY}|" "$ENV_FILE"
-    else
-      sed -i "s|^AKASHI_HOOKS_API_KEY=.*|AKASHI_HOOKS_API_KEY=${HOOKS_KEY}|" "$ENV_FILE"
-    fi
-    echo "  [akashi] updated .env -> AKASHI_HOOKS_API_KEY"
-  else
-    printf '\n# Added by make install-hooks — do not edit manually\nAKASHI_HOOKS_API_KEY=%s\n' "$HOOKS_KEY" >> "$ENV_FILE"
-    echo "  [akashi] appended to .env -> AKASHI_HOOKS_API_KEY"
-  fi
-else
-  echo "  [akashi] no .env found — skipping server-side key sync"
-  echo "           Add the following line to your .env manually, then restart the server:"
-  echo "           AKASHI_HOOKS_API_KEY=$(cat "$KEY_FILE")"
-fi
+def replace_file(path, data, mode=0o600):
+    """Publish complete files even if an update is interrupted."""
+    tmp = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+    try:
+        with tmp:
+            tmp.write(data)
+            os.fchmod(tmp.fileno(), mode)
+        os.replace(tmp.name, path)
+    except BaseException:
+        Path(tmp.name).unlink(missing_ok=True)
+        raise
 
-# -- 1. Claude Code setup -----------------------------------------------------
 
-mkdir -p "$HOOKS_DST"
+def command_forms(path):
+    # Older installers wrote the literal path even when it needed shell quoting.
+    return {str(path), shlex.quote(str(path)), f'"{path}"'}
 
-# Remove orphaned hook scripts from previous installations.
-for stale in akashi-trace-reminder.sh akashi-precheck-gate.sh akashi-check-marker.sh; do
-    if [ -f "$HOOKS_DST/$stale" ]; then
-        rm "$HOOKS_DST/$stale"
-        echo "  [clean] removed $HOOKS_DST/$stale"
-    fi
-done
 
-# Copy the unified hook script.
-cp "$HOOKS_SRC/akashi-hook.sh" "$HOOKS_DST/akashi-hook.sh"
-chmod +x "$HOOKS_DST/akashi-hook.sh"
-echo "  [claude] hook script -> $HOOKS_DST/akashi-hook.sh"
-
-# Register in ~/.claude/settings.json (idempotent).
-python3 - <<'PYEOF'
-import json, os, sys
-
-settings_path = os.path.expanduser("~/.claude/settings.json")
-hooks_dst = os.path.expanduser("~/.claude/hooks")
-
+# Validate and merge settings before touching the installed hooks or credentials.
 try:
-    with open(settings_path) as f:
-        settings = json.load(f)
+    settings = json.loads(settings_path.read_text(encoding="utf-8"))
 except FileNotFoundError:
     settings = {}
+except (json.JSONDecodeError, UnicodeError):
+    sys.exit(f"Cannot parse {settings_path}. Fix the JSON and rerun make install-hooks.")
 
+if not isinstance(settings, dict) or not isinstance(settings.get("hooks", {}), dict):
+    sys.exit(f"Expected an object for hooks in {settings_path}.")
+before = copy.deepcopy(settings)
 hooks = settings.setdefault("hooks", {})
-cmd = f"{hooks_dst}/akashi-hook.sh"
-
-# Remove stale hook registrations that pointed at the old per-script hooks.
-stale_scripts = {
-    f"{hooks_dst}/akashi-trace-reminder.sh",
-    f"{hooks_dst}/akashi-precheck-gate.sh",
-    f"{hooks_dst}/akashi-check-marker.sh",
+specs = {
+    "SessionStart": (None, 5),
+    "PreToolUse": ("Edit|Write|MultiEdit", 10),
+    "PostToolUse": ("Bash|mcp__akashi__.*", 15),
 }
-cleaned = 0
-for event_type in list(hooks.keys()):
-    original = hooks[event_type]
-    filtered = []
-    for entry in original:
-        entry_hooks = [h for h in entry.get("hooks", []) if h.get("command") not in stale_scripts]
-        if entry_hooks:
-            entry["hooks"] = entry_hooks
-            filtered.append(entry)
-        else:
-            cleaned += 1
-    hooks[event_type] = filtered
-if cleaned:
-    print(f"  [claude] settings.json -> removed {cleaned} stale hook registration(s)")
+for event in specs:
+    if not isinstance(hooks.setdefault(event, []), list):
+        sys.exit(f"Expected an array for {event} hooks in {settings_path}.")
 
-def has_command(hook_list, target_cmd):
-    """Check if a hook list already contains our unified script."""
-    for entry in hook_list:
-        for h in entry.get("hooks", []):
-            if h.get("command") == target_cmd:
-                return True
-    return False
+command = shlex.quote(str(script))
+managed = command_forms(script)
+obsolete = {form for path in stale for form in command_forms(path)}
 
-def update_matcher(hook_list, target_cmd, old_matcher, new_matcher):
-    """Update the matcher for an existing hook registration."""
-    for entry in hook_list:
-        for h in entry.get("hooks", []):
-            if h.get("command") == target_cmd and entry.get("matcher") == old_matcher:
-                entry["matcher"] = new_matcher
-                return True
-    return False
 
-registered = []
+def merge_event(event, entries):
+    """Remove only Akashi's retired commands and migrate its edit gate."""
+    updated = []
+    present = False
+    for entry in entries:
+        if not isinstance(entry, dict) or not isinstance(entry.get("hooks"), list) or not entry["hooks"]:
+            updated.append(entry)
+            continue
+        keep, migrate = [], []
+        for hook in entry["hooks"]:
+            cmd = hook.get("command") if isinstance(hook, dict) else None
+            if isinstance(cmd, str) and cmd in obsolete:
+                continue
+            if isinstance(cmd, str) and cmd in managed:
+                present = True
+                hook["command"] = command
+                # Never change the matcher of other commands sharing this entry.
+                if event == "PreToolUse" and entry.get("matcher") == "Bash|Edit|Write|MultiEdit":
+                    migrate.append(hook)
+                    continue
+            keep.append(hook)
+        if keep:
+            updated.append(dict(entry, hooks=keep))
+        if migrate:
+            updated.append(dict(entry, hooks=migrate, matcher=specs[event][0]))
+    if event in specs and not present:
+        matcher, timeout = specs[event]
+        entry = {"hooks": [{"type": "command", "command": command, "timeout": timeout}]}
+        if matcher:
+            entry["matcher"] = matcher
+        updated.append(entry)
+    return updated
 
-# SessionStart: context injection
-session = hooks.setdefault("SessionStart", [])
-if not has_command(session, cmd):
-    session.append({"hooks": [{"type": "command", "command": cmd, "timeout": 5}]})
-    registered.append("SessionStart")
 
-# PreToolUse: edit gate (Bash intentionally excluded — see handlers_hooks.go)
-pre = hooks.setdefault("PreToolUse", [])
-if has_command(pre, cmd):
-    # Migrate: remove Bash from PreToolUse matcher if present from older install.
-    if update_matcher(pre, cmd, "Bash|Edit|Write|MultiEdit", "Edit|Write|MultiEdit"):
-        registered.append("PreToolUse[Edit|Write|MultiEdit] (migrated: removed Bash)")
+for event, entries in hooks.items():
+    if isinstance(entries, list):
+        hooks[event] = merge_event(event, entries)
+
+key_path.parent.mkdir(mode=0o700, exist_ok=True)
+key_path.parent.chmod(0o700)
+try:
+    key = key_path.read_bytes().rstrip(b"\n")
+except FileNotFoundError:
+    key = secrets.token_hex(32).encode()
+    with key_path.open("xb") as f:
+        f.write(key)
+    print(f"  [akashi] generated hooks key -> {key_path}")
+if not key or key != key.strip() or any(c < 32 or c == 127 for c in key):
+    sys.exit(f"Expected one nonempty line without surrounding whitespace in {key_path}.")
+key_path.chmod(0o600)
+
+if env_path.is_file():
+    # Compose interpolates dollar signs in unquoted and double-quoted values.
+    value = key if re.fullmatch(rb"[a-zA-Z0-9._-]+", key) else b"'" + key.replace(b"'", b"\\'") + b"'"
+    original = env_path.read_bytes()
+    data, count = re.subn(
+        rb"^([ \t]*(?:export[ \t]+)?AKASHI_HOOKS_API_KEY[ \t]*=[ \t]*)[^\r\n]*",
+        lambda m: m[1] + value, original, flags=re.MULTILINE,
+    )
+    if not count:
+        newline = b"\r\n" if b"\r\n" in original else b"\n"
+        data += newline.join((b"", b"# Added by make install-hooks", b"AKASHI_HOOKS_API_KEY=" + value, b""))
+    if data != original:
+        replace_file(env_path.resolve(), data)
+    print("  [akashi] synced AKASHI_HOOKS_API_KEY in .env")
 else:
-    pre.append({"matcher": "Edit|Write|MultiEdit", "hooks": [{"type": "command", "command": cmd, "timeout": 10}]})
-    registered.append("PreToolUse[Edit|Write|MultiEdit]")
+    print("  [akashi] no .env found. For Docker, create it from .env.example and rerun make install-hooks.")
 
-# PostToolUse: check marker + auto-trace
-post = hooks.setdefault("PostToolUse", [])
-if not has_command(post, cmd):
-    post.append({"matcher": "Bash|mcp__akashi__.*", "hooks": [{"type": "command", "command": cmd, "timeout": 15}]})
-    registered.append("PostToolUse[Bash|mcp__akashi__.*]")
-
-if registered:
-    with open(settings_path, "w") as f:
-        json.dump(settings, f, indent=2)
-        f.write("\n")
-    for r in registered:
-        print(f"  [claude] settings.json -> registered {r}")
+hooks_dir.mkdir(parents=True, exist_ok=True)
+replace_file(script, (project / ".claude/hooks/akashi-hook.sh").read_bytes(), 0o700)
+print(f"  [claude] hook script -> {script}")
+if settings != before:
+    replace_file(settings_path.resolve(), (json.dumps(settings, indent=2) + "\n").encode())
+    print("  [claude] updated hook registrations in settings.json")
 else:
     print("  [claude] settings.json -> all hooks already registered")
+for path in stale:
+    if path.is_file():
+        path.unlink()
+        print(f"  [clean] removed {path}")
 PYEOF
 
-# -- 2. Cursor status ---------------------------------------------------------
+# -- Cursor status ---------------------------------------------------------
 
 if [ -d "$PROJECT_DIR/.cursor" ]; then
     echo "  [cursor] .cursor/ directory exists with:"
@@ -194,7 +187,7 @@ fi
 
 echo ""
 echo "Done. Hooks will be active in the next IDE session."
-if [ -f "$ENV_FILE" ]; then
-  echo "If the akashi server is already running, restart it to pick up the new key:"
-  echo "  docker compose restart akashi"
+if [ -f "$PROJECT_DIR/.env" ]; then
+  echo "To apply the key to a running Docker server, run this from the project directory:"
+  echo "  docker compose -f docker-compose.complete.yml up -d --no-deps --force-recreate akashi"
 fi

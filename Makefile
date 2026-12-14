@@ -162,5 +162,5 @@ clean-hooks: ## Remove orphaned hook scripts from ~/.claude/hooks/
 		fi; \
 	done
 
-install-hooks: clean-hooks ## Install IDE hooks for Claude Code and Cursor
+install-hooks: ## Install Claude hooks and check the project's Cursor setup
 	@bash scripts/install-ide-hooks.sh
