@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -763,13 +764,100 @@ func (l *LiteDB) SearchDecisionsByText(ctx context.Context, orgID uuid.UUID, que
 
 	// A trailing question mark is prose, not FTS5 syntax. Sending it to
 	// MATCH forces a literal LIKE search and loses non-adjacent terms.
-	query = strings.TrimSpace(strings.TrimRight(strings.TrimSpace(query), "?？"))
+	raw := strings.TrimSpace(query)
+	query = strings.TrimSpace(strings.TrimRight(raw, "?？"))
 	if query == "" {
 		return []model.SearchResult{}, nil
 	}
 
-	// Build filter clause for the decisions table (aliased as d).
+	match, exact := questionKeywords(query, raw != query)
+	// For ordinary prose prefer the original results, retrying only on a
+	// miss. For identifiers and numbers in questions apply literal checks
+	// immediately. Both MATCH and LIKE can mistake a different value for a hit.
+	if len(exact) == 0 {
+		rows, err := l.queryDecisionMatches(ctx, orgID, query, filters, limit, nil)
+		var results []model.SearchResult
+		if err != nil {
+			// Malformed FTS expressions can still be literal identifiers.
+			results, err = l.searchDecisionsByLike(ctx, orgID, query, filters, limit)
+		} else {
+			results, err = scanSearchResults(rows, true)
+		}
+		if err != nil || len(results) > 0 || match == "" {
+			return results, err
+		}
+	}
+
+	rows, err := l.queryDecisionMatches(ctx, orgID, match, filters, limit, exact)
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: question keyword search: %w", err)
+	}
+	return scanSearchResults(rows, true)
+}
+
+var (
+	questionOpening = regexp.MustCompile(`(?i)^what (?:did we decide|(?:is|was) (?:the|our) (?:decision|policy)) (?:about|on|for) (?:the )?`)
+	questionWord    = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9]*([._-][A-Za-z0-9]+)*$`)
+	questionNumber  = regexp.MustCompile(`^[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[A-Za-z]+|%)?$`)
+)
+
+// questionKeywords strips only a recognized question opening. Preserve every
+// remaining term, including negation. Leave operators and complex expressions
+// to the original search. Each quoted token must pass a strict allowlist.
+func questionKeywords(query string, hasQuestionMark bool) (string, []string) {
+	if len(query) > 512 {
+		return "", nil
+	}
+	query = strings.Join(strings.Fields(query), " ")
+	keywords := questionOpening.ReplaceAllString(query, "")
+	if keywords == query && !hasQuestionMark {
+		return "", nil
+	}
+	terms := strings.Fields(keywords)
+	if len(terms) == 0 || len(terms) > 8 {
+		return "", nil
+	}
+	var exact []string
+	hasTopic := false
+	for i, term := range terms {
+		term = strings.TrimSuffix(term, ",")
+		if len(term) >= 2 && term[0] == '`' && term[len(term)-1] == '`' {
+			term = term[1 : len(term)-1]
+		}
+		switch term {
+		case "AND", "OR", "NOT", "NEAR":
+			return "", nil
+		}
+		number := questionNumber.MatchString(term)
+		if !number && !questionWord.MatchString(term) {
+			return "", nil
+		}
+		if !number && len(term) >= 3 {
+			hasTopic = true
+		}
+		if number || strings.ContainsAny(term, "._-") {
+			exact = append(exact, strings.ToLower(term))
+		}
+		terms[i] = `"` + term + `"`
+	}
+	if !hasTopic || (keywords == query && len(exact) == 0 && !strings.ContainsAny(query, ",`")) {
+		return "", nil
+	}
+	return strings.Join(terms, " AND "), exact
+}
+
+func (l *LiteDB) queryDecisionMatches(ctx context.Context, orgID uuid.UUID, query string, filters model.QueryFilters, limit int, exact []string) (*sql.Rows, error) {
 	filterWhere, filterArgs := buildDecisionFilterWhere("d", filters)
+	// FTS5 drops punctuation. Check identifiers and numbers literally before
+	// LIMIT so cache.ttl cannot match cache_ttl and -1 cannot match 1 or -1.5.
+	// Pad field edges and ignore a sentence-ending period. Require a
+	// known boundary so even a Unicode minus sign cannot disappear.
+	const boundary = "[ \t\r\n:;,=(){}\"'`]"
+	for _, term := range exact {
+		filterWhere += ` AND lower(replace(' ' || d.outcome || ' ' || COALESCE(d.reasoning,'')
+			|| ' ' || d.decision_type || ' ', '. ', ' ')) GLOB ?`
+		filterArgs = append(filterArgs, "*"+boundary+term+boundary+"*")
+	}
 
 	// FTS5 search with BM25 ranking.
 	q := fmt.Sprintf( //nolint:gosec // G201
@@ -793,11 +881,10 @@ func (l *LiteDB) SearchDecisionsByText(ctx context.Context, orgID uuid.UUID, que
 	args = append(args, filterArgs...)
 	args = append(args, limit)
 
-	rows, err := l.db.QueryContext(ctx, q, args...)
-	if err != nil {
-		// If FTS match fails (e.g. bad syntax), fall back to LIKE.
-		return l.searchDecisionsByLike(ctx, orgID, query, filters, limit)
-	}
+	return l.db.QueryContext(ctx, q, args...)
+}
+
+func scanSearchResults(rows *sql.Rows, fullText bool) ([]model.SearchResult, error) {
 	defer rows.Close() //nolint:errcheck
 
 	results := make([]model.SearchResult, 0)
@@ -859,7 +946,7 @@ func (l *LiteDB) SearchDecisionsByText(ctx context.Context, orgID uuid.UUID, que
 		results = append(results, model.SearchResult{
 			Decision:        d,
 			SimilarityScore: relevance,
-			FullTextMatch:   true,
+			FullTextMatch:   fullText,
 		})
 	}
 	if err := rows.Err(); err != nil {
@@ -902,75 +989,7 @@ func (l *LiteDB) searchDecisionsByLike(ctx context.Context, orgID uuid.UUID, que
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: like search: %w", err)
 	}
-	defer rows.Close() //nolint:errcheck
-
-	results := make([]model.SearchResult, 0)
-	for rows.Next() {
-		var (
-			d            model.Decision
-			relevance    float32
-			idStr        string
-			runIDStr     string
-			orgIDStr     string
-			metaJSON     sql.NullString
-			precedent    sql.NullString
-			supersedes   sql.NullString
-			validFromStr string
-			validToStr   sql.NullString
-			txTimeStr    string
-			createdStr   string
-			sessionStr   sql.NullString
-			ctxJSON      sql.NullString
-			apiKeyStr    sql.NullString
-			tool         sql.NullString
-			modelStr     sql.NullString
-			project      sql.NullString
-		)
-		err := rows.Scan(&idStr, &runIDStr, &d.AgentID, &orgIDStr, &d.DecisionType,
-			&d.Outcome, &d.Confidence, &d.Reasoning, &metaJSON, &d.CompletenessScore,
-			&d.OutcomeScore, &precedent, &d.PrecedentReason, &supersedes, &d.ContentHash,
-			&validFromStr, &validToStr, &txTimeStr, &createdStr,
-			&sessionStr, &ctxJSON, &apiKeyStr, &tool, &modelStr, &project,
-			&relevance)
-		if err != nil {
-			return nil, fmt.Errorf("sqlite: scan like result: %w", err)
-		}
-		d.ID = parseUUID(idStr)
-		d.RunID = parseUUID(runIDStr)
-		d.OrgID = parseUUID(orgIDStr)
-		d.PrecedentRef = parseNullUUID(precedent)
-		d.SupersedesID = parseNullUUID(supersedes)
-		d.ValidFrom = parseTime(validFromStr)
-		d.ValidTo = parseNullTime(validToStr)
-		d.TransactionTime = parseTime(txTimeStr)
-		d.CreatedAt = parseTime(createdStr)
-		d.SessionID = parseNullUUID(sessionStr)
-		d.APIKeyID = parseNullUUID(apiKeyStr)
-		d.Metadata = map[string]any{}
-		_ = scanJSON(metaJSON, &d.Metadata)
-		d.AgentContext = map[string]any{}
-		_ = scanJSON(ctxJSON, &d.AgentContext)
-		if tool.Valid {
-			d.Tool = &tool.String
-		}
-		if modelStr.Valid {
-			d.Model = &modelStr.String
-		}
-		if project.Valid {
-			d.Project = &project.String
-		}
-		results = append(results, model.SearchResult{
-			Decision:        d,
-			SimilarityScore: relevance,
-		})
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("sqlite: like rows: %w", err)
-	}
-	if len(results) == 0 {
-		return []model.SearchResult{}, nil
-	}
-	return results, nil
+	return scanSearchResults(rows, false)
 }
 
 // ---- WHERE clause builder ----
@@ -986,6 +1005,23 @@ func buildDecisionWhere(orgID uuid.UUID, f model.QueryFilters, traceID *string, 
 	if currentOnly {
 		conds = append(conds, "valid_to IS NULL")
 	}
+
+	filters, values := decisionFilters(f)
+	conds = append(conds, filters...)
+	args = append(args, values...)
+	if traceID != nil {
+		conds = append(conds, "run_id IN (SELECT id FROM agent_runs WHERE trace_id = ? AND org_id = ?)")
+		args = append(args, *traceID, uuidStr(orgID))
+	}
+
+	return "WHERE " + strings.Join(conds, " AND "), args
+}
+
+// decisionFilters is shared by structured lookups, FTS and literal search.
+// Each condition starts with its decision column so joins can qualify it.
+func decisionFilters(f model.QueryFilters) ([]string, []any) {
+	var conds []string
+	var args []any
 
 	if len(f.AgentIDs) > 0 {
 		conds = append(conds, fmt.Sprintf("agent_id IN (%s)", placeholders(len(f.AgentIDs))))
@@ -1035,52 +1071,17 @@ func buildDecisionWhere(orgID uuid.UUID, f model.QueryFilters, traceID *string, 
 			args = append(args, timeStr(*f.TimeRange.To))
 		}
 	}
-	if traceID != nil {
-		conds = append(conds, "run_id IN (SELECT id FROM agent_runs WHERE trace_id = ? AND org_id = ?)")
-		args = append(args, *traceID, uuidStr(orgID))
-	}
-
-	return "WHERE " + strings.Join(conds, " AND "), args
+	return conds, args
 }
 
-// buildDecisionFilterWhere builds additional filter conditions for an aliased decisions table.
-// Callers are responsible for scoping org_id and valid_to on the base query.
-// Returns the extra AND clauses (with leading AND) and args.
+// The base search query applies org_id and valid_to.
 func buildDecisionFilterWhere(alias string, f model.QueryFilters) (string, []any) {
-	var conds []string
-	var args []any
-
-	if len(f.AgentIDs) > 0 {
-		conds = append(conds, fmt.Sprintf("%s.agent_id IN (%s)", alias, placeholders(len(f.AgentIDs))))
-		for _, id := range f.AgentIDs {
-			args = append(args, id)
-		}
-	}
-	if f.DecisionType != nil {
-		conds = append(conds, fmt.Sprintf("%s.decision_type = ?", alias))
-		args = append(args, *f.DecisionType)
-	}
-	if f.ConfidenceMin != nil {
-		conds = append(conds, fmt.Sprintf("%s.confidence >= ?", alias))
-		args = append(args, *f.ConfidenceMin)
-	}
-	if f.Project != nil {
-		conds = append(conds, fmt.Sprintf("%s.project = ?", alias))
-		args = append(args, *f.Project)
-	}
-	if f.TimeRange != nil {
-		if f.TimeRange.From != nil {
-			conds = append(conds, fmt.Sprintf("%s.valid_from >= ?", alias))
-			args = append(args, timeStr(*f.TimeRange.From))
-		}
-		if f.TimeRange.To != nil {
-			conds = append(conds, fmt.Sprintf("%s.valid_from <= ?", alias))
-			args = append(args, timeStr(*f.TimeRange.To))
-		}
-	}
-
+	conds, args := decisionFilters(f)
 	if len(conds) == 0 {
 		return "", nil
+	}
+	for i := range conds {
+		conds[i] = alias + "." + conds[i]
 	}
 	return "AND " + strings.Join(conds, " AND "), args
 }
