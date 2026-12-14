@@ -34,9 +34,7 @@ Common labels.
 {{- define "akashi.labels" -}}
 helm.sh/chart: {{ include "akashi.chart" . }}
 {{ include "akashi.selectorLabels" . }}
-{{- if .Chart.AppVersion }}
-app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
-{{- end }}
+app.kubernetes.io/version: {{ .Values.image.tag | default .Chart.AppVersion | toString | replace "+" "_" | trunc 63 | trimAll "_.-" | quote }}
 app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end }}
 
@@ -59,23 +57,49 @@ Create the name of the service account to use.
 {{- end }}
 {{- end }}
 
-{{/*
-Ollama URL — internal service or host.docker.internal fallback.
-*/}}
+{{/* Reserve space for the suffix within the DNS label limit. */}}
+{{- define "akashi.pgbouncerName" -}}
+{{- printf "%s-pgbouncer" (include "akashi.fullname" . | trunc 53 | trimSuffix "-") }}
+{{- end }}
+
+{{- define "akashi.ollamaName" -}}
+{{- printf "%s-ollama" (include "akashi.fullname" . | trunc 56 | trimSuffix "-") }}
+{{- end }}
+
 {{- define "akashi.ollamaUrl" -}}
 {{- if .Values.ollama.enabled }}
-{{- printf "http://%s-ollama:11434" (include "akashi.fullname" .) }}
+{{- printf "http://%s:11434" (include "akashi.ollamaName" .) }}
 {{- else }}
 {{- "http://localhost:11434" }}
 {{- end }}
 {{- end }}
 
-{{/*
-Database URL — through PgBouncer if enabled, direct otherwise.
-*/}}
+{{/* Escape URI components independently. Spaces in userinfo and paths are %20. */}}
+{{- define "akashi.postgresUrl" -}}
+{{- $user := required "database.user is required with PgBouncer" .db.user | urlquery | replace "+" "%20" }}
+{{- $password := required "database.password is required with PgBouncer" .db.password | urlquery | replace "+" "%20" }}
+{{- $name := required "database.name is required with PgBouncer" .db.name | urlquery | replace "+" "%20" }}
+{{- printf "postgres://%s:%s@%s:%v/%s?sslmode=%s" $user $password .host .port $name (.sslMode | urlquery) }}
+{{- end }}
+
 {{- define "akashi.databaseUrl" -}}
 {{- if .Values.pgbouncer.enabled }}
-{{- printf "postgres://%s:%s@%s-pgbouncer:5432/%s?sslmode=disable" .Values.database.user .Values.database.password (include "akashi.fullname" .) .Values.database.name }}
+{{- include "akashi.postgresUrl" (dict "db" .Values.database "host" (include "akashi.pgbouncerName" .) "port" "5432" "sslMode" "disable") }}
+{{- else }}
+{{- required "database.url is required when PgBouncer is disabled" .Values.database.url }}
+{{- end }}
+{{- end }}
+
+{{- define "akashi.notifyUrl" -}}
+{{- if .Values.database.notifyUrl }}
+{{- .Values.database.notifyUrl }}
+{{- else if .Values.pgbouncer.enabled }}
+{{- $db := .Values.database }}
+{{- $host := $db.host | toString }}
+{{- if and (contains ":" $host) (not (hasPrefix "[" $host)) }}
+{{- $host = printf "[%s]" $host }}
+{{- end }}
+{{- include "akashi.postgresUrl" (dict "db" $db "host" $host "port" $db.port "sslMode" $db.sslMode) }}
 {{- else }}
 {{- .Values.database.url }}
 {{- end }}

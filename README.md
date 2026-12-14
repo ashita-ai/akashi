@@ -118,6 +118,7 @@ claude mcp add --transport http --scope user akashi http://localhost:8080/mcp \
 |---|---|
 | [FAQ](docs/faq.md) | Setup, concepts, auth, integrity, SDKs, architecture |
 | [Self-Hosting](docs/self-hosting.md) | Postgres-only through full stack with Qdrant and Ollama |
+| [Releases](docs/releases.md) | Download CI builds, verify archives and publish stable versions |
 | [Configuration](docs/configuration.md) | Every environment variable |
 | [Conflict Detection](docs/conflicts.md) | Scoring, LLM validation, resolution |
 | [Detector Internals](docs/conflict-detection.md) | Operating point, judge models, evaluation, rejected alternatives |

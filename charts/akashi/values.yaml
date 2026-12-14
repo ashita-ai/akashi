@@ -9,6 +9,11 @@ image:
   tag: ""  # Defaults to Chart.appVersion
   pullPolicy: IfNotPresent
 
+# Use an existing PVC only with one replica and autoscaling disabled.
+# The per-pod default survives container restarts but is lost on pod deletion.
+wal:
+  existingClaim: ""
+
 imagePullSecrets: []
 nameOverride: ""
 fullnameOverride: ""
@@ -56,18 +61,22 @@ affinity: {}
 akashi:
   port: "8080"
   logLevel: info
-  # Admin API key for bootstrapping. Set via --set or external secret.
+  # Required when bootstrapping an empty database.
   adminApiKey: ""
+  # Existing Secret with jwt_private.pem and jwt_public.pem (Ed25519).
+  # Share a keypair across replicas to keep access tokens valid.
+  jwtSecretName: ""
+  # Enable only after applying migrations externally.
+  skipEmbeddedMigrations: false
 
 # -- Database (TimescaleDB Cloud / any PostgreSQL)
-# Both URLs are required. DATABASE_URL goes through PgBouncer (if enabled).
-# NOTIFY_URL goes direct to Postgres for LISTEN/NOTIFY.
 database:
-  # Connection string for queries (routed through PgBouncer).
+  # Required when pgbouncer.enabled=false.
   url: ""
-  # Direct connection string for LISTEN/NOTIFY (bypasses PgBouncer).
+  # Direct connection for LISTEN/NOTIFY. Defaults to the upstream connection
+  # below with PgBouncer enabled, or database.url otherwise.
   notifyUrl: ""
-  # Used by PgBouncer to connect to the upstream database.
+  # Required upstream connection when pgbouncer.enabled=true.
   host: ""
   port: "5432"
   user: ""
@@ -82,7 +91,8 @@ pgbouncer:
     repository: edoburu/pgbouncer
     tag: v1.25.1-p0
     pullPolicy: IfNotPresent
-  poolMode: transaction
+  # Embedded migrations acquire session-level advisory locks.
+  poolMode: session
   maxClientConn: 1000
   defaultPoolSize: 50
   resources:
@@ -95,7 +105,7 @@ pgbouncer:
 # -- Qdrant (vector search, optional — text search fallback if disabled)
 qdrant:
   enabled: false
-  # External Qdrant Cloud URL (e.g., https://xyz.cloud.qdrant.io:6333)
+  # External Qdrant gRPC URL (e.g., https://xyz.cloud.qdrant.io:6334)
   url: ""
   apiKey: ""
   collection: akashi_decisions

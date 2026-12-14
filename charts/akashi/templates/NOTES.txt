@@ -1,4 +1,15 @@
 Akashi has been deployed.
+{{- if not .Values.akashi.jwtSecretName }}
+WARNING: Ephemeral JWT keys invalidate tokens after restarts. Set akashi.jwtSecretName
+before scaling so all pods can verify the same tokens.
+{{- end }}
+{{- if not (.Values.wal | default dict).existingClaim }}
+WAL storage is ephemeral. Replacing a pod discards any unflushed events in its WAL.
+{{- end }}
+{{- if and .Values.pgbouncer.enabled (ne .Values.pgbouncer.poolMode "session") (not .Values.akashi.skipEmbeddedMigrations) }}
+WARNING: Embedded migrations use session-level locks. Use session mode or apply
+migrations externally and set akashi.skipEmbeddedMigrations=true.
+{{- end }}
 
 1. Get the application URL:
 {{- if .Values.ingress.enabled }}
@@ -17,13 +28,13 @@ Akashi has been deployed.
   echo http://localhost:{{ .Values.service.port }}
 {{- end }}
 
-2. Health check:
-  curl http://localhost:{{ .Values.service.port }}/health
+2. Readiness check (with a local port-forward):
+  curl http://localhost:{{ .Values.service.port }}/readyz
 
 {{- if .Values.ollama.enabled }}
 
 3. Pull the embedding model (first deploy only):
-  kubectl --namespace {{ .Release.Namespace }} exec deploy/{{ include "akashi.fullname" . }}-ollama -- ollama pull {{ .Values.ollama.model }}
+  kubectl --namespace {{ .Release.Namespace }} exec deploy/{{ include "akashi.ollamaName" . }} -- ollama pull {{ .Values.ollama.model }}
 {{- end }}
 
 4. Get a JWT token for MCP:

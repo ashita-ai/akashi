@@ -1,0 +1,81 @@
+# Building and releasing Akashi
+
+Pull requests, merge queue entries, pushes to main and manual CI runs build
+candidates. Only a stable version tag pushed to `ashita-ai/akashi` can publish
+a release. GitHub Pages has its own workflow for the public site on main.
+Application rollouts, database upgrades and SDK registry publishing stay separate.
+
+## Inspect a candidate
+
+Open **Actions → CI**. After the workflow reaches main you can also run it manually.
+
+```sh
+gh workflow run ci.yml --ref main
+gh run list --workflow ci.yml --limit 5
+```
+
+Use the successful run's ID as `RUN_ID`. The three release artifacts are
+available for seven days. Download them into a fresh directory.
+
+```sh
+mkdir candidate
+for part in amd64 arm64 chart; do
+  gh run download "$RUN_ID" --name "release-$part" --dir candidate
+done
+cd candidate
+for manifest in checksums-*.txt; do shasum -a 256 -c "$manifest" || exit 1; done
+```
+
+Candidate versions contain the first 12 digits of the tested commit, which
+can be a pull request merge commit. Pick the archive for your operating
+system (`linux` or `darwin`) and architecture (`amd64` or `arm64`).
+`akashi` serves the embedded dashboard and needs PostgreSQL.
+`akashi-local` speaks MCP over stdio and stores data in SQLite.
+See [self-hosting](self-hosting.md) and the [chart guide](../charts/akashi/README.md).
+
+Each Linux runner boots its own server image against disposable TimescaleDB,
+checks migrations, login, UI assets and a conflict review, and exercises the
+archived Lite executable across a restart. The Linux server comes from that
+image. macOS binaries are cross-compiled. All eight binaries must pass
+`govulncheck`. The source audit also reports findings in development dependencies.
+The chart checks render manifests without connecting to a cluster.
+
+## Publish a stable version
+
+Before the first release, restrict creation and updates of `v*` tags to
+release maintainers with repository rulesets. Confirm Actions can write
+repository contents and packages in the publish job. If the GHCR package
+already exists, grant this repository access. New packages may be private. Before announcing
+public downloads, verify an anonymous image pull with a clean Docker config. The job uses the run's GitHub token.
+
+1. Pick a fresh stable tag such as `v1.2.3`. Set `TAG` and `COMMIT` to the
+   intended version and the reviewed commit on main. Check that CI passed
+   for that commit and review schema upgrades and rollback compatibility.
+2. Create and push only that tag when ready to publish.
+
+   ```sh
+   git fetch origin main --tags
+   git merge-base --is-ancestor "$COMMIT" origin/main &&
+     git tag -a "$TAG" "$COMMIT" -m "Akashi $TAG" &&
+     git push origin "refs/tags/$TAG"
+   ```
+
+3. Watch the **CI** run for the tag. It repeats the gates, verifies checksums
+   and image revisions, publishes both Linux architectures to
+   `ghcr.io/ashita-ai/akashi` and creates a GitHub release with eight archives,
+   the matching Helm chart and `SHA256SUMS`. Image tags omit the initial `v`.
+4. Verify the release in a clean directory. Record the multi-platform digest
+   for deployment.
+
+   ```sh
+   gh release download "$TAG" --repo ashita-ai/akashi
+   shasum -a 256 -c SHA256SUMS
+   docker buildx imagetools inspect "ghcr.io/ashita-ai/akashi:${TAG#v}"
+   ```
+
+A failed upload can leave registry images or a draft release. Inspect both
+before retrying the failed job with the original artifacts. Publication stops
+when a release already exists. Never move a published tag. For corrections,
+cut a new version. For a rollback, check the previous image against the
+current schema and restore a tested database backup if needed before switching
+traffic. Check `/readyz` and a disposable conflict review after rollout.

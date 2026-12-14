@@ -2,7 +2,7 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ include "akashi.fullname" . }}-pgbouncer
+  name: {{ include "akashi.pgbouncerName" . }}
   labels:
     {{- include "akashi.labels" . | nindent 4 }}
     app.kubernetes.io/component: pgbouncer
@@ -14,6 +14,8 @@ spec:
       app.kubernetes.io/component: pgbouncer
   template:
     metadata:
+      annotations:
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
       labels:
         {{- include "akashi.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: pgbouncer
@@ -28,7 +30,7 @@ spec:
               protocol: TCP
           env:
             - name: DB_HOST
-              value: {{ .Values.database.host | quote }}
+              value: {{ required "database.host is required with PgBouncer" .Values.database.host | quote }}
             - name: DB_PORT
               value: {{ .Values.database.port | quote }}
             - name: DB_USER
@@ -68,7 +70,7 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ include "akashi.fullname" . }}-pgbouncer
+  name: {{ include "akashi.pgbouncerName" . }}
   labels:
     {{- include "akashi.labels" . | nindent 4 }}
     app.kubernetes.io/component: pgbouncer
