@@ -167,6 +167,9 @@ func (db *DB) SearchDecisionsByText(ctx context.Context, orgID uuid.UUID, query 
 	// On FTS failure (e.g. websearch_to_tsquery parse error from malformed query),
 	// fall back to ILIKE instead of returning 500.
 	results, err := db.searchByFTS(ctx, orgID, query, filters, limit)
+	if filters.FullTextOnly {
+		return results, err
+	}
 	if err != nil {
 		db.logger.Warn("storage: FTS search failed, falling back to ILIKE",
 			"org_id", orgID,

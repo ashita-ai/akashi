@@ -424,6 +424,7 @@ class CheckResponse(BaseModel):
     has_precedent: bool
     decisions: list[Decision]
     conflicts: list[DecisionConflict] = Field(default_factory=list)
+    partial_match: bool = False
     conflicts_unavailable: bool = False
     prior_resolutions: list[ConflictResolution] = Field(default_factory=list)
     supersedes_suggestions: list[SupersedesSuggestion] = Field(default_factory=list)

@@ -5097,6 +5097,11 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/DecisionConflict"
+        partial_match:
+          type: boolean
+          description: >
+            The search returned topical context only. Verify applicability
+            before acting. Concise checks omit citation hints for these rows.
         conflicts_unavailable:
           type: boolean
           description: >

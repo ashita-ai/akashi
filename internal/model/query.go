@@ -8,6 +8,8 @@ import (
 
 // QueryFilters defines the filter parameters for structured decision queries.
 type QueryFilters struct {
+	// FullTextOnly disables loose substring fallback for internal task lookups.
+	FullTextOnly  bool       `json:"-"`
 	AgentIDs      []string   `json:"agent_id,omitempty"`
 	RunID         *uuid.UUID `json:"run_id,omitempty"`
 	DecisionType  *string    `json:"decision_type,omitempty"`
@@ -156,6 +158,10 @@ type SupersedesSuggestion struct {
 
 // CheckResponse is the response for POST /v1/check.
 type CheckResponse struct {
+	// BrowseOnly marks a recency-ordered page without a topic to match.
+	BrowseOnly bool `json:"-"`
+	// PartialMatch identifies topical context that needs verification before reuse.
+	PartialMatch bool               `json:"partial_match,omitempty"`
 	HasPrecedent bool               `json:"has_precedent"`
 	Decisions    []Decision         `json:"decisions"`
 	Conflicts    []DecisionConflict `json:"conflicts,omitempty"`

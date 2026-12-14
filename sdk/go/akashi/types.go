@@ -301,6 +301,7 @@ type CheckResponse struct {
 	HasPrecedent          bool                   `json:"has_precedent"`
 	Decisions             []Decision             `json:"decisions"`
 	Conflicts             []DecisionConflict     `json:"conflicts,omitempty"`
+	PartialMatch          bool                   `json:"partial_match,omitempty"`
 	ConflictsUnavailable  bool                   `json:"conflicts_unavailable,omitempty"`
 	PriorResolutions      []ConflictResolution   `json:"prior_resolutions,omitempty"`
 	SupersedesSuggestions []SupersedesSuggestion `json:"supersedes_suggestions,omitempty"`

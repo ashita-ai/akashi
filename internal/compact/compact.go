@@ -301,7 +301,10 @@ func describeTopMatch(resp model.CheckResponse, candidate *model.Decision) strin
 		return "The top match is under review. Check both sides before acting."
 	case d.ConflictCitationBlocked:
 		return "Verify that the top match still applies before relying on it."
-
+	case resp.BrowseOnly:
+		return "Ordered by recency. Cite only a decision that directly governs your task."
+	case resp.PartialMatch:
+		return "Partial text match only. Verify that the decision covers this task before relying on it."
 	}
 
 	signals := []string{fmt.Sprintf("%.0f%% reported confidence", d.Confidence*100)}
@@ -549,6 +552,9 @@ func CheckResult(resp model.CheckResponse, canSuggestPrecedent bool) map[string]
 		result["conflicts_unavailable"] = true
 	}
 
+	if resp.PartialMatch {
+		result["partial_match"] = true
+	}
 	if canSuggestPrecedent && candidate != nil {
 		result["precedent_ref_hint"] = candidate.ID.String()
 	}
@@ -560,7 +566,7 @@ func CheckResult(resp model.CheckResponse, canSuggestPrecedent bool) map[string]
 // an unrelated lower-ranked result, infer a winner from votes, or look outside
 // the caller's already authorized results.
 func precedentCandidate(resp model.CheckResponse) *model.Decision {
-	if resp.ConflictsUnavailable || resp.PrecedentSignalsUnavailable || len(resp.Decisions) == 0 {
+	if resp.BrowseOnly || resp.PartialMatch || resp.ConflictsUnavailable || resp.PrecedentSignalsUnavailable || len(resp.Decisions) == 0 {
 		return nil
 	}
 	d := &resp.Decisions[0]

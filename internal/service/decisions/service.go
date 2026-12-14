@@ -985,6 +985,7 @@ func (s *Service) Check(ctx context.Context, orgID uuid.UUID, input CheckInput) 
 	var (
 		decisions   []model.Decision
 		searchErr   error
+		partial     bool
 		conflicts   []model.DecisionConflict
 		conflictErr error
 		resolutions []model.ConflictResolution
@@ -996,7 +997,7 @@ func (s *Service) Check(ctx context.Context, orgID uuid.UUID, input CheckInput) 
 	go func() {
 		defer wg.Done()
 		if input.Query != "" {
-			decisions, searchErr = s.checkQueryMatches(ctx, orgID, input.Query, filters, input.Limit, input.Granted)
+			decisions, partial, searchErr = s.checkQueryMatches(ctx, orgID, input.Query, filters, input.Limit, input.Granted)
 		} else {
 			queried, _, err := s.db.QueryDecisions(ctx, orgID, model.QueryRequest{
 				Filters:  filters,
@@ -1066,7 +1067,7 @@ func (s *Service) Check(ctx context.Context, orgID uuid.UUID, input CheckInput) 
 		}
 	}
 
-	if input.Query != "" && input.DecisionType != "" && len(decisions) > 0 {
+	if input.Query != "" && input.DecisionType != "" && len(decisions) > 0 && !partial {
 		ids := make([]uuid.UUID, len(decisions))
 		for i := range decisions {
 			ids[i] = decisions[i].ID
@@ -1091,6 +1092,8 @@ func (s *Service) Check(ctx context.Context, orgID uuid.UUID, input CheckInput) 
 
 	resp := model.CheckResponse{
 		HasPrecedent:                len(decisions) > 0,
+		PartialMatch:                partial,
+		BrowseOnly:                  strings.TrimSpace(input.Query) == "",
 		Decisions:                   decisions,
 		Conflicts:                   conflicts,
 		ConflictsUnavailable:        conflictErr != nil,
@@ -1102,15 +1105,21 @@ func (s *Service) Check(ctx context.Context, orgID uuid.UUID, input CheckInput) 
 	return resp, nil
 }
 
-func (s *Service) checkQueryMatches(ctx context.Context, orgID uuid.UUID, query string, filters model.QueryFilters, limit int, granted map[string]bool) ([]model.Decision, error) {
+func (s *Service) checkQueryMatches(ctx context.Context, orgID uuid.UUID, query string, filters model.QueryFilters, limit int, granted map[string]bool) ([]model.Decision, bool, error) {
+	terms := taskTerms(query)
+	filters.FullTextOnly = len(terms) > 0
 	results, err := s.SearchScoped(ctx, orgID, query, true, filters, limit, granted)
 	if err != nil {
-		return nil, fmt.Errorf("check: search: %w", err)
+		return nil, false, fmt.Errorf("check: search: %w", err)
 	}
 	var matches []model.Decision
+	var loose bool
 	for _, sr := range results {
 		// Full-text ranks can be near zero even for literal matches.
-		if sr.FullTextMatch || sr.SimilarityScore >= 0.3 {
+		if sr.FullTextMatch || (sr.SimilarityScore >= 0.3 && (sr.QdrantRank > 0 || !filters.FullTextOnly)) {
+			// SQLite LIKE matches a complete literal, including dotted keys.
+			// PostgreSQL's multi-word ILIKE fallback can match just one term.
+			loose = loose || (!sr.FullTextMatch && sr.QdrantRank == 0 && len(strings.Fields(query)) > 1)
 			matches = append(matches, sr.Decision)
 		}
 	}
@@ -1121,7 +1130,7 @@ func (s *Service) checkQueryMatches(ctx context.Context, orgID uuid.UUID, query 
 	if len(matches) == 0 && len(results) > 0 && results[0].QdrantRank > 0 {
 		text, err := s.db.SearchDecisionsByText(ctx, orgID, query, filters, limit)
 		if err != nil {
-			return nil, fmt.Errorf("check: search: full-text retry: %w", err)
+			return nil, false, fmt.Errorf("check: search: full-text retry: %w", err)
 		}
 		for _, sr := range text {
 			if sr.FullTextMatch {
@@ -1129,7 +1138,16 @@ func (s *Service) checkQueryMatches(ctx context.Context, orgID uuid.UUID, query 
 			}
 		}
 	}
-	return matches, nil
+	if len(matches) > 0 || len(terms) == 0 {
+		return matches, loose, nil
+	}
+	// One bounded lexical lookup, never another embedding or agent call.
+	candidates, err := s.db.SearchDecisionsByText(ctx, orgID, strings.Join(terms, " OR "), filters, 20)
+	if err != nil {
+		return nil, false, fmt.Errorf("check: task search: %w", err)
+	}
+	matches = taskMatches(candidates, terms, limit)
+	return matches, len(matches) > 0, nil
 }
 
 // A stored suggestion can outlive its predecessor when another agent

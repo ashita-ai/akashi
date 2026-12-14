@@ -1581,6 +1581,18 @@ func TestCheck_PostgresFullTextMatchFindsConflict(t *testing.T) {
 	require.Len(t, got.Conflicts, 1)
 	assert.Equal(t, conflictID, got.Conflicts[0].ID)
 
+	// A full task can miss strict FTS. Keep a partial match and its conflict,
+	// while discarding the decision that shares only the word "writes".
+	task, err := testSvc.Check(ctx, uuid.Nil, decisions.CheckInput{
+		Query: "How should cobaltquorum coordinate writes for the next migration?", AgentID: agent, Limit: 1,
+	})
+	require.NoError(t, err)
+	require.True(t, task.PartialMatch)
+	require.Len(t, task.Decisions, 1)
+	assert.Equal(t, a, task.Decisions[0].ID)
+	require.Len(t, task.Conflicts, 1)
+	assert.Equal(t, conflictID, task.Conflicts[0].ID)
+
 	// An unrelated, weak vector hit must not hide the literal match or its conflict.
 	index := &mockSearcher{results: []search.Result{{DecisionID: b, Score: 0.1}}}
 	svc := decisions.New(testDB, &mockEmbedder{dims: 1024}, index, testutil.TestLogger(), nil)

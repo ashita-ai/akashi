@@ -347,6 +347,7 @@ export interface CheckResponse {
     has_precedent: boolean;
     decisions: Decision[];
     conflicts?: DecisionConflict[];
+    partial_match?: boolean;
     conflicts_unavailable?: boolean;
     prior_resolutions?: ConflictResolution[];
     supersedes_suggestions?: SupersedesSuggestion[];

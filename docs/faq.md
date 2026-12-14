@@ -82,6 +82,13 @@ In a concise `akashi_check` response, `has_precedent` means the search found
 history. Only pass `precedent_ref_hint` to `akashi_trace` if that decision
 actually informed your choice. A missing hint is a valid result.
 
+A check without a query shows recent activity and omits citation hints.
+If you paste a task and strict matching misses, Akashi can return up to
+two decisions with `partial_match: true`. They share terms with your task.
+Verify scope and exceptions before relying on them. These results also
+omit citation hints. For precise lookup, use a short query with a concrete
+subject such as `Redis session replication`.
+
 Suppose a reviewer chose a 15-minute cache lifetime over a newer 60-minute
 proposal. Both records remain searchable. While the conflict is open,
 neither gets a hint. After review, if both match and the winner is eligible,
@@ -91,8 +98,17 @@ proposal sets `action_needed`, flags the override and leaves the hint out. Check
 `winning_decision_id` and `resolution_note`. Verify that the pair covers
 your decision before citing it.
 
+A typed search includes only prior resolutions involving a matched decision.
 If a specific search comes up empty, try fewer terms in the same project.
 If `conflicts_unavailable` is true, retry before relying on the result.
+
+### How can an agent resume a Lite session?
+
+Each new stdio connection gets its own session ID. Read `akashi://session/current`
+for that connection. To pick up earlier work, pass the `session_id` from a
+previous decision to `akashi_query` with the same project. Older records
+without IDs remain available by project. A session identifies work on a
+connection and may span several tasks.
 
 ### How does conflict detection work?
 
