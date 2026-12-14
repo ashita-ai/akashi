@@ -174,23 +174,32 @@ func TestPostgresConflictJourney(t *testing.T) {
 			WHERE org_id=$1 AND operation=$2 AND resource_id=$3`, uuid.Nil, operation, id.String()).Scan(&n))
 			require.Equal(t, 1, n)
 		},
-		checkIndex: func(id uuid.UUID, scope string) {
-			// The scorer also has a Postgres hot-zone fallback. Explicitly check
-			// the index so a broken outbox cannot yield a passing journey.
+		checkIndex: func(ctx context.Context, id uuid.UUID, scope string) {
+			t.Helper()
+			// The Postgres fallback can hide a broken outbox. Verify directly
+			// in Qdrant, allowing the worker its full 30-second batch budget
+			// within the existing journey deadline. Synchronous calls ensure
+			// that no query outlives the index when the test tears down.
 			query, err := journeyVectors{}.Embed(ctx, "policy:")
 			require.NoError(t, err)
-			require.Eventually(t, func() bool {
+			ticker := time.NewTicker(100 * time.Millisecond)
+			defer ticker.Stop()
+			for {
 				found, err := idx.FindSimilar(ctx, uuid.Nil, query.Slice(), uuid.Nil, []string{scope}, 10)
-				if err != nil {
-					return false
-				}
-				for _, item := range found {
-					if item.DecisionID == id {
-						return true
+				if err == nil {
+					for _, item := range found {
+						if item.DecisionID == id {
+							return
+						}
 					}
 				}
-				return false
-			}, 10*time.Second, 50*time.Millisecond)
+				select {
+				case <-ctx.Done():
+					t.Fatalf("Qdrant did not return decision %s in %q before %v (last query returned %d results, error %v)",
+						id, scope, ctx.Err(), len(found), err)
+				case <-ticker.C:
+				}
+			}
 		},
 	}
 	streamCtx, cancel := context.WithTimeout(ctx, 60*time.Second)

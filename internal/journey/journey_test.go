@@ -83,7 +83,7 @@ type journeyClient struct {
 	trace      func(context.Context, string, string, model.TraceDecision) uuid.UUID
 	resolve    func(context.Context, uuid.UUID, uuid.UUID, string)
 	checkAudit func(string, uuid.UUID)
-	checkIndex func(uuid.UUID, string)
+	checkIndex func(context.Context, uuid.UUID, string)
 }
 
 func runJourney(t *testing.T, db storage.Store, svc *decisions.Service, client journeyClient) {
@@ -104,7 +104,7 @@ func runJourney(t *testing.T, db storage.Store, svc *decisions.Service, client j
 		require.NoError(t, svc.DrainAsync(ctx))
 		client.checkAudit("trace_decision", id)
 		if client.checkIndex != nil {
-			client.checkIndex(id, scope)
+			client.checkIndex(ctx, id, scope)
 		}
 		return id
 	}
