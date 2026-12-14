@@ -589,13 +589,16 @@ export default function DecisionDetail() {
     linked.error.status >= 500 || linked.error.status === 429);
   const back = useRef<HTMLAnchorElement>(null);
   const notice = useRef<HTMLDivElement>(null);
+  // A single current record reached from the queue needs no disambiguation.
+  // Keep the return link ready for the reviewer's next Enter key.
+  const focusBack = queue !== undefined && !hash && !missing && run?.decisions?.length === 1;
   useEffect(() => {
     if (loadingRun || loadingDecision) return;
-    const decision = selected && document.getElementById(`decision-${selected}`);
+    const decision = !focusBack && selected && document.getElementById(`decision-${selected}`);
     if (decision) decision.focus();
     else if (unavailable) notice.current?.focus();
     else if ((queue !== undefined || changes !== undefined) && document.activeElement === document.body) back.current?.focus();
-  }, [loadingRun, loadingDecision, unavailable, selected, queue, changes]);
+  }, [loadingRun, loadingDecision, unavailable, selected, queue, changes, focusBack]);
 
   if (loadingRun) {
     return (

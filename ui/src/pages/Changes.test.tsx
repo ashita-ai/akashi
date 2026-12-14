@@ -74,7 +74,7 @@ describe("Changes", () => {
     expect(proposed).toHaveAttribute("href", "/decisions/r1#decision-d1");
   });
 
-  it("prioritizes pending review, labels both directions, and ties the winner to the decision ID", async () => {
+  it("prioritizes pending reviews and limits counts to the visible snapshot", async () => {
     mockChanges(() => snapshot([
       { at, decision: other, kind: "recorded" },
       { ...pair, kind: "supersedes" },
@@ -92,7 +92,12 @@ describe("Changes", () => {
     expect(sections[1]).toHaveAccessibleName("Decision changes 2");
     expect(sections[2]).toHaveAccessibleName("Closed conflicts 3");
     expect(sections[3]).toHaveAccessibleName("Recorded decisions 1");
-    expect(screen.getByRole("link", { name: "Review suggestion" })).toHaveAttribute(
+  });
+
+  it("links the requested proposal and keeps conflict sides in review order", async () => {
+    mockChanges(() => snapshot([conflict, { ...pair, kind: "suggested" }]));
+    show();
+    expect(await screen.findByRole("link", { name: "Review suggestion" })).toHaveAttribute(
       "href", "/conflicts?tab=supersedes#suggestion-d1-d2",
     );
     const review = within(screen.getByRole("region", { name: /Needs review/ }));
@@ -100,15 +105,29 @@ describe("Changes", () => {
     // Keep agents in the same columns as the conflict detail page.
     expect(sources[0]).toHaveAttribute("href", "/decisions/r2#decision-d2");
     expect(sources[1]).toHaveAttribute("href", "/decisions/r1#decision-d1");
-    const revisions = within(screen.getByRole("region", { name: /Decision changes/ }));
-    expect(revisions.getAllByRole("link", { name: /Original/ })[0]).toHaveTextContent("Never retry");
-    expect(revisions.getAllByRole("link", { name: /Replacement/ })[0]).toHaveTextContent("Retry once");
-    expect(screen.getByText("Winner").closest("a")).toHaveAttribute("href", "/decisions/r2#decision-d2");
-    expect(screen.getByText("Dismissed as false positive")).toBeVisible();
+  });
+
+  it("shows the original before its replacement and preserves the day on navigation", async () => {
+    mockChanges(() => snapshot([{ ...pair, kind: "supersedes" }, { at, decision: other, kind: "recorded" }]));
+    show();
+    const revisions = within(await screen.findByRole("region", { name: /Decision changes/ }));
+    expect(revisions.getByRole("link", { name: /Original/ })).toHaveTextContent("Never retry");
+    expect(revisions.getByRole("link", { name: /Replacement/ })).toHaveTextContent("Retry once");
     const recorded = within(screen.getByRole("region", { name: /Recorded decisions/ }));
     expect(recorded.getByText("Retired")).toBeVisible();
     fireEvent.click(recorded.getByRole("link"));
     expect(await screen.findByText(/"decision":"d2"/)).toHaveTextContent("?date=2024-09-12&project=api%2Fv2");
+  });
+
+  it("ties a winner to its decision and leaves automatic closures without a winner", async () => {
+    mockChanges(() => snapshot([
+      { ...pair, kind: "resolved", conflict_id: "resolved", winning_decision_id: other.id },
+      { ...pair, kind: "resolved", conflict_id: "automatic" },
+      { ...pair, kind: "false_positive", conflict_id: "dismissed" },
+    ]));
+    show();
+    expect((await screen.findByText("Winner")).closest("a")).toHaveAttribute("href", "/decisions/r2#decision-d2");
+    expect(screen.getByText("Dismissed as false positive")).toBeVisible();
   });
 
   it("restores the original day, project and keyboard focus after review moves the pair to Closed", async () => {

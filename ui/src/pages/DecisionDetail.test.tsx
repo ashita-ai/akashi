@@ -216,6 +216,14 @@ describe("linked decisions outside the current run list", () => {
     expect(document.getElementById(`decision-${id}`)).toHaveFocus();
   });
 
+  it("keeps focus on the return link for a single current record from the queue", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(runResponse([makeDecision({ id })])));
+    openDecision("", { decision: id, queue: "?project=ledger" });
+    const back = await screen.findByRole("link", { name: "Conflicts" });
+    expect(back).toHaveAttribute("href", "/conflicts?project=ledger");
+    expect(back).toHaveFocus();
+  });
+
   it("does not fetch or render a selected decision twice when it is already present", async () => {
     const request = vi.fn().mockResolvedValueOnce(runResponse([makeDecision({ id })]));
     vi.stubGlobal("fetch", request);
