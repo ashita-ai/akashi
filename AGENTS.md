@@ -18,6 +18,23 @@ Akashi records decisions, checks for conflicts and lets reviewers resolve them.
 - Keep credentials, API keys and `.env` files out of commits. Use synthetic
   decisions in fixtures. Keep private evaluation data outside the repository.
 
+## Use Akashi while building Akashi
+
+Use the connected Akashi MCP with `project="akashi"` throughout development.
+
+1. Before a significant design, review or behavior decision, call `akashi_check`.
+   Read relevant precedents and open conflicts. If a specific search is empty,
+   check recent project decisions before assuming there is no history.
+2. Once decided, call `akashi_trace` with the outcome, rationale, confidence
+   and evidence. Cite influential decisions with `precedent_ref`. Skip routine
+   edits, test runs and duplicate summaries of the same choice.
+3. Verify the saved decision with `akashi_query` by outcome or a follow-up
+   check. Report a missing or inconsistent record. If MCP is unavailable,
+   say so and continue useful work without claiming a successful trace.
+
+Keep synthetic traces, resolution drills and erasure tests on disposable
+instances. Leave real disagreements open for the authorized reviewers.
+
 ## Required checks
 
 Run from the repository root. [Setup and tool versions](CONTRIBUTING.md#prerequisites)
