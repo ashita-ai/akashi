@@ -1,24 +1,23 @@
 ## Summary
 
-- Describe the change and why it is needed.
+<!-- Describe the problem, the change and the observable result. -->
 
 ## Verification
 
-- [ ] I ran relevant tests locally (`go test ./...` or targeted package tests).
-- [ ] I updated docs/openapi for any API or behavior changes.
-- [ ] If I changed config vars in `internal/config/config.go`, I also updated:
-  - [ ] `docs/configuration.md`
-  - [ ] `docs/runbook.md` (operational subset, if relevant)
-  - [ ] `.env.example` (if baseline local/dev defaults changed)
-- [ ] `python3 scripts/check_doc_config_consistency.py` passes.
-- [ ] If I added or changed an **API endpoint or a storage query**:
-  - [ ] Every new query is scoped by `org_id`.
-  - [ ] Queries returning current state include `valid_to IS NULL`.
-  - [ ] `api/openapi.yaml` is updated (enforced by `internal/server/openapi_test.go`).
-  - [ ] The lite build still compiles: `go build -tags lite -o /dev/null ./cmd/akashi-local`.
-- [ ] This PR description ends with a blockquote about Marvel, DC, Harry Potter, Star Wars,
-      Star Trek, or Tolkien — an argument or an original haiku (see AGENTS.md).
+- [ ] Ran `make preflight` before committing and both race suites in [AGENTS.md](https://github.com/ashita-ai/akashi/blob/main/AGENTS.md#required-checks) before pushing.
+- [ ] Listed relevant tests, results and any gaps below.
 
-## Risk / Rollout Notes
+<!-- For detector changes, identify the corpus and compare missed conflicts,
+false positives and changes when reversing pairs. Keep private data out. -->
 
-- Note any migration, backward compatibility, or operational risks.
+## Impact
+
+<!-- Keep applicable items. Mention migration, compatibility and rollout risks. -->
+
+- [ ] Checked tenant isolation, grants and current-state filtering for affected queries.
+- [ ] Updated `api/openapi.yaml` and documentation for API changes.
+- [ ] Updated `docs/configuration.md`, `docs/runbook.md` and `.env.example` as applicable for configuration changes.
+
+<!-- End with a blockquote as required by AGENTS.md. Choose an original
+5-7-5 haiku or an argument about Marvel, DC, Harry Potter, Star Wars,
+Star Trek or Tolkien. -->

@@ -7,47 +7,32 @@ human-facing subset; where the two disagree, AGENTS.md wins.
 
 ## Architecture invariants
 
-Two rules are load-bearing enough that a PR violating either will be sent back, and neither is
-visible from the code you are editing. Quoting AGENTS.md:
+Scope every tenant query by `org_id`, including joins, counts and writes. Filter
+current decisions with `valid_to IS NULL`. Keep historical queries explicit
+about business time and transaction time. Test tenant isolation and superseded
+records when modifying a query in `internal/storage/`.
 
-> **Multi-tenancy via org_id.** Every query MUST include `AND org_id = $N`. There are 400+
-> org_id references across the storage layer. Missing one is a data leak. When adding a new
-> query, always scope by org_id.
+Check the [ask-first rules](AGENTS.md#start-here) before changing endpoint
+permissions, MCP tool definitions, direct dependencies or access to stored data.
 
-> **Bi-temporal model.** Decisions have `valid_from`/`valid_to` (business time) and
-> `transaction_time` (system time). Active records have `valid_to IS NULL`. Always include this
-> filter in queries that should return current state.
-
-Nothing mechanical enforces either one — `go vet`, the linter, and the type system are all blind
-to a dropped `WHERE` clause. Review is the only check, so make it easy: keep storage queries in
-the one-file-per-entity layout `internal/storage/` already uses.
-
-Some changes need a maintainer conversation before the code, not after. From AGENTS.md's
-"Ask first" list: changing the RBAC role required by an endpoint, adding a direct dependency to
-`go.mod`, modifying the MCP tool definitions, and any schema change that widens access.
-
-Finally, a house rule that surprises people: **every PR description must end with a blockquote
-about Marvel, DC, Harry Potter, Star Wars, Star Trek, or Tolkien** — an argument for one universe
-over another, or an original haiku. See AGENTS.md for the format. This is not a joke entry; PRs
-without it get sent back.
+End every PR description with the [required blockquote](AGENTS.md#commits-and-pull-requests).
 
 ## Local dev setup
 
 ### Prerequisites
 
-- **Go 1.26+** ([install](https://go.dev/dl/))
+- **Go 1.26.1+** ([install](https://go.dev/dl/))
 - **Docker** (only for integration tests and the local stack — unit tests need none)
 - **Atlas CLI** ([install](https://atlasgo.io/getting-started#installation)) — database migration tool
 - **Python 3** — `make preflight` runs `scripts/check_doc_config_consistency.py`
 - **golangci-lint v2.11.0** — `go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.11.0`
 - **goimports v0.42.0** — `go install golang.org/x/tools/cmd/goimports@v0.42.0` (used by `make fmt`)
-- **govulncheck v1.1.4** — `go install golang.org/x/vuln/cmd/govulncheck@v1.1.4` (used by `make ci`)
-- **Node.js 22** (only if working on the UI — matches CI and the Dockerfile)
+- **govulncheck v1.11.0** — `go install golang.org/x/vuln/cmd/govulncheck@v1.11.0` (used by `make ci`)
+- **Node.js 22** (for the UI and TypeScript SDK)
 
-The three `go install` tools land in `$(go env GOPATH)/bin`, usually `~/go/bin`. Put it on your
-`PATH` or `make lint` will report the tool as missing rather than the code as clean. The pinned
-versions are the ones CI installs (`.github/workflows/ci.yml`); a different golangci-lint minor
-can report findings CI does not, and vice versa.
+Add `$(go env GOPATH)/bin` to your `PATH` for tools installed with `go install`
+unless you set `GOBIN`. See [CI](.github/workflows/ci.yml) for the lint and
+audit versions used on pull requests.
 
 ### Starting the test database
 
@@ -85,25 +70,26 @@ docker compose -f docker-compose.complete.yml logs -f ollama-init
 ### Running the server from source
 
 Once the database is reachable, point a locally built binary at it. Akashi reads a `.env` from
-the working directory on startup (`akashi.go:112`).
+the working directory on startup. Keep your existing file if you have one.
 
 ```sh
-cp .env.example .env
+cp -n .env.example .env
 ```
 
 Then edit `.env` for a host run — `.env.example` is written for the container:
 
 - `AKASHI_JWT_PRIVATE_KEY` and `AKASHI_JWT_PUBLIC_KEY` point at `/data/*.pem`, which does not
   exist on your host. **Comment both out.** When both are empty, Akashi generates an ephemeral
-  Ed25519 keypair in memory (`internal/auth/auth.go:58`) — fine for development, and it means
+  Ed25519 keypair in memory — fine for development, and it means
   tokens do not survive a restart.
 - `AKASHI_EMBEDDING_PROVIDER=noop` keeps the server off Ollama and OpenAI. Semantic search and
   conflict detection then run at low recall by design — see [Embedding provider note](#embedding-provider-note).
 
 ```sh
-make build
+make build         # use make build-with-ui for the dashboard
 ./bin/akashi
-curl -s http://localhost:8080/health | jq .
+# In a second terminal
+curl -fsS http://localhost:8080/health | jq .
 ```
 
 Configuration errors are fatal and accumulate: the server reports every invalid variable at
@@ -112,8 +98,8 @@ once, each naming its remedy, rather than starting in a degraded state.
 ### Running tests
 
 ```sh
-# All tests (recommended before pushing)
-go test -race ./...
+# Unit tests without Docker
+go test -race -count=1 ./...
 
 # A specific package
 go test -race ./internal/server/...
@@ -133,14 +119,10 @@ If you set `QDRANT_URL` (e.g., `http://localhost:6333`) and Qdrant is unreachabl
 Each SDK lives under `sdk/` and has its own test suite:
 
 ```sh
-# Go SDK
-cd sdk/go && go test ./...
-
-# Python SDK
-cd sdk/python && pip install -e '.[dev]' && pytest
-
-# TypeScript SDK
-cd sdk/typescript && npm ci && npm test
+(cd sdk/go && go test -race -count=1 ./...)
+# Activate a Python virtual environment first
+(cd sdk/python && python -m pip install -e '.[dev]' && python -m pytest)
+(cd sdk/typescript && npm ci && npm run typecheck && npm test && npm run build)
 ```
 
 SDK integration tests that hit a live server require `AKASHI_URL` and `AKASHI_API_KEY` to be set.
@@ -156,11 +138,11 @@ That picks the next sequential number, writes the `-- NNN: description.` header,
 file, then:
 
 ```sh
+make migrate-hash
 make migrate-validate
 ```
 
-Stage both the `.sql` file and `migrations/atlas.sum`. If validation fails after you edit the
-file, `make migrate-hash` regenerates the checksum.
+Review the checksum diff and stage both the new SQL file and `migrations/atlas.sum`.
 
 **Never edit an existing migration** — always create a new one. Applied migrations are immutable.
 
@@ -176,32 +158,21 @@ migrate-apply` is the operator path, not part of local development.
 make preflight
 ```
 
-That is the whole gate, and it is the same list CI runs in its build job — tidy plus a
-`go.mod`/`go.sum` diff, doc/config consistency, Atlas migration validation, `go build`, the
-lite build, lint, and vet. It needs no Docker, no database, and no API keys.
+The [Makefile](Makefile) defines the preflight gate. It runs without Docker,
+a database or API keys. Review and stage intended module changes if
+`go mod tidy` updates `go.mod` or `go.sum`. Investigate unexpected checksum
+changes before regenerating `migrations/atlas.sum`.
 
-The target is the single definition on purpose. This file used to carry a hand-copied
-five-command version that had drifted: it omitted `scripts/check_doc_config_consistency.py`
-and the `-tags lite` build, both of which CI enforces on every push. If you want the raw
-commands, they are kept as a comment directly above the `preflight` target in the `Makefile`.
+## Before pushing
 
-If `go mod tidy` changes `go.mod` or `go.sum`, stage them in the commit.
+Run [both required race suites](AGENTS.md#required-checks) from the repository
+root. Docker is needed for integration tests. Exercise the relevant UI, SDK
+and Lite paths separately. The Go module at the repository root excludes
+`sdk/go`.
 
-If migration validation fails, regenerate the checksum with `make migrate-hash` and stage
-`migrations/atlas.sum`.
-
-Before pushing:
-
-```sh
-make test-unit    # fast, no containers
-make test         # full suite, requires Docker
-```
-
-Or the full CI mirror, which is `preflight` plus govulncheck and the test suite:
-
-```sh
-make ci
-```
+`make ci` runs preflight, govulncheck and integration-tagged Go tests.
+[GitHub Actions](.github/workflows/ci.yml) also covers the Lite build tag,
+maintenance scripts, browser flows, SDKs, coverage and release candidates.
 
 ## Running UI tests
 
@@ -228,19 +199,16 @@ Vitest unit test for any non-trivial logic.
 
 ## Running fuzz tests
 
-Go native fuzz tests cover critical input parsing paths (content hashing, Merkle tree
-construction, token validation, agent ID validation, JSON decoding):
+Select one target per invocation. The [nightly matrix](.github/workflows/fuzz-nightly.yml)
+lists the names and packages. Use a count budget to avoid a Go 1.26 deadline
+race. For example, exercise the order of Lite conflict pairs with
 
 ```sh
-# Run all fuzz targets for 30 seconds each
-go test -fuzz=Fuzz -fuzztime=30s ./internal/integrity/...
-go test -fuzz=Fuzz -fuzztime=30s ./internal/auth/...
-go test -fuzz=Fuzz -fuzztime=30s ./internal/model/...
-go test -fuzz=Fuzz -fuzztime=30s ./internal/server/...
+go test -run='^$' -fuzz='^FuzzLiteConflictOrder$' -fuzztime=10000x ./internal/conflicts
 ```
 
-Fuzz tests are not part of the normal `go test ./...` run — they require the `-fuzz` flag.
-Run them when modifying parsing or validation logic.
+Check that the named target ran. Go can exit successfully when no target
+matches. Ordinary unit tests replay the checked-in seeds.
 
 ## Embedding provider note
 

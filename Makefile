@@ -11,14 +11,13 @@ LDFLAGS := -ldflags "-X main.version=$(VERSION)"
 
 all: fmt lint vet test build
 
-# The local gate, and the ONLY definition of it. Exactly ci.yml's build job
-# minus the test suite: no Docker, no database, no API keys, seconds to run.
+# Local commit gate. Runs without Docker, a database or credentials.
 #
 # AGENTS.md and CONTRIBUTING.md point here instead of restating the list.
 # Three hand-maintained copies is how the documented checklist came to omit
 # check-doc-consistency and the lite build while CI ran both on every push.
 #
-# The equivalent raw commands, in the order CI runs them, kept copy-pasteable:
+# The corresponding checks in .github/workflows/ci.yml:
 #   go mod tidy && git diff --exit-code go.mod go.sum
 #   python3 scripts/check_doc_config_consistency.py
 #   atlas migrate validate --dir file://migrations
@@ -29,10 +28,8 @@ all: fmt lint vet test build
 preflight: tidy check-doc-consistency migrate-validate build build-local lint vet
 	@echo "preflight passed"
 
-# Run the full CI pipeline locally (mirrors .github/workflows/ci.yml).
-# A strict superset of preflight, so the two cannot drift apart.
-# Deliberately NOT included, because they need Node or a live service:
-# build-with-ui, the three SDK test suites, and the coverage gate.
+# Local Go checks. See .github/workflows/ci.yml for additional jobs such as
+# browser tests, the SDK suites, coverage and release packaging.
 ci: preflight security test
 	@echo "CI passed"
 

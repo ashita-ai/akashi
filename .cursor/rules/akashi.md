@@ -3,51 +3,21 @@ description: "Decision tracing workflow for AI agents using Akashi"
 alwaysApply: true
 ---
 
-# Akashi Decision Tracing
+# Working with Akashi
 
-You have access to Akashi, a decision audit trail for AI agents.
+Follow [AGENTS.md](../../AGENTS.md) for repository checks and conventions.
 
-## Workflow
+1. Before choosing an approach, changing behavior, reviewing work, making an
+   access decision or filing an issue or PR, call `akashi_check`. Describe the
+   decision in natural language and inspect relevant precedents and conflicts.
+2. After deciding, call `akashi_trace` with the outcome, reasoning, confidence
+   from 0 to 1 and project. Cite any precedents that influenced the choice.
+   Record review conclusions and significant trade-offs once per decision.
 
-Follow this for every non-trivial decision:
+Skip tracing for exploration, questions, formatting and typo fixes. Keep
+credentials and private payloads out of traces.
 
-1. **BEFORE deciding**: call `akashi_check` to look for prior decisions and active conflicts.
-   Pass a natural language query describing what you're about to decide. Use the results
-   to avoid contradicting prior work and to cite relevant precedents.
-
-2. **AFTER deciding**: call `akashi_trace` with what you decided (outcome), why (reasoning),
-   your confidence (0.0-1.0), and project name. This creates a provable record so other
-   agents can learn from it.
-
-## When to Check
-
-- Choosing architecture or technology
-- Starting a review or audit
-- Making trade-offs between approaches
-- Filing issues or PRs
-- Changing existing behavior
-
-## When to Trace
-
-- Completing a review
-- Choosing an approach
-- Creating issues or PRs
-- Finishing a task that involved choices
-- Making security or access judgments
-
-## When to Skip
-
-- Pure execution (formatting, typo fixes)
-- Reading or exploring code
-- Asking the user a question (no decision yet)
-
-## Tools
-
-- `akashi_check` — look up precedents and conflicts before deciding
-- `akashi_trace` — record a decision after making it
-- `akashi_query` — filter or search the audit trail
-- `akashi_conflicts` — list open conflicts between agents
-- `akashi_assess` — record whether a prior decision was correct
-- `akashi_stats` — aggregate health metrics
-
-Be honest about confidence. Reference precedents when they influence you.
+Use `akashi_query` for history and `akashi_conflicts` for open disagreements.
+Read both sides before proposing a winner, a false positive or a synthesis.
+Replacing both decisions retires their settings. Record any intended settings
+explicitly when tracing the new choice. See [review rules](../../docs/reviewed-resolutions.md).
