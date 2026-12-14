@@ -21,7 +21,7 @@ export const FALSE_POSITIVE_LABEL_OPTIONS: {
 export function refreshAfterReview(client: QueryClient, decisionsChanged = false) {
   const keys = [
     "resolution-batches", "conflict-detail", "conflict-groups", "conflicts",
-    "dashboard", "analytics", "run",
+    "dashboard", "analytics", "run", "changes",
   ];
   if (decisionsChanged) {
     keys.push("decisions", "decision-facets", "precedent", "search", "supersedes-suggestions");

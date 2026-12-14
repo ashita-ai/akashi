@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter } from "react-router";
+import { Link, MemoryRouter, Route, Routes } from "react-router";
 import { AuthProvider } from "@/lib/auth";
 import { renderWithProviders } from "@/test/test-utils";
 import Conflicts from "./Conflicts";
@@ -666,7 +666,7 @@ describe("Conflicts page", () => {
     const user = userEvent.setup();
     const calledEndpoints: { method: string; url: string }[] = [];
 
-    const suggestions = [
+    let suggestions = [
       {
         superseding_id: "dec-new-1",
         superseded_id: "dec-old-1",
@@ -682,9 +682,9 @@ describe("Conflicts page", () => {
       {
         superseding_id: "dec-new-2",
         superseded_id: "dec-old-2",
-        suggested_by: "validator:supersedes",
+        suggested_by: "detector:llm_supersession_backdated",
         confidence: 0.87,
-        reason: "Newer decision explicitly refines rate-limit threshold",
+        reason: "Replaces the prior rate limit.",
         recorded_at: "2026-06-03T12:00:00Z",
       },
     ];
@@ -694,6 +694,7 @@ describe("Conflicts page", () => {
       vi.fn().mockImplementation((url: string, init?: RequestInit) => {
         if (url.includes("/v1/supersedes-suggestions/") && init?.method === "POST") {
           calledEndpoints.push({ method: "POST", url });
+          suggestions = suggestions.filter(s => !url.includes(`/${s.superseding_id}/${s.superseded_id}/`));
           return Promise.resolve({ ok: true, status: 204 });
         }
         if (url.includes("/v1/supersedes-suggestions")) {
@@ -735,12 +736,20 @@ describe("Conflicts page", () => {
     expect(
       await screen.findByText('same agent "claude-code", same ticket "ARD-958"'),
     ).toBeInTheDocument();
-    expect(screen.getByText("detector:same_agent_same_ticket")).toBeInTheDocument();
+    expect(screen.getByText("Same agent and ticket")).toHaveAttribute("title", "detector:same_agent_same_ticket");
+    expect(screen.getByText("92% topic similarity")).toBeVisible();
+    expect(screen.getByText(/earlier start date/)).toBeVisible();
+    expect(screen.queryByText(/^(Newer|Older) decision$/)).not.toBeInTheDocument();
     expect(screen.getByText("Use Redis Streams for event buffering")).toBeInTheDocument();
     expect(screen.getByText("Use in-memory channel for event buffering")).toBeInTheDocument();
 
-    const confirmButtons = screen.getAllByRole("button", { name: /Confirm/i });
-    await user.click(confirmButtons[0]!);
+    await user.click(screen.getAllByRole("button", { name: "Review replacement" })[0]!);
+    const review = within(screen.getByRole("dialog", { name: "Review replacement" }));
+    expect(review.getByText(/closes all its open conflicts without choosing a winner/)).toBeVisible();
+    expect(review.getByRole("region", { name: "Proposed replacement" })).toHaveTextContent("dec-new-1");
+    expect(review.getByRole("region", { name: "Decision to retire" })).toHaveTextContent("dec-old-1");
+    expect(calledEndpoints).toHaveLength(0);
+    await user.click(review.getByRole("button", { name: "Confirm replacement" }));
 
     await waitFor(() => {
       expect(calledEndpoints).toContainEqual({
@@ -749,8 +758,9 @@ describe("Conflicts page", () => {
       });
     });
 
-    const dismissButtons = screen.getAllByRole("button", { name: /Dismiss/i });
-    await user.click(dismissButtons[1]!);
+    expect(await screen.findByText(/Replacement confirmed/)).toBeVisible();
+    expect(screen.queryByText("Use Redis Streams for event buffering")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Dismiss suggestion" }));
 
     await waitFor(() => {
       expect(calledEndpoints).toContainEqual({
@@ -758,6 +768,79 @@ describe("Conflicts page", () => {
         url: "/v1/supersedes-suggestions/dec-new-2/dec-old-2/dismiss",
       });
     });
+    expect(await screen.findByText(/Suggestion dismissed/)).toBeVisible();
+  });
+
+  it("focuses the linked replacement, shows full outcomes and lets the reviewer cancel", async () => {
+    const user = userEvent.setup();
+    const current = "4b82b361-69c7-4f4f-bcaf-bd1dfecfac4b";
+    const previous = "ba8b9bc7-5efa-4202-9232-f0c93967e815";
+    const request = vi.fn(async () => Response.json({ data: [{
+      superseding_id: current, superseded_id: previous,
+      superseding_run_id: "run-a", superseded_run_id: "run-b",
+      superseding_agent_id: "writer", superseded_agent_id: "reviewer",
+      superseding_outcome: "Consider this. ".repeat(15) + "Only for the staging cluster.",
+      superseded_outcome: "Stay with the original.",
+      suggested_by: "detector:llm_supersession_backdated",
+    }] }));
+    vi.stubGlobal("fetch", request);
+    const changes = "?date=2026-06-01&project=team%2Fapp";
+    renderWithProviders(
+      <Routes>
+        <Route path="/" element={<Link to={`/conflicts?tab=supersedes#suggestion-${current}-${previous}`}
+          state={{ changes, changeLink: "change-1" }}>Open</Link>} />
+        <Route path="/conflicts" element={<Conflicts />} />
+      </Routes>,
+    );
+    await user.click(screen.getByRole("link", { name: "Open" }));
+    const trigger = await screen.findByRole("button", { name: "Review replacement" });
+    expect(document.getElementById(`suggestion-${current}-${previous}`)).toHaveFocus();
+    expect(request).toHaveBeenCalledWith(`/v1/supersedes-suggestions?focus=${current}%2C${previous}`, expect.anything());
+    expect(screen.getByRole("link", { name: "Back to changes" })).toHaveAttribute("href", `/changes${changes}`);
+    const proposed = within(screen.getByRole("region", { name: "Proposed replacement" }));
+    expect(proposed.getByRole("link")).toHaveAttribute("href", "/decisions/run-a");
+    expect(proposed.queryByText(/Only for the staging cluster/)).not.toBeInTheDocument();
+    await user.click(trigger);
+    const review = within(screen.getByRole("dialog"));
+    expect(review.getByText(/Only for the staging cluster/)).toBeVisible();
+    expect(review.getByText(/earlier start date/)).toBeVisible();
+    expect(review.getByRole("region", { name: "Proposed replacement" })).toHaveTextContent("writer");
+    expect(review.getByRole("region", { name: "Decision to retire" })).toHaveTextContent("reviewer");
+    await user.click(review.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
+  it("hides every suggestion involving a retired decision while the refresh is pending", async () => {
+    const user = userEvent.setup();
+    const request = vi.fn()
+      .mockResolvedValueOnce(Response.json({ data: [
+        { superseding_id: "left", superseded_id: "right" },
+        { superseding_id: "right", superseded_id: "third" },
+        { superseding_id: "fourth", superseded_id: "right" },
+        { superseding_id: "fifth", superseded_id: "sixth" },
+      ] }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockReturnValue(new Promise(() => {}));
+    vi.stubGlobal("fetch", request);
+    renderWithProviders(<Conflicts />, { initialEntries: ["/conflicts?tab=supersedes"] });
+    await user.click((await screen.findAllByRole("button", { name: "Review replacement" }))[0]!);
+    await user.click(screen.getByRole("button", { name: "Confirm replacement" }));
+    expect(await screen.findByText(/Replacement confirmed/)).toBeVisible();
+    expect(screen.getAllByRole("button", { name: "Review replacement" })).toHaveLength(1);
+    expect(screen.getByText("fifth")).toBeVisible();
+  });
+
+  it("reports a missing suggestion target without selecting a different pair", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ data: [{
+      superseding_id: "another", superseded_id: "pair",
+    }] })));
+    renderWithProviders(<Conflicts />, {
+      initialEntries: ["/conflicts?tab=supersedes#suggestion-left-right"],
+    });
+    expect(await screen.findByText("This suggestion is no longer in the list.")).toBeVisible();
+    expect(document.getElementById("suggestion-another-pair")).not.toHaveFocus();
+    expect(screen.queryByRole("link", { name: "Back to changes" })).not.toBeInTheDocument();
   });
 
   it("handles 404 from /v1/supersedes-suggestions gracefully", async () => {

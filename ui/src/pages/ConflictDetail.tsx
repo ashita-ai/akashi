@@ -36,6 +36,7 @@ function DecisionSide({ conflict, side, queue }: {
   side: "a" | "b";
   queue: string;
 }) {
+  const { state } = useLocation();
   const label = `Side ${side.toUpperCase()}`;
   const agent = conflict[`agent_${side}`];
   const project = conflict[`project_${side}`];
@@ -84,7 +85,7 @@ function DecisionSide({ conflict, side, queue }: {
         <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
           <span>{formatDate(decidedAt)}</span>
           {runId && (
-            <Link to={`/decisions/${runId}`} state={{ conflictId: conflict.id, queue, decision }} className="text-primary hover:underline">
+            <Link to={`/decisions/${runId}`} state={{ conflictId: conflict.id, queue, decision, changes: state?.changes, changeLink: state?.changeLink }} className="text-primary hover:underline">
               View decision
             </Link>
           )}
@@ -101,7 +102,9 @@ export default function ConflictDetail() {
 
 function ConflictReview({ conflictId }: { conflictId: string }) {
   const queryClient = useQueryClient();
-  const search = useLocation().state?.queue;
+  const { state } = useLocation();
+  const search = state?.queue;
+  const fromChanges = typeof state?.changes === "string" && (state.changes === "" || state.changes.startsWith("?"));
   const queue = { pathname: "/conflicts", search: typeof search === "string" && search.startsWith("?") ? search : "" };
   const [savedBatch, setSavedBatch] = useState<string>();
   const [resolveNote, setResolveNote] = useState("");
@@ -146,8 +149,9 @@ function ConflictReview({ conflictId }: { conflictId: string }) {
     if (document.activeElement === document.body) back.current?.focus();
   }, []);
   const backLink = (
-    <Link ref={back} to={queue} className="inline-flex min-h-10 items-center gap-1 text-sm text-muted-foreground hover:text-foreground">
-      <ArrowLeft className="h-4 w-4" /> Back to conflicts
+    <Link ref={back} to={fromChanges ? { pathname: "/changes", search: state.changes } : queue}
+      state={fromChanges ? { changeLink: state.changeLink } : undefined} className="inline-flex min-h-10 items-center gap-1 text-sm text-muted-foreground hover:text-foreground">
+      <ArrowLeft className="h-4 w-4" /> Back to {fromChanges ? "changes" : "conflicts"}
     </Link>
   );
 
@@ -224,7 +228,7 @@ function ConflictReview({ conflictId }: { conflictId: string }) {
         <section aria-label="Previous resolution" className="space-y-2 rounded-xl border border-amber-500/40 bg-amber-500/5 p-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="text-sm font-semibold">This disagreement has come up again</h2>
-            <Link to={`/conflicts/${conflict.reopens_resolution.id}`} state={{ queue: queue.search }} className="text-xs text-primary hover:underline">
+            <Link to={`/conflicts/${conflict.reopens_resolution.id}`} state={{ queue: queue.search, changes: state?.changes, changeLink: state?.changeLink }} className="text-xs text-primary hover:underline">
               Review the earlier decision
             </Link>
           </div>

@@ -150,6 +150,31 @@ export async function queryDecisions(
   };
 }
 
+export interface ChangeSource {
+  id: string;
+  run_id: string;
+  agent_id: string;
+  outcome: string;
+  decision_type: string;
+  project?: string;
+  active: boolean;
+}
+
+export interface Change {
+  kind: "recorded" | "supersedes" | "reconciles" | "suggested" | "conflict" | "resolved" | "false_positive";
+  at: string;
+  decision: ChangeSource;
+  peer?: ChangeSource;
+  conflict_id?: string;
+  winning_decision_id?: string;
+}
+
+export function listChanges(from: string, to: string, project: string, signal?: AbortSignal) {
+  const params = new URLSearchParams({ from, to });
+  if (project) params.set("project", project);
+  return request<{ changes: Change[]; truncated: boolean }>(`/v1/changes?${params}`, { signal });
+}
+
 export async function listDecisionFacets(): Promise<DecisionFacets> {
   return request<DecisionFacets>("/v1/decisions/facets");
 }
@@ -443,8 +468,9 @@ export async function adjudicateConflict(
 }
 
 // Supersedes suggestions
-export async function listSupersedesSuggestions(): Promise<SupersedesSuggestion[]> {
-  const res = await fetch("/v1/supersedes-suggestions", {
+export async function listSupersedesSuggestions(focus?: string): Promise<SupersedesSuggestion[]> {
+  const query = focus ? `?focus=${encodeURIComponent(focus)}` : "";
+  const res = await fetch(`/v1/supersedes-suggestions${query}`, {
     headers: buildRequestHeaders(),
   });
   if (res.status === 404) {

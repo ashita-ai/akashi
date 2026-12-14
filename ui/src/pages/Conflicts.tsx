@@ -31,14 +31,17 @@ import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
   Dialog,
+  DialogClose,
   DialogContent,
   DialogDescription,
   DialogFooter,
+  DialogTrigger,
 } from "@/components/ui/dialog";
 import { ConflictGroupCard, severityConfig } from "@/components/ConflictGroupCard";
 import { formatDate, truncate } from "@/lib/utils";
 import {
   AlertTriangle,
+  ArrowLeft,
   ArrowRight,
   Check,
   CheckCircle2,
@@ -54,6 +57,14 @@ import { useLayoutEffect, useState, type RefObject } from "react";
 
 // ── Supersedes suggestion card ───────────────────────────────────────────────
 
+function replacementId(suggestion: SupersedesSuggestion) {
+  return suggestion.superseding_id || suggestion.decision_id || "";
+}
+
+function suggestionAnchor(suggestion: SupersedesSuggestion) {
+  return `suggestion-${replacementId(suggestion)}-${suggestion.superseded_id}`;
+}
+
 function SupersedesSuggestionCard({
   suggestion,
   isBusy,
@@ -67,155 +78,131 @@ function SupersedesSuggestionCard({
   onConfirm: (decisionId: string, supersededId: string) => void;
   onDismiss: (decisionId: string, supersededId: string) => void;
 }) {
-  const decisionId = suggestion.superseding_id || suggestion.decision_id || "";
+  const decisionId = replacementId(suggestion);
   const source = suggestion.suggested_by || suggestion.source || "detector";
-  const displayAgent =
-    suggestion.superseding_agent_id ||
-    suggestion.superseded_agent_id ||
-    suggestion.agent_id;
-  const displayDecisionType =
-    suggestion.superseding_decision_type ||
-    suggestion.superseded_decision_type ||
-    suggestion.decision_type;
+  const { state, search } = useLocation();
+  const disabled = isBusy || !decisionId || !suggestion.superseded_id || decisionId === suggestion.superseded_id;
+  const backdated = source === "detector:llm_supersession_backdated";
+  const clockOnly = source === "detector:same_agent_same_ticket";
+  const sides = [
+    {
+      label: "Proposed replacement",
+      id: decisionId,
+      outcome: suggestion.superseding_outcome,
+      agent: suggestion.superseding_agent_id || suggestion.agent_id,
+      type: suggestion.superseding_decision_type || suggestion.decision_type,
+      run: suggestion.superseding_run_id,
+    },
+    {
+      label: "Decision to retire",
+      id: suggestion.superseded_id,
+      outcome: suggestion.superseded_outcome,
+      agent: suggestion.superseded_agent_id,
+      type: suggestion.superseded_decision_type,
+      run: suggestion.superseded_run_id,
+    },
+  ];
+
+  function comparison(full: boolean) {
+    return (
+      <div className={full ? "space-y-3" : "grid rounded-md border sm:grid-cols-[1fr_auto_1fr]"}>
+        {sides.map((side, index) => (
+          <div key={side.label} className="contents">
+            {index === 1 && !full && (
+              <div className="flex flex-col items-center justify-center gap-1 bg-muted/30 p-2 text-muted-foreground">
+                <ArrowRight className="size-4 rotate-90 sm:rotate-0" />
+                <span className="text-xs">would replace</span>
+              </div>
+            )}
+            <section aria-label={side.label} className={full ? "space-y-1.5 rounded-md border p-3" : "min-w-0 space-y-1.5 p-3"}>
+              <h3 className="text-sm font-medium">{side.label}</h3>
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                {side.agent && <span className="font-mono">{side.agent}</span>}
+                {side.type && <Badge variant={decisionTypeBadgeVariant(side.type)}>{side.type}</Badge>}
+                <span className="font-mono text-muted-foreground">
+                  {full || !side.outcome ? side.id : side.id?.slice(0, 8)}
+                </span>
+              </div>
+              {side.outcome && (
+                <p className="whitespace-pre-wrap text-sm leading-relaxed">
+                  {full ? side.outcome : truncate(side.outcome, 160)}
+                </p>
+              )}
+              {side.run && !full && (
+                <Link
+                  to={`/decisions/${encodeURIComponent(side.run)}`}
+                  state={{
+                    decision: side.id, queue: search, suggestion: `#${suggestionAnchor(suggestion)}`,
+                    changes: state?.changes, changeLink: state?.changeLink,
+                  }}
+                  className="inline-block text-xs text-primary hover:underline"
+                >
+                  View decision
+                </Link>
+              )}
+            </section>
+          </div>
+        ))}
+      </div>
+    );
+  }
+
+  const warning = backdated
+    ? "The proposed replacement has an earlier start date. Check which decision should remain active."
+    : clockOnly
+      ? "The suggested direction comes from the dates alone. Check that the replacement covers the entire decision."
+      : null;
 
   return (
-    <Card className="[overflow-wrap:anywhere]">
-      <CardHeader className="pb-3">
-        <div className="flex flex-col sm:flex-row items-start justify-between gap-4">
-          <div className="space-y-1.5 min-w-0">
-            <div className="flex items-center gap-2 flex-wrap">
-              {displayAgent && (
-                <Badge variant="outline" className="font-mono text-xs">
-                  {displayAgent}
-                </Badge>
-              )}
-              {suggestion.superseded_agent_id &&
-                suggestion.superseding_agent_id &&
-                suggestion.superseded_agent_id !== suggestion.superseding_agent_id && (
-                  <Badge variant="outline" className="font-mono text-xs">
-                    {suggestion.superseded_agent_id}
-                  </Badge>
-                )}
-              {displayDecisionType && (
-                <Badge
-                  variant={decisionTypeBadgeVariant(displayDecisionType)}
-                  className="font-mono text-xs"
-                >
-                  {displayDecisionType}
-                </Badge>
-              )}
-              <Badge
-                variant="outline"
-                className="text-[10px] font-mono text-muted-foreground"
-                title={`Suggestion source: ${source}`}
-              >
-                {source}
-              </Badge>
-              {suggestion.confidence != null && (
-                <Badge variant="secondary" className="text-[10px]">
-                  {(suggestion.confidence * 100).toFixed(0)}% match
-                </Badge>
-              )}
-              {suggestion.recorded_at && (
-                <span className="text-xs text-muted-foreground/70">
-                  {formatDate(suggestion.recorded_at)}
-                </span>
-              )}
-            </div>
-            {suggestion.reason && (
-              <p className="text-sm text-foreground/85 leading-snug">
-                {suggestion.reason}
-              </p>
-            )}
-          </div>
-          <div className="flex items-center gap-2 shrink-0">
-            <Button
-              size="sm"
-              className="h-7 text-xs"
-              disabled={isBusy || !decisionId}
-              onClick={() => onConfirm(decisionId, suggestion.superseded_id)}
-            >
-              <Check className="h-3 w-3 mr-1" />
-              Confirm
-            </Button>
-            <Button
-              variant="outline"
-              size="sm"
-              className="h-7 text-xs"
-              disabled={isBusy || !decisionId}
-              onClick={() => onDismiss(decisionId, suggestion.superseded_id)}
-            >
-              <XCircle className="h-3 w-3 mr-1" />
-              Dismiss
-            </Button>
-          </div>
+    <Card id={suggestionAnchor(suggestion)} tabIndex={-1}
+      className="scroll-mt-4 [overflow-wrap:anywhere] focus:ring-2 focus:ring-primary/60">
+      <CardHeader className="space-y-2 pb-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <Badge variant="outline" title={source}>
+            {source === "detector:cited_replacement" ? "Cited decision" : clockOnly ? "Same agent and ticket" : backdated || source === "detector:llm_supersession" ? "Validator" : source}
+          </Badge>
+          {suggestion.confidence != null && (
+            <Badge variant="secondary">{(suggestion.confidence * 100).toFixed(0)}% topic similarity</Badge>
+          )}
+          {suggestion.recorded_at && (
+            <span className="text-xs text-muted-foreground">Suggested {formatDate(suggestion.recorded_at)}</span>
+          )}
         </div>
+        {suggestion.reason && <p className="text-sm leading-relaxed">{suggestion.reason}</p>}
+        {warning && (
+          <p className="flex items-start gap-2 text-xs leading-relaxed text-amber-800 dark:text-amber-300">
+            <AlertTriangle className="mt-0.5 size-3.5 shrink-0" /> {warning}
+          </p>
+        )}
       </CardHeader>
-      <CardContent className="space-y-2 pt-0">
+      <CardContent className="space-y-3 pt-0">
+        {comparison(false)}
         {failure && <ActionError message={failure instanceof ApiError ? failure.message : "Could not update this suggestion. Try again."} />}
-        <div className="rounded border overflow-hidden text-xs">
-          <div className="grid sm:grid-cols-[1fr_auto_1fr]">
-            <div className="p-3 min-w-0">
-              <div className="flex items-center justify-between gap-2 mb-1">
-                <span className="text-[10px] font-medium uppercase tracking-wider text-emerald-600 dark:text-emerald-400">
-                  Newer decision
-                </span>
-                <span className="font-mono text-[10px] text-muted-foreground truncate">
-                  {decisionId.slice(0, 8)}
-                </span>
-              </div>
-              {suggestion.superseding_outcome ? (
-                <p className="leading-snug text-foreground/85">
-                  {truncate(suggestion.superseding_outcome, 160)}
-                </p>
-              ) : (
-                <p className="font-mono text-[11px] text-muted-foreground break-all">
-                  {decisionId}
-                </p>
-              )}
-              {suggestion.superseding_run_id && (
-                <Link
-                  to={`/decisions/${suggestion.superseding_run_id}`}
-                  className="inline-block mt-1.5 text-[10px] text-primary hover:underline"
-                >
-                  View decision
-                </Link>
-              )}
-            </div>
-            <div className="flex flex-col items-center justify-center px-2.5 py-1.5 sm:border-x bg-muted/30 gap-0.5">
-              <ArrowRight className="rotate-90 sm:rotate-0 h-3.5 w-3.5 text-muted-foreground" />
-              <span className="text-[9px] uppercase tracking-wider text-muted-foreground">
-                supersedes
-              </span>
-            </div>
-            <div className="p-3 min-w-0">
-              <div className="flex items-center justify-between gap-2 mb-1">
-                <span className="text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
-                  Older decision
-                </span>
-                <span className="font-mono text-[10px] text-muted-foreground truncate">
-                  {suggestion.superseded_id.slice(0, 8)}
-                </span>
-              </div>
-              {suggestion.superseded_outcome ? (
-                <p className="leading-snug text-muted-foreground">
-                  {truncate(suggestion.superseded_outcome, 160)}
-                </p>
-              ) : (
-                <p className="font-mono text-[11px] text-muted-foreground break-all">
-                  {suggestion.superseded_id}
-                </p>
-              )}
-              {suggestion.superseded_run_id && (
-                <Link
-                  to={`/decisions/${suggestion.superseded_run_id}`}
-                  className="inline-block mt-1.5 text-[10px] text-primary hover:underline"
-                >
-                  View decision
-                </Link>
-              )}
-            </div>
-          </div>
+        <div className="flex flex-wrap justify-end gap-2">
+          <Button size="sm" variant="outline" disabled={disabled}
+            onClick={() => onDismiss(decisionId, suggestion.superseded_id)}>
+            Dismiss suggestion
+          </Button>
+          <Dialog>
+            <DialogTrigger asChild>
+              <Button size="sm" disabled={disabled}>Review replacement</Button>
+            </DialogTrigger>
+            <DialogContent heading="Review replacement" className="[overflow-wrap:anywhere]">
+              <DialogDescription>
+                Confirming retires decision {suggestion.superseded_id?.slice(0, 8)} and closes all its open conflicts without choosing a winner.
+              </DialogDescription>
+              {warning && <p className="text-sm font-medium">{warning}</p>}
+              {comparison(true)}
+              <DialogFooter>
+                <DialogClose asChild><Button variant="outline">Cancel</Button></DialogClose>
+                <DialogClose asChild>
+                  <Button disabled={disabled} onClick={() => onConfirm(decisionId, suggestion.superseded_id)}>
+                    <Check className="size-4" /> Confirm replacement
+                  </Button>
+                </DialogClose>
+              </DialogFooter>
+            </DialogContent>
+          </Dialog>
         </div>
       </CardContent>
     </Card>
@@ -236,7 +223,9 @@ export default function Conflicts() {
   const queryClient = useQueryClient();
   const [savedBatch, setSavedBatch] = useState<string>();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { search } = useLocation();
+  const { search, hash, state } = useLocation();
+  const changes = typeof state?.changes === "string" && (!state.changes || state.changes.startsWith("?"))
+    ? state.changes : undefined;
   const queuePosition = useOutletContext<{ queuePosition: RefObject<QueuePosition | null> } | null>()?.queuePosition;
   const [returnTo] = useState(() => queuePosition?.current);
 
@@ -312,6 +301,12 @@ export default function Conflicts() {
       }),
   });
 
+  // An older suggestion reached through Changes may be outside the
+  // newest page. The server can prioritize a still-visible pair.
+  const linked = activeTab === "supersedes"
+    ? /^#suggestion-([a-f\d-]{36})-([a-f\d-]{36})$/i.exec(hash)
+    : null;
+  const focus = linked ? `${linked[1]},${linked[2]}` : undefined;
   const {
     data: supersedesSuggestions = [],
     isPending: isSuggestionsPending,
@@ -319,13 +314,22 @@ export default function Conflicts() {
     error: suggestionsError,
     refetch: refetchSuggestions,
   } = useQuery({
-    queryKey: ["supersedes-suggestions"],
-    queryFn: listSupersedesSuggestions,
+    queryKey: ["supersedes-suggestions", focus],
+    queryFn: () => listSupersedesSuggestions(focus),
     enabled: activeTab !== "reviews",
     staleTime: 30_000,
   });
 
   const groups = data?.conflict_groups;
+  // The target from Changes may mount after the page or may already have been reviewed.
+  const requestedSuggestion = activeTab === "supersedes" && hash.startsWith("#suggestion-")
+    ? hash.slice(1) : null;
+  const targetSuggestion = requestedSuggestion &&
+    supersedesSuggestions.some(s => suggestionAnchor(s) === requestedSuggestion)
+    ? requestedSuggestion : null;
+  useLayoutEffect(() => {
+    if (targetSuggestion) document.getElementById(targetSuggestion)?.focus();
+  }, [targetSuggestion]);
 
   // Wait for any invalidated queue to refresh. A saved review may have
   // removed the pair or even the group while we were away.
@@ -404,7 +408,13 @@ export default function Conflicts() {
         await dismissSupersedesSuggestion(params.decisionId, params.supersededId);
       }
     },
-    onSuccess: () => {
+    onSuccess: (_, { action, decisionId, supersededId }) => {
+      // Prevent a second submission while the refreshed list is on its way.
+      queryClient.setQueriesData<SupersedesSuggestion[]>({ queryKey: ["supersedes-suggestions"] }, rows =>
+        rows?.filter(row => action === "confirm"
+          ? replacementId(row) !== supersededId && row.superseded_id !== supersededId
+          : replacementId(row) !== decisionId || row.superseded_id !== supersededId),
+      );
       refreshAfterReview(queryClient, true);
     },
   });
@@ -414,7 +424,7 @@ export default function Conflicts() {
     if (key !== "page" && key !== "tab") params.delete("page");
     if (value) params.set(key, value);
     else params.delete(key);
-    setSearchParams(params);
+    setSearchParams(params, { state });
   }
 
   function setTab(tab: ConflictsTab) {
@@ -455,6 +465,12 @@ export default function Conflicts() {
 
   return (
     <div className="space-y-3 sm:space-y-5 animate-page">
+      {changes !== undefined && (
+        <Link to={{ pathname: "/changes", search: changes }} state={{ changeLink: state.changeLink }}
+          className="inline-flex min-h-10 items-center gap-2 text-sm text-muted-foreground hover:text-foreground">
+          <ArrowLeft className="size-4" /> Back to changes
+        </Link>
+      )}
       <div className="page-header flex items-start justify-between gap-4">
         <div>
           <h1 id="queue-start" tabIndex={-1} className="outline-none text-2xl font-semibold">Conflicts</h1>
@@ -499,6 +515,15 @@ export default function Conflicts() {
         {activeTab !== "reviews" && <ReviewReceipt batch={savedBatch} />}
         {activeTab === "reviews" ? <ReviewHistory /> : activeTab === "supersedes" ? (
           <div className="space-y-4">
+            {suggestionActionMutation.isSuccess ? (
+              <p role="status" className="text-sm">
+                {suggestionActionMutation.variables.action === "confirm"
+                  ? `Replacement confirmed. Decision ${suggestionActionMutation.variables.supersededId.slice(0, 8)} retired.`
+                  : "Suggestion dismissed. Both decisions are unchanged."}
+              </p>
+            ) : requestedSuggestion && !targetSuggestion && !isSuggestionsPending && !isSuggestionsError && (
+              <p role="status" className="text-sm text-muted-foreground">This suggestion is no longer in the list.</p>
+            )}
             {isSuggestionsPending ? (
               <div className="space-y-3">
                 {Array.from({ length: 3 }).map((_, i) => (
@@ -533,14 +558,13 @@ export default function Conflicts() {
                   No pending supersedes suggestions
                 </p>
                 <p className="text-xs text-muted-foreground/60 mt-1 max-w-md">
-                  When the detector identifies a newer decision refining an older one, suggestions appear here for confirmation.
+                  When a decision appears to replace another, you can review both here.
                 </p>
               </div>
             ) : (
               <div className="space-y-3">
                 {supersedesSuggestions.map((suggestion) => {
-                  const decisionId =
-                    suggestion.superseding_id || suggestion.decision_id || "";
+                  const decisionId = replacementId(suggestion);
                   const rowKey = `${decisionId}:${suggestion.superseded_id}`;
                   const attempted = suggestionActionMutation.variables;
                   const matches = attempted?.decisionId === decisionId && attempted.supersededId === suggestion.superseded_id;

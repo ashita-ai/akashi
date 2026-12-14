@@ -1,11 +1,12 @@
 import { useEffect, useRef } from "react";
 import { useLocation, useParams, Link } from "react-router";
 import { useQuery } from "@tanstack/react-query";
-import { getRun, getDecision } from "@/lib/api";
+import { ApiError, getRun, getDecision } from "@/lib/api";
 import type { Decision, DecisionConflict, DecisionEnrichments, LineageEntry } from "@/types/api";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge, decisionTypeBadgeVariant } from "@/components/ui/badge";
 import { Skeleton } from "@/components/ui/skeleton";
+import { Button } from "@/components/ui/button";
 import {
   Table,
   TableBody,
@@ -123,9 +124,9 @@ function IntegrityBadge({ enrichments }: { enrichments?: DecisionEnrichments }) 
 // Revision chain — reads from pre-fetched enrichments
 // ---------------------------------------------------------------------------
 
-function RevisionChain({ enrichments }: { enrichments?: DecisionEnrichments }) {
-  if (!enrichments) return null;
-  const { items, count, degraded } = enrichments.revisions;
+export function RevisionChain({ revisions }: { revisions?: DecisionEnrichments["revisions"] }) {
+  if (!revisions) return null;
+  const { items, count, degraded } = revisions;
   if (count <= 1 && !degraded) return null;
 
   return (
@@ -133,27 +134,28 @@ function RevisionChain({ enrichments }: { enrichments?: DecisionEnrichments }) {
       <CardHeader>
         <CardTitle className="flex items-center gap-2 text-sm font-medium">
           <GitBranch className="h-4 w-4" />
-          Revision History ({count} versions)
+          Revision History ({count} visible)
         </CardTitle>
       </CardHeader>
       <CardContent>
         {degraded && (
           <p className="text-xs text-amber-600 dark:text-amber-400 flex items-center gap-1 mb-3">
             <AlertTriangle className="h-3 w-3" />
-            Revision data may be incomplete due to an authorization error.
+            Revision history may be incomplete.
           </p>
         )}
-        <div className="relative space-y-3 pl-6 before:absolute before:left-[11px] before:top-2 before:h-[calc(100%-16px)] before:w-px before:bg-gradient-to-b before:from-primary/60 before:to-border">
-          {items.map((rev: Decision, idx: number) => (
-            <div key={rev.id} className="relative">
+        <ol aria-label="Revisions" className="relative space-y-3 pl-6 before:absolute before:left-[11px] before:top-2 before:h-[calc(100%-16px)] before:w-px before:bg-gradient-to-b before:from-primary/60 before:to-border">
+          {/* Visibility and backdating can change order. Only validity determines current status. */}
+          {items.map((rev) => (
+            <li key={rev.id} className="relative">
               <div className="absolute -left-6 top-1 h-2.5 w-2.5 rounded-full border-2 border-background bg-primary" />
               <div className="space-y-1">
-                <div className="flex items-center gap-2">
-                  <Badge variant={idx === 0 ? "default" : "outline"} className="text-xs">
-                    {idx === 0 ? "Current" : `v${count - idx}`}
+                <div className="flex flex-wrap items-center gap-2">
+                  <Badge variant={rev.valid_to == null ? "default" : "outline"} className="text-xs">
+                    {rev.valid_to == null ? "Current" : "Historical"}
                   </Badge>
                   <span className="text-xs text-muted-foreground">
-                    {formatDate(rev.valid_from)}
+                    From {formatDate(rev.valid_from)}{rev.valid_to && ` until ${formatDate(rev.valid_to)}`}
                   </span>
                   <Badge variant="secondary" className="text-xs">
                     {(rev.confidence * 100).toFixed(0)}%
@@ -161,9 +163,9 @@ function RevisionChain({ enrichments }: { enrichments?: DecisionEnrichments }) {
                 </div>
                 <p className="text-sm">{rev.outcome}</p>
               </div>
-            </div>
+            </li>
           ))}
-        </div>
+        </ol>
       </CardContent>
     </Card>
   );
@@ -527,63 +529,107 @@ function OutcomeSignals({ decision }: { decision: Decision }) {
 // Main page component
 // ---------------------------------------------------------------------------
 
+const decisionUUID = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
+
 export default function DecisionDetail() {
-  const { runId } = useParams<{ runId: string }>();
-  const { state } = useLocation();
-  // A run can be opened from either list, or directly from an individual pair.
-  // Keep the route local and restore the originating list's query string.
+  const { runId: routeRunId } = useParams<{ runId: string }>();
+  const runId = routeRunId?.toLowerCase();
+  const { state, hash } = useLocation();
+  const requested: string | undefined = hash.startsWith("#decision-") ? hash.slice("#decision-".length)
+    : typeof state?.decision === "string" ? state.decision : undefined;
+  const selected = requested && decisionUUID.test(requested) ? requested.toLowerCase() : requested;
+  // Keep routes local and preserve the originating list through a conflict round trip.
+  const changes = typeof state?.changes === "string" && (!state.changes || state.changes.startsWith("?"))
+    ? state.changes : undefined;
+  const queue = typeof state?.queue === "string" ? state.queue : undefined;
+  const suggestion = typeof state?.suggestion === "string" && state.suggestion.startsWith("#suggestion-")
+    ? state.suggestion : undefined;
   const origin = typeof state?.conflictId === "string"
     ? { label: "Conflict details", to: { pathname: `/conflicts/${encodeURIComponent(state.conflictId)}` } }
-    : typeof state?.queue === "string"
-      ? { label: "Conflicts", to: { pathname: "/conflicts", search: state.queue } }
-      : { label: "Decisions", to: { pathname: "/decisions", search: state?.decisionFilters } };
+    : queue !== undefined
+      ? { label: "Conflicts", to: { pathname: "/conflicts", search: queue, hash: suggestion } }
+      : changes !== undefined
+        ? { label: "Changes", to: { pathname: "/changes", search: changes } }
+        : { label: "Decisions", to: { pathname: "/decisions", search: state?.decisionFilters } };
+  const backState = { queue, changes, changeLink: state?.changeLink };
 
-  const { data: run, isPending, error } = useQuery({
+  const { data: run, isPending, fetchStatus, error } = useQuery({
     queryKey: ["run", runId],
-    queryFn: () => getRun(runId!, { includeEnrichments: true }),
-    enabled: !!runId,
+    queryFn: () => {
+      if (!runId || !/^[a-z0-9_-]+$/i.test(runId)) throw new Error("Invalid run link");
+      return getRun(runId, { includeEnrichments: true });
+    },
+    // A recently cached run may still show a retired decision as current.
+    refetchOnMount: selected ? "always" : true,
   });
 
-  const selected = (run?.decisions?.length ?? 0) > 1 ? state?.decision : undefined;
+  // Run results include only current decisions and may be truncated. Load a
+  // missing selection through the authorized detail endpoint without adding
+  // the historical record to the current run's cache.
+  const loadingRun = isPending || (!!selected && fetchStatus !== "idle");
+  const missing = !loadingRun && !error && run?.id === runId && !!selected &&
+    !run?.decisions?.some(decision => decision.id === selected);
+  const linkedId = missing && decisionUUID.test(selected) ? selected : undefined;
+  const linked = useQuery({
+    queryKey: ["run", runId, "linked-decision", linkedId],
+    queryFn: async () => {
+      const record = await getDecision(linkedId!);
+      return record?.id === linkedId && record.run_id === runId && record.org_id === run?.org_id
+        ? record : null;
+    },
+    enabled: !!linkedId,
+    retry: false,
+    staleTime: 0,
+    gcTime: 0,
+  });
+  const loadingDecision = !!linkedId && (linked.isPending || linked.fetchStatus !== "idle");
+  const extra = linkedId && linked.isSuccess && !loadingDecision ? linked.data : null;
+  const unavailable = missing && !loadingDecision && !extra;
+  const canRetry = linked.isError && (!(linked.error instanceof ApiError) ||
+    linked.error.status >= 500 || linked.error.status === 429);
   const back = useRef<HTMLAnchorElement>(null);
+  const notice = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    if (isPending) return;
+    if (loadingRun || loadingDecision) return;
     const decision = selected && document.getElementById(`decision-${selected}`);
     if (decision) decision.focus();
-    else if (typeof state?.queue === "string" && document.activeElement === document.body) back.current?.focus();
-  }, [isPending, selected, state?.queue]);
+    else if (unavailable) notice.current?.focus();
+    else if ((queue !== undefined || changes !== undefined) && document.activeElement === document.body) back.current?.focus();
+  }, [loadingRun, loadingDecision, unavailable, selected, queue, changes]);
 
-  if (isPending) {
+  if (loadingRun) {
     return (
       <div className="space-y-4">
+        {fetchStatus === "paused" && <p role="status">Waiting for a connection to load this run.</p>}
         <Skeleton className="h-8 w-48" />
         <Skeleton className="h-64 w-full" />
       </div>
     );
   }
 
-  if (error || !run) {
+  if (error || !run || run.id !== runId) {
     return (
       <div className="space-y-4">
-        <Link ref={back} to={origin.to} state={{ queue: state?.queue }} className="inline-flex min-h-10 items-center gap-2 text-sm text-muted-foreground hover:text-foreground">
+        <Link ref={back} to={origin.to} state={backState} className="inline-flex min-h-10 items-center gap-2 text-sm text-muted-foreground hover:text-foreground">
           <ArrowLeft className="h-4 w-4" />
           Back to {origin.label.toLowerCase()}
         </Link>
-        <p className="text-destructive">
-          {error instanceof Error ? error.message : "Run not found"}
+        <p role="alert" className="text-destructive">
+          {selected ? "The selected run is unavailable." : error instanceof Error ? error.message : "Run not found"}
         </p>
       </div>
     );
   }
 
   const enrichmentsMap = run.decision_enrichments;
+  const decisions = extra ? [extra, ...(run.decisions ?? [])] : run.decisions;
 
   return (
     <div className="space-y-5 sm:space-y-8 animate-page [overflow-wrap:anywhere]">
       <div className="page-header flex flex-wrap items-center gap-3">
-        <Link ref={back} to={origin.to} state={{ queue: state?.queue }} className="inline-flex min-h-10 items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground transition-colors">
+        <Link ref={back} to={origin.to} state={backState} className="inline-flex min-h-10 items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground transition-colors">
           <ArrowLeft className="h-3.5 w-3.5" />
-          {origin.label}
+          {origin.label === "Changes" ? "Back to changes" : origin.label}
         </Link>
         <span className="text-muted-foreground/30">/</span>
         <h1 className="text-2xl font-semibold">Agent Run</h1>
@@ -677,7 +723,7 @@ export default function DecisionDetail() {
       {run.truncated_decisions && (
         <div className="rounded-md border border-amber-200 bg-amber-50 dark:border-amber-800 dark:bg-amber-950 p-3 flex items-center gap-2 text-sm text-amber-700 dark:text-amber-300">
           <AlertTriangle className="h-4 w-4 shrink-0" />
-          Showing {run.decisions?.length} of {run.total_decisions} decisions. The full set exceeds the display limit.
+          The run list includes {run.decisions?.length ?? 0} of {run.total_decisions} current decisions. The full set exceeds the display limit.
         </div>
       )}
 
@@ -689,10 +735,26 @@ export default function DecisionDetail() {
         </div>
       )}
 
+      {loadingDecision && (
+        <p role="status">
+          {linked.fetchStatus === "paused" ? "Waiting for a connection to load the selected decision." : "Loading the selected decision…"}
+        </p>
+      )}
+      {unavailable && (
+        <div role="alert" ref={notice} tabIndex={-1} className="flex flex-wrap items-center gap-2 rounded-md border p-4 text-sm">
+          {canRetry ? (
+            <>
+              Could not load the selected decision.
+              <Button variant="outline" size="sm" onClick={() => void linked.refetch()}>Retry</Button>
+            </>
+          ) : "The selected decision is unavailable for this run."}
+        </div>
+      )}
+
       {/* Decisions */}
-      {run.decisions && run.decisions.length > 0 && (
+      {decisions && decisions.length > 0 && (
         <>
-          {run.decisions.map((decision) => {
+          {decisions.map((decision) => {
             const enrichments = enrichmentsMap?.[decision.id];
             return (
               <Card key={decision.id} id={`decision-${decision.id}`} tabIndex={-1}
@@ -702,7 +764,10 @@ export default function DecisionDetail() {
                     <CardTitle className="text-sm font-medium">
                       Decision: {decision.decision_type}
                     </CardTitle>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      {selected === decision.id && (
+                        <Badge variant="outline">{decision.valid_to == null ? "Current" : "Historical"}</Badge>
+                      )}
                       <IntegrityBadge enrichments={enrichments} />
                       <Badge variant={decisionTypeBadgeVariant(decision.decision_type)}>
                         {(decision.confidence * 100).toFixed(0)}% confidence
@@ -861,7 +926,7 @@ export default function DecisionDetail() {
                   )}
 
                   {/* Revision chain */}
-                  <RevisionChain enrichments={enrichments} />
+                  <RevisionChain revisions={enrichments?.revisions} />
 
                   {/* Lineage */}
                   <DecisionLineageSection enrichments={enrichments} />

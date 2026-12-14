@@ -7,6 +7,7 @@ import Login from "@/pages/Login";
 import Dashboard from "@/pages/Dashboard";
 import { lazy, Suspense, type ReactNode } from "react";
 
+const Changes = lazy(() => import("@/pages/Changes"));
 const Decisions = lazy(() => import("@/pages/Decisions"));
 const DecisionDetail = lazy(() => import("@/pages/DecisionDetail"));
 const Agents = lazy(() => import("@/pages/Agents"));
@@ -63,6 +64,7 @@ export const router = createBrowserRouter([
     ),
     children: [
       { index: true, element: <Dashboard /> },
+      { path: "changes", element: <Lazy><Changes /></Lazy> },
       { path: "decisions", element: <Lazy><Decisions /></Lazy> },
       { path: "decisions/:runId", element: <Lazy><DecisionDetail /></Lazy> },
       { path: "agents", element: <Lazy><Agents /></Lazy> },

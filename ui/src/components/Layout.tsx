@@ -7,6 +7,7 @@ import { Badge } from "@/components/ui/badge";
 import { AkashiBrand, AkashiLogo } from "@/components/AkashiLogo";
 import {
   LayoutDashboard,
+  CalendarDays,
   FileText,
   Users,
   AlertTriangle,
@@ -43,6 +44,7 @@ function ConnectionDot({ status }: { status: SSEStatus }) {
 
 const navItems = [
   { to: "/", label: "Dashboard", icon: LayoutDashboard },
+  { to: "/changes", label: "Changes", icon: CalendarDays },
   { to: "/decisions", label: "Decisions", icon: FileText },
   { to: "/agents", label: "Agents", icon: Users },
   { to: "/conflicts", label: "Conflicts", icon: AlertTriangle },
@@ -63,8 +65,12 @@ export interface QueuePosition {
 
 export default function Layout() {
   const queuePosition = useRef<QueuePosition | null>(null);
+  const changePosition = useRef<{ search: string; id: string } | null>(null);
   const { pathname, state } = useLocation();
   useEffect(() => {
+    if (pathname !== "/changes" && typeof state?.changes !== "string") {
+      changePosition.current = null;
+    }
     if (pathname !== "/conflicts" && typeof state?.queue !== "string") {
       queuePosition.current = null;
     }
@@ -194,7 +200,7 @@ export default function Layout() {
         </header>
         <main className="flex-1 overflow-y-auto p-4 sm:p-6 lg:p-8">
           <div className="mx-auto w-full max-w-[1600px]">
-            <Outlet context={{ queuePosition }} />
+            <Outlet context={{ queuePosition, changePosition }} />
           </div>
         </main>
       </div>

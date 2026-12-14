@@ -18,6 +18,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { cn, formatRelativeTime } from "@/lib/utils";
 import {
   AlertTriangle,
+  CalendarDays,
   ChevronDown,
   Clock,
   FileText,
@@ -668,6 +669,9 @@ export default function Dashboard() {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-3">
+          <Link to="/changes" className="inline-flex min-h-9 items-center gap-1.5 text-sm font-medium text-primary hover:underline">
+            <CalendarDays className="size-4" /> Daily changes
+          </Link>
           <PeriodSelector value={period} onChange={setPeriod} />
           {health && (
             <div className="flex items-center gap-2 rounded-full border px-3 py-1.5 text-[11px] font-medium text-muted-foreground bg-muted/30 uppercase tracking-wider">
