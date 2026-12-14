@@ -9945,12 +9945,21 @@ func TestHandleRotateKey_NotFound(t *testing.T) {
 // ===========================================================================
 
 func TestHandleUpdateAgent_NameOnly(t *testing.T) {
+	// Other tests read the shared test-agent's original name.
+	id := "rename-" + uuid.NewString()[:8]
+	_, err := testDB.CreateAgent(t.Context(), model.Agent{
+		OrgID: uuid.Nil, AgentID: id, Name: "Before rename", Role: model.RoleAgent,
+	})
+	require.NoError(t, err)
 	name := "Updated Agent Name"
-	resp, err := authedRequest("PATCH", testSrv.URL+"/v1/agents/test-agent", adminToken,
+	resp, err := authedRequest(http.MethodPatch, testSrv.URL+"/v1/agents/"+id, adminToken,
 		map[string]any{"name": name})
 	require.NoError(t, err)
 	defer func() { _ = resp.Body.Close() }()
-	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	updated, err := testDB.GetAgentByAgentID(t.Context(), uuid.Nil, id)
+	require.NoError(t, err)
+	assert.Equal(t, name, updated.Name)
 }
 
 func TestHandleUpdateAgent_MetadataOnly(t *testing.T) {
