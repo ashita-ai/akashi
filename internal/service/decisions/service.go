@@ -11,6 +11,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -408,6 +410,7 @@ func (s *Service) Trace(ctx context.Context, orgID uuid.UUID, input TraceInput) 
 	}
 
 	s.createDecisionTypeAliasAfterCommit(ctx, orgID, aliasCandidate)
+	s.suggestCitedReplacement(ctx, orgID, decision.ID, input)
 	s.postTraceAsync(ctx, orgID, input, decision)
 	return TraceResult{
 		RunID:            run.ID,
@@ -1086,7 +1089,7 @@ func (s *Service) Check(ctx context.Context, orgID uuid.UUID, input CheckInput) 
 		for i, d := range decisions {
 			ids[i] = d.ID
 		}
-		got, err := s.db.ListSupersedesSuggestionsForDecisions(ctx, orgID, ids)
+		got, err := s.currentSupersedesSuggestions(ctx, orgID, ids)
 		if err != nil {
 			s.logger.Warn("check: list supersedes suggestions", "error", err)
 		} else {
@@ -1104,6 +1107,42 @@ func (s *Service) Check(ctx context.Context, orgID uuid.UUID, input CheckInput) 
 	}
 
 	return resp, nil
+}
+
+// A stored suggestion can outlive its predecessor when another agent
+// supersedes it. Check both sides in one current-state read, even for callers
+// with unrestricted grants. Confirmation rechecks them in its transaction.
+func (s *Service) currentSupersedesSuggestions(ctx context.Context, orgID uuid.UUID, ids []uuid.UUID) ([]model.SupersedesSuggestion, error) {
+	hints, err := s.db.ListSupersedesSuggestionsForDecisions(ctx, orgID, ids)
+	if err != nil || len(hints) == 0 {
+		return nil, err
+	}
+
+	referenced := make(map[uuid.UUID]struct{}, len(hints))
+	for _, hint := range hints {
+		referenced[hint.SupersedingID] = struct{}{}
+		referenced[hint.SupersededID] = struct{}{}
+	}
+	current, err := s.db.GetDecisionsByIDs(ctx, orgID, slices.Collect(maps.Keys(referenced)))
+	if err != nil {
+		return nil, fmt.Errorf("check current decisions for supersedes suggestions: %w", err)
+	}
+	out := make([]model.SupersedesSuggestion, 0, len(hints))
+	for _, hint := range hints {
+		replacement, hasReplacement := current[hint.SupersedingID]
+		predecessor, hasPredecessor := current[hint.SupersededID]
+		if !hasReplacement || !hasPredecessor {
+			continue
+		}
+		// Erasure between the two queries scrubs content without setting valid_to.
+		if replacement.Outcome == storage.ErasedSentinel || predecessor.Outcome == storage.ErasedSentinel {
+			continue
+		}
+		hint.SupersedingOutcome = replacement.Outcome
+		hint.SupersededOutcome = predecessor.Outcome
+		out = append(out, hint)
+	}
+	return out, nil
 }
 
 // listConflictsForDecisions fetches open conflicts involving any of the given

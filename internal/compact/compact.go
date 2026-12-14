@@ -453,6 +453,12 @@ func CheckResult(resp model.CheckResponse, canSuggestPrecedent bool) map[string]
 		if sug.Reason != "" {
 			entry["reason"] = sug.Reason
 		}
+		// Show both sides as proposals. A similarity score is not a
+		// probability that one decision replaced another.
+		if sug.SupersededOutcome != "" && sug.SupersedingOutcome != "" {
+			entry["superseded_outcome"] = Truncate(sug.SupersededOutcome, 180)
+			entry["superseding_outcome"] = Truncate(sug.SupersedingOutcome, 180)
+		}
 		compactSuggestions[i] = entry
 	}
 
@@ -465,7 +471,7 @@ func CheckResult(resp model.CheckResponse, canSuggestPrecedent bool) map[string]
 	}
 
 	if len(resp.SupersedesSuggestions) > 0 {
-		summary += fmt.Sprintf(" %d supersedes_id suggestion(s) — re-trace with supersedes_id set to confirm, or ignore to dismiss.", len(resp.SupersedesSuggestions))
+		summary += fmt.Sprintf(" %d supersedes_id suggestion(s) pending review. Both decisions remain active. Confirm only if the proposed replacement covers the entire earlier decision.", len(resp.SupersedesSuggestions))
 	}
 
 	result := map[string]any{

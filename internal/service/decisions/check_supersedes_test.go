@@ -1,0 +1,108 @@
+package decisions_test
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"testing"
+
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
+
+	"github.com/ashita-ai/akashi/internal/authz"
+	"github.com/ashita-ai/akashi/internal/model"
+	"github.com/ashita-ai/akashi/internal/service/decisions"
+	"github.com/ashita-ai/akashi/internal/service/embedding"
+	"github.com/ashita-ai/akashi/internal/storage"
+	"github.com/ashita-ai/akashi/internal/storage/sqlite"
+)
+
+type suggestionCheckStore struct {
+	*sqlite.LiteDB
+	lookups      [][]uuid.UUID
+	lookupErr    error
+	beforeLookup func()
+}
+
+func (db *suggestionCheckStore) GetDecisionsByIDs(ctx context.Context, orgID uuid.UUID, ids []uuid.UUID) (map[uuid.UUID]model.Decision, error) {
+	db.lookups = append(db.lookups, ids)
+	if db.beforeLookup != nil {
+		db.beforeLookup()
+	}
+	if db.lookupErr != nil {
+		return nil, db.lookupErr
+	}
+	return db.LiteDB.GetDecisionsByIDs(ctx, orgID, ids)
+}
+
+func TestCheck_OnlySuggestsCurrentReplacements(t *testing.T) {
+	ctx := t.Context()
+	db, err := sqlite.New(ctx, ":memory:", slog.Default())
+	require.NoError(t, err)
+	defer db.Close(ctx)
+	require.NoError(t, db.EnsureDefaultOrg(ctx))
+	org := uuid.Nil
+	store := &suggestionCheckStore{LiteDB: db}
+	svc := decisions.New(store, embedding.NewNoopProvider(1024), nil, slog.Default(), nil)
+	trace := func(agent, outcome string, supersedes *uuid.UUID) uuid.UUID {
+		t.Helper()
+		_, d, err := db.CreateTraceTx(ctx, storage.CreateTraceParams{
+			OrgID: org, AgentID: agent,
+			Decision: model.Decision{DecisionType: "architecture", Outcome: outcome, Confidence: 0.8, SupersedesID: supersedes},
+		})
+		require.NoError(t, err)
+		return d.ID
+	}
+	obsolete := trace("owner", "Buffer locally", nil)
+	active := trace("owner", "Store events in Redis", nil)
+	scrubbed := trace("owner", storage.ErasedSentinel, nil)
+	replacement := trace("reviewer", "Persist events in PostgreSQL", nil)
+	input := decisions.CheckInput{AgentID: "reviewer"}
+	before, err := svc.Check(ctx, org, input)
+	require.NoError(t, err)
+	require.Empty(t, before.SupersedesSuggestions)
+	require.Empty(t, store.lookups, "no hydration without suggestions")
+
+	for _, target := range []uuid.UUID{obsolete, active, scrubbed} {
+		_, err := db.InsertSupersedesSuggestion(ctx, storage.SupersedesSuggestionInsert{
+			OrgID: org, SupersedingID: replacement, SupersededID: target, SuggestedBy: "detector:llm_supersession",
+		})
+		require.NoError(t, err)
+	}
+	trace("owner", "Retire the local buffer", &obsolete)
+	// The owner's revision preserves another agent's hint in storage.
+	// Only the hint with two active, intact decisions belongs in Check.
+	raw, err := db.ListSupersedesSuggestionsForDecisions(ctx, org, []uuid.UUID{replacement})
+	require.NoError(t, err)
+	require.Len(t, raw, 3)
+
+	got, err := svc.Check(ctx, org, input)
+	require.NoError(t, err)
+	authz.FilterCheckResponse(ctx, db, org, &got, nil)
+	require.Len(t, got.SupersedesSuggestions, 1)
+	hint := got.SupersedesSuggestions[0]
+	require.Equal(t, active, hint.SupersededID)
+	require.Equal(t, "Store events in Redis", hint.SupersededOutcome)
+	require.Equal(t, "Persist events in PostgreSQL", hint.SupersedingOutcome)
+	require.Len(t, store.lookups, 1)
+	require.ElementsMatch(t, []uuid.UUID{replacement, obsolete, active, scrubbed}, store.lookups[0])
+
+	authz.FilterCheckResponse(ctx, db, org, &got, map[string]bool{"reviewer": true})
+	require.Empty(t, got.SupersedesSuggestions, "the remaining hint still requires both grants")
+	require.True(t, got.HasPrecedent)
+
+	store.lookupErr = errors.New("temporary lookup failure")
+	degraded, err := svc.Check(ctx, org, input)
+	require.NoError(t, err)
+	require.Empty(t, degraded.SupersedesSuggestions)
+	require.Len(t, degraded.Decisions, 1)
+	require.Equal(t, replacement, degraded.Decisions[0].ID)
+
+	// Retire the proposed replacement after the initial precedent query but
+	// before checking the hint. Reusing that first query would miss the change.
+	store.lookupErr = nil
+	store.beforeLookup = func() { trace("reviewer", "Withdraw the PostgreSQL plan", &replacement) }
+	changed, err := svc.Check(ctx, org, input)
+	require.NoError(t, err)
+	require.Empty(t, changed.SupersedesSuggestions)
+}

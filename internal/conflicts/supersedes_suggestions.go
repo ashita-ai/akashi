@@ -31,6 +31,18 @@ func validatorSideDecision(side string, d, cand model.Decision) (superseding, su
 	}
 }
 
+// sameTicketDirection uses recorded order only for the structural hint.
+// Tied timestamps give no direction. Input order can flip on a rescore.
+func sameTicketDirection(d, cand model.Decision) (superseding, superseded model.Decision, ok bool) {
+	if d.ValidFrom.Equal(cand.ValidFrom) {
+		return model.Decision{}, model.Decision{}, false
+	}
+	if cand.ValidFrom.After(d.ValidFrom) {
+		return cand, d, true
+	}
+	return d, cand, true
+}
+
 // recordSupersedesSuggestion writes the detector-inferred supersedes link for a
 // suppressed same-agent same-ticket pair so akashi_check can surface it on the
 // agent's next call (PR-2 of #708, see issue #710).
@@ -40,9 +52,9 @@ func validatorSideDecision(side string, d, cand model.Decision) (superseding, su
 // reason string says so explicitly. Do not borrow the LLM path's language here
 // — the attribution has to stay honest about what produced it.
 func (s *Scorer) recordSupersedesSuggestion(ctx context.Context, d, cand model.Decision, topicSim float64, ticket string) {
-	superseding, superseded := d, cand
-	if cand.ValidFrom.After(d.ValidFrom) {
-		superseding, superseded = cand, d
+	superseding, superseded, ok := sameTicketDirection(d, cand)
+	if !ok {
+		return
 	}
 	_ = s.insertSupersedesSuggestion(ctx, superseding, superseded, topicSim,
 		supersedesSourceSameTicket,

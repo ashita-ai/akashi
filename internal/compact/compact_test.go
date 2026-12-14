@@ -584,3 +584,18 @@ func TestCheckResult(t *testing.T) {
 	_, hasHint := outNoHint["precedent_ref_hint"]
 	assert.False(t, hasHint)
 }
+
+func TestCheckResultBoundsReplacementExcerpts(t *testing.T) {
+	text := strings.Repeat("字", 181)
+	out := compact.CheckResult(model.CheckResponse{SupersedesSuggestions: []model.SupersedesSuggestion{
+		{SupersedingOutcome: text, SupersededOutcome: "before"},
+		{SupersedingOutcome: "missing peer"},
+	}}, true)
+	rows := out["supersedes_suggestions"].([]map[string]any)
+	require.Len(t, rows, 2)
+	assert.Equal(t, strings.Repeat("字", 180)+"...", rows[0]["superseding_outcome"])
+	assert.Equal(t, "before", rows[0]["superseded_outcome"])
+	assert.NotContains(t, rows[1], "superseding_outcome")
+	assert.NotContains(t, rows[1], "superseded_outcome")
+	assert.Contains(t, out["summary"], "Both decisions remain active")
+}

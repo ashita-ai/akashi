@@ -27,6 +27,7 @@ import (
 	"github.com/ashita-ai/akashi/internal/search"
 	"github.com/ashita-ai/akashi/internal/server"
 	"github.com/ashita-ai/akashi/internal/service/decisions"
+	"github.com/ashita-ai/akashi/internal/service/embedding"
 	"github.com/ashita-ai/akashi/internal/service/trace"
 	"github.com/ashita-ai/akashi/internal/storage"
 	"github.com/ashita-ai/akashi/internal/testutil"
@@ -212,6 +213,9 @@ func TestPostgresConflictJourney(t *testing.T) {
 	require.Equal(t, http.StatusOK, stream.StatusCode)
 
 	runJourney(t, db, svc, client)
+	// Explicit citation detection also works with no remote index or judge.
+	cited := decisions.New(db, embedding.NewNoopProvider(1024), nil, logger, nil)
+	exerciseCitedReplacement(t, db, cited)
 	require.EqualValues(t, 2, validator.calls.Load())
 	events, err := db.ListConflictNotifications(ctx, uuid.Nil, 0, 10)
 	require.NoError(t, err)
