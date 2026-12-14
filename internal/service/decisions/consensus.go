@@ -19,7 +19,7 @@ func (s *Service) ConsensusScores(ctx context.Context, decision model.Decision, 
 		return 0, 0, err
 	}
 	scores := make(map[uuid.UUID][2]int, 1)
-	s.addAgreements(ctx, orgID, []uuid.UUID{decision.ID}, map[uuid.UUID]*string{decision.ID: decision.Project}, scores)
+	s.addAgreements(ctx, orgID, []uuid.UUID{decision.ID}, map[uuid.UUID]*string{decision.ID: decision.Project}, scores, nil)
 	return scores[decision.ID][0], conflictCount, nil
 }
 
@@ -46,15 +46,43 @@ func (s *Service) ConsensusScoresBatch(ctx context.Context, decisions []model.De
 	for _, id := range ids {
 		result[id] = [2]int{0, conflictCounts[id]}
 	}
-	s.addAgreements(ctx, orgID, ids, projects, result)
+	s.addAgreements(ctx, orgID, ids, projects, result, nil)
 	return result, nil
+}
+
+// EnrichScopedConsensus replaces any unfiltered search signals before the
+// response is rendered, even if the scoped lookup fails.
+func (s *Service) EnrichScopedConsensus(ctx context.Context, orgID uuid.UUID, decisions []model.Decision, granted map[string]bool) error {
+	projects := make(map[uuid.UUID]*string, len(decisions))
+	ids := make([]uuid.UUID, 0, len(decisions))
+	for i := range decisions {
+		d := &decisions[i]
+		d.ConflictCount, d.AgreementCount, d.ConsensusWeight = 0, 0, nil
+		d.ConflictFate = model.ConflictFate{}
+		projects[d.ID] = d.Project
+		ids = append(ids, d.ID)
+	}
+	signals, err := s.db.GetConflictSignalsBatchScoped(ctx, ids, orgID, granted)
+	if err != nil {
+		return err
+	}
+	scores := make(map[uuid.UUID][2]int, len(ids))
+	s.addAgreements(ctx, orgID, ids, projects, scores, granted)
+	for i := range decisions {
+		d := &decisions[i]
+		sig := signals[d.ID]
+		d.ConflictCount, d.AgreementCount = sig.Open, scores[d.ID][0]
+		d.ConflictFate = sig.Fate
+		d.ConflictCitationBlocked = sig.BlockCitation
+	}
+	return nil
 }
 
 // addAgreements counts neighbors with outcome cosine similarity >= 0.75 among
 // each decision's 50 closest same-project matches. The project comes from the
 // already loaded decision. A nil filter specifically selects untagged decisions.
 // Missing embeddings and search failures leave conflict counts intact.
-func (s *Service) addAgreements(ctx context.Context, orgID uuid.UUID, ids []uuid.UUID, projects map[uuid.UUID]*string, result map[uuid.UUID][2]int) {
+func (s *Service) addAgreements(ctx context.Context, orgID uuid.UUID, ids []uuid.UUID, projects map[uuid.UUID]*string, result map[uuid.UUID][2]int, granted map[string]bool) {
 	cf, ok := s.searcher.(search.CandidateFinder)
 	if !ok || s.searcher.Healthy(ctx) != nil {
 		return
@@ -112,6 +140,24 @@ func (s *Service) addAgreements(ctx context.Context, orgID uuid.UUID, ids []uuid
 	neighborIDList := make([]uuid.UUID, 0, len(allNeighborIDs))
 	for id := range allNeighborIDs {
 		neighborIDList = append(neighborIDList, id)
+	}
+	// CandidateFinder scopes by project only. Check the current source
+	// owners in a single batch before counting any neighbor's evidence.
+	if granted != nil {
+		neighbors, err := s.db.GetDecisionsByIDs(ctx, orgID, neighborIDList)
+		if err != nil {
+			s.logger.Warn("consensus: fetch neighbor owners failed", "error", err)
+			return
+		}
+		neighborIDList = neighborIDList[:0]
+		for id, d := range neighbors {
+			if granted[d.AgentID] {
+				neighborIDList = append(neighborIDList, id)
+			}
+		}
+		if len(neighborIDList) == 0 {
+			return
+		}
 	}
 	neighborEmbs, err := s.db.GetDecisionEmbeddings(ctx, neighborIDList, orgID)
 	if err != nil {

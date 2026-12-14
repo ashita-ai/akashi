@@ -46,4 +46,32 @@ func TestConsensusScores_ProjectIsolation(t *testing.T) {
 		assert.Equal(t, want, got, "single decision %d", i)
 		assert.Equal(t, want, scores[inputs[i].ID][0], "batch decision %d", i)
 	}
+
+	// Same-project neighbors from other agents require a grant, even
+	// when already present in the vector index.
+	restricted := []model.Decision{inputs[0], inputs[3]}
+	granted := map[string]bool{"author-0": true, "author-3": true, "author-5": true}
+	require.NoError(t, svc.EnrichScopedConsensus(ctx, uuid.Nil, restricted, granted))
+	assert.Zero(t, restricted[0].AgreementCount)
+	assert.Equal(t, 1, restricted[1].AgreementCount)
+}
+
+func TestRestrictedCheckClearsCachedSignalsOnLookupFailure(t *testing.T) {
+	ctx := t.Context()
+	db, err := sqlite.New(ctx, ":memory:", slog.Default())
+	require.NoError(t, err)
+	svc := decisions.New(db, embedding.NewNoopProvider(3), nil, slog.Default(), nil)
+	db.Close(ctx)
+
+	r := model.CheckResponse{Decisions: []model.Decision{{
+		ID: uuid.New(), AgentID: "owner", AgreementCount: 4, ConflictCount: 2,
+		ConsensusWeight: model.ComputeConsensusWeight(4, 2),
+		ConflictFate:    model.ConflictFate{Lost: 1, OverriddenBy: uuid.New()},
+	}}}
+	svc.EnrichCheck(ctx, uuid.Nil, &r, map[string]bool{"owner": true})
+	assert.True(t, r.ConflictsUnavailable)
+	assert.Zero(t, r.Decisions[0].ConflictCount)
+	assert.Zero(t, r.Decisions[0].AgreementCount)
+	assert.Nil(t, r.Decisions[0].ConsensusWeight)
+	assert.Zero(t, r.Decisions[0].ConflictFate)
 }

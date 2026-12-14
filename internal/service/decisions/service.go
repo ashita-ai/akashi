@@ -13,7 +13,6 @@ import (
 	"log/slog"
 	"maps"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -24,6 +23,7 @@ import (
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/ashita-ai/akashi/internal/authz"
 	"github.com/ashita-ai/akashi/internal/conflicts"
 	"github.com/ashita-ai/akashi/internal/ctxutil"
 	"github.com/ashita-ai/akashi/internal/model"
@@ -948,6 +948,8 @@ func (s *Service) postTraceAsync(ctx context.Context, orgID uuid.UUID, input Tra
 
 // CheckInput holds the parameters for a precedent check.
 type CheckInput struct {
+	// Granted limits the search before ranking. Nil is unrestricted.
+	Granted      map[string]bool
 	DecisionType string
 	Query        string
 	AgentID      string
@@ -975,6 +977,10 @@ func (s *Service) Check(ctx context.Context, orgID uuid.UUID, input CheckInput) 
 		filters.Project = &input.Project
 	}
 
+	if !authz.ScopeAgents(&filters, input.Granted) {
+		return model.CheckResponse{Decisions: []model.Decision{}}, nil
+	}
+
 	// Run the three independent lookups concurrently.
 	var (
 		decisions   []model.Decision
@@ -990,7 +996,7 @@ func (s *Service) Check(ctx context.Context, orgID uuid.UUID, input CheckInput) 
 	go func() {
 		defer wg.Done()
 		if input.Query != "" {
-			decisions, searchErr = s.checkQueryMatches(ctx, orgID, input.Query, filters, input.Limit)
+			decisions, searchErr = s.checkQueryMatches(ctx, orgID, input.Query, filters, input.Limit, input.Granted)
 		} else {
 			queried, _, err := s.db.QueryDecisions(ctx, orgID, model.QueryRequest{
 				Filters:  filters,
@@ -1015,18 +1021,7 @@ func (s *Service) Check(ctx context.Context, orgID uuid.UUID, input CheckInput) 
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			conflictFilter := storage.ConflictFilters{
-				StatusIn: []string{"open"},
-			}
-			if input.DecisionType != "" {
-				dt := input.DecisionType
-				conflictFilter.DecisionType = &dt
-			}
-			if input.Project != "" {
-				p := input.Project
-				conflictFilter.Project = &p
-			}
-			listed, err := s.db.ListConflicts(ctx, orgID, conflictFilter, input.Limit, 0)
+			listed, err := s.listCheckConflicts(ctx, orgID, nil, input)
 			if err != nil {
 				conflictErr = err
 				s.logger.Warn("check: list conflicts", "error", err)
@@ -1036,20 +1031,23 @@ func (s *Service) Check(ctx context.Context, orgID uuid.UUID, input CheckInput) 
 		}()
 	}
 
-	// 3. Fetch prior resolutions (only when decision type is specified).
-	if input.DecisionType != "" {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			res, err := s.db.GetResolvedConflictsByType(ctx, orgID, input.DecisionType, input.Project, input.Limit)
-			if err != nil {
-				s.logger.Warn("check: get resolved conflicts by type", "decision_type", input.DecisionType, "error", err)
-				return
-			}
-			resolutions = res
-		}()
+	// A typed browse can load history concurrently. For a text search,
+	// scope both sides of each resolution to the caller and require a
+	// matched decision before applying the limit.
+	loadResolutions := func(ids []uuid.UUID) {
+		res, err := s.db.ListCheckResolutions(ctx, orgID, storage.ResolutionScope{
+			DecisionType: input.DecisionType, Project: input.Project, AgentID: input.AgentID,
+			Granted: input.Granted, DecisionIDs: ids,
+		}, input.Limit)
+		if err != nil {
+			s.logger.Warn("check: get prior resolutions", "error", err)
+			return
+		}
+		resolutions = res
 	}
-
+	if input.DecisionType != "" && input.Query == "" {
+		wg.Go(func() { loadResolutions(nil) })
+	}
 	wg.Wait()
 
 	if searchErr != nil {
@@ -1059,13 +1057,21 @@ func (s *Service) Check(ctx context.Context, orgID uuid.UUID, input CheckInput) 
 	// 2b. For query-scoped checks, fetch only open conflicts involving the
 	// decisions matched by the query.
 	if input.Query != "" && len(decisions) > 0 {
-		listed, err := s.listConflictsForDecisions(ctx, orgID, decisions, input)
+		listed, err := s.listCheckConflicts(ctx, orgID, decisions, input)
 		if err != nil {
 			conflictErr = err
 			s.logger.Warn("check: list query-scoped conflicts", "error", err)
 		} else {
 			conflicts = listed
 		}
+	}
+
+	if input.Query != "" && input.DecisionType != "" && len(decisions) > 0 {
+		ids := make([]uuid.UUID, len(decisions))
+		for i := range decisions {
+			ids[i] = decisions[i].ID
+		}
+		loadResolutions(ids)
 	}
 
 	// 4. Fetch detector-inferred supersedes suggestions for the returned
@@ -1096,8 +1102,8 @@ func (s *Service) Check(ctx context.Context, orgID uuid.UUID, input CheckInput) 
 	return resp, nil
 }
 
-func (s *Service) checkQueryMatches(ctx context.Context, orgID uuid.UUID, query string, filters model.QueryFilters, limit int) ([]model.Decision, error) {
-	results, err := s.Search(ctx, orgID, query, true, filters, limit)
+func (s *Service) checkQueryMatches(ctx context.Context, orgID uuid.UUID, query string, filters model.QueryFilters, limit int, granted map[string]bool) ([]model.Decision, error) {
+	results, err := s.SearchScoped(ctx, orgID, query, true, filters, limit, granted)
 	if err != nil {
 		return nil, fmt.Errorf("check: search: %w", err)
 	}
@@ -1180,96 +1186,30 @@ func (s *Service) currentSupersedesSuggestions(ctx context.Context, orgID uuid.U
 	return out, nil
 }
 
-// listConflictsForDecisions fetches open conflicts involving any of the given
-// decisions, applying optional decision_type and project filters, deduplicating
-// conflicts that involve two matched decisions, sorting by detected_at DESC,
-// and capping at input.Limit.
-func (s *Service) listConflictsForDecisions(ctx context.Context, orgID uuid.UUID, decs []model.Decision, input CheckInput) ([]model.DecisionConflict, error) {
-	ids := make([]uuid.UUID, 0, len(decs))
-	idSet := make(map[uuid.UUID]bool, len(decs))
-	for _, d := range decs {
-		if d.ID != uuid.Nil && !idSet[d.ID] {
-			ids = append(ids, d.ID)
-			idSet[d.ID] = true
-		}
+// listCheckConflicts submits the full scope in one read. Limiting a broader
+// result first could lose the only visible pair on either side of a match.
+func (s *Service) listCheckConflicts(ctx context.Context, orgID uuid.UUID, matches []model.Decision, input CheckInput) ([]model.DecisionConflict, error) {
+	f := storage.ConflictFilters{Granted: input.Granted, StatusIn: []string{"open"}}
+	if input.AgentID != "" {
+		f.AgentID = &input.AgentID
 	}
-	if len(ids) == 0 {
-		return nil, nil
+	if input.DecisionType != "" {
+		f.DecisionType = &input.DecisionType
 	}
-
-	seen := make(map[uuid.UUID]bool)
-	var collected []model.DecisionConflict
-	addIfMatching := func(c model.DecisionConflict) {
-		if c.Status != "open" {
-			return
-		}
-		if !idSet[c.DecisionAID] && !idSet[c.DecisionBID] {
-			return
-		}
-		if input.DecisionType != "" &&
-			!strings.EqualFold(c.DecisionType, input.DecisionType) &&
-			!strings.EqualFold(c.DecisionTypeA, input.DecisionType) &&
-			!strings.EqualFold(c.DecisionTypeB, input.DecisionType) {
-			return
-		}
-		if input.Project != "" {
-			matchA := c.ProjectA != nil && *c.ProjectA == input.Project
-			matchB := c.ProjectB != nil && *c.ProjectB == input.Project
-			if !matchA && !matchB {
-				return
+	if input.Project != "" {
+		f.Project = &input.Project
+	}
+	if input.Query != "" {
+		for _, d := range matches {
+			if d.ID != uuid.Nil {
+				f.DecisionIDs = append(f.DecisionIDs, d.ID)
 			}
 		}
-		if c.ID != uuid.Nil {
-			if seen[c.ID] {
-				return
-			}
-			seen[c.ID] = true
-		}
-		collected = append(collected, c)
-	}
-
-	if byDecision, supported, err := s.listConflictsByDecisionIDsBatch(ctx, orgID, ids, input.Limit); supported {
-		if err != nil {
-			return nil, err
-		}
-		for _, id := range ids {
-			for _, c := range byDecision[id] {
-				addIfMatching(c)
-			}
-		}
-	} else {
-		baseFilter := storage.ConflictFilters{
-			StatusIn: []string{"open"},
-		}
-		if input.DecisionType != "" {
-			dt := input.DecisionType
-			baseFilter.DecisionType = &dt
-		}
-		if input.Project != "" {
-			p := input.Project
-			baseFilter.Project = &p
-		}
-		for _, id := range ids {
-			decID := id
-			filter := baseFilter
-			filter.DecisionID = &decID
-			listed, err := s.db.ListConflicts(ctx, orgID, filter, input.Limit, 0)
-			if err != nil {
-				return nil, err
-			}
-			for _, c := range listed {
-				addIfMatching(c)
-			}
+		if len(f.DecisionIDs) == 0 {
+			return nil, nil
 		}
 	}
-
-	sort.Slice(collected, func(i, j int) bool {
-		return collected[i].DetectedAt.After(collected[j].DetectedAt)
-	})
-	if input.Limit > 0 && len(collected) > input.Limit {
-		collected = collected[:input.Limit]
-	}
-	return collected, nil
+	return s.db.ListConflicts(ctx, orgID, f, input.Limit, 0)
 }
 
 // Search performs semantic or text-based search over decisions.
@@ -1278,6 +1218,15 @@ func (s *Service) listConflictsForDecisions(ctx context.Context, orgID uuid.UUID
 // results from Postgres. On any Qdrant failure or empty result set, it falls
 // through to text search.
 func (s *Service) Search(ctx context.Context, orgID uuid.UUID, query string, semantic bool, filters model.QueryFilters, limit int) ([]model.SearchResult, error) {
+	return s.SearchScoped(ctx, orgID, query, semantic, filters, limit, nil)
+}
+
+// SearchScoped restricts both the index lookup and the signals used to rank
+// hydrated rows. A stale index must not grant access to a different owner.
+func (s *Service) SearchScoped(ctx context.Context, orgID uuid.UUID, query string, semantic bool, filters model.QueryFilters, limit int, granted map[string]bool) ([]model.SearchResult, error) {
+	if !authz.ScopeAgents(&filters, granted) {
+		return []model.SearchResult{}, nil
+	}
 	if semantic && s.searcher != nil && !s.isNoopEmbedder() {
 		if err := s.searcher.Healthy(ctx); err == nil {
 			embStart := time.Now()
@@ -1293,7 +1242,7 @@ func (s *Service) Search(ctx context.Context, orgID uuid.UUID, query string, sem
 				case err != nil:
 					s.logger.Warn("search: qdrant query failed, falling back to text", "error", err)
 				case len(results) > 0:
-					hydrated, err := s.hydrateAndReScore(ctx, orgID, results, limit)
+					hydrated, err := s.hydrateAndReScore(ctx, orgID, results, limit, granted)
 					if err != nil || len(hydrated) > 0 {
 						return hydrated, err
 					}
@@ -1313,7 +1262,7 @@ func (s *Service) Search(ctx context.Context, orgID uuid.UUID, query string, sem
 
 // hydrateAndReScore fetches full decisions from Postgres, enriches them with outcome signals,
 // and applies completeness+outcome+recency re-scoring (spec 36).
-func (s *Service) hydrateAndReScore(ctx context.Context, orgID uuid.UUID, results []search.Result, limit int) ([]model.SearchResult, error) {
+func (s *Service) hydrateAndReScore(ctx context.Context, orgID uuid.UUID, results []search.Result, limit int, granted map[string]bool) ([]model.SearchResult, error) {
 	if len(results) == 0 {
 		return []model.SearchResult{}, nil
 	}
@@ -1344,6 +1293,23 @@ func (s *Service) hydrateAndReScore(ctx context.Context, orgID uuid.UUID, result
 			d.ConflictFate = sig.ConflictFate
 			d.AgreementCount = sig.AgreementCount
 			d.ConflictCount = sig.ConflictCount
+			decisions[id] = d
+		}
+	}
+
+	if granted != nil {
+		visible, err := s.db.GetConflictSignalsBatchScoped(ctx, ids, orgID, granted)
+		if err != nil {
+			return nil, fmt.Errorf("search: visible conflict signals: %w", err)
+		}
+		for id, d := range decisions {
+			if !granted[d.AgentID] {
+				delete(decisions, id)
+				continue
+			}
+			d.ConflictFate = visible[id].Fate
+			d.ConflictCount = visible[id].Open
+			d.AgreementCount = 0
 			decisions[id] = d
 		}
 	}

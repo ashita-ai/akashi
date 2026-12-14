@@ -3,9 +3,9 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -40,10 +40,8 @@ func (l *LiteDB) ListConflicts(ctx context.Context, orgID uuid.UUID, filters sto
 		limit = 20
 	}
 
-	where, args := conflictWhere(orgID, filters)
-
-	// conflictWhere binds all user values through the args slice.
-	q := conflictSelectBase + " " + where + " ORDER BY sc.detected_at DESC, sc.id LIMIT ? OFFSET ?" //nolint:gosec // G202: only fixed predicates
+	where, args := filters.PairWhere(orgID, true)
+	q := conflictSelectBase + where + " ORDER BY sc.detected_at DESC, sc.id LIMIT ? OFFSET ?" //nolint:gosec // G202: only fixed predicates
 	args = append(args, limit, offset)
 
 	rows, err := l.db.QueryContext(ctx, q, args...)
@@ -180,12 +178,26 @@ func (l *LiteDB) GetConflictCountsBatch(ctx context.Context, ids []uuid.UUID, or
 // GetResolvedConflictsByType returns resolutions with a current winner.
 // Either side may match the requested type and optional project.
 func (l *LiteDB) GetResolvedConflictsByType(ctx context.Context, orgID uuid.UUID, decisionType, project string, limit int) ([]model.ConflictResolution, error) {
+	return l.ListCheckResolutions(ctx, orgID, storage.ResolutionScope{DecisionType: decisionType, Project: project}, limit)
+}
+
+// ListCheckResolutions filters on the actual owners and either matched side.
+func (l *LiteDB) ListCheckResolutions(ctx context.Context, orgID uuid.UUID, scope storage.ResolutionScope, limit int) ([]model.ConflictResolution, error) {
 	if limit <= 0 {
 		limit = 10
 	}
+	var agents, ids any
+	if scope.Granted != nil {
+		data, _ := json.Marshal(scope.Agents())
+		agents = string(data)
+	}
+	if scope.DecisionIDs != nil {
+		data, _ := json.Marshal(scope.DecisionIDs)
+		ids = string(data)
+	}
 	rows, err := l.db.QueryContext(ctx,
 		`SELECT sc.id,
-		        CASE WHEN LOWER(TRIM(sc.decision_type_a)) = LOWER(TRIM(?2)) THEN sc.decision_type_a ELSE sc.decision_type_b END,
+                CASE WHEN LOWER(TRIM(sc.decision_type_a)) = LOWER(TRIM(?2)) THEN sc.decision_type_a ELSE sc.decision_type_b END,
 		        sc.winning_decision_id,
 		        winner.agent_id,
 		        CASE WHEN sc.winning_decision_id = sc.decision_a_id THEN sc.outcome_a ELSE sc.outcome_b END,
@@ -200,9 +212,14 @@ func (l *LiteDB) GetResolvedConflictsByType(ctx context.Context, orgID uuid.UUID
 		 WHERE sc.org_id = ?1 AND sc.status = 'resolved' AND winner.valid_to IS NULL
 		   AND LOWER(TRIM(?2)) IN (LOWER(TRIM(sc.decision_type_a)), LOWER(TRIM(sc.decision_type_b)))
 		   AND (?3 = '' OR sc.project_a = ?3 OR sc.project_b = ?3)
-		 ORDER BY sc.resolved_at DESC
-		 LIMIT ?4`,
-		uuidStr(orgID), decisionType, project, limit,
+		   AND (?5 IS NULL OR (winner.agent_id IN (SELECT value FROM json_each(?5))
+                               AND loser.agent_id IN (SELECT value FROM json_each(?5))))
+           AND (?6 IS NULL OR winner.id IN (SELECT value FROM json_each(?6))
+                           OR loser.id IN (SELECT value FROM json_each(?6)))
+           AND (?7 = '' OR ?7 IN (winner.agent_id,loser.agent_id))
+         ORDER BY sc.resolved_at DESC, sc.id
+         LIMIT ?4`,
+		uuidStr(orgID), scope.DecisionType, scope.Project, limit, agents, ids, scope.AgentID,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: get resolved conflicts by type: %w", err)
@@ -571,58 +588,6 @@ func (l *LiteDB) CascadeResolveByOutcome(_ context.Context, _, _, _, _ uuid.UUID
 }
 
 // ---- Internal helpers ----
-
-func conflictWhere(orgID uuid.UUID, f storage.ConflictFilters) (string, []any) {
-	var conds []string
-	var args []any
-
-	conds = append(conds, "sc.org_id = ?")
-	args = append(args, uuidStr(orgID))
-
-	if f.DecisionType != nil {
-		conds = append(conds, "(LOWER(TRIM(sc.decision_type_a)) = LOWER(TRIM(?)) OR LOWER(TRIM(sc.decision_type_b)) = LOWER(TRIM(?)))")
-		args = append(args, *f.DecisionType, *f.DecisionType)
-	}
-	if f.AgentID != nil {
-		conds = append(conds, "(sc.agent_a = ? OR sc.agent_b = ?)")
-		args = append(args, *f.AgentID, *f.AgentID)
-	}
-	if f.ConflictKind != nil {
-		conds = append(conds, "sc.conflict_kind = ?")
-		args = append(args, *f.ConflictKind)
-	}
-	if len(f.StatusIn) > 0 {
-		conds = append(conds, fmt.Sprintf("sc.status IN (%s)", placeholders(len(f.StatusIn))))
-		for _, s := range f.StatusIn {
-			args = append(args, s)
-		}
-	} else if f.Status != nil {
-		conds = append(conds, "sc.status = ?")
-		args = append(args, *f.Status)
-	}
-	if f.Severity != nil {
-		conds = append(conds, "sc.severity = ?")
-		args = append(args, *f.Severity)
-	}
-	if f.Category != nil {
-		conds = append(conds, "sc.category = ?")
-		args = append(args, *f.Category)
-	}
-	if f.DecisionID != nil {
-		conds = append(conds, "(sc.decision_a_id = ? OR sc.decision_b_id = ?)")
-		args = append(args, uuidStr(*f.DecisionID), uuidStr(*f.DecisionID))
-	}
-	if f.GroupID != nil {
-		conds = append(conds, "sc.group_id = ?")
-		args = append(args, uuidStr(*f.GroupID))
-	}
-	if f.Project != nil {
-		conds = append(conds, "(sc.project_a = ? OR sc.project_b = ?)")
-		args = append(args, *f.Project, *f.Project)
-	}
-
-	return "WHERE " + strings.Join(conds, " AND "), args
-}
 
 func scanConflictRows(rows *sql.Rows) ([]model.DecisionConflict, error) {
 	conflicts := make([]model.DecisionConflict, 0)

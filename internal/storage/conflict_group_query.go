@@ -10,6 +10,19 @@ import (
 	"github.com/ashita-ai/akashi/internal/model"
 )
 
+// ResolutionScope limits reviewed history before pagination. Nil ID lists
+// are unrestricted. Empty non-nil lists select nothing.
+type ResolutionScope struct {
+	DecisionType string
+	Project      string
+	AgentID      string
+	DecisionIDs  []uuid.UUID
+	Granted      map[string]bool
+}
+
+// Agents returns only allowed owners, preserving an empty allowlist.
+func (s ResolutionScope) Agents() []string { return grantedAgentIDs(s.Granted) }
+
 // ConflictGroupQuery keeps the page, total, representative and expanded rows
 // on the same set of members across PostgreSQL and SQLite. A group can span
 // several projects. Every member predicate must match the same pair.
@@ -212,4 +225,56 @@ func (q ConflictGroupQuery) Attach(groups []model.ConflictGroup, members []model
 			g.OpenConflicts = append(g.OpenConflicts, *m)
 		}
 	}
+}
+
+// oneOf binds a UUID or string slice once, even when testing both sides.
+func (a *groupArgs) oneOf(values any) string {
+	if a.sqlite {
+		data, _ := json.Marshal(values)
+		return " IN (SELECT value FROM json_each(" + a.bind(string(data)) + "))"
+	}
+	return " = ANY(" + a.bind(values) + ")"
+}
+
+// PairWhere scopes individual conflicts before counting or pagination.
+// Use the same member predicates as the group list, including both actual
+// decision owners. Matching either endpoint selects a pair exactly once.
+func (f ConflictFilters) PairWhere(orgID uuid.UUID, sqlite bool) (string, []any) {
+	q := ConflictGroupQuery{OrgID: orgID, SQLite: sqlite, Filters: ConflictGroupFilters{
+		Granted: f.Granted, DecisionType: f.DecisionType, Project: f.Project,
+		Severity: f.Severity, Category: f.Category,
+	}}
+	a := q.args()
+	org := "$1"
+	if sqlite {
+		org = "?1"
+	}
+	s := " WHERE sc.org_id = " + org + q.memberScope(a)
+	if f.AgentID != nil {
+		p := a.bind(*f.AgentID)
+		s += " AND (sc.agent_a = " + p + " OR sc.agent_b = " + p + ")"
+	}
+	if f.ConflictKind != nil {
+		s += " AND sc.conflict_kind = " + a.bind(*f.ConflictKind)
+	}
+	switch {
+	case len(f.StatusIn) == 1:
+		s += " AND sc.status = " + a.bind(f.StatusIn[0])
+	case len(f.StatusIn) > 1:
+		s += " AND sc.status" + a.oneOf(f.StatusIn)
+	case f.Status != nil:
+		s += " AND sc.status = " + a.bind(*f.Status)
+	}
+	if f.DecisionID != nil {
+		p := a.bind(*f.DecisionID)
+		s += " AND (sc.decision_a_id = " + p + " OR sc.decision_b_id = " + p + ")"
+	}
+	if f.DecisionIDs != nil {
+		p := a.oneOf(f.DecisionIDs)
+		s += " AND (sc.decision_a_id" + p + " OR sc.decision_b_id" + p + ")"
+	}
+	if f.GroupID != nil {
+		s += " AND sc.group_id = " + a.bind(*f.GroupID)
+	}
+	return s, a.values
 }

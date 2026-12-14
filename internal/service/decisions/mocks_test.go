@@ -1733,6 +1733,19 @@ func (m *checkStore) ListConflicts(_ context.Context, _ uuid.UUID, filters stora
 		return nil, m.conflictsErr
 	}
 	result := m.conflicts
+	if filters.DecisionIDs != nil {
+		ids := make(map[uuid.UUID]bool, len(filters.DecisionIDs))
+		for _, id := range filters.DecisionIDs {
+			ids[id] = true
+		}
+		var matched []model.DecisionConflict
+		for _, c := range result {
+			if ids[c.DecisionAID] || ids[c.DecisionBID] {
+				matched = append(matched, c)
+			}
+		}
+		result = matched
+	}
 	// Respect StatusIn filter to match production SQL behavior.
 	if len(filters.StatusIn) > 0 {
 		allowed := make(map[string]bool, len(filters.StatusIn))
@@ -1761,8 +1774,8 @@ func (m *checkStore) ListConflicts(_ context.Context, _ uuid.UUID, filters stora
 	return result, nil
 }
 
-func (m *checkStore) GetResolvedConflictsByType(_ context.Context, _ uuid.UUID, _ string, project string, _ int) ([]model.ConflictResolution, error) {
-	m.resolutionProject = project
+func (m *checkStore) ListCheckResolutions(_ context.Context, _ uuid.UUID, scope storage.ResolutionScope, _ int) ([]model.ConflictResolution, error) {
+	m.resolutionProject = scope.Project
 	return m.resolvedConflicts, m.resolvedConflErr
 }
 
@@ -2788,7 +2801,7 @@ func TestEnrichCheckUnavailableHistory(t *testing.T) {
 			}
 			svc := newTestService(db, nil, nil)
 			r := model.CheckResponse{Decisions: []model.Decision{{ID: id}}}
-			svc.EnrichCheck(t.Context(), uuid.Nil, &r)
+			svc.EnrichCheck(t.Context(), uuid.Nil, &r, nil)
 			assert.Equal(t, name != "complete" && name != "assessment", r.ConflictsUnavailable)
 			assert.Equal(t, name == "assessment", r.PrecedentSignalsUnavailable)
 			if name == "complete" {

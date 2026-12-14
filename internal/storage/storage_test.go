@@ -4021,6 +4021,22 @@ func TestGetConflictCountsBatch(t *testing.T) {
 	assert.GreaterOrEqual(t, counts[dB.ID], 1)
 	assert.Equal(t, 0, counts[dC.ID]) // no conflict
 
+	// Visibility of one decision must not disclose a hidden peer. A page
+	// containing only one side still counts the pair if both are visible.
+	grants := map[string]bool{agentA: true}
+	scoped, err := testDB.GetConflictSignalsBatchScoped(ctx, []uuid.UUID{dA.ID}, uuid.Nil, grants)
+	require.NoError(t, err)
+	assert.Zero(t, scoped[dA.ID].Open)
+	assert.True(t, scoped[dA.ID].BlockCitation)
+	grants[agentB] = true
+	scoped, err = testDB.GetConflictSignalsBatchScoped(ctx, []uuid.UUID{dA.ID}, uuid.Nil, grants)
+	require.NoError(t, err)
+	assert.Equal(t, 1, scoped[dA.ID].Open)
+	assert.False(t, scoped[dA.ID].BlockCitation)
+	scoped, err = testDB.GetConflictSignalsBatchScoped(ctx, []uuid.UUID{dA.ID}, uuid.New(), grants)
+	require.NoError(t, err)
+	assert.Empty(t, scoped)
+
 	// Empty batch.
 	emptyCounts, err := testDB.GetConflictCountsBatch(ctx, []uuid.UUID{}, uuid.Nil)
 	require.NoError(t, err)
@@ -6097,6 +6113,21 @@ func TestGetResolvedConflictsByType(t *testing.T) {
 		}
 	}
 	assert.True(t, found, "resolved conflict should appear in results")
+
+	scope := storage.ResolutionScope{DecisionType: decisionType, Project: project, Granted: map[string]bool{agentA: true, agentB: true}, DecisionIDs: []uuid.UUID{dB.ID}}
+	scoped, err := testDB.ListCheckResolutions(ctx, uuid.Nil, scope, 1)
+	require.NoError(t, err)
+	require.Len(t, scoped, 1)
+	assert.Equal(t, conflictID, scoped[0].ID)
+	scope.Granted[agentA] = false
+	scoped, err = testDB.ListCheckResolutions(ctx, uuid.Nil, scope, 1)
+	require.NoError(t, err)
+	assert.Empty(t, scoped)
+	scope.Granted = nil
+	scope.DecisionIDs = []uuid.UUID{uuid.New()}
+	scoped, err = testDB.ListCheckResolutions(ctx, uuid.Nil, scope, 1)
+	require.NoError(t, err)
+	assert.Empty(t, scoped)
 
 	other, err := testDB.GetResolvedConflictsByType(ctx, uuid.Nil, " "+decisionType+"_OTHER ", project, 10)
 	require.NoError(t, err)

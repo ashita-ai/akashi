@@ -97,6 +97,10 @@ type MutationAuditEntry struct {
 
 // ConflictFilters holds optional filters for conflict queries.
 type ConflictFilters struct {
+	// Check scopes apply before pagination. Nil is unrestricted. An empty
+	// allowlist or an empty non-nil set of matched decisions denies all.
+	Granted      map[string]bool `json:"-"`
+	DecisionIDs  []uuid.UUID     `json:"-"`
 	DecisionType *string
 	AgentID      *string
 	ConflictKind *string    // "cross_agent" or "self_contradiction"

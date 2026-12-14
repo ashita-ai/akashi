@@ -277,14 +277,18 @@ func TestGrantEnforcement_QueryFiltering(t *testing.T) {
 		traceResp, err := authedRequest("POST", testSrv.URL+"/v1/trace", pair.token,
 			model.TraceRequest{
 				AgentID: pair.agentID,
+				Context: map[string]any{"repo_url": "https://example.com/fixtures/grants.git"},
 				Decision: model.TraceDecision{
 					DecisionType: decType,
-					Outcome:      "test",
+					Outcome:      "Store project audit logs in durable storage for " + pair.agentID,
 					Confidence:   0.7,
 				},
 			})
 		require.NoError(t, err)
+		body, err := io.ReadAll(traceResp.Body)
 		_ = traceResp.Body.Close()
+		require.NoError(t, err)
+		require.Equal(t, http.StatusCreated, traceResp.StatusCode, string(body))
 	}
 
 	// Create a reader with a grant only to visibleAgent.
@@ -304,30 +308,49 @@ func TestGrantEnforcement_QueryFiltering(t *testing.T) {
 	_ = grantResp.Body.Close()
 	require.Equal(t, http.StatusCreated, grantResp.StatusCode)
 
-	// Reader queries for both agents' decisions by type.
-	queryResp, err := authedRequest("POST", testSrv.URL+"/v1/query", readerToken,
-		model.QueryRequest{
-			Filters: model.QueryFilters{
-				AgentIDs:     []string{visibleAgent, hiddenAgent},
-				DecisionType: &decType,
-			},
-			Limit: 50,
+	// A more recent hidden decision must neither occupy a slot nor count
+	// towards the total, including an empty page past the last visible row.
+	for _, tc := range []struct {
+		filter               []string
+		offset, count, total int
+	}{
+		{nil, 0, 1, 1},
+		{[]string{visibleAgent, hiddenAgent}, 0, 1, 1},
+		{[]string{hiddenAgent}, 0, 0, 0},
+		{nil, 1, 0, 1},
+		{nil, 2, 0, 1},
+	} {
+		resp, err := authedRequest("POST", testSrv.URL+"/v1/query", readerToken, model.QueryRequest{
+			Filters: model.QueryFilters{AgentIDs: tc.filter, DecisionType: &decType}, Limit: 1, Offset: tc.offset,
 		})
+		require.NoError(t, err)
+		var result struct {
+			Data    []model.Decision `json:"data"`
+			Total   *int             `json:"total"`
+			HasMore bool             `json:"has_more"`
+		}
+		err = json.NewDecoder(resp.Body).Decode(&result)
+		_ = resp.Body.Close()
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		require.NotNil(t, result.Total)
+		assert.Equal(t, tc.total, *result.Total)
+		assert.False(t, result.HasMore)
+		assert.Len(t, result.Data, tc.count)
+		for _, d := range result.Data {
+			assert.Equal(t, visibleAgent, d.AgentID)
+		}
+	}
+	resp, err := authedRequest("POST", testSrv.URL+"/v1/check", readerToken, model.CheckRequest{DecisionType: decType, Limit: 1})
 	require.NoError(t, err)
-	defer func() { _ = queryResp.Body.Close() }()
-	assert.Equal(t, http.StatusOK, queryResp.StatusCode)
-
+	defer func() { _ = resp.Body.Close() }()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
 	var result struct {
-		Data []model.Decision `json:"data"`
+		Data model.CheckResponse `json:"data"`
 	}
-	data, _ := io.ReadAll(queryResp.Body)
-	require.NoError(t, json.Unmarshal(data, &result))
-
-	// Reader should only see visibleAgent's decision (and own, but reader didn't trace).
-	for _, d := range result.Data {
-		assert.NotEqual(t, hiddenAgent, d.AgentID,
-			"reader should not see decisions from ungrantee agent %s", hiddenAgent)
-	}
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&result))
+	require.Len(t, result.Data.Decisions, 1)
+	assert.Equal(t, visibleAgent, result.Data.Decisions[0].AgentID)
 }
 
 // ---------------------------------------------------------------------------

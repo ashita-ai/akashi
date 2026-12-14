@@ -77,6 +77,11 @@ func (db *DB) GetConflictStatusCounts(ctx context.Context, orgID uuid.UUID, from
 // winner that is still current. Either side may match the requested type
 // and optional project, just as for open conflicts in akashi_check.
 func (db *DB) GetResolvedConflictsByType(ctx context.Context, orgID uuid.UUID, decisionType, project string, limit int) ([]model.ConflictResolution, error) {
+	return db.ListCheckResolutions(ctx, orgID, ResolutionScope{DecisionType: decisionType, Project: project}, limit)
+}
+
+// ListCheckResolutions filters on the actual owners and either matched side.
+func (db *DB) ListCheckResolutions(ctx context.Context, orgID uuid.UUID, scope ResolutionScope, limit int) ([]model.ConflictResolution, error) {
 	if limit <= 0 {
 		limit = 5
 	}
@@ -103,9 +108,12 @@ func (db *DB) GetResolvedConflictsByType(ctx context.Context, orgID uuid.UUID, d
 		                  AND e.decision_id IN (sc.decision_a_id, sc.decision_b_id))
 		  AND LOWER(TRIM($2)) IN (LOWER(TRIM(sc.decision_type_a)), LOWER(TRIM(sc.decision_type_b)))
 		  AND ($3 = '' OR sc.project_a = $3 OR sc.project_b = $3)
-		ORDER BY sc.resolved_at DESC NULLS LAST
-		LIMIT $4`,
-		orgID, decisionType, project, limit,
+		  AND ($5::text[] IS NULL OR (winner.agent_id = ANY($5) AND loser.agent_id = ANY($5)))
+          AND ($6::uuid[] IS NULL OR winner.id = ANY($6) OR loser.id = ANY($6))
+          AND ($7::text = '' OR $7 IN (winner.agent_id,loser.agent_id))
+        ORDER BY sc.resolved_at DESC NULLS LAST, sc.id
+        LIMIT $4`,
+		orgID, scope.DecisionType, scope.Project, limit, scope.Agents(), scope.DecisionIDs, scope.AgentID,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("storage: get resolved conflicts by type: %w", err)

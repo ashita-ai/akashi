@@ -663,6 +663,20 @@ func TestGetResolvedConflictsByType_UsesBothSidesAndActiveWinner(t *testing.T) {
 	assert.Equal(t, winner.ID, matches[0].WinningDecisionID)
 	assert.Equal(t, "a", matches[0].WinningAgent)
 	assert.Equal(t, "b", matches[0].LosingAgent)
+	scope := storage.ResolutionScope{DecisionType: "architecture", DecisionIDs: []uuid.UUID{loser.ID}, Granted: map[string]bool{"a": true, "b": true}}
+	rows, err := db.ListCheckResolutions(ctx, uuid.Nil, scope, 1)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	assert.Equal(t, id, rows[0].ID)
+	scope.Granted = map[string]bool{"b": true}
+	rows, err = db.ListCheckResolutions(ctx, uuid.Nil, scope, 1)
+	require.NoError(t, err)
+	assert.Empty(t, rows)
+	scope.Granted = nil
+	scope.DecisionIDs = []uuid.UUID{}
+	rows, err = db.ListCheckResolutions(ctx, uuid.Nil, scope, 1)
+	require.NoError(t, err)
+	assert.Empty(t, rows)
 	pair, err := db.GetConflict(ctx, id, uuid.Nil)
 	require.NoError(t, err)
 	require.Equal(t, winner.ID, pair.DecisionAID)

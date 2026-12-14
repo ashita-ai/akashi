@@ -299,6 +299,9 @@ func describeTopMatch(resp model.CheckResponse, candidate *model.Decision) strin
 		return "Check the conflict history again before citing a decision."
 	case needsReview(resp, d):
 		return "The top match is under review. Check both sides before acting."
+	case d.ConflictCitationBlocked:
+		return "Verify that the top match still applies before relying on it."
+
 	}
 
 	signals := []string{fmt.Sprintf("%.0f%% reported confidence", d.Confidence*100)}
@@ -561,7 +564,7 @@ func precedentCandidate(resp model.CheckResponse) *model.Decision {
 		return nil
 	}
 	d := &resp.Decisions[0]
-	if d.Outcome == model.ErasedSentinel || d.PendingReplacement {
+	if d.Outcome == model.ErasedSentinel || d.PendingReplacement || d.ConflictCitationBlocked {
 		return nil
 	}
 	if fate := d.ConflictFate; fate.Lost > 0 {
@@ -576,7 +579,7 @@ func precedentCandidate(resp model.CheckResponse) *model.Decision {
 		}
 	}
 	if d.ID == uuid.Nil || d.PendingReplacement || d.Outcome == model.ErasedSentinel || d.ValidTo != nil || d.SupersessionVelocityHours != nil ||
-		d.ConflictFate.Lost > 0 || needsReview(resp, *d) || d.PrecedentCitationCount >= 5 {
+		d.ConflictFate.Lost > 0 || d.ConflictCitationBlocked || needsReview(resp, *d) || d.PrecedentCitationCount >= 5 {
 		return nil
 	}
 	if a := d.AssessmentSummary; a != nil && a.Incorrect*2 > a.Total {

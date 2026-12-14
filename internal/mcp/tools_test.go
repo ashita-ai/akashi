@@ -2880,6 +2880,18 @@ func TestHandleCheck_WithPriorResolutions(t *testing.T) {
 	assert.Contains(t, summary, "prior conflict")
 	assert.NotEmpty(t, checkResp["supersedes_suggestions"])
 
+	// A prior verdict in the same type should only influence related work.
+	for query, want := range map[string]int{"beta": 1, "unrelatedtoken": 0} {
+		result, err := testServer.handleCheck(ctx, mcplib.CallToolRequest{Params: mcplib.CallToolParams{
+			Name: "akashi_check", Arguments: map[string]any{"decision_type": decType, "project": "*", "query": query},
+		}})
+		require.NoError(t, err)
+		require.False(t, result.IsError, parseToolText(t, result))
+		var scoped map[string]any
+		require.NoError(t, json.Unmarshal([]byte(parseToolText(t, result)), &scoped))
+		assert.Len(t, scoped["prior_resolutions"], want, query)
+	}
+
 	// A caller who can see only one side must not see the other agent's
 	// decisions via the resolution, suggestion, or generated summary.
 	caller, err := testDB.GetAgentByAgentID(ctx, uuid.Nil, agentA)
@@ -2889,7 +2901,7 @@ func TestHandleCheck_WithPriorResolutions(t *testing.T) {
 	restricted := ctxutil.WithClaims(ctx, claims)
 	for _, format := range []string{"concise", "full"} {
 		result, err := testServer.handleCheck(restricted, mcplib.CallToolRequest{Params: mcplib.CallToolParams{
-			Name: "akashi_check", Arguments: map[string]any{"decision_type": decType, "project": "*", "format": format},
+			Name: "akashi_check", Arguments: map[string]any{"decision_type": decType, "project": "*", "format": format, "limit": 1},
 		}})
 		require.NoError(t, err)
 		require.False(t, result.IsError, parseToolText(t, result))

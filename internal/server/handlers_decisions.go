@@ -392,9 +392,17 @@ func (h *Handlers) HandleGetDecision(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// As with the single decision access check, use current grants for peers.
+	granted, err := authz.LoadGrantedSet(r.Context(), h.db, claims, nil)
+	if err != nil {
+		h.writeInternalError(w, r, "authorization check failed", err)
+		return
+	}
+
 	// Populate enrichment data concurrently — these are independent read-only queries.
 	var (
 		agreementCount, conflictCount int
+		scopedFate                    model.ConflictFate
 		consensusErr                  error
 		signals                       model.OutcomeSignals
 		signalsErr                    error
@@ -405,6 +413,12 @@ func (h *Handlers) HandleGetDecision(w http.ResponseWriter, r *http.Request) {
 	wg.Add(3)
 	go func() {
 		defer wg.Done()
+		if granted != nil {
+			rows := []model.Decision{d}
+			consensusErr = h.decisionSvc.EnrichScopedConsensus(r.Context(), orgID, rows, granted)
+			agreementCount, conflictCount, scopedFate = rows[0].AgreementCount, rows[0].ConflictCount, rows[0].ConflictFate
+			return
+		}
 		agreementCount, conflictCount, consensusErr = h.decisionSvc.ConsensusScores(r.Context(), d, orgID)
 	}()
 	go func() {
@@ -425,13 +439,34 @@ func (h *Handlers) HandleGetDecision(w http.ResponseWriter, r *http.Request) {
 	if signalsErr == nil {
 		d.SupersessionVelocityHours = signals.SupersessionVelocityHours
 		d.PrecedentCitationCount = signals.PrecedentCitationCount
-		d.ConflictFate = signals.ConflictFate
+		if granted == nil {
+			d.ConflictFate = signals.ConflictFate
+		}
+	}
+	if granted != nil && consensusErr == nil {
+		d.ConflictFate = scopedFate
 	}
 	if summaryErr == nil {
 		d.AssessmentSummary = &summary
 	}
 
 	writeJSON(w, r, http.StatusOK, d)
+}
+
+// Scope before LIMIT, OFFSET and COUNT. Post-filtering alone lets an
+// invisible result occupy a slot and can count rows on inaccessible pages.
+func (h *Handlers) scopeDecisionPage(w http.ResponseWriter, r *http.Request, filters *model.QueryFilters, limit, offset int) bool {
+	granted, err := authz.LoadGrantedSet(r.Context(), h.db, ClaimsFromContext(r.Context()), h.grantCache)
+	if err != nil {
+		h.writeInternalError(w, r, "authorization check failed", err)
+		return false
+	}
+	if !authz.ScopeAgents(filters, granted) {
+		zero := 0
+		writeListJSON(w, r, []any{}, &zero, false, limit, offset)
+		return false
+	}
+	return true
 }
 
 // HandleQuery handles POST /v1/query.
@@ -456,6 +491,9 @@ func (h *Handlers) HandleQuery(w http.ResponseWriter, r *http.Request) {
 		req.Offset = maxQueryOffset
 	}
 
+	if !h.scopeDecisionPage(w, r, &req.Filters, req.Limit, req.Offset) {
+		return
+	}
 	decisions, total, err := h.decisionSvc.Query(r.Context(), orgID, req)
 	if err != nil {
 		h.writeInternalError(w, r, "query failed", err)
@@ -491,6 +529,15 @@ func (h *Handlers) HandleTemporalQuery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	granted, err := authz.LoadGrantedSet(r.Context(), h.db, claims, h.grantCache)
+	if err != nil {
+		h.writeInternalError(w, r, "authorization check failed", err)
+		return
+	}
+	if !authz.ScopeAgents(&req.Filters, granted) {
+		writeJSON(w, r, http.StatusOK, model.TemporalQueryResponse{AsOf: req.AsOf, Decisions: []model.Decision{}})
+		return
+	}
 	decisions, err := h.decisionSvc.QueryTemporal(r.Context(), orgID, req)
 	if err != nil {
 		h.writeInternalError(w, r, "temporal query failed", err)
@@ -580,7 +627,12 @@ func (h *Handlers) HandleSearch(w http.ResponseWriter, r *http.Request) {
 		searchBackend = "text"
 	}
 
-	results, err := h.decisionSvc.Search(r.Context(), orgID, req.Query, req.Semantic, req.Filters, req.Limit)
+	granted, err := authz.LoadGrantedSet(r.Context(), h.db, claims, h.grantCache)
+	if err != nil {
+		h.writeInternalError(w, r, "authorization check failed", err)
+		return
+	}
+	results, err := h.decisionSvc.SearchScoped(r.Context(), orgID, req.Query, req.Semantic, req.Filters, req.Limit, granted)
 	if err != nil {
 		h.writeInternalError(w, r, "search failed", err)
 		return
@@ -619,20 +671,14 @@ func (h *Handlers) HandleCheck(w http.ResponseWriter, r *http.Request) {
 		h.hookChecks.Record(claims.AgentID)
 	}
 
-	// Preload the RBAC grant set concurrently with the check queries.
-	// For admin+ callers this returns nil immediately (no DB call).
-	// For agents, this overlaps the grant DB lookup with the search/conflict queries.
-	var granted map[string]bool
-	var grantErr error
-	var grantWg sync.WaitGroup
-	grantWg.Add(1)
-	defer grantWg.Wait()
-	go func() {
-		defer grantWg.Done()
-		granted, grantErr = authz.LoadGrantedSet(r.Context(), h.db, claims, h.grantCache)
-	}()
+	granted, err := authz.LoadGrantedSet(r.Context(), h.db, claims, h.grantCache)
+	if err != nil {
+		h.writeInternalError(w, r, "authorization check failed", err)
+		return
+	}
 
 	resp, err := h.decisionSvc.Check(r.Context(), orgID, decisions.CheckInput{
+		Granted:      granted,
 		DecisionType: req.DecisionType,
 		Query:        req.Query,
 		AgentID:      req.AgentID,
@@ -644,17 +690,14 @@ func (h *Handlers) HandleCheck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	grantWg.Wait()
-	if grantErr != nil {
-		h.writeInternalError(w, r, "authorization check failed", grantErr)
-		return
-	}
-
 	authz.FilterCheckResponse(r.Context(), h.db, orgID, &resp, granted)
 
-	// Concise format: compact the response using the same logic as the MCP layer.
+	// Semantic search may already have populated organization-wide scores.
+	// Replace them for restricted readers even in the full response.
+	if req.Format == "concise" || granted != nil {
+		h.decisionSvc.EnrichCheck(r.Context(), orgID, &resp, granted)
+	}
 	if req.Format == "concise" {
-		h.decisionSvc.EnrichCheck(r.Context(), orgID, &resp)
 		canSuggestPrecedent := claims != nil && model.RoleAtLeast(claims.Role, model.RoleAgent)
 		writeJSON(w, r, http.StatusOK, compact.CheckResult(resp, canSuggestPrecedent))
 		return
@@ -678,6 +721,9 @@ func (h *Handlers) HandleDecisionsRecent(w http.ResponseWriter, r *http.Request)
 		filters.DecisionType = &dt
 	}
 
+	if !h.scopeDecisionPage(w, r, &filters, limit, offset) {
+		return
+	}
 	decisions, total, err := h.decisionSvc.Recent(r.Context(), orgID, filters, limit, offset)
 	if err != nil {
 		h.writeInternalError(w, r, "query failed", err)

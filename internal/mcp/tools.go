@@ -640,7 +640,13 @@ func (s *Server) handleCheck(ctx context.Context, request mcplib.CallToolRequest
 	agentID := request.GetString("agent_id", "")
 	limit := request.GetInt("limit", 5)
 
+	granted, err := authz.LoadGrantedSet(ctx, s.db, claims, s.grantCache)
+	if err != nil {
+		return errorResult(fmt.Sprintf("authorization check failed: %v", err)), nil
+	}
+
 	checkInput := decisions.CheckInput{
+		Granted:      granted,
 		DecisionType: decisionType,
 		Query:        query,
 		AgentID:      agentID,
@@ -655,13 +661,9 @@ func (s *Server) handleCheck(ctx context.Context, request mcplib.CallToolRequest
 		return errorResult(fmt.Sprintf("check failed: %v", err)), nil
 	}
 
-	granted, err := authz.LoadGrantedSet(ctx, s.db, claims, s.grantCache)
-	if err != nil {
-		return errorResult(fmt.Sprintf("authorization check failed: %v", err)), nil
-	}
 	authz.FilterCheckResponse(ctx, s.db, orgID, &resp, granted)
 
-	s.decisionSvc.EnrichCheck(ctx, orgID, &resp)
+	s.decisionSvc.EnrichCheck(ctx, orgID, &resp, granted)
 
 	var result any = resp
 	if request.GetString("format", "concise") != "full" {
@@ -1731,113 +1733,130 @@ func (s *Server) handleQuery(ctx context.Context, request mcplib.CallToolRequest
 
 	query := request.GetString("query", "")
 	limit := request.GetInt("limit", 10)
-	format := request.GetString("format", "concise")
-
-	// Build shared filters (applied to both modes; some are ignored in semantic mode).
-	filters := model.QueryFilters{}
+	full := request.GetString("format", "concise") == "full"
+	filters := model.QueryFilters{Project: s.resolveProjectFilter(ctx, request)}
 	if confMin := float32(request.GetFloat("confidence_min", 0)); confMin > 0 {
 		filters.ConfidenceMin = &confMin
 	}
-	filters.Project = s.resolveProjectFilter(ctx, request)
 
+	// Search only accepts confidence and project. Structured filters apply
+	// when retrieving recent decisions without a search string.
+	if query == "" {
+		if agentID := request.GetString("agent_id", ""); agentID != "" {
+			filters.AgentIDs = []string{agentID}
+		}
+		if dt := strings.ToLower(strings.TrimSpace(request.GetString("decision_type", ""))); dt != "" {
+			filters.DecisionType = &dt
+		}
+		if outcome := request.GetString("outcome", ""); outcome != "" {
+			filters.Outcome = &outcome
+		}
+		if _, supplied := request.GetArguments()["session_id"]; supplied {
+			sid, err := uuid.Parse(request.GetString("session_id", ""))
+			if err != nil {
+				return errorResult("session_id must be a valid UUID"), nil
+			}
+			filters.SessionID = &sid
+		}
+		if tool := request.GetString("tool", ""); tool != "" {
+			filters.Tool = &tool
+		}
+		if m := request.GetString("model", ""); m != "" {
+			filters.Model = &m
+		}
+	}
+
+	granted, err := authz.LoadGrantedSet(ctx, s.db, claims, s.grantCache)
+	if err != nil {
+		return errorResult(fmt.Sprintf("authorization check failed: %v", err)), nil
+	}
+	if !authz.ScopeAgents(&filters, granted) {
+		return queryResponse([]any{}, 0), nil
+	}
+
+	// Scope before ranking, counting and pagination. Also check each returned
+	// owner against the same grant set in case a search index is stale.
+	var rows []model.Decision
+	var hits []model.SearchResult
+	var total int
 	if query != "" {
-		// Semantic/text search path. Structured filters other than confidence_min
-		// and project are intentionally ignored — the query drives discovery.
-		results, err := s.decisionSvc.Search(ctx, orgID, query, true, filters, limit)
+		hits, err = s.decisionSvc.SearchScoped(ctx, orgID, query, true, filters, limit, granted)
 		if err != nil {
 			return errorResult(fmt.Sprintf("search failed: %v", err)), nil
 		}
-		if claims != nil {
-			results, err = authz.FilterSearchResults(ctx, s.db, claims, results, s.grantCache)
-			if err != nil {
-				return errorResult(fmt.Sprintf("authorization check failed: %v", err)), nil
-			}
-		}
-		var payload any
-		if format == "full" {
-			payload = map[string]any{"decisions": results, "total": len(results)}
-		} else {
-			compact := make([]map[string]any, len(results))
-			for i, r := range results {
-				compact[i] = compactSearchResult(r)
-			}
-			payload = map[string]any{"decisions": compact, "total": len(results)}
-		}
-		resultData, _ := json.MarshalIndent(payload, "", "  ")
-		return &mcplib.CallToolResult{
-			Content: []mcplib.Content{
-				mcplib.TextContent{Type: "text", Text: string(resultData)},
-			},
-		}, nil
-	}
-
-	// Structured filter path.
-	if agentID := request.GetString("agent_id", ""); agentID != "" {
-		filters.AgentIDs = []string{agentID}
-	}
-	if dt := strings.ToLower(strings.TrimSpace(request.GetString("decision_type", ""))); dt != "" {
-		filters.DecisionType = &dt
-	}
-	if outcome := request.GetString("outcome", ""); outcome != "" {
-		filters.Outcome = &outcome
-	}
-	if sidStr := request.GetString("session_id", ""); sidStr != "" {
-		if sid, parseErr := uuid.Parse(sidStr); parseErr == nil {
-			filters.SessionID = &sid
-		}
-	}
-	if tool := request.GetString("tool", ""); tool != "" {
-		filters.Tool = &tool
-	}
-	if m := request.GetString("model", ""); m != "" {
-		filters.Model = &m
-	}
-
-	offset := request.GetInt("offset", 0)
-
-	decs, total, err := s.decisionSvc.Query(ctx, orgID, model.QueryRequest{
-		Filters:  filters,
-		Include:  []string{"alternatives"},
-		OrderBy:  "valid_from",
-		OrderDir: "desc",
-		Limit:    limit,
-		Offset:   offset,
-	})
-	if err != nil {
-		return errorResult(fmt.Sprintf("query failed: %v", err)), nil
-	}
-
-	// Apply access filtering and adjust total to match filtered results.
-	// Without this adjustment, the unfiltered DB total leaks the count of
-	// decisions the caller cannot see (same fix as the HTTP handler).
-	if claims != nil {
-		preFilterCount := len(decs)
-		decs, err = authz.FilterDecisions(ctx, s.db, claims, decs, s.grantCache)
-		if err != nil {
-			return errorResult(fmt.Sprintf("authorization check failed: %v", err)), nil
-		}
-		if len(decs) < preFilterCount {
-			total = len(decs)
-		}
-	}
-
-	var payload any
-	if format == "full" {
-		payload = map[string]any{"decisions": decs, "total": total}
+		total = len(hits)
 	} else {
-		compact := make([]map[string]any, len(decs))
-		for i, d := range decs {
-			compact[i] = compactDecision(d)
+		req := model.QueryRequest{
+			Filters: filters, OrderBy: "valid_from", OrderDir: "desc",
+			Limit: limit, Offset: request.GetInt("offset", 0),
 		}
-		payload = map[string]any{"decisions": compact, "total": total}
+		if full {
+			req.Include = []string{"alternatives"}
+		}
+		rows, total, err = s.decisionSvc.Query(ctx, orgID, req)
+		if err != nil {
+			return errorResult(fmt.Sprintf("query failed: %v", err)), nil
+		}
 	}
 
-	resultData, _ := json.MarshalIndent(payload, "", "  ")
-	return &mcplib.CallToolResult{
-		Content: []mcplib.Content{
-			mcplib.TextContent{Type: "text", Text: string(resultData)},
-		},
-	}, nil
+	// Use a common page of decision pointers so full search results retain
+	// their scores and receive the same visible counts as structured rows.
+	page := make([]*model.Decision, 0, len(rows)+len(hits))
+	for i := range rows {
+		page = append(page, &rows[i])
+	}
+	for i := range hits {
+		page = append(page, &hits[i].Decision)
+	}
+	ids := make([]uuid.UUID, 0, len(page))
+	for _, d := range page {
+		if granted == nil || granted[d.AgentID] {
+			ids = append(ids, d.ID)
+		}
+	}
+	if len(ids) != len(page) {
+		total = len(ids)
+	}
+	if len(ids) == 0 {
+		return queryResponse([]any{}, total), nil
+	}
+	// Restricted vector hits already received scoped signals before ranking.
+	var signals map[uuid.UUID]storage.ConflictSignals
+	if len(hits) == 0 || hits[0].QdrantRank == 0 || granted == nil {
+		signals, err = s.db.GetConflictSignalsBatchScoped(ctx, ids, orgID, granted)
+		if err != nil {
+			return errorResult(fmt.Sprintf("conflict signals failed: %v", err)), nil
+		}
+	}
+	items := make([]any, 0, len(ids))
+	for i, d := range page {
+		if granted != nil && !granted[d.AgentID] {
+			continue
+		}
+		if signals != nil {
+			d.ConflictCount = signals[d.ID].Open
+			d.ConflictFate = signals[d.ID].Fate
+		}
+		switch {
+		case query != "" && full:
+			items = append(items, &hits[i])
+		case query != "":
+			items = append(items, compactSearchResult(hits[i]))
+		case full:
+			items = append(items, d)
+		default:
+			items = append(items, compactDecision(*d))
+		}
+	}
+	return queryResponse(items, total), nil
+}
+
+func queryResponse(items []any, total int) *mcplib.CallToolResult {
+	data, err := json.Marshal(map[string]any{"decisions": items, "total": total})
+	if err != nil {
+		return errorResult("could not encode query results")
+	}
+	return mcplib.NewToolResultText(string(data))
 }
 
 func (s *Server) handleConflicts(ctx context.Context, request mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {

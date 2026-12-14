@@ -107,6 +107,8 @@ type Decision struct {
 	// PendingReplacement blocks automatic citations even when the counterpart
 	// is outside the visible page. Do not expose hidden relationships.
 	PendingReplacement bool `json:"-"`
+	// A hidden open conflict or loss blocks citation without exposing the pair.
+	ConflictCitationBlocked bool `json:"-"`
 
 	// Explicit outcome feedback (Spec 29): assessment counts from agents who
 	// observed whether this decision turned out to be correct.

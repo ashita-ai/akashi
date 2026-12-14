@@ -33,75 +33,10 @@ func (db *DB) RefreshAgentState(ctx context.Context) error {
 	return nil
 }
 
-// conflictWhere appends WHERE conditions for the common filter set.
-// It returns the query suffix and the args slice (starting from argOffset).
-// decision_type uses case-insensitive match to align with view normalization.
-func conflictWhere(filters ConflictFilters, argOffset int) (string, []any) {
-	var clause string
-	var args []any
-	if filters.DecisionType != nil {
-		clause += fmt.Sprintf(" AND (LOWER(TRIM(sc.decision_type_a)) = LOWER(TRIM($%d)) OR LOWER(TRIM(sc.decision_type_b)) = LOWER(TRIM($%d)))", argOffset, argOffset)
-		args = append(args, *filters.DecisionType)
-		argOffset++
-	}
-	if filters.AgentID != nil {
-		clause += fmt.Sprintf(" AND (sc.agent_a = $%d OR sc.agent_b = $%d)", argOffset, argOffset)
-		args = append(args, *filters.AgentID)
-		argOffset++
-	}
-	if filters.ConflictKind != nil {
-		clause += fmt.Sprintf(" AND sc.conflict_kind = $%d", argOffset)
-		args = append(args, *filters.ConflictKind)
-		argOffset++
-	}
-	if len(filters.StatusIn) > 0 {
-		clause += fmt.Sprintf(" AND sc.status = ANY($%d)", argOffset)
-		args = append(args, filters.StatusIn)
-		argOffset++
-	} else if filters.Status != nil {
-		clause += fmt.Sprintf(" AND sc.status = $%d", argOffset)
-		args = append(args, *filters.Status)
-		argOffset++
-	}
-	if filters.Severity != nil {
-		clause += fmt.Sprintf(" AND sc.severity = $%d", argOffset)
-		args = append(args, *filters.Severity)
-		argOffset++
-	}
-	if filters.Category != nil {
-		clause += fmt.Sprintf(" AND sc.category = $%d", argOffset)
-		args = append(args, *filters.Category)
-		argOffset++
-	}
-	if filters.DecisionID != nil {
-		clause += fmt.Sprintf(" AND (sc.decision_a_id = $%d OR sc.decision_b_id = $%d)", argOffset, argOffset)
-		args = append(args, *filters.DecisionID)
-		argOffset++
-	}
-	if filters.GroupID != nil {
-		clause += fmt.Sprintf(" AND sc.group_id = $%d", argOffset)
-		args = append(args, *filters.GroupID)
-		argOffset++
-	}
-	if filters.Project != nil {
-		// Same placeholder used twice: both sides of the OR bind to the same arg value.
-		// Only one value is appended — do not append a second.
-		clause += fmt.Sprintf(" AND (sc.project_a = $%d OR sc.project_b = $%d)", argOffset, argOffset)
-		args = append(args, *filters.Project)
-		argOffset++ //nolint:ineffassign // keep argOffset consistent so future additions don't miscount
-	}
-	return clause, args
-}
-
 // CountConflicts returns the total number of conflicts for an org.
 func (db *DB) CountConflicts(ctx context.Context, orgID uuid.UUID, filters ConflictFilters) (int, error) {
-	query := `SELECT COUNT(*) FROM scored_conflicts sc WHERE sc.org_id = $1`
-	args := []any{orgID}
-
-	suffix, extra := conflictWhere(filters, 2)
-	query += suffix
-	args = append(args, extra...)
-
+	where, args := filters.PairWhere(orgID, false)
+	query := "SELECT COUNT(*) FROM scored_conflicts sc" + where
 	var count int
 	if err := db.pool.QueryRow(ctx, query, args...).Scan(&count); err != nil {
 		return 0, fmt.Errorf("storage: count conflicts: %w", err)
@@ -114,16 +49,9 @@ func (db *DB) CountConflicts(ctx context.Context, orgID uuid.UUID, filters Confl
 func (db *DB) ListConflicts(ctx context.Context, orgID uuid.UUID, filters ConflictFilters, limit, offset int) ([]model.DecisionConflict, error) {
 	limit, offset = clampPagination(limit, offset, 50, 1000)
 
-	query := conflictSelectBase + ` WHERE sc.org_id = $1`
-
-	args := []any{orgID}
-
-	suffix, extra := conflictWhere(filters, 2)
-	query += suffix
-	args = append(args, extra...)
-
+	where, args := filters.PairWhere(orgID, false)
 	args = append(args, limit, offset)
-	query += fmt.Sprintf(" ORDER BY sc.detected_at DESC LIMIT $%d OFFSET $%d", len(args)-1, len(args))
+	query := conflictSelectBase + where + fmt.Sprintf(" ORDER BY sc.detected_at DESC, sc.id LIMIT $%d OFFSET $%d", len(args)-1, len(args))
 
 	rows, err := db.pool.Query(ctx, query, args...)
 	if err != nil {
