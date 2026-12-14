@@ -1,207 +1,212 @@
 #!/usr/bin/env bash
-# akashi-hook.sh — Unified IDE hook for Claude Code and Cursor.
-#
-# Routes hook events to the akashi server's HTTP hook endpoints.
-# Falls back to local behavior only when the server is genuinely unreachable.
-#
-# Receives JSON on stdin from the IDE with fields like:
-#   session_id, hook_event_name, tool_name, tool_input, cwd, etc.
-#
-# Returns JSON on stdout in the IDE's expected format.
-#
-# API key loading (in priority order):
-#   1. AKASHI_HOOKS_API_KEY env var (if set)
-#   2. ~/.akashi/hooks.key (written by `make install-hooks` — no manual config needed)
-# The key is required when akashi runs in Docker because Docker's network
-# translation means the server sees the gateway IP, not 127.0.0.1.
+# Unified Claude Code and Cursor hook. The installer copies this file alone.
+set +x
 set -euo pipefail
 
-INPUT=$(cat)
-AKASHI_URL="${AKASHI_URL:-http://localhost:8080}"
-
-# Load the hooks API key. Prefer env var; fall back to the key file written by
-# `make install-hooks`. This means no shell env var configuration is needed.
-if [ -z "${AKASHI_HOOKS_API_KEY:-}" ] && [ -f "$HOME/.akashi/hooks.key" ]; then
-  AKASHI_HOOKS_API_KEY=$(cat "$HOME/.akashi/hooks.key")
+# Keep the key out of the command line. curl reads its headers on fd 4.
+key=${AKASHI_HOOKS_API_KEY:-}
+if [[ -z "$key" && -f "$HOME/.akashi/hooks.key" ]]; then
+  key=$(<"$HOME/.akashi/hooks.key")
 fi
-
-# Extract agent_id from AKASHI_API_KEY (format: "agent_id:secret").
-# This lets the server gate checks per-agent rather than per-machine.
-AGENT_ID=""
-if [ -n "${AKASHI_API_KEY:-}" ]; then
-  AGENT_ID="${AKASHI_API_KEY%%:*}"
+headers="Content-Type: application/json"
+if [[ -n "$key" && "$key" != *$'\n'* && "$key" != *$'\r'* ]]; then
+  headers+=$'\n'"X-Akashi-Hook-Key: $key"
 fi
+unset AKASHI_HOOKS_API_KEY
 
-# Inject agent_id into the hook JSON payload if we have one.
-if [ -n "$AGENT_ID" ]; then
-  INPUT=$(echo "$INPUT" | jq --arg aid "$AGENT_ID" '. + {agent_id: $aid}' 2>/dev/null || echo "$INPUT")
-fi
+# The IDE event stays on fd 3. Isolated mode ignores Python paths in the
+# workspace. Python 3 is already required by install-ide-hooks.sh.
+exec python3 -I - 3<&0 4<<<"$headers" <<'PY'
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+import time
+from urllib.parse import urlsplit
 
-# Inject repo_url into the hook JSON payload by resolving `git remote get-url
-# origin` on the host. The akashi server may run inside Docker, where the
-# host's cwd path is invisible — making in-server git resolution fail. The
-# hook script always runs on the host, so it's the only place that can
-# reliably extract the repo identity from the filesystem. The server prefers
-# its own cwd-based git invocation when available (e.g., host installs) and
-# falls back to this repo_url string otherwise.
-HOOK_CWD=$(echo "$INPUT" | jq -r '.cwd // empty' 2>/dev/null || true)
-if [ -n "$HOOK_CWD" ] && [ -d "$HOOK_CWD" ]; then
-  # `git remote get-url origin` is a local config read, not a network call,
-  # so no timeout is needed. Discard stderr — failures here (no remote, not
-  # a git repo, detached) are legitimate and must not pollute the hook
-  # output, which the IDE parses as JSON.
-  REPO_URL=$(git -C "$HOOK_CWD" remote get-url origin 2>/dev/null || true)
-  if [ -n "$REPO_URL" ]; then
-    INPUT=$(echo "$INPUT" | jq --arg ru "$REPO_URL" '. + {repo_url: $ru}' 2>/dev/null || echo "$INPUT")
-  fi
-fi
+HOME = Path.home() / ".akashi"
+URL = os.environ.get("AKASHI_URL", "http://localhost:8080").rstrip("/")
+CONTINUE = {"continue": True, "suppressOutput": True}
+RECOVERY = ("Check AKASHI_HOOKS_API_KEY and ~/.akashi/hooks.key. From the Akashi checkout, "
+            "run `make install-hooks` then `docker compose -f docker-compose.complete.yml up -d --no-deps --force-recreate akashi`.")
 
-# Determine the hook event from the input JSON or the AKASHI_HOOK_EVENT env var.
-# Claude Code sets hook_event_name in the JSON; Cursor uses similar conventions.
-HOOK_EVENT="${AKASHI_HOOK_EVENT:-}"
-if [ -z "$HOOK_EVENT" ]; then
-  HOOK_EVENT=$(echo "$INPUT" | jq -r '.hook_event_name // empty' 2>/dev/null || true)
-fi
 
-# Map the event to an endpoint path.
-case "$HOOK_EVENT" in
-  SessionStart|sessionStart)
-    ENDPOINT="/hooks/session-start"
-    ;;
-  PreToolUse|preToolUse|beforeShellExecution|beforeMCPExecution)
-    ENDPOINT="/hooks/pre-tool-use"
-    ;;
-  PostToolUse|postToolUse|afterShellExecution|afterMCPExecution|afterFileEdit)
-    ENDPOINT="/hooks/post-tool-use"
-    ;;
-  *)
-    # Unknown event — pass through silently.
-    echo '{"continue":true,"suppressOutput":true}'
-    exit 0
-    ;;
-esac
+def deny(reason):
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                   "permissionDecisionReason": reason}}
 
-# Build auth args array (safe quoting even if key contains special characters).
-AUTH_ARGS=()
-if [ -n "${AKASHI_HOOKS_API_KEY:-}" ]; then
-  AUTH_ARGS=(-H "X-Akashi-Hook-Key: ${AKASHI_HOOKS_API_KEY}")
-fi
 
-# Call the server. Capture both the body and the HTTP status code so we can
-# distinguish "server down" (curl fails to connect) from "auth error" (HTTP 403).
-# We append a sentinel to the output and strip it after — this avoids a second
-# curl call just to get the status code.
-RAW=$(echo "$INPUT" | curl -s \
-  -o /dev/stdout -w $'\n__AKASHI_STATUS__%{http_code}' \
-  --max-time 3 \
-  -H "Content-Type: application/json" \
-  "${AUTH_ARGS[@]}" \
-  -d @- "${AKASHI_URL}${ENDPOINT}" 2>/dev/null) || true
+def git(cwd, *args):
+    if not cwd:
+        return ""
+    try:
+        return subprocess.check_output(["git", "-C", cwd, *args], timeout=0.75,
+                                       stderr=subprocess.DEVNULL).decode().strip()
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        return ""
 
-HTTP_STATUS=$(printf '%s' "$RAW" | grep -oE '__AKASHI_STATUS__[0-9]+$' | grep -oE '[0-9]+$' || true)
-HTTP_BODY=$(printf '%s' "$RAW" | sed 's/__AKASHI_STATUS__[0-9]*$//')
 
-case "$HTTP_STATUS" in
-  2[0-9][0-9])
-    # Success — return the server's response directly.
-    printf '%s' "$HTTP_BODY"
-    exit 0
-    ;;
-  403)
-    # Server is running but rejected the key. The key in ~/.akashi/hooks.key
-    # doesn't match AKASHI_HOOKS_API_KEY in the server's .env. Surface a clear
-    # error rather than silently falling through to the permissive fallback.
-    echo '[akashi] Hook authentication failed (HTTP 403). The hooks API key is out of sync.' >&2
-    echo '[akashi] Fix: run `make install-hooks`, then `docker compose restart akashi`.' >&2
-    TOOL_NAME=$(echo "$INPUT" | jq -r '.tool_name // empty' 2>/dev/null || true)
-    if [ "$TOOL_NAME" = "Edit" ] || [ "$TOOL_NAME" = "Write" ] || [ "$TOOL_NAME" = "MultiEdit" ]; then
-      echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"akashi hook auth failed — run `make install-hooks` then `docker compose restart akashi`"}}'
-    else
-      echo '{"continue":true,"suppressOutput":true}'
-    fi
-    exit 0
-    ;;
-  '')
-    # curl returned nothing — server is unreachable (not started, wrong URL, etc.).
-    # Fall through to local fallback below.
-    ;;
-  *)
-    # Unexpected HTTP status — fall through to local fallback.
-    ;;
-esac
+def repo_name(remote):
+    # The server accepts a plain basename. Drop userinfo, hosts, parent
+    # paths and query strings even for scp-style remotes.
+    try:
+        path = urlsplit(remote).path
+    except ValueError:
+        return ""
+    name = path.rstrip("/").rsplit("/", 1)[-1].rsplit(":", 1)[-1]
+    return name if re.fullmatch(r"[\w.-]{1,255}", name) and name not in (".", "..") else ""
 
-# --- Fallback: local behavior when server is genuinely unreachable -----------
-# This path only runs when curl cannot connect at all. It does NOT run on auth
-# errors — those are caught above with a hard block on edit tools.
 
-case "$HOOK_EVENT" in
-  SessionStart|sessionStart)
-    echo "[akashi] Server not reachable at ${AKASHI_URL}. Start it with: docker compose up -d" >&2
-    exit 0
-    ;;
-  PreToolUse|preToolUse)
-    TOOL_NAME=$(echo "$INPUT" | jq -r '.tool_name // empty' 2>/dev/null || true)
-    case "$TOOL_NAME" in
-      Edit|Write|MultiEdit)
-        # Check an agent-scoped marker written by the PostToolUse fallback path.
-        # Scoping by agent_id prevents one agent's check from unlocking edits
-        # for a different agent on the same machine.
-        FALLBACK_AGENT=$(echo "$INPUT" | jq -r '.agent_id // empty' 2>/dev/null || true)
-        if [ -n "$FALLBACK_AGENT" ]; then
-          MARKER="/tmp/akashi-checked-${FALLBACK_AGENT}"
-        else
-          MARKER="/tmp/akashi-checked-$(whoami)"
-        fi
-        if [ -f "$MARKER" ]; then
-          if [ "$(uname)" = "Darwin" ]; then
-            MARKER_AGE=$(( $(date +%s) - $(stat -f %m "$MARKER") ))
-          else
-            MARKER_AGE=$(( $(date +%s) - $(stat -c %Y "$MARKER") ))
-          fi
-          if [ "$MARKER_AGE" -lt 600 ]; then
-            echo '{"continue":true,"suppressOutput":true}'
-            exit 0
-          fi
-        fi
-        echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"Call akashi_check before making changes (akashi server offline — using local fallback)."}}'
-        exit 0
-        ;;
-      *)
-        echo '{"continue":true,"suppressOutput":true}'
-        exit 0
-        ;;
-    esac
-    ;;
-  PostToolUse|postToolUse)
-    TOOL_NAME=$(echo "$INPUT" | jq -r '.tool_name // empty' 2>/dev/null || true)
-    case "$TOOL_NAME" in
-      mcp__akashi__*)
-        # Write an agent-scoped marker for the precheck fallback gate.
-        FALLBACK_AGENT=$(echo "$INPUT" | jq -r '.agent_id // empty' 2>/dev/null || true)
-        if [ -n "$FALLBACK_AGENT" ]; then
-          touch "/tmp/akashi-checked-${FALLBACK_AGENT}"
-        else
-          touch "/tmp/akashi-checked-$(whoami)"
-        fi
-        echo '{"continue":true,"suppressOutput":true}'
-        exit 0
-        ;;
-      Bash)
-        COMMAND=$(echo "$INPUT" | jq -r '.tool_input.command // empty' 2>/dev/null || true)
-        if echo "$COMMAND" | grep -q 'git commit'; then
-          echo "[akashi] Server offline. Call akashi_trace manually to record this commit." >&2
-        fi
-        echo '{"continue":true,"suppressOutput":true}'
-        exit 0
-        ;;
-      *)
-        echo '{"continue":true,"suppressOutput":true}'
-        exit 0
-        ;;
-    esac
-    ;;
-  *)
-    echo '{"continue":true,"suppressOutput":true}'
-    exit 0
-    ;;
-esac
+def commit_message(command):
+    # Recognize a commit at a command boundary, including 'git add && git
+    # commit'. Never run the tool input. Only keep a literal -m fallback.
+    if not isinstance(command, str) or not re.search(r"\bgit\s+commit\b", command):
+        return None
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|\n")
+    lexer.whitespace = " \t\r"
+    lexer.whitespace_split = True
+    words = []
+    try:
+        for word in lexer:
+            if re.fullmatch(r"[;&|\n]+", word):
+                if words[:2] == ["git", "commit"]:
+                    break
+                words = []
+            elif words or not re.match(r"^[a-zA-Z_]\w*=", word):
+                words.append(word)
+    except ValueError:
+        return None
+    if words[:2] != ["git", "commit"]:
+        return None
+    if any(option in ("--dry-run", "--help", "-h") for option in words[2:]):
+        return None
+    for i, option in enumerate(words[2:], 2):
+        if option == "--":
+            break
+        if option in ("-m", "--message") and i + 1 < len(words):
+            return words[i + 1]
+    return ""
+
+
+def commit_marker(cwd, fallback, token):
+    # Loopback servers read git log themselves. Supply the subject alone for
+    # container installs where the server cannot read the host checkout.
+    subject = git(cwd, "log", "-1", "--format=%s") or fallback
+    subject = subject.partition("\n")[0].strip()
+    if not subject or (token and token in subject):
+        return "git commit"
+    if re.search(r'[\x00-\x1f$`]|://[^/\s]*@|(?:token|password|secret|api[_-]?key)\s*[:=]', subject, re.I):
+        return "git commit"
+    # The Go fallback parser treats both ASCII quotes as delimiters.
+    subject = subject[:500].replace("'", "’").replace('"', "”")
+    return f'git commit -m "{subject}"'
+
+
+def send(endpoint, payload):
+    try:
+        result = subprocess.run(
+            ["curl", "-q", "-s", "--max-time", "3", "-H", "@/dev/fd/4",
+             "-w", "\n__AKASHI_STATUS__%{http_code}", "-d", "@-", "--url", URL + endpoint],
+            pass_fds=(4,), input=json.dumps(payload).encode(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        return "", ""
+    body, _, status = result.stdout.rpartition(b"\n__AKASHI_STATUS__")
+    return status.decode(errors="replace"), body.decode(errors="replace")
+
+
+def run(event):
+    # Build an allowlist from handlers_hooks.go. Never forward the event,
+    # tool_response, edit contents, MCP arguments or the original command.
+    kind = os.getenv("AKASHI_HOOK_EVENT") or event.get("hook_event_name")
+    tool = event.get("tool_name")
+    api_key = os.environ.pop("AKASHI_API_KEY", "")
+    prefix, _, secret = api_key.partition(":")
+    agent = prefix if prefix and secret else event.get("agent_id")
+    if not isinstance(agent, str) or not re.fullmatch(r"[a-zA-Z0-9._@-]{1,255}", agent):
+        agent = ""
+    cwd = event.get("cwd")
+    if not isinstance(cwd, str) or "\0" in cwd or not os.path.isabs(cwd) or ".." in Path(cwd).parts:
+        cwd = ""
+
+    payload = {}
+    if kind in ("SessionStart", "sessionStart"):
+        endpoint = "/hooks/session-start"
+    elif kind in ("PreToolUse", "preToolUse") and tool in ("Edit", "Write", "MultiEdit"):
+        endpoint = "/hooks/pre-tool-use"
+    elif kind in ("PostToolUse", "postToolUse", "afterShellExecution", "afterMCPExecution"):
+        endpoint = "/hooks/post-tool-use"
+        if kind == "afterShellExecution":
+            tool = "Bash"
+        if tool == "Bash":
+            response = event.get("tool_response")
+            result = response if isinstance(response, dict) else event
+            if result.get("interrupted") is True or result.get("exit_code") not in (None, 0, "0"):
+                return CONTINUE
+            args = event.get("tool_input")
+            command = args.get("command") if isinstance(args, dict) else event.get("command")
+            fallback = commit_message(command)
+            if fallback is None:
+                return CONTINUE
+            payload["tool_input"] = {"command": commit_marker(cwd, fallback, secret or api_key)}
+        elif not isinstance(tool, str) or not re.fullmatch(r"mcp__akashi__\w{1,100}", tool):
+            return CONTINUE
+    else:
+        return CONTINUE
+
+    if endpoint != "/hooks/session-start":
+        payload["tool_name"] = tool
+        if agent:
+            payload["agent_id"] = agent
+    if endpoint != "/hooks/post-tool-use" or tool == "Bash" or "trace" in tool:
+        repo = repo_name(git(cwd, "remote", "get-url", "origin"))
+        if repo:
+            payload["repo_url"] = repo
+        # Only a loopback server can use the local path to enrich a trace.
+        if cwd and urlsplit(URL).hostname in ("localhost", "127.0.0.1", "::1"):
+            payload["cwd"] = cwd
+
+    status, body = send(endpoint, payload)
+    if re.fullmatch(r"2[0-9]{2}", status):
+        sys.stdout.write(body)
+        return None
+    if status == "403":
+        print("[akashi] Hook authentication failed (HTTP 403).", RECOVERY, file=sys.stderr)
+        return deny("Akashi hook authentication failed. " + RECOVERY) if endpoint == "/hooks/pre-tool-use" else CONTINUE
+
+    # Agent IDs can be 255 bytes or differ only by case. Hash the filename
+    # to keep offline checks separate on case-insensitive filesystems too.
+    marker = HOME / ("checked-" + hashlib.sha256(agent.encode()).hexdigest())
+    if endpoint == "/hooks/pre-tool-use":
+        try:
+            if 0 <= time.time() - marker.stat().st_mtime < 600:
+                return CONTINUE
+        except OSError:
+            pass
+        return deny("Call akashi_check before making changes (Akashi server offline).")
+    if endpoint == "/hooks/session-start":
+        print("[akashi] Server not reachable. Check AKASHI_URL and the server.", file=sys.stderr)
+    elif tool == "Bash":
+        print("[akashi] Server offline. Call akashi_trace manually to record this commit.", file=sys.stderr)
+    else:
+        try:
+            HOME.mkdir(mode=0o700, exist_ok=True)
+            marker.touch(mode=0o600)
+        except OSError:
+            print("[akashi] Could not save the offline check marker.", file=sys.stderr)
+    return CONTINUE
+
+
+with os.fdopen(3) as stream:
+    try:
+        event = json.load(stream)
+    except (ValueError, RecursionError):
+        event = None
+reply = run(event) if isinstance(event, dict) else CONTINUE
+if reply is not None:
+    print(json.dumps(reply))
+PY

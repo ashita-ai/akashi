@@ -1,12 +1,6 @@
 #!/bin/bash
-# Akashi pre-commit precedent check reminder for Claude Code.
-#
-# Before a git commit, emits an advisory message if the agent hasn't
-# called akashi_check during the session. Non-blocking — the commit
-# still proceeds, but the agent sees the reminder.
-#
-# Install: copy .claude/settings.json.example to .claude/settings.json
-# (or merge the hooks section into your existing settings).
+# Legacy commit reminder. For new installations, use akashi-hook.sh
+# as shown in .claude/settings.json.example.
 
 set -euo pipefail
 
