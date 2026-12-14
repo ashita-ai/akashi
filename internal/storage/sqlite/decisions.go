@@ -16,7 +16,7 @@ import (
 
 // ---- Trace (write path) ----
 
-// CreateTraceTx creates a run, decision, alternatives, evidence, and audit in a single transaction.
+// CreateTraceTx creates a run, decision, alternatives, bindings, evidence, and audit in a single transaction.
 func (l *LiteDB) CreateTraceTx(ctx context.Context, params storage.CreateTraceParams) (model.AgentRun, model.Decision, error) {
 	tx, err := l.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -460,6 +460,34 @@ func createTraceInTx(ctx context.Context, tx *sql.Tx, p storage.CreateTraceParam
 		if err != nil {
 			return model.AgentRun{}, model.Decision{}, fmt.Errorf("sqlite: insert alternative: %w", err)
 		}
+	}
+
+	// The trace service canonicalizes bindings before opening the transaction.
+	// A missing key would silently exclude a binding from conflict detection.
+	d.Bindings = nil
+	for _, b := range p.Bindings {
+		if b.ParameterKey == "" || b.ValueKey == "" {
+			return model.AgentRun{}, model.Decision{}, fmt.Errorf(
+				"sqlite: binding %q has no canonical key; call model.CanonicalizeBindings first", b.Parameter)
+		}
+		if b.ID == uuid.Nil {
+			b.ID = uuid.New()
+		}
+		if b.Provenance == "" {
+			b.Provenance = model.BindingProvenanceDeclared
+		}
+		b.DecisionID, b.OrgID = d.ID, d.OrgID
+		_, err = tx.ExecContext(ctx,
+			`INSERT INTO decision_bindings
+			 (id, decision_id, org_id, parameter, parameter_key, value, value_key, provenance, created_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			uuidStr(b.ID), uuidStr(b.DecisionID), uuidStr(b.OrgID),
+			b.Parameter, b.ParameterKey, b.Value, b.ValueKey, b.Provenance, timeStr(now),
+		)
+		if err != nil {
+			return model.AgentRun{}, model.Decision{}, fmt.Errorf("sqlite: insert binding: %w", err)
+		}
+		d.Bindings = append(d.Bindings, b)
 	}
 
 	// 4. Insert evidence.

@@ -24,8 +24,8 @@ When a decision is recorded via `POST /v1/trace`, Akashi asynchronously:
 
 Everything below this line describes the full pipeline. **Local-lite mode
 (`cmd/akashi-local`) runs a different, much simpler detector** — `LiteScorer` in
-`internal/conflicts/lite_scorer.go`. It compares decisions within the same organization,
-project and decision type using text overlap. It recognizes some explicit negations
+`internal/conflicts/lite_scorer.go`. It checks declared settings across decision types
+and compares outcome text within the same organization, project and type. It recognizes some explicit negations
 such as “do not” and “must not”, ignores reordered copies of the same claims and
 distinguishes explicit environment suffixes such as “in staging” and “in production”.
 Lite checks the latest 50 eligible decisions, excluding confirmed revision
@@ -35,6 +35,39 @@ watermarking” conflicts with “Disable invoice watermarking”. The detector
 treats “1 minute” and “60 seconds” as the same duration in matching settings.
 Older paraphrases and instructions with long rationales can be missed. See
 [the local evaluation](conflict-detection.md#quick-local-check-for-lite).
+
+### Settings in Lite
+
+An agent can declare the settings it chooses, even if its outcome text
+doesn't repeat the values. Supply `bindings` to `akashi_trace` as a JSON
+string. For example, include these fields with the rest of the trace.
+
+```json
+{
+  "outcome": "Use the existing cluster for image previews.",
+  "bindings": "[{\"parameter\":\"thumbnailCache.backend\",\"value\":\"redis\"}]"
+}
+```
+
+A second agent that chooses `memcached` for `thumbnail_cache_backend` in
+the same project creates one `binding_v1` alert, even across a restart or
+a change in decision type. Either type filter finds it. The explanation
+names both values. Use the individual conflict ID and winning decision ID
+with `akashi_resolve` to record the choice.
+
+- Lite compares up to 100 recent conflicting decisions in the same organization
+  and project, after excluding retired decisions and confirmed revisions.
+  Unscoped decisions match only other unscoped decisions.
+- Parameter names match across case, separators and camel case. Values
+  normalize case and separators. Use consistent units because declarations
+  carry no type information. For example, `60s` and `1m` differ as declared
+  values even though the text heuristic recognizes equivalent durations.
+- Multiple settings in dispute on the same pair share one alert. Each such
+  pair has its own group. Text groups stay in a single project.
+- Upgrading preserves existing groups and review history. Earlier binaries
+  did not store declarations, so past values cannot be recovered. Review
+  mixed-project groups one pair at a time. Bulk review checks both current
+  decisions of every open pair before it changes anything.
 
 The following semantic scoring sections apply to the full server.
 

@@ -15,14 +15,8 @@ import (
 	"github.com/ashita-ai/akashi/internal/storage"
 )
 
-// LiteScorer provides text-based conflict detection for lite-mode (no embeddings,
-// no LLM). It compares decisions within the same org and decision_type by extracting
-// claims from outcomes and measuring text overlap. When outcomes share the same topic
-// but have divergent content, a conflict is created.
-//
-// This is intentionally simple — it catches obvious contradictions (different agents
-// making different claims about the same topic) without requiring any external services.
-// For more sophisticated conflict detection, use the full Scorer with embeddings + LLM.
+// LiteScorer checks explicit bindings and text in the same project without
+// external services. Only the text path requires matching decision types.
 type LiteScorer struct {
 	db     *sql.DB
 	logger *slog.Logger
@@ -34,18 +28,11 @@ func NewLiteScorer(db *sql.DB, logger *slog.Logger) *LiteScorer {
 }
 
 // ScoreForDecision finds and scores potential conflicts for a newly traced decision.
-// It compares against recent same-type decisions from the same project.
 func (s *LiteScorer) ScoreForDecision(ctx context.Context, decisionID, orgID uuid.UUID) {
 	// 1. Load the source decision.
 	src, err := s.loadDecision(ctx, decisionID, orgID)
 	if err != nil {
 		s.logger.Debug("lite conflict scorer: skip decision", "decision_id", decisionID, "error", err)
-		return
-	}
-
-	// Extract claims from the source decision.
-	srcClaims := prepareLiteOutcome(liteClaims(src.outcome), src.outcome)
-	if len(srcClaims.claims) == 0 {
 		return
 	}
 
@@ -63,6 +50,29 @@ func (s *LiteScorer) ScoreForDecision(ctx context.Context, decisionID, orgID uui
 		return
 	}
 
+	// Binding evidence takes priority and can stand alone on short outcomes.
+	pairs, err := s.bindingMatches(ctx, orgID, src, revisionChain)
+	if err != nil {
+		s.logger.Warn("lite conflict scorer: load bindings", "error", err)
+	}
+	bound := make(map[uuid.UUID]bool, len(pairs))
+	for _, pair := range pairs {
+		if ctx.Err() != nil {
+			return
+		}
+		cand := pair.decision
+		bound[cand.id] = true
+		question, reason := formatBindingCollisionText(src.agentID, cand.agentID, pair.collisions)
+		s.persist(ctx, orgID, src, cand, liteEvidence{
+			method: bindingConflictScoringMethod(pair.collisions), explanation: reason, topicLabel: question,
+		})
+	}
+	// Extract claims from the source decision.
+	srcClaims := prepareLiteOutcome(liteClaims(src.outcome), src.outcome)
+	if len(srcClaims.claims) == 0 {
+		return
+	}
+
 	// 2. Load same-type, same-project candidates from any agent.
 	candidates, err := s.loadCandidates(ctx, orgID, src, revisionChain)
 	if err != nil {
@@ -75,6 +85,12 @@ func (s *LiteScorer) ScoreForDecision(ctx context.Context, decisionID, orgID uui
 
 	// 3. Score each candidate pair.
 	for _, cand := range candidates {
+		if ctx.Err() != nil {
+			return
+		}
+		if bound[cand.id] {
+			continue
+		}
 		candClaims := liteClaims(cand.outcome)
 		if len(candClaims) == 0 {
 			continue
@@ -87,41 +103,21 @@ func (s *LiteScorer) ScoreForDecision(ctx context.Context, decisionID, orgID uui
 			continue
 		}
 
-		significance := topicSim * outcomeDivergence
+		s.persist(ctx, orgID, src, cand, liteEvidence{method: "text_claims", topic: topicSim, divergence: outcomeDivergence, explanation: explanation})
+	}
+}
 
-		// Determine conflict kind.
-		conflictKind := "cross_agent"
-		if src.agentID == cand.agentID {
-			conflictKind = "self_contradiction"
-		}
+type liteEvidence struct {
+	method, explanation, topicLabel string
+	topic, divergence               float32
+}
 
-		// Compute severity from decision metadata (type tier),
-		// independent of the significance score. See ADR-015.
-		severity := ComputeSeverity(SeverityInput{
-			DecisionTypeA: src.decisionType,
-			DecisionTypeB: cand.decisionType,
-			// LiteScorer has no access to decision confidence; zero values
-			// are treated as "unknown" by ComputeSeverity (no demotion).
-		})
-		if severity == "" {
-			severity = "low"
-		}
-
-		inserted, err := s.insertConflict(ctx, orgID, conflictKind, src, cand, topicSim, outcomeDivergence, significance, severity, explanation)
-		if err != nil {
-			s.logger.Warn("lite conflict scorer: insert conflict", "error", err)
-			continue
-		}
-		if !inserted {
-			continue
-		}
-		s.logger.Info("lite conflict scored",
-			"decision_a", decisionID,
-			"decision_b", cand.id,
-			"topic_similarity", topicSim,
-			"outcome_divergence", outcomeDivergence,
-			"significance", significance,
-		)
+func (s *LiteScorer) persist(ctx context.Context, orgID uuid.UUID, src, cand liteDecision, e liteEvidence) {
+	inserted, err := s.insertConflict(ctx, orgID, src, cand, e)
+	if err != nil {
+		s.logger.Warn("lite conflict scorer: insert conflict", "error", err)
+	} else if inserted {
+		s.logger.Info("lite conflict scored", "decision_a", src.id, "decision_b", cand.id, "method", e.method)
 	}
 }
 
@@ -163,7 +159,7 @@ func nullableProject(project *string) sql.NullString {
 	return sql.NullString{String: *project, Valid: true}
 }
 
-func (s *LiteScorer) insertConflict(ctx context.Context, orgID uuid.UUID, conflictKind string, a, b liteDecision, topicSim, outcomeDivergence, significance float32, severity, explanation string) (bool, error) {
+func (s *LiteScorer) insertConflict(ctx context.Context, orgID uuid.UUID, a, b liteDecision, e liteEvidence) (bool, error) {
 	// The unique constraint is directional. Canonicalize both sides for new
 	// writes and check both orders for databases populated by older versions.
 	if a.id.String() > b.id.String() {
@@ -178,8 +174,31 @@ func (s *LiteScorer) insertConflict(ctx context.Context, orgID uuid.UUID, confli
 	conflictID := uuid.New()
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 
-	// Find or create conflict group.
-	groupID, err := findOrCreateLiteGroup(ctx, tx, orgID, a, b, conflictKind)
+	kind := "cross_agent"
+	if a.agentID == b.agentID {
+		kind = "self_contradiction"
+	}
+	// Never co-resolve unrelated projects or a different binding collision.
+	// Keep legacy unscoped groups separate from all new comparisons.
+	scope := "text:"
+	if a.project != nil {
+		scope += *a.project
+	}
+	var topic, divergence, significance *float32
+	var category, relationship string
+	if e.method == "text_claims" {
+		product := e.topic * e.divergence
+		topic, divergence, significance = &e.topic, &e.divergence, &product
+		e.topicLabel = a.outcome
+	} else {
+		scope = "binding:" + a.id.String() + ":" + b.id.String()
+		category, relationship = "factual", "contradiction"
+	}
+	severity := ComputeSeverity(SeverityInput{DecisionTypeA: a.decisionType, DecisionTypeB: b.decisionType, Category: category})
+	if severity == "" {
+		severity = "low"
+	}
+	groupID, err := findOrCreateLiteGroup(ctx, tx, orgID, a, b, kind, scope, e.topicLabel)
 	if err != nil {
 		return false, fmt.Errorf("find/create group: %w", err)
 	}
@@ -191,23 +210,23 @@ func (s *LiteScorer) insertConflict(ctx context.Context, orgID uuid.UUID, confli
 			outcome_a, outcome_b,
 			topic_similarity, outcome_divergence, significance, scoring_method,
 			explanation, detected_at, severity, status, group_id,
-			project_a, project_b
+			project_a, project_b, category, relationship
 		)
-		SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+		SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULLIF(?, ''), NULLIF(?, '')
 		WHERE (SELECT COUNT(*) FROM decisions WHERE org_id = ? AND id IN (?, ?) AND valid_to IS NULL
 		           AND COALESCE(project, '') = COALESCE(?, '')) = 2
 		  AND NOT EXISTS (
 		      SELECT 1 FROM scored_conflicts WHERE org_id = ? AND decision_a_id = ? AND decision_b_id = ?
 		  )
 		ON CONFLICT(decision_a_id, decision_b_id) DO NOTHING`,
-		conflictID.String(), conflictKind,
+		conflictID.String(), kind,
 		a.id.String(), b.id.String(), orgID.String(),
 		a.agentID, b.agentID,
 		a.decisionType, b.decisionType,
 		compact.Truncate(a.outcome, 500), compact.Truncate(b.outcome, 500),
-		topicSim, outcomeDivergence, significance,
-		"text_claims", explanation, now, severity, "open",
-		groupID.String(), nullableProject(a.project), nullableProject(b.project),
+		topic, divergence, significance,
+		e.method, e.explanation, now, severity, "open",
+		groupID.String(), nullableProject(a.project), nullableProject(b.project), category, relationship,
 		orgID.String(), a.id.String(), b.id.String(), nullableProject(a.project),
 		orgID.String(), b.id.String(), a.id.String(),
 	)
@@ -225,7 +244,7 @@ func (s *LiteScorer) insertConflict(ctx context.Context, orgID uuid.UUID, confli
 	return true, nil
 }
 
-func findOrCreateLiteGroup(ctx context.Context, tx *sql.Tx, orgID uuid.UUID, a, b liteDecision, conflictKind string) (uuid.UUID, error) {
+func findOrCreateLiteGroup(ctx context.Context, tx *sql.Tx, orgID uuid.UUID, a, b liteDecision, conflictKind, scope, label string) (uuid.UUID, error) {
 	// Normalize agent ordering for deterministic group lookup.
 	agentA, agentB := a.agentID, b.agentID
 	if agentA > agentB {
@@ -235,8 +254,8 @@ func findOrCreateLiteGroup(ctx context.Context, tx *sql.Tx, orgID uuid.UUID, a, 
 	var groupIDStr string
 	err := tx.QueryRowContext(ctx,
 		`SELECT id FROM conflict_groups
-		 WHERE org_id = ? AND agent_a = ? AND agent_b = ? AND conflict_kind = ? AND decision_type = ?`,
-		orgID.String(), agentA, agentB, conflictKind, a.decisionType,
+		 WHERE org_id = ? AND agent_a = ? AND agent_b = ? AND conflict_kind = ? AND decision_type = ? AND scope_key=?`,
+		orgID.String(), agentA, agentB, conflictKind, a.decisionType, scope,
 	).Scan(&groupIDStr)
 
 	if err == nil {
@@ -267,11 +286,11 @@ func findOrCreateLiteGroup(ctx context.Context, tx *sql.Tx, orgID uuid.UUID, a, 
 		}
 		firstDetected = earliest.Format(time.RFC3339Nano)
 	}
-	topicLabel := storage.TruncateOutcome(a.outcome, 120)
+	topicLabel := storage.TruncateOutcome(label, 120)
 	_, err = tx.ExecContext(ctx,
-		`INSERT INTO conflict_groups (id, org_id, agent_a, agent_b, conflict_kind, decision_type, group_topic, first_detected_at, last_detected_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		groupID.String(), orgID.String(), agentA, agentB, conflictKind, a.decisionType, topicLabel, firstDetected, now,
+		`INSERT INTO conflict_groups (id, org_id, agent_a, agent_b, conflict_kind, decision_type, scope_key, group_topic, first_detected_at, last_detected_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		groupID.String(), orgID.String(), agentA, agentB, conflictKind, a.decisionType, scope, topicLabel, firstDetected, now,
 	)
 	if err != nil {
 		return uuid.Nil, err

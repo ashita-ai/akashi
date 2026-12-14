@@ -91,6 +91,26 @@ CREATE INDEX IF NOT EXISTS idx_decisions_precedent_ref
 CREATE INDEX IF NOT EXISTS idx_decisions_project
     ON decisions(org_id, project) WHERE project IS NOT NULL;
 
+-- SQLite needs an exact unique parent key for the composite foreign key.
+-- Two independent references would allow a binding to name another org's decision.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_decisions_org_id ON decisions(org_id, id);
+
+CREATE TABLE IF NOT EXISTS decision_bindings (
+    id            TEXT PRIMARY KEY NOT NULL,
+    decision_id   TEXT NOT NULL,
+    org_id        TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    parameter     TEXT NOT NULL CHECK (length(trim(parameter)) > 0),
+    parameter_key TEXT NOT NULL CHECK (length(trim(parameter_key)) > 0),
+    value         TEXT NOT NULL CHECK (length(trim(value)) > 0),
+    value_key     TEXT NOT NULL CHECK (length(trim(value_key)) > 0),
+    provenance    TEXT NOT NULL DEFAULT 'declared' CHECK (provenance IN ('declared', 'extracted')),
+    created_at    TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(decision_id, parameter_key),
+    FOREIGN KEY(org_id, decision_id) REFERENCES decisions(org_id, id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_decision_bindings_lookup
+    ON decision_bindings(org_id, parameter_key, value_key);
+
 CREATE TABLE IF NOT EXISTS decision_supersedes (
     superseding_id        TEXT NOT NULL REFERENCES decisions(id) ON DELETE CASCADE,
     superseded_id         TEXT NOT NULL REFERENCES decisions(id) ON DELETE CASCADE,
@@ -291,7 +311,8 @@ CREATE TABLE IF NOT EXISTS conflict_groups (
     group_topic       TEXT,
     first_detected_at TEXT NOT NULL DEFAULT (datetime('now')),
     last_detected_at  TEXT NOT NULL DEFAULT (datetime('now')),
-    UNIQUE(org_id, agent_a, agent_b, conflict_kind, decision_type)
+    scope_key         TEXT NOT NULL DEFAULT '',
+    UNIQUE(org_id, agent_a, agent_b, conflict_kind, decision_type, scope_key)
 );
 
 CREATE TABLE IF NOT EXISTS decision_assessments (

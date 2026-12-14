@@ -73,6 +73,12 @@ func (q ConflictGroupQuery) memberScope(a *groupArgs) string {
 			  AND source_b.agent_id IN (sc.agent_a, sc.agent_b)
 		)`
 	}
+	// A binding can span decision types. The group's type records only
+	// one side, so filter the actual pair for both totals and evidence.
+	if f.DecisionType != nil {
+		kind := a.bind(*f.DecisionType)
+		clause += " AND (LOWER(TRIM(sc.decision_type_a)) = LOWER(TRIM(" + kind + ")) OR LOWER(TRIM(sc.decision_type_b)) = LOWER(TRIM(" + kind + ")))"
+	}
 	if f.Project != nil {
 		p := a.bind(*f.Project)
 		clause += " AND (sc.project_a = " + p + " OR sc.project_b = " + p + ")"
@@ -97,9 +103,6 @@ func (q ConflictGroupQuery) scope(a *groupArgs) string {
 		s += "$1"
 	}
 	s += q.grantScope(a, "cg")
-	if f.DecisionType != nil {
-		s += " AND cg.decision_type = " + a.bind(*f.DecisionType)
-	}
 	if f.AgentID != nil {
 		p := a.bind(*f.AgentID)
 		s += " AND (cg.agent_a = " + p + " OR cg.agent_b = " + p + ")"

@@ -1,0 +1,109 @@
+package conflicts
+
+import (
+	"database/sql"
+	"fmt"
+	"log/slog"
+	"testing"
+
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
+
+	"github.com/ashita-ai/akashi/internal/model"
+)
+
+func bindLiteSetting(t *testing.T, db *sql.DB, org, id uuid.UUID, param, val string) {
+	t.Helper()
+	b := model.Binding{Parameter: param, Value: val}
+	require.NoError(t, b.Canonicalize())
+	_, err := db.Exec("INSERT INTO decision_bindings (org_id,decision_id,parameter,parameter_key,value,value_key) VALUES(?,?,?,?,?,?)", org.String(), id.String(), b.Parameter, b.ParameterKey, b.Value, b.ValueKey)
+	require.NoError(t, err)
+}
+
+func TestLiteBindingScope(t *testing.T) {
+	db := openTestDB(t)
+	db.SetMaxOpenConns(1)
+	org := uuid.New()
+	add := func(o uuid.UUID, project, setting, value string) uuid.UUID {
+		id := uuid.New()
+		insertTestDecisionWithProject(t, db, id, o, "worker", "policy", "Done", project)
+		bindLiteSetting(t, db, o, id, setting, value)
+		return id
+	}
+	source := add(org, "checkout", "cacheTTL", "3 days")
+	add(org, "checkout", "cache.ttl", "3-DAYS")
+	add(org, "checkout", "archive.ttl", "2 days")
+	add(org, "search", "cache.ttl", "7 days")
+	add(uuid.New(), "checkout", "cache.ttl", "8 days")
+	retired := add(org, "checkout", "cache.ttl", "6 days")
+	_, err := db.Exec("UPDATE decisions SET valid_to=datetime('now') WHERE id=?", retired.String())
+	require.NoError(t, err)
+	linked := add(org, "checkout", "cache.ttl", "4 days")
+	insertSupersedesEdge(t, db, source, linked, org, "supersedes", false)
+	scorer := NewLiteScorer(db, slog.Default())
+	scorer.ScoreForDecision(t.Context(), source, org)
+	var n int
+	require.NoError(t, db.QueryRow("SELECT count(*) FROM scored_conflicts").Scan(&n))
+	require.Zero(t, n)
+	target := add(org, "checkout", "Cache_TTL", "1 day")
+	bindLiteSetting(t, db, org, target, "Cache.Mode", "shared")
+	bindLiteSetting(t, db, org, source, "cache-mode", "private")
+	scorer.ScoreForDecision(t.Context(), source, org)
+	var method, explanation, kind, category string
+	var similarity sql.NullFloat64
+	require.NoError(t, db.QueryRow("SELECT scoring_method,explanation,conflict_kind,category,topic_similarity FROM scored_conflicts").Scan(&method, &explanation, &kind, &category, &similarity))
+	require.Equal(t, "binding_v1", method)
+	require.Equal(t, "self_contradiction", kind)
+	require.Equal(t, "factual", category)
+	require.False(t, similarity.Valid)
+	for _, s := range []string{"private", "shared", "3 days", "1 day"} {
+		require.Contains(t, explanation, s)
+	}
+}
+
+func TestLiteBindingsBeforeTextAndAcrossProjects(t *testing.T) {
+	db := openTestDB(t)
+	scorer := NewLiteScorer(db, slog.Default())
+	org := uuid.New()
+	for i, project := range []string{"checkout", "search", "checkout", "search"} {
+		a, b := uuid.New(), uuid.New()
+		insertTestDecisionWithProject(t, db, a, org, "left", "policy", fmt.Sprintf("Enable option %d", i), project)
+		insertTestDecisionWithProject(t, db, b, org, "right", "policy", fmt.Sprintf("Disable option %d", i), project)
+		if i < 2 {
+			bindLiteSetting(t, db, org, a, "options.active", "true")
+			bindLiteSetting(t, db, org, b, "options.active", "false")
+		}
+		scorer.ScoreForDecision(t.Context(), a, org)
+		scorer.ScoreForDecision(t.Context(), b, org)
+	}
+	var n, groups, bindings int
+	require.NoError(t, db.QueryRow("SELECT count(*),count(DISTINCT group_id),SUM(scoring_method='binding_v1') FROM scored_conflicts").Scan(&n, &groups, &bindings))
+	require.Equal(t, 4, n)
+	require.Equal(t, 4, groups)
+	require.Equal(t, 2, bindings)
+	_, err := db.Exec("UPDATE scored_conflicts SET status='resolved' WHERE scoring_method='binding_v1'")
+	require.NoError(t, err)
+	var id string
+	require.NoError(t, db.QueryRow("SELECT decision_a_id FROM scored_conflicts WHERE scoring_method='binding_v1' LIMIT 1").Scan(&id))
+	scorer.ScoreForDecision(t.Context(), uuid.MustParse(id), org)
+	require.NoError(t, db.QueryRow("SELECT count(*) FROM scored_conflicts WHERE status='resolved'").Scan(&n))
+	require.Equal(t, 2, n)
+}
+
+func TestLiteBindingsBoundDecisions(t *testing.T) {
+	db := openTestDB(t)
+	org, source := uuid.New(), uuid.New()
+	insertTestDecision(t, db, source, org, "author", "policy", "OK")
+	bindLiteSetting(t, db, org, source, "mode", "x")
+	bindLiteSetting(t, db, org, source, "other", "A")
+	for range 110 {
+		id := uuid.New()
+		insertTestDecision(t, db, id, org, "reviewer", "architecture", "Done")
+		bindLiteSetting(t, db, org, id, "mode", "y")
+		bindLiteSetting(t, db, org, id, "other", "B")
+	}
+	NewLiteScorer(db, slog.Default()).ScoreForDecision(t.Context(), source, org)
+	var n int
+	require.NoError(t, db.QueryRow("SELECT count(*) FROM scored_conflicts WHERE explanation LIKE '%mode%' AND explanation LIKE '%other%'").Scan(&n))
+	require.Equal(t, 100, n)
+}

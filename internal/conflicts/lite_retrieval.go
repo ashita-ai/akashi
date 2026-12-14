@@ -27,21 +27,29 @@ const liteCandidateScope = `
  WHERE d.org_id = ? AND d.decision_type = ? AND d.project IS ?
    AND d.id != ? AND d.valid_to IS NULL`
 
+// One bound value avoids SQLite's variable limit for wide revision graphs.
+func liteExcludedIDs(chain map[uuid.UUID]struct{}) (string, error) {
+	ids := make([]uuid.UUID, 0, len(chain))
+	for id := range chain {
+		ids = append(ids, id)
+	}
+	excluded, err := json.Marshal(ids)
+	if err != nil {
+		return "", fmt.Errorf("encode revision exclusions: %w", err)
+	}
+	return string(excluded), nil
+}
+
 func (s *LiteScorer) loadCandidates(ctx context.Context, orgID uuid.UUID, src liteDecision, chain map[uuid.UUID]struct{}) ([]liteDecision, error) {
 	scope := liteCandidateScope
 	args := []any{orgID.String(), src.decisionType, src.project, src.id.String()}
 	if len(chain) > 0 {
-		ids := make([]uuid.UUID, 0, len(chain))
-		for id := range chain {
-			ids = append(ids, id)
-		}
-		excluded, err := json.Marshal(ids)
+		excluded, err := liteExcludedIDs(chain)
 		if err != nil {
 			return nil, err
 		}
-		// One bound value avoids SQLite's variable limit for wide revision graphs.
 		scope += " AND d.id NOT IN (SELECT value FROM json_each(?))"
-		args = append(args, string(excluded))
+		args = append(args, excluded)
 	}
 
 	limit := liteRecentLimit
@@ -63,10 +71,7 @@ func (s *LiteScorer) loadCandidates(ctx context.Context, orgID uuid.UUID, src li
 	scanned := 0
 	for len(out) < liteRecentLimit+liteExtraLimit && rows.Next() {
 		var d liteDecision
-		var idStr string
-		var project sql.NullString
-		var txTime string
-		if err := rows.Scan(&idStr, &d.agentID, &d.decisionType, &d.outcome, &project, &txTime); err != nil {
+		if err := scanLiteCandidate(rows, &d); err != nil {
 			return nil, err
 		}
 		scanned++
@@ -74,14 +79,6 @@ func (s *LiteScorer) loadCandidates(ctx context.Context, orgID uuid.UUID, src li
 			(!liteSingleInstruction(d.outcome) || !explicitlyOppose(src.outcome, d.outcome)) {
 			continue
 		}
-		d.id, err = uuid.Parse(idStr)
-		if err != nil {
-			return nil, fmt.Errorf("parse candidate decision ID: %w", err)
-		}
-		if project.Valid {
-			d.project = &project.String
-		}
-		d.transactionTime, _ = time.Parse(time.RFC3339Nano, txTime)
 		out = append(out, d)
 	}
 	return out, rows.Err()
@@ -99,4 +96,14 @@ func liteSingleInstruction(raw string) bool {
 	}
 	claims := liteClaims(raw)
 	return len(claims) == 1 && normalizeInstruction(claims[0]) == text
+}
+
+func scanLiteCandidate(rows *sql.Rows, d *liteDecision, extra ...any) error {
+	var txTime string
+	fields := []any{&d.id, &d.agentID, &d.decisionType, &d.outcome, &d.project, &txTime}
+	if err := rows.Scan(append(fields, extra...)...); err != nil {
+		return err
+	}
+	d.transactionTime, _ = time.Parse(time.RFC3339Nano, txTime)
+	return nil
 }

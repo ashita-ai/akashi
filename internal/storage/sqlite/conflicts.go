@@ -434,30 +434,40 @@ func (l *LiteDB) ResolveConflictGroup(ctx context.Context, groupID, orgID uuid.U
 		return 0, storage.ErrAmbiguousWinningAgent
 	}
 
+	// A legacy group can include multiple projects. Check the current decisions
+	// inside this transaction, not the conflict's cached project hints. Once
+	// both sides of every pair match, counting just side A covers the group.
+	var openCount, missing, mismatched, projects int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT count(*),
+		        count(*) FILTER (WHERE da.id IS NULL OR db.id IS NULL),
+		        count(*) FILTER (WHERE coalesce(da.project, '') <> coalesce(db.project, '')),
+		        count(DISTINCT coalesce(da.project, ''))
+		 FROM scored_conflicts sc
+		 LEFT JOIN decisions da ON da.id = sc.decision_a_id AND da.org_id = sc.org_id AND da.valid_to IS NULL
+		 LEFT JOIN decisions db ON db.id = sc.decision_b_id AND db.org_id = sc.org_id AND db.valid_to IS NULL
+		 WHERE sc.group_id = ? AND sc.org_id = ? AND sc.status = 'open'`,
+		uuidStr(groupID), uuidStr(orgID),
+	).Scan(&openCount, &missing, &mismatched, &projects); err != nil {
+		return 0, fmt.Errorf("sqlite: check conflict group scope: %w", err)
+	}
+	if missing > 0 {
+		return 0, fmt.Errorf("sqlite: %d of %d open conflicts lack two current decisions: %w", missing, openCount, storage.ErrRevisedDecisions)
+	}
+	if mismatched > 0 || projects > 1 {
+		return 0, fmt.Errorf("%w. This group spans projects. Resolve each pair using its individual conflict ID", storage.ErrReviewScopeConflict)
+	}
+
 	// Bind a single UTC timestamp across the UPDATE, null-winner check, and
 	// label INSERT so a second boundary mid-transaction can never cause a mismatch.
 	nowStr := timeStr(time.Now().UTC())
 
 	var result sql.Result
 	if winningAgent != nil && status == "resolved" {
-		// Count open conflicts before the UPDATE so we can detect revised decisions.
-		var openCount int
-		if err := tx.QueryRowContext(ctx,
-			`SELECT count(*) FROM scored_conflicts WHERE group_id = ? AND org_id = ? AND status = 'open'`,
-			uuidStr(groupID), uuidStr(orgID),
-		).Scan(&openCount); err != nil {
-			return 0, fmt.Errorf("sqlite: count open conflicts: %w", err)
-		}
-
 		// Use correlated subqueries to determine which decision belongs to
 		// the winning agent. We cannot rely on agent_a corresponding to
 		// decision_a_id because InsertScoredConflict canonicalizes decisions
 		// by UUID bytes and agents by string sort independently.
-		//
-		// Unlike PostgreSQL's FROM/JOIN approach (which drops rows when
-		// decisions are revised), correlated subqueries still UPDATE the row
-		// but set winning_decision_id = NULL via the ELSE branch. We detect
-		// this after the UPDATE by counting NULL winners.
 		result, err = tx.ExecContext(ctx,
 			`UPDATE scored_conflicts
 			 SET status = ?, resolved_by = ?, resolved_at = ?,
@@ -475,10 +485,7 @@ func (l *LiteDB) ResolveConflictGroup(ctx context.Context, groupID, orgID uuid.U
 			uuidStr(groupID), uuidStr(orgID),
 		)
 
-		// Detect revised decisions: the correlated subqueries set
-		// winning_decision_id = NULL when a decision's valid_to IS NOT NULL.
-		// Roll back and return a clear error rather than committing rows with
-		// status='resolved' but no winner.
+		// If neither decision belongs to the chosen agent, roll back the batch.
 		if err == nil && openCount > 0 {
 			var nullWinners int
 			if scanErr := tx.QueryRowContext(ctx,
@@ -490,7 +497,7 @@ func (l *LiteDB) ResolveConflictGroup(ctx context.Context, groupID, orgID uuid.U
 				return 0, fmt.Errorf("sqlite: check for null winners: %w", scanErr)
 			}
 			if nullWinners > 0 {
-				return 0, fmt.Errorf("sqlite: %d of %d open conflicts reference revised decisions (valid_to IS NOT NULL): %w",
+				return 0, fmt.Errorf("sqlite: %d of %d open conflicts have no decision by the winning agent: %w",
 					nullWinners, openCount, storage.ErrRevisedDecisions)
 			}
 		}

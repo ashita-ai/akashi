@@ -4,9 +4,7 @@ package conflicts
 
 import (
 	"context"
-	"fmt"
 	"sort"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -16,31 +14,6 @@ import (
 	"github.com/ashita-ai/akashi/internal/storage"
 )
 
-// scoringMethodBinding marks conflicts found by joining declared bindings
-// rather than by scoring text. Keeping it distinct from the LLM methods and
-// from automatically extracted bindings is what lets each channel be measured
-// separately: a declared binding conflict has no extractor/judge
-// false-positive rate to estimate, and averaging it into extracted or LLM
-// numbers would flatter them.
-const (
-	scoringMethodBinding          = "binding_v1"
-	scoringMethodBindingExtracted = "binding_extracted_v1"
-)
-
-// bindingConflictScoringMethod returns scoringMethodBinding when every
-// colliding parameter pair has declared (non-extracted) provenance on both
-// sides, and scoringMethodBindingExtracted whenever any colliding binding on
-// either side was automatically extracted.
-func bindingConflictScoringMethod(cols []bindingCollision) string {
-	for _, col := range cols {
-		if col.mine.Provenance == model.BindingProvenanceExtracted ||
-			col.other.OtherProvenance == model.BindingProvenanceExtracted {
-			return scoringMethodBindingExtracted
-		}
-	}
-	return scoringMethodBinding
-}
-
 // bindingStore is the minimal storage surface needed by scoreBindings,
 // extracted as an interface so binding collision aggregation, persistence,
 // grouping, and pair-skipping can be unit-tested without Postgres.
@@ -49,11 +22,6 @@ type bindingStore interface {
 	FindConflictingBindings(ctx context.Context, decisionID, orgID uuid.UUID, bindings []model.Binding) ([]storage.ConflictingBinding, error)
 	FindOrCreateTopicGroup(ctx context.Context, orgID uuid.UUID, agentA, agentB string, conflictKind model.ConflictKind, decisionType string, topicEmbedding pgvector.Vector, earliestPossibleAt *time.Time) (uuid.UUID, error)
 	UpsertScoredConflict(ctx context.Context, c model.DecisionConflict) (uuid.UUID, bool, error)
-}
-
-type bindingCollision struct {
-	mine  model.Binding
-	other storage.ConflictingBinding
 }
 
 // buildBindingConflicts aggregates raw binding collisions for decision d by
@@ -89,6 +57,7 @@ func buildBindingConflicts(
 	}
 
 	var otherOrder []uuid.UUID
+	others := make(map[uuid.UUID]storage.ConflictingBinding)
 	grouped := make(map[uuid.UUID][]bindingCollision)
 	seenParam := make(map[uuid.UUID]map[string]bool)
 
@@ -107,6 +76,7 @@ func buildBindingConflicts(
 
 		if seenParam[c.OtherDecisionID] == nil {
 			seenParam[c.OtherDecisionID] = make(map[string]bool)
+			others[c.OtherDecisionID] = c
 			otherOrder = append(otherOrder, c.OtherDecisionID)
 		}
 		if seenParam[c.OtherDecisionID][paramKey] {
@@ -114,8 +84,9 @@ func buildBindingConflicts(
 		}
 		seenParam[c.OtherDecisionID][paramKey] = true
 		grouped[c.OtherDecisionID] = append(grouped[c.OtherDecisionID], bindingCollision{
-			mine:  mine,
-			other: c,
+			ParameterKey: mine.ParameterKey, Parameter: mine.Parameter,
+			Value: mine.Value, OtherValue: c.OtherValue,
+			Provenance: mine.Provenance, OtherProvenance: c.OtherProvenance,
 		})
 	}
 
@@ -126,11 +97,11 @@ func buildBindingConflicts(
 			continue
 		}
 		sort.Slice(cols, func(i, j int) bool {
-			return cols[i].mine.ParameterKey < cols[j].mine.ParameterKey
+			return cols[i].ParameterKey < cols[j].ParameterKey
 		})
 
-		first := cols[0].other
-		question, explanation := formatBindingCollisionText(d.AgentID, cols)
+		first := others[otherID]
+		question, explanation := formatBindingCollisionText(d.AgentID, first.OtherAgentID, cols)
 
 		kind := model.ConflictKindCrossAgent
 		if d.AgentID == first.OtherAgentID {
@@ -178,30 +149,6 @@ func buildBindingConflicts(
 		})
 	}
 	return out
-}
-
-func formatBindingCollisionText(agentA string, cols []bindingCollision) (question, explanation string) {
-	if len(cols) == 1 {
-		col := cols[0]
-		question = fmt.Sprintf("the value of %s", col.mine.Parameter)
-		explanation = fmt.Sprintf(
-			"%s set %s to %q; %s set the same parameter to %q. Both decisions are current, so a reader has no way to know which value holds.",
-			agentA, col.mine.Parameter, col.mine.Value, col.other.OtherAgentID, col.other.OtherValue)
-		return question, explanation
-	}
-
-	params := make([]string, len(cols))
-	clauses := make([]string, len(cols))
-	for i, col := range cols {
-		params[i] = col.mine.Parameter
-		clauses[i] = fmt.Sprintf("%s (%s: %q vs %s: %q)",
-			col.mine.Parameter, agentA, col.mine.Value, col.other.OtherAgentID, col.other.OtherValue)
-	}
-	question = fmt.Sprintf("the values of %s", strings.Join(params, ", "))
-	explanation = fmt.Sprintf(
-		"Conflicting parameter bindings: %s. Both decisions are current, so a reader has no way to know which values hold.",
-		strings.Join(clauses, "; "))
-	return question, explanation
 }
 
 // scoreBindings finds decisions that bind one or more of this decision's

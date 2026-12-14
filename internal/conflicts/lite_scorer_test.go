@@ -44,7 +44,14 @@ func openTestDB(t *testing.T) *sql.DB {
 			project TEXT,
 			transaction_time TEXT NOT NULL DEFAULT (datetime('now'))
 		);
-		CREATE TABLE scored_conflicts (
+		CREATE TABLE decision_bindings (
+            org_id TEXT NOT NULL, decision_id TEXT NOT NULL,
+            parameter TEXT NOT NULL, parameter_key TEXT NOT NULL,
+            value TEXT NOT NULL, value_key TEXT NOT NULL,
+            provenance TEXT NOT NULL DEFAULT 'declared',
+            UNIQUE(decision_id,parameter_key)
+        );
+        CREATE TABLE scored_conflicts (
 			id TEXT PRIMARY KEY,
 			conflict_kind TEXT NOT NULL DEFAULT 'cross_agent',
 			decision_a_id TEXT NOT NULL,
@@ -61,6 +68,7 @@ func openTestDB(t *testing.T) *sql.DB {
 			significance REAL,
 			scoring_method TEXT NOT NULL DEFAULT '',
 			explanation TEXT,
+            category TEXT,
 			detected_at TEXT NOT NULL DEFAULT (datetime('now')),
 			severity TEXT,
 			status TEXT NOT NULL DEFAULT 'open',
@@ -85,6 +93,7 @@ func openTestDB(t *testing.T) *sql.DB {
 			conflict_kind TEXT NOT NULL DEFAULT 'cross_agent',
 			decision_type TEXT NOT NULL DEFAULT '',
 			group_topic TEXT,
+            scope_key TEXT NOT NULL DEFAULT '',
 			first_detected_at TEXT NOT NULL DEFAULT (datetime('now')),
 			last_detected_at TEXT NOT NULL DEFAULT (datetime('now'))
 		);

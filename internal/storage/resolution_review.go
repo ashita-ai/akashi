@@ -15,12 +15,6 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-var ErrReviewChanged = errors.New("conflict review is out of date")
-
-// ErrReviewScopeConflict identifies a batch that cannot safely be applied
-// even with a fresh preview. The caller can still review one pair.
-var ErrReviewScopeConflict = fmt.Errorf("%w: incompatible resolution scope", ErrReviewChanged)
-
 const CascadeThreshold = 0.80
 
 type ReviewImpact struct {

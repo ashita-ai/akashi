@@ -5,6 +5,12 @@ import (
 	"fmt"
 )
 
+var ErrReviewChanged = errors.New("conflict review is out of date")
+
+// ErrReviewScopeConflict identifies a batch that cannot safely be applied
+// even with a fresh preview. The caller can still review one pair.
+var ErrReviewScopeConflict = fmt.Errorf("%w: incompatible resolution scope", ErrReviewChanged)
+
 // ErrReviewAccess prevents a resolution that would affect a hidden conflict.
 var ErrReviewAccess = errors.New("cannot review the entire conflict set")
 

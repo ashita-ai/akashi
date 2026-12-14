@@ -26,12 +26,13 @@ import (
 	"github.com/ashita-ai/akashi/internal/storage/sqlite"
 )
 
-func TestLiteConflictJourney(t *testing.T) {
-	ctx := t.Context()
+type liteToolCall func(context.Context, string, map[string]any) string
+
+func openLiteJourney(t *testing.T, path string) (*sqlite.LiteDB, *decisions.Service, liteToolCall) {
+	t.Helper()
 	logger := slog.Default()
-	db, err := sqlite.New(ctx, filepath.Join(t.TempDir(), "journey.db"), logger)
+	db, err := sqlite.New(t.Context(), path, logger)
 	require.NoError(t, err)
-	defer db.Close(ctx)
 	svc := decisions.New(db, embedding.NewNoopProvider(1024), search.NewLocalSearcher(db.RawDB()), logger, conflicts.NewLiteScorer(db.RawDB(), logger))
 	tools := mcp.New(db, svc, nil, logger, "journey", 0.85, nil).MCPServer()
 	call := func(ctx context.Context, name string, args map[string]any) string {
@@ -49,6 +50,13 @@ func TestLiteConflictJourney(t *testing.T) {
 		require.False(t, result.IsError, text.Text)
 		return text.Text
 	}
+	return db, svc, call
+}
+
+func TestLiteConflictJourney(t *testing.T) {
+	ctx := t.Context()
+	db, svc, call := openLiteJourney(t, filepath.Join(t.TempDir(), "journey.db"))
+	defer db.Close(ctx)
 	client := journeyClient{
 		trace: func(ctx context.Context, agent, scope string, decision model.TraceDecision) uuid.UUID {
 			raw := call(ctx, "akashi_trace", map[string]any{
@@ -156,4 +164,84 @@ func runJourney(t *testing.T, db storage.Store, svc *decisions.Service, client j
 		require.NotNil(t, recurrence.Severity)
 		require.Equal(t, "critical", *recurrence.Severity)
 	}
+}
+
+// Each trace runs in a separate Lite session. The prose contains neither
+// setting and the decision types differ, so only the persisted bindings can
+// connect the decisions when the second agent traces its choice.
+func TestLiteBindingJourney(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	path := filepath.Join(t.TempDir(), "bindings.db")
+	trace := func(agent, kind, outcome, bindings string) uuid.UUID {
+		t.Helper()
+		db, svc, call := openLiteJourney(t, path)
+		defer db.Close(ctx)
+		require.NoError(t, db.EnsureDefaultOrg(ctx))
+		raw := call(ctx, "akashi_trace", map[string]any{
+			"agent_id": agent, "decision_type": kind, "outcome": outcome,
+			"repo_url": "https://example.com/team/gallery.git", "confidence": 0.95,
+			"bindings": bindings,
+		})
+		require.NoError(t, svc.DrainAsync(ctx))
+		var receipt struct {
+			ID uuid.UUID `json:"decision_id"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(raw), &receipt))
+		require.NotEqual(t, uuid.Nil, receipt.ID)
+		return receipt.ID
+	}
+	first := trace("design", "architecture", "Reuse the existing cluster for image previews.",
+		`[{"parameter":"thumbnailCache.backend","value":"redis"}]`)
+	second := trace("ops", "deployment", "Point the media workers at the managed endpoint.",
+		`[{"parameter":"thumbnail_cache_backend","value":"memcached"}]`)
+	require.NotEqual(t, first, second)
+
+	// Reopen again for review. All checks use the public MCP responses.
+	db, _, call := openLiteJourney(t, path)
+	defer db.Close(ctx)
+	list := func(status, kind string) []model.ConflictGroup {
+		t.Helper()
+		raw := call(ctx, "akashi_conflicts", map[string]any{
+			"project": "gallery", "status": status, "format": "full", "decision_type": kind,
+		})
+		var result struct {
+			Groups []model.ConflictGroup `json:"conflicts"`
+			Total  int                   `json:"total"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(raw), &result))
+		require.Len(t, result.Groups, result.Total)
+		return result.Groups
+	}
+	open := list("open", "")
+	require.Len(t, open, 1, "two declarations of the same cache setting disagree across Lite restarts")
+	require.Equal(t, 1, open[0].OpenCount)
+	require.Equal(t, 1, open[0].ConflictCount)
+	pair := open[0].Representative
+	require.NotNil(t, pair)
+	require.Equal(t, "binding_v1", pair.ScoringMethod)
+	for _, kind := range []string{"architecture", "deployment"} {
+		filtered := list("open", kind)
+		require.Len(t, filtered, 1, kind)
+		require.Equal(t, pair.ID, filtered[0].Representative.ID)
+	}
+	require.Empty(t, list("open", "unrelated"))
+	require.ElementsMatch(t, []uuid.UUID{first, second}, []uuid.UUID{pair.DecisionAID, pair.DecisionBID})
+	require.NotNil(t, pair.Explanation)
+	require.Contains(t, *pair.Explanation, "redis")
+	require.Contains(t, *pair.Explanation, "memcached")
+
+	note := "Keep Redis for previews to avoid a second cluster."
+	call(ctx, "akashi_resolve", map[string]any{
+		"conflict_id": pair.ID.String(), "winning_decision_id": first.String(),
+		"status": "resolved", "resolution_note": note,
+	})
+	require.Empty(t, list("open", ""))
+	history := list("resolved", "")
+	require.Len(t, history, 1)
+	resolved := history[0].Representative
+	require.NotNil(t, resolved)
+	require.Equal(t, pair.ID, resolved.ID)
+	require.Equal(t, &first, resolved.WinningDecisionID)
+	require.Equal(t, &note, resolved.ResolutionNote)
 }

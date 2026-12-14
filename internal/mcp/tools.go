@@ -2617,8 +2617,11 @@ func (s *Server) resolveGroup(
 		if errors.Is(err, storage.ErrWinningAgentNotInGroup) {
 			return errorResult("winning_decision_id belongs to an agent that is not a participant in this conflict group"), nil
 		}
+		if errors.Is(err, storage.ErrReviewScopeConflict) {
+			return errorResult("This group spans projects. Resolve each pair using its individual conflict ID."), nil
+		}
 		if errors.Is(err, storage.ErrRevisedDecisions) {
-			return errorResult(fmt.Sprintf("cannot resolve group with winner: %v", err)), nil
+			return errorResult(fmt.Sprintf("cannot resolve group: %v", err)), nil
 		}
 		return errorResult(fmt.Sprintf("failed to resolve conflict group: %v", err)), nil
 	}
