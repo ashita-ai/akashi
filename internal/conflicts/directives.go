@@ -251,8 +251,15 @@ func instructionHead(text string) string {
 	for _, sep := range []string{" — ", " - "} {
 		if head, tail, ok := strings.Cut(text, sep); ok {
 			word, _, _ := strings.Cut(tail, " ")
+			// A trailing restriction can name an arbitrary cohort or day,
+			// e.g. "weekends only" or "legacy tenants only".
+			if strings.HasSuffix(tail, " only") {
+				return text
+			}
 			switch word {
-			case "if", "unless", "when", "for", "only", "on", "in", "except", "during", "after", "before":
+			case "if", "unless", "when", "for", "only", "on", "in", "except",
+				"during", "after", "before", "until", "once", "while", "inside",
+				"outside", "between", "from", "within", "without", "with", "under":
 				return text
 			}
 			return head

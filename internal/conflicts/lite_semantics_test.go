@@ -20,6 +20,14 @@ func TestLiteSemanticRegression(t *testing.T) {
 		name, a, b string
 		conflict   bool
 	}{
+		{"migration boundary", "Enable writes — until migration begins.", "Disable writes — once migration begins.", false},
+		{"operating hours", "Enable checkout — while the store is open.", "Disable checkout — while the store is closed.", false},
+		{"opposite schedules", "Enable billing exports - outside office hours.", "Disable billing exports - inside office hours.", false},
+		{"disjoint days", "Enable retries — weekdays only.", "Disable retries — weekends only.", false},
+		{"matching migration", "Enable writes — until migration begins.", "Disable writes — until migration begins.", true},
+		{"matching schedule", "Enable billing exports - inside office hours.", "Disable billing exports - inside office hours.", true},
+		{"matching days", "Enable retries — weekdays only.", "Disable retries — weekdays only.", true},
+		{"separate rationales", "Enable checkout — improve sales.", "Disable checkout — reduce risk.", true},
 		{"short toggle", "Enable TLS.", "Disable TLS.", true},
 		{"long toggle", "Enable detailed request logging for all public API endpoints.", "Disable detailed request logging for all public API endpoints.", true},
 		{"deny", "Allow public access to customer invoice exports.", "Deny public access to customer invoice exports.", true},
