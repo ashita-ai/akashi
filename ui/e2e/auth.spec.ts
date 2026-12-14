@@ -37,6 +37,7 @@ test.describe("Authentication flow", () => {
   });
 
   test("successful login opens the dashboard without a reload or waiting for data", async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: "reduce" });
     const documents: string[] = [];
     page.on("request", request => {
       if (request.isNavigationRequest()) documents.push(new URL(request.url()).pathname);
@@ -78,6 +79,7 @@ test.describe("Authentication flow", () => {
       await expect(heading).toBeFocused();
       await expect(page).toHaveURL("/");
       await expect(dashboard.getByRole("status")).toHaveText("Loading dashboard…");
+      await expect(dashboard.locator(".shimmer").first()).toHaveCSS("animation-name", "none");
       await expect.poll(() => [...requests].sort()).toEqual(Object.keys(responses).sort());
     } finally {
       release();

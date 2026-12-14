@@ -136,7 +136,7 @@ function ConflictReview({ conflictId }: { conflictId: string }) {
       setResolveError(null);
     },
     onError: (err, params) => {
-      if (params.status === "resolved" && review.handleStale(err)) return setResolveError(null);
+      if (params.status === "resolved" && review.handleConflict(err)) return setResolveError(null);
       setResolveError(err instanceof ApiError ? err.message : "Failed to update conflict");
     },
   });
@@ -300,6 +300,7 @@ function ConflictReview({ conflictId }: { conflictId: string }) {
           <CardContent>
             <fieldset disabled={resolveMutation.isPending} className="min-w-0 space-y-4">
               <ConflictWinner
+                scopeBlocked={review.scopeBlocked}
                 conflict={conflict}
                 recommendation={rec}
                 value={resolveWinner}

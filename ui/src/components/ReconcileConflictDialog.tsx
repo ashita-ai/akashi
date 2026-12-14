@@ -2,7 +2,7 @@ import { useReviewDialog } from "@/components/useReviewDialog";
 import { ActionError } from "@/components/ActionError";
 import { refreshAfterReview } from "@/lib/reviews";
 import { useReview, ReviewImpact } from "@/components/ReviewImpact";
-import { ConflictAgents, ConflictWinner, type WinnerChoice } from "@/components/ConflictWinner";
+import { ConflictAgents, ConflictWinner, ReviewScopeToggle, type WinnerChoice } from "@/components/ConflictWinner";
 import { useEffect, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { adjudicateConflict, ApiError } from "@/lib/api";
@@ -65,7 +65,7 @@ export function ReconcileConflictDialog({
       onOpenChange(false);
     },
     onError: (err) => {
-      if (review.handleStale(err)) return setErrorMsg(null);
+      if (review.handleConflict(err)) return setErrorMsg(null);
       setErrorMsg(
         err instanceof ApiError ? err.message : "Failed to reconcile conflict",
       );
@@ -151,25 +151,22 @@ export function ReconcileConflictDialog({
               />
             </div>
 
-            <label className="flex items-start gap-2 rounded-md border p-3 text-sm">
-              <input
-                type="checkbox"
-                className="mt-1"
-                checked={replaceBoth}
-                onChange={(event) => {
-                  setReplaceBoth(event.target.checked);
-                  setWinner(null);
-                }}
-              />
-              <span>
-                Replace both decisions with this synthesis
-                <span className="mt-1 block text-xs text-muted-foreground">
-                  Both originals will be retired. Other open conflicts involving either decision will also close.
-                </span>
-              </span>
-            </label>
+            <ReviewScopeToggle
+              replace
+              checked={replaceBoth}
+              blocked={replaceBoth && review.scopeBlocked}
+              onChange={checked => {
+                setReplaceBoth(checked);
+                setWinner(null);
+              }}
+            />
             {!replaceBoth && (
-              <ConflictWinner conflict={conflict} value={winner} onChange={setWinner} />
+              <ConflictWinner
+                conflict={conflict}
+                scopeBlocked={review.scopeBlocked}
+                value={winner}
+                onChange={setWinner}
+              />
             )}
 
             <ReviewImpact review={review} />

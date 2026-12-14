@@ -24,7 +24,7 @@ export default defineConfig({
     },
   ],
   webServer: process.env.PLAYWRIGHT_BASE_URL ? undefined : {
-    command: "npm run preview -- --host 127.0.0.1 --port 42179 --strictPort",
+    command: "npm run preview -- --mode playwright --host 127.0.0.1 --port 42179 --strictPort",
     url: previewURL,
   },
 });

@@ -355,7 +355,7 @@ export default function Conflicts() {
       setAdjudicateError(null);
     },
     onError: (err) => {
-      if (review.handleStale(err)) return setAdjudicateError(null);
+      if (review.handleConflict(err)) return setAdjudicateError(null);
       if (err instanceof ApiError && err.status === 409) void retryDetail();
       setAdjudicateError(
         err instanceof ApiError ? err.message : "Failed to update conflict",
@@ -774,6 +774,7 @@ export default function Conflicts() {
             </fieldset>
             {adjudicateStatus === "resolved" && adjudicateTarget && (
               <ConflictWinner
+                scopeBlocked={review.scopeBlocked}
                 conflict={adjudicateTarget}
                 recommendation={recommendation}
                 value={adjudicateWinner}

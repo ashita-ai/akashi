@@ -46,6 +46,19 @@ describe("session isolation", () => {
     expect(client.getQueryData(["dashboard", "recent"])).toBeUndefined();
   });
 
+  it.each([
+    { token: "", expires_at: "2099-01-01T00:00:00Z" },
+    { token: "expired", expires_at: "2001-01-01T00:00:00Z" },
+    { token: "missing-expiry" },
+  ])("stays signed out on an unusable session ($token)", async (data) => {
+    const { result } = session();
+    act(() => result.current.logout());
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ data })));
+    await expect(result.current.login("admin", "test-key")).rejects.toThrow(/invalid or expired/);
+    expect(result.current.isAuthenticated).toBe(false);
+    expect(localStorage.getItem("akashi_token")).toBeNull();
+  });
+
   it("switches sessions and clears cached data when another tab logs in or out", () => {
     const { result, client } = session();
     act(() => {

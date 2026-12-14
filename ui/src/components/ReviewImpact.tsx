@@ -34,11 +34,15 @@ function useActiveTime(id?: string) {
   return elapsed;
 }
 
+function isScopeConflict(error: unknown) {
+  return error instanceof ApiError && error.status === 409 && error.code === "REVIEW_SCOPE_CONFLICT";
+}
+
 export function useReview(id: string | undefined, winner: WinnerChoice | null, replace = false) {
   const time = useActiveTime(id);
   const scope = replace ? "replace" : winner?.cascade ? winner.winning_decision_id : null;
   const enabled = Boolean(id && scope);
-  const [recovery, setRecovery] = useState<"stale" | "review">();
+  const [recovery, setRecovery] = useState<"stale" | "review" | "blocked">();
   useEffect(() => setRecovery(undefined), [id, scope]);
   const query = useQuery({
     queryKey: ["resolution-preview", id, scope],
@@ -53,20 +57,23 @@ export function useReview(id: string | undefined, winner: WinnerChoice | null, r
   });
   // A rejected token must never be reused after a retry or a failed refresh.
   // Leave the surrounding draft intact while the reviewer checks the changes.
-  function handleStale(error: unknown) {
+  function handleConflict(error: unknown) {
     if (!enabled || !(error instanceof ApiError) || error.status !== 409) return false;
-    setRecovery("stale");
+    setRecovery(isScopeConflict(error) ? "blocked" : "stale");
     return true;
   }
   function refresh() {
     if (recovery === "stale") setRecovery("review");
     void query.refetch();
   }
+  // Only the server knows the current projects, owners and activity of all
+  // related decisions. A new preview token cannot fix an invalid scope.
+  const scopeBlocked = enabled && (recovery === "blocked" || isScopeConflict(query.error));
   const ready = !enabled || (!recovery && Boolean(query.data?.token) && !query.isFetching && !query.isError);
   function input(): ReviewInput {
     return { active_ms: time.current(), ...(enabled && ready ? { preview_token: query.data?.token } : {}) };
   }
-  return { enabled, query, ready, input, replace, recovery, handleStale, refresh, acknowledge: () => setRecovery(undefined) };
+  return { enabled, query, ready, input, replace, recovery, scopeBlocked, handleConflict, refresh, acknowledge: () => setRecovery(undefined) };
 }
 
 export function ReviewImpact({ review }: { review: ReturnType<typeof useReview> }) {
@@ -75,7 +82,7 @@ export function ReviewImpact({ review }: { review: ReturnType<typeof useReview> 
   useEffect(() => {
     if (recovery && !query.isFetching) notice.current?.focus();
   }, [recovery, query.isFetching]);
-  if (!enabled) return null;
+  if (!enabled || review.scopeBlocked) return null;
   if (recovery === "stale") {
     return (
       <div ref={notice} tabIndex={-1} role="alert" className="space-y-2 rounded-md border border-amber-500/50 bg-amber-500/10 p-3 text-sm">

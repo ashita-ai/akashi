@@ -1,3 +1,4 @@
+import { useEffect, useId, useRef } from "react";
 import { displaySides } from "@/lib/reviews";
 import { Check, Lightbulb } from "lucide-react";
 import type { DecisionConflict, Recommendation } from "@/types/api";
@@ -11,6 +12,7 @@ interface ConflictWinnerProps {
   conflict: DecisionConflict;
   recommendation?: Recommendation | null;
   value: WinnerChoice | null;
+  scopeBlocked: boolean;
   onChange: (choice: WinnerChoice | null) => void;
 }
 
@@ -24,9 +26,61 @@ export function ConflictAgents({ conflict }: { conflict: DecisionConflict }) {
   );
 }
 
+export function ReviewScopeToggle({ replace = false, checked, blocked, onChange }: {
+  replace?: boolean;
+  checked: boolean;
+  blocked: boolean;
+  onChange: (checked: boolean) => void;
+}) {
+  const input = useRef<HTMLInputElement>(null);
+  const errorId = useId();
+  useEffect(() => {
+    // Return to the actionable option after a rejected save, without
+    // interrupting a reviewer typing while a preview was loading.
+    if (blocked && !(document.activeElement instanceof HTMLTextAreaElement)) {
+      input.current?.focus();
+    }
+  }, [blocked]);
+
+  return (
+    <div className="space-y-2">
+      <label className="flex items-start gap-2 rounded-md border p-3 text-sm">
+        <input
+          ref={input}
+          type="checkbox"
+          className="mt-1"
+          checked={checked}
+          onChange={event => onChange(event.target.checked)}
+          aria-invalid={blocked || undefined}
+          aria-describedby={blocked ? errorId : undefined}
+        />
+        <span>
+          {replace ? "Replace both decisions with this synthesis" : "Also resolve similar conflicts in this group"}
+          {!blocked && (
+            <span className="mt-1 block text-xs text-muted-foreground">
+              {replace
+                ? "Both originals will be retired. Other open conflicts involving either decision will also close."
+                : "Akashi will choose winners automatically by comparing outcomes in the same project."}
+            </span>
+          )}
+        </span>
+      </label>
+      {blocked && (
+        <div role="alert" id={errorId} className="space-y-1 rounded-md border border-amber-500/50 bg-amber-500/10 p-3 text-sm">
+          <p>Related changes require active decisions in one project{replace ? "." : " with matching owners."}</p>
+          <p className="font-medium">{replace
+            ? "Clear this option to reconcile this pair and keep both originals."
+            : "Clear this option to keep your winner and resolve only this pair."}</p>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function ConflictWinner({
   conflict,
   recommendation,
+  scopeBlocked,
   value,
   onChange,
 }: ConflictWinnerProps) {
@@ -79,20 +133,11 @@ export function ConflictWinner({
         <p className="text-xs text-muted-foreground">Without a winner, only this conflict will close.</p>
       )}
       {value && (
-        <label className="flex items-start gap-2 rounded-md border p-3 text-xs">
-          <input
-            type="checkbox"
-            className="mt-0.5"
-            checked={value.cascade}
-            onChange={(event) => onChange({ ...value, cascade: event.target.checked })}
-          />
-          <span>
-            Also resolve similar conflicts in this group
-            <span className="mt-1 block text-muted-foreground">
-              Akashi will choose winners automatically by comparing outcomes in the same project.
-            </span>
-          </span>
-        </label>
+        <ReviewScopeToggle
+          checked={value.cascade}
+          blocked={scopeBlocked}
+          onChange={cascade => onChange({ ...value, cascade })}
+        />
       )}
     </fieldset>
   );

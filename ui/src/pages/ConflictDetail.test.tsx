@@ -219,6 +219,73 @@ describe("ConflictDetail page", () => {
     expect(attempts).toBe(2);
   });
 
+  it("keeps the winner and note when a cascade cannot cross the current review scope", async () => {
+    const user = userEvent.setup();
+    const patches: unknown[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/preview")) return Response.json({
+        error: { code: "REVIEW_SCOPE_CONFLICT", message: "Scope unavailable" },
+      }, { status: 409 });
+      if (init?.method === "PATCH") patches.push(JSON.parse(String(init.body)));
+      return Response.json({ data: makeConflictDetail() });
+    }));
+    renderDetail("c-detail-1");
+    const note = await screen.findByLabelText("Resolution note");
+    await user.type(note, "Keep ACID");
+    await user.click(screen.getByRole("button", { name: /Side A.*PostgreSQL/i }));
+    const cascade = screen.getByRole("checkbox", { name: /Also resolve/ });
+    await user.click(cascade);
+    const resolve = screen.getByRole("button", { name: "Resolve" });
+    expect(await screen.findByRole("alert")).toHaveTextContent("resolve only this pair");
+    expect(cascade).toHaveAccessibleDescription(/keep your winner/);
+    expect(resolve).toBeDisabled();
+    expect(patches).toHaveLength(0);
+    await user.keyboard(" ");
+    expect(cascade).not.toBeChecked();
+    expect(note).toHaveValue("Keep ACID");
+    await user.click(resolve);
+    await waitFor(() => expect(patches).toEqual([{
+      status: "resolved", resolution_note: "Keep ACID", winning_decision_id: "dec-a", cascade: false,
+      review: { active_ms: expect.any(Number) },
+    }]));
+  });
+
+  it("lets a reviewer keep both originals after a replacement is blocked at save", async () => {
+    const user = userEvent.setup();
+    const saves: unknown[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/preview")) return Response.json({ data: { token: "replace", related: [] } });
+      if (url.endsWith("/adjudicate")) {
+        saves.push(JSON.parse(String(init?.body)));
+        if (saves.length === 1) return Response.json({
+          error: { code: "REVIEW_SCOPE_CONFLICT", message: "Scope unavailable" },
+        }, { status: 409 });
+      }
+      return Response.json({ data: makeConflictDetail() });
+    }));
+    renderDetail("c-detail-1");
+    await user.click(await screen.findByRole("button", { name: "Reconcile" }));
+    const outcome = screen.getByLabelText(/Synthesis outcome/);
+    await user.type(outcome, "Use both");
+    const replace = screen.getByRole("checkbox", { name: /Replace both/ });
+    await user.click(replace);
+    await screen.findByText("Only this conflict will close");
+    const save = screen.getByRole("button", { name: "Reconcile" });
+    await user.click(save);
+    expect(await screen.findByRole("alert")).toHaveTextContent("keep both originals");
+    expect(screen.queryByRole("button", { name: "Refresh preview" })).toBeNull();
+    expect(save).toBeDisabled();
+    expect(replace).toHaveFocus();
+    await user.keyboard(" ");
+    expect(replace).not.toBeChecked();
+    expect(outcome).toHaveValue("Use both");
+    await user.click(save);
+    await waitFor(() => expect(saves).toEqual([
+      { outcome: "Use both", supersedes: ["dec-a", "dec-b"], review: { active_ms: expect.any(Number), preview_token: "replace" } },
+      { outcome: "Use both", review: { active_ms: expect.any(Number) } },
+    ]));
+  });
+
   it("keeps the draft and requires review of refreshed impact after a rejected token", async () => {
     const user = userEvent.setup();
     const saves: Array<{ review: { preview_token: string }; resolution_note: string }> = [];

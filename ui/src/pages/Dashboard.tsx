@@ -659,7 +659,7 @@ export default function Dashboard() {
   }
 
   return (
-    <div className="space-y-5 sm:space-y-8 animate-page">
+    <div className="space-y-5 sm:space-y-8">
       <div className="page-header flex flex-wrap items-start justify-between gap-3">
         <div>
           <h1 ref={heading} tabIndex={-1} className="text-2xl font-semibold">Dashboard</h1>
