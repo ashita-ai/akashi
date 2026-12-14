@@ -5,9 +5,9 @@
 //
 //	func TestMain(m *testing.M) {
 //	    tc := testutil.MustStartTimescaleDB()
-//	    defer tc.Terminate()
-//	    testDB, _ = tc.NewTestDB(context.Background(), logger)
-//	    os.Exit(m.Run())
+//	    code := m.Run()
+//	    tc.Terminate()
+//	    os.Exit(code)
 //	}
 package testutil
 
@@ -66,6 +66,11 @@ func MustStartTimescaleDB() *TestContainer {
 		if err == nil {
 			break
 		}
+		// A failed wait may still return a container. Clean it up before
+		// retrying or exiting, since os.Exit skips deferred cleanup.
+		if container != nil {
+			_ = container.Terminate(ctx)
+		}
 		if !strings.Contains(err.Error(), "is already in use") {
 			break
 		}
@@ -77,36 +82,46 @@ func MustStartTimescaleDB() *TestContainer {
 		os.Exit(1)
 	}
 
-	host, err := container.Host(ctx)
+	startup, cancel := context.WithTimeout(ctx, 45*time.Second)
+	dsn, err := bootstrapPostgres(startup, container)
+	cancel()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "testutil: failed to get container host: %v\n", err)
+		_ = container.Terminate(ctx)
+		fmt.Fprintf(os.Stderr, "testutil: bootstrap TimescaleDB: %v\n", err)
 		os.Exit(1)
 	}
+	return &TestContainer{Container: container, DSN: dsn}
+}
 
-	port, err := container.MappedPort(ctx, "5432")
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "testutil: failed to get container port: %v\n", err)
-		os.Exit(1)
-	}
-
-	dsn := fmt.Sprintf("postgres://akashi:akashi@%s:%s/akashi?sslmode=disable", host, port.Port())
-
-	// Bootstrap extensions before any pool is created so pgvector types
-	// get registered on the pool's AfterConnect hook.
-	bootstrapConn, err := pgx.Connect(ctx, dsn)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "testutil: failed to bootstrap connection: %v\n", err)
-		os.Exit(1)
-	}
-	for _, ext := range []string{"vector", "timescaledb"} {
-		if _, err := bootstrapConn.Exec(ctx, "CREATE EXTENSION IF NOT EXISTS "+ext); err != nil {
-			fmt.Fprintf(os.Stderr, "testutil: failed to create %s extension: %v\n", ext, err)
-			os.Exit(1)
+// Docker can report the final startup log before the mapped port is
+// available. Resolve the endpoint on each attempt and use the authenticated
+// connection itself as the readiness check. SQL errors are not retried.
+func bootstrapPostgres(ctx context.Context, container testcontainers.Container) (string, error) {
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		endpoint, err := container.PortEndpoint(ctx, "5432/tcp", "")
+		if err == nil {
+			dsn := "postgres://akashi:akashi@" + endpoint + "/akashi?sslmode=disable"
+			var conn *pgx.Conn
+			conn, err = pgx.Connect(ctx, dsn)
+			if err == nil {
+				// Register the extensions before any pool's AfterConnect hook runs.
+				defer func() { _ = conn.Close(ctx) }()
+				for _, ext := range []string{"vector", "timescaledb"} {
+					if _, err := conn.Exec(ctx, "CREATE EXTENSION IF NOT EXISTS "+ext); err != nil {
+						return "", fmt.Errorf("create %s extension: %w", ext, err)
+					}
+				}
+				return dsn, nil
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return "", fmt.Errorf("waiting for PostgreSQL: %w (last attempt: %v)", ctx.Err(), err)
+		case <-ticker.C:
 		}
 	}
-	_ = bootstrapConn.Close(ctx)
-
-	return &TestContainer{Container: container, DSN: dsn}
 }
 
 // NewTestDB creates a storage.DB connected to this container and runs all migrations.
@@ -116,6 +131,7 @@ func (tc *TestContainer) NewTestDB(ctx context.Context, logger *slog.Logger) (*s
 		return nil, fmt.Errorf("testutil: create DB: %w", err)
 	}
 	if err := db.RunMigrations(ctx, migrations.FS); err != nil {
+		db.Close(ctx)
 		return nil, fmt.Errorf("testutil: run migrations: %w", err)
 	}
 	return db, nil
