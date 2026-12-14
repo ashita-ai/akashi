@@ -50,6 +50,19 @@ func (s *LiteScorer) ScoreForDecision(ctx context.Context, decisionID, orgID uui
 		return
 	}
 
+	// Read text candidates first, but score bindings first. A trace that
+	// commits after the binding read must not enter this pass as a text
+	// candidate and claim the unique pair before its own binding check.
+	srcClaims := prepareLiteOutcome(liteClaims(src.outcome), src.outcome)
+	var candidates []liteDecision
+	if len(srcClaims.claims) > 0 {
+		candidates, err = s.loadCandidates(ctx, orgID, src, revisionChain)
+		if err != nil {
+			s.logger.Warn("lite conflict scorer: load candidates failed", "decision_id", decisionID, "error", err)
+			candidates = nil
+		}
+	}
+
 	// Binding evidence takes priority and can stand alone on short outcomes.
 	pairs, err := s.bindingMatches(ctx, orgID, src, revisionChain)
 	if err != nil {
@@ -67,23 +80,8 @@ func (s *LiteScorer) ScoreForDecision(ctx context.Context, decisionID, orgID uui
 			method: bindingConflictScoringMethod(pair.collisions), explanation: reason, topicLabel: question,
 		})
 	}
-	// Extract claims from the source decision.
-	srcClaims := prepareLiteOutcome(liteClaims(src.outcome), src.outcome)
-	if len(srcClaims.claims) == 0 {
-		return
-	}
 
-	// 2. Load same-type, same-project candidates from any agent.
-	candidates, err := s.loadCandidates(ctx, orgID, src, revisionChain)
-	if err != nil {
-		s.logger.Warn("lite conflict scorer: load candidates failed", "decision_id", decisionID, "error", err)
-		return
-	}
-	if len(candidates) == 0 {
-		return
-	}
-
-	// 3. Score each candidate pair.
+	// Score remaining text candidates only.
 	for _, cand := range candidates {
 		if ctx.Err() != nil {
 			return

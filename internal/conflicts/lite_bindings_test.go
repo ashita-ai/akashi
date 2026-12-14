@@ -169,3 +169,30 @@ func TestLiteBindingOlderSignedDifference(t *testing.T) {
 	require.NoError(t, db.QueryRow("SELECT count(*) FROM scored_conflicts WHERE scoring_method='binding_v1' AND ? IN (decision_a_id,decision_b_id)", older.String()).Scan(&count))
 	require.Equal(t, 1, count)
 }
+
+// A new trace can commit after the binding read but before the current
+// scorer finishes. Reveal a third record at that exact point without sleeps.
+func TestLiteBindingPriorityAcrossInterleavedTraces(t *testing.T) {
+	db := openTestDB(t)
+	db.SetMaxOpenConns(1)
+	scorer := NewLiteScorer(db, slog.Default())
+	org, src, trigger, late := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	insertTestDecision(t, db, src, org, "local", "architecture", "Set backup.interval to 24h for backup1.")
+	insertTestDecision(t, db, trigger, org, "local", "policy", "Schedule updates.")
+	insertTestDecision(t, db, late, org, "local", "architecture", "Set backup.interval to 12h for backup1.")
+	bindLiteSetting(t, db, org, src, "backup.interval", "24h")
+	bindLiteSetting(t, db, org, late, "backup.interval", "12h")
+	bindLiteSetting(t, db, org, src, "schedule.active", "yes")
+	bindLiteSetting(t, db, org, trigger, "schedule.active", "no")
+	_, err := db.Exec("UPDATE decisions SET valid_to = datetime('now') WHERE id = ?", late.String())
+	require.NoError(t, err)
+	_, err = db.Exec(`CREATE TRIGGER reveal_late_trace AFTER INSERT ON scored_conflicts
+		BEGIN UPDATE decisions SET valid_to = NULL WHERE valid_to IS NOT NULL; END`)
+	require.NoError(t, err)
+	scorer.ScoreForDecision(t.Context(), src, org)
+	scorer.ScoreForDecision(t.Context(), late, org)
+	var n, bound int
+	require.NoError(t, db.QueryRow("SELECT COUNT(*),SUM(scoring_method='binding_v1') FROM scored_conflicts").Scan(&n, &bound))
+	require.Equal(t, 2, n)
+	require.Equal(t, 2, bound, "a wording-only alert cannot take the place of a binding collision")
+}
