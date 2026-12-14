@@ -284,7 +284,10 @@ test.describe("Conflicts page", () => {
     await reconcile.press("Enter");
     const reasoning = modal.getByLabel("Reasoning (optional)");
     await reasoning.fill("The audit policy changed.");
-    await page.mouse.click(8, 8);
+    // Let Playwright verify the new backdrop is stable and receives the
+    // pointer event, even when the previous dialog has just closed.
+    const backdrop = page.locator('[data-slot="dialog-overlay"][data-state="open"]');
+    await backdrop.click({ position: { x: 8, y: 8 } });
     await expect.poll(() => prompts.length).toBe(3);
     await expect(reasoning).toHaveValue("The audit policy changed.");
     discard = true;
