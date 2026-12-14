@@ -81,10 +81,21 @@ python3 scripts/conflict_study.py prepare --lite "$LITE_DB" --org "$ORG" \
   --project core --seed lite-v1 --out "$W/lite"
 ```
 
-Lite opens the SQLite file read-only. It evaluates recorded `text_claims` detections
-on one project and reconstructs candidates from the previous 50 active decisions of
-the same type. An observed detection counts as retrieved. First misses are estimates
-because the live order of trace processing is unavailable. Keep Lite results separate.
+Lite opens one project read-only and evaluates recorded `text_claims` detections.
+The study reconstructs the previous 50 active decisions of the same type after
+excluding the revision chain. Suggested links do not exclude a pair. For source
+outcomes of at most 512 UTF-8 bytes, the study estimates an additional window
+of up to 128 eligible rows. The live scorer opens this window only for a single
+instruction. It stops at 12 older matches and requires opposite instructions or
+incompatible settings. Ordinary text overlap cannot admit an older pair.
+
+An observed detection always counts as retrieved. A miss in the recent window is
+`text_filter`. A miss in the estimated older window is `older_window_estimate`.
+The study does not repeat the instruction parser or reconstruct the early stop,
+so the retrieval funnel can overstate the number of pairs examined. The study
+uses the current windows even on historical snapshots. It cannot recover actual
+processing order, scorer versions or past changes to scope and lineage. Treat
+first misses as estimates and keep Lite results separate.
 
 ## Collect human labels
 

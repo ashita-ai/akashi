@@ -1614,37 +1614,11 @@ func (s *Scorer) ClearUnvalidatedConflicts(ctx context.Context) (int, error) {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	// Exclude current scoring methods (llm_v2, binding_v1, binding_extracted_v1,
-	// external) so exact/extracted binding conflicts and external enterprise
-	// detections are never wiped on restart. Also exclude gold-labelled rows and
-	// rows referenced by conflict_resolutions (whose RESTRICT FK raises SQLSTATE
-	// 23001 on delete).
-	tag, err := tx.Exec(ctx,
-		`DELETE FROM scored_conflicts
-		 WHERE scoring_method NOT IN ('llm_v2', 'binding_v1', 'binding_extracted_v1', 'external')
-		   AND status = 'open'
-		   AND NOT EXISTS (
-		       SELECT 1 FROM conflict_gold_labels g
-		       WHERE g.scored_conflict_id = scored_conflicts.id
-		   )
-		   AND NOT EXISTS (
-		       SELECT 1 FROM conflict_resolutions cr
-		       WHERE cr.conflict_id = scored_conflicts.id
-		   )`)
+	n, err := storage.ClearScoringConflictsTx(ctx, tx, false)
 	if err != nil {
-		return 0, fmt.Errorf("conflicts: clear unvalidated: %w", err)
+		return 0, err
 	}
-	n := int(tag.RowsAffected())
-
 	if n > 0 {
-		if _, err := tx.Exec(ctx,
-			`DELETE FROM conflict_groups cg
-			 WHERE NOT EXISTS (
-			     SELECT 1 FROM scored_conflicts sc
-			     WHERE sc.group_id = cg.id
-			 )`); err != nil {
-			return 0, fmt.Errorf("conflicts: prune orphaned groups after clear unvalidated: %w", err)
-		}
 		if err := storage.InsertMutationAuditTx(ctx, tx, storage.MutationAuditEntry{
 			ActorAgentID: "system",
 			ActorRole:    "platform_admin",
@@ -1688,10 +1662,8 @@ func cosineSimilarity(a, b []float32) float64 {
 	return dot / (math.Sqrt(normA) * math.Sqrt(normB))
 }
 
-// ClearAllConflicts deletes open scored_conflicts regardless
-// of scoring method, forcing re-evaluation of all pending decision pairs.
-// Conflicts with status 'resolved' or 'false_positive' represent explicit human
-// decisions and are preserved — they are never wiped by this operation.
+// ClearAllConflicts resets semantic discovery and validation across all
+// organizations. Binding evidence, labels and prior resolutions survive.
 // Returns the number of rows deleted.
 // SECURITY: Intentionally global — one-time startup operation across all orgs.
 // Set AKASHI_FORCE_CONFLICT_RESCORE=true to trigger.
@@ -1710,34 +1682,9 @@ func (s *Scorer) ClearAllConflicts(ctx context.Context) (int, error) {
 		return 0, err
 	}
 
-	// Same exclusion as ClearUnvalidatedConflicts: a rescore must never cost us
-	// the labelled corpus. Both clear paths are siblings; guarding one is how
-	// the other silently becomes the data-loss path.
-	tag, err := tx.Exec(ctx,
-		`DELETE FROM scored_conflicts
-		 WHERE status = 'open'
-		   AND NOT EXISTS (
-		       SELECT 1 FROM conflict_gold_labels g
-		       WHERE g.scored_conflict_id = scored_conflicts.id
-		   )
-		   AND NOT EXISTS (
-		       SELECT 1 FROM conflict_resolutions cr
-		       WHERE cr.conflict_id = scored_conflicts.id
-		   )`)
+	n, err := storage.ClearScoringConflictsTx(ctx, tx, true)
 	if err != nil {
-		return 0, fmt.Errorf("conflicts: clear all: %w", err)
-	}
-	n := int(tag.RowsAffected())
-
-	if n > 0 {
-		if _, err := tx.Exec(ctx,
-			`DELETE FROM conflict_groups cg
-			 WHERE NOT EXISTS (
-			     SELECT 1 FROM scored_conflicts sc
-			     WHERE sc.group_id = cg.id
-			 )`); err != nil {
-			return 0, fmt.Errorf("conflicts: prune orphaned groups after clear all: %w", err)
-		}
+		return 0, err
 	}
 	if n > 0 || decisions > 0 || pairs > 0 {
 		if err := storage.InsertMutationAuditTx(ctx, tx, storage.MutationAuditEntry{

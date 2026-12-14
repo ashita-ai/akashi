@@ -1,0 +1,40 @@
+package conflicts
+
+import "testing"
+
+// A decision can arrive before or after its counterpart. Both the normal
+// scorer and the strict older-candidate check must agree in either order.
+func FuzzLiteConflictOrder(f *testing.F) {
+	f.Add("Enable TLS.", "Disable TLS.")
+	f.Add("Don't log access tokens.", "Never log access tokens.")
+	f.Add("Set API timeout to 1.5 seconds.", "Set API timeout to 1500 milliseconds.")
+	f.Add("Retain invoices for at least 30 days.", "Retain invoices for 25 days maximum.")
+	f.Add("MAX_WORKERS=9223372036854775808", "MAX_WORKERS=1")
+	f.Add("Disable retries. Report errors.", "Enable retries. Report errors.")
+	f.Add("Use Redis in production.", "Use Memcached in staging.")
+	f.Add("a\xff\n", "")
+	f.Fuzz(func(t *testing.T, a, b string) {
+		if len(a)+len(b) > 4096 {
+			t.Skip()
+		}
+		left := prepareLiteOutcome(liteClaims(a), a)
+		right := prepareLiteOutcome(liteClaims(b), b)
+		topic, div, _ := scoreLiteOutcomes(left, right)
+		reverseTopic, reverseDiv, _ := scoreLiteOutcomes(right, left)
+		if topic != reverseTopic || div != reverseDiv || topic < 0 || topic > 1 || div < 0 || div > 1 {
+			t.Fatalf("inconsistent scores (%v, %v) vs (%v, %v)", topic, div, reverseTopic, reverseDiv)
+		}
+		if same, delta, _ := scoreLiteOutcomes(left, left); meetsLiteThreshold(same, delta) {
+			t.Fatal("identical decision flagged")
+		}
+		if liteSingleInstruction(a) && liteSingleInstruction(b) {
+			opposed := explicitlyOppose(a, b)
+			if opposed != explicitlyOppose(b, a) {
+				t.Fatal("asymmetric older candidate check")
+			}
+			if opposed && !meetsLiteThreshold(topic, div) {
+				t.Fatal("older candidate rejected in recent window")
+			}
+		}
+	})
+}

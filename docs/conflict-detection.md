@@ -246,6 +246,27 @@ Related knobs: `AKASHI_CONFLICT_LLM_MODEL` (Ollama text model), `AKASHI_CONFLICT
 > the prompt it was written alongside, and §5 records the alternatives already rejected with
 > their numbers. Read both before proposing one.
 
+### Quick local check for Lite
+
+Run `go run ./cmd/eval-conflicts --mode=lite` from the repository root.
+This uses the built-in labeled pairs without a database, model or API key.
+Only a standing contradiction counts as positive. A revision that supersedes
+an earlier decision should stay out of the open queue. The check includes
+project and decision type filtering and assumes each pair is in the recent
+window. Use `--save` to inspect individual predictions and explanations.
+
+For the SQLite retrieval path, run the following tests.
+
+```sh
+go test -count=1 -run 'TestLite(Retrieval|SemanticRegression)' ./internal/conflicts
+```
+
+Measure older decisions separately. A pair that scores highly on text
+overlap can disappear when 50 newer eligible decisions intervene. The
+older window admits only explicit opposites. Test the [Lite study](conflict-study.md#lite)
+on an authorized snapshot to see what the queue missed. Synthetic precision
+and recall cannot predict production performance.
+
 ### 3.1 Run the gold eval
 
 ```bash
@@ -261,7 +282,7 @@ go run ./cmd/eval-conflicts --mode=gold \
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--mode` | `validator` | `validator`, `scorer`, `benchmark`, `gold` |
+| `--mode` | `validator` | `validator`, `scorer`, `lite`, `benchmark`, `gold` |
 | `--gold-limit` | `200` | Max labeled pairs; `0` = all |
 | `--gold-conc` | `8` | Concurrent validator calls |
 | `--gold-model` | `gpt-4o-mini` | OpenAI model under test |

@@ -110,7 +110,7 @@ func TestScoringRetryDoesNotChargeSiblings(t *testing.T) {
 
 func TestScoringRetriesRecheckScopeAndRetirements(t *testing.T) {
 	ctx := context.Background()
-	for _, change := range []string{"project-moved", "retired", "new-revision"} {
+	for _, change := range []string{"project-moved", "retired", "erased", "new-revision"} {
 		t.Run(change, func(t *testing.T) {
 			source, candidate, orgID := seedDisjointResourcePair(t, ctx)
 			judge := &retryJudge{version: source.String(), calls: map[uuid.UUID]int{}}
@@ -128,6 +128,8 @@ func TestScoringRetriesRecheckScopeAndRetirements(t *testing.T) {
 				_, err = testDB.UpdateDecisionProject(ctx, orgID, candidate, "unrelated", nil)
 			case "retired":
 				err = testDB.RetractDecision(ctx, orgID, candidate, "stale", "reviewer", nil)
+			case "erased":
+				_, err = testDB.EraseDecision(ctx, orgID, candidate, "test", "reviewer", nil)
 			case "new-revision":
 				_, err = testDB.Pool().Exec(ctx, `
 					INSERT INTO decision_supersedes (org_id,superseding_id,superseded_id,relationship,is_primary)
@@ -235,4 +237,33 @@ func TestScoringSendsExactOppositesToJudge(t *testing.T) {
 			assert.Equal(t, verdict == "contradiction", count == 1, "judge decides whether an open conflict exists")
 		})
 	}
+}
+
+func TestScoringDropsInFlightVerdictAfterErasure(t *testing.T) {
+	ctx := t.Context()
+	a, b, org := seedDisjointResourcePair(t, ctx)
+	d, err := testDB.GetDecisionForScoring(ctx, a, org)
+	require.NoError(t, err)
+	other, err := testDB.GetDecisionForScoring(ctx, b, org)
+	require.NoError(t, err)
+	scorer := NewScorer(testDB, slog.Default(), 0.1, &scorerMockValidator{}, 1, 0)
+	pair := storage.ScoringPair{OrgID: org, SourceID: a, CandidateID: b, Version: uuid.NewString()}
+	attempt, err := testDB.BeginScoringPair(ctx, pair, false, 0)
+	require.NoError(t, err)
+	require.NotNil(t, attempt)
+	_, err = testDB.EraseDecision(ctx, org, a, "test", "admin", nil)
+	require.NoError(t, err)
+	saved, err := scorer.commitValidation(ctx, d, nil, validatedCandidate{
+		attempt: attempt, candidate: candidateToValidate{sc: candidateScore{cand: other}},
+		verdict: validationVerdict{method: "llm_v2"}, isConflict: true,
+	})
+	require.NoError(t, err)
+	require.False(t, saved)
+	var status string
+	var leaked bool
+	require.NoError(t, testDB.Pool().QueryRow(ctx, `SELECT status,EXISTS(
+		SELECT 1 FROM conflict_groups WHERE org_id=$1 AND group_topic=$3 AND $4 IN(agent_a,agent_b))
+		FROM conflict_scoring_pairs WHERE org_id=$1 AND scorer_version=$2`, org, pair.Version, storage.TruncateOutcome(d.Outcome, 120), d.AgentID).Scan(&status, &leaked))
+	require.Equal(t, "complete", status)
+	require.False(t, leaked)
 }

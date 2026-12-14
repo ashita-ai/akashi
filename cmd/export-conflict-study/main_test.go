@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"os"
@@ -64,8 +65,13 @@ func TestSnapshot(t *testing.T) {
 	cfg := options{projects: []string{"safe"}, topK: 20, floor: .7}
 	read := func() map[string]any {
 		name := filepath.Join(t.TempDir(), "snapshot.json")
-		require.NoError(t, run(cfg, name))
-		require.Error(t, run(cfg, name))
+		var stderr bytes.Buffer
+		args := []string{"-org", cfg.org.String(), "-projects", " safe ,  another-safe ", "-out", name}
+		if cfg.historical {
+			args = append(args, "-historical")
+		}
+		require.Equal(t, 0, command(args, &stderr), stderr.String())
+		require.ErrorIs(t, run(cfg, name), os.ErrExist)
 		info, err := os.Stat(name)
 		require.NoError(t, err)
 		assert.Zero(t, info.Mode().Perm()&0077)

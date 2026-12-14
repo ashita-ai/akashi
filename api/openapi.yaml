@@ -1481,7 +1481,9 @@ paths:
       description: |
         Returns aggregated conflict metrics over a time window: summary stats,
         breakdowns by agent pair / decision type / severity, and a daily
-        detected-vs-resolved trend.
+        detected-vs-resolved trend. Each UTC date intersecting the time window
+        gets a point. The start is inclusive and the end is exclusive. A rolling
+        seven-day window can include two partial dates and six full dates.
         Requires `reader` role or higher.
       parameters:
         - name: period

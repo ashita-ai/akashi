@@ -29,12 +29,11 @@ import (
 // links with no reconciliation path. Reports inverseExists so the caller can
 // surface the disagreement rather than silently resolve it.
 //
-// Residual race: the existence check and the insert share one statement and so
-// one snapshot, but under READ COMMITTED a concurrent transaction can still
-// commit the inverse between them. Closing that fully needs a unique index on
-// the unordered pair (LEAST/GREATEST) for suggested rows; this narrows the
-// window to concurrent inserts of the same pair rather than any two runs.
+// Lock both decisions in canonical order before checking the inverse. Taking
+// the locks in a separate statement lets READ COMMITTED see a concurrent
+// worker's committed suggestion, even if we started while it was inserting.
 //
+// Stale results (retired or erased decisions) are silently discarded.
 // SuggestedBy must be non-empty (enforced by migration 105's CHECK constraint).
 // SupersedingID and SupersededID must be distinct (enforced by table CHECK).
 func (db *DB) InsertSupersedesSuggestion(ctx context.Context, s SupersedesSuggestionInsert) (inverseExists bool, err error) {
@@ -44,8 +43,13 @@ func (db *DB) InsertSupersedesSuggestion(ctx context.Context, s SupersedesSugges
 	if s.SupersedingID == s.SupersededID {
 		return false, errors.New("storage: superseding_id and superseded_id must differ")
 	}
-	err = db.pool.QueryRow(ctx,
-		`WITH inverse AS (
+	err = db.WithTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		current, err := scoringPairCurrent(ctx, tx, s.OrgID, s.SupersedingID, s.SupersededID)
+		if err != nil || !current {
+			return err
+		}
+		return tx.QueryRow(ctx,
+			`WITH inverse AS (
 		     SELECT 1 FROM decision_supersedes
 		      WHERE superseding_id = $2 AND superseded_id = $1 AND org_id = $3
 		 ), ins AS (
@@ -58,9 +62,10 @@ func (db *DB) InsertSupersedesSuggestion(ctx context.Context, s SupersedesSugges
 		     RETURNING 1
 		 )
 		 SELECT EXISTS (SELECT 1 FROM inverse)`,
-		s.SupersedingID, s.SupersededID, s.OrgID,
-		s.SuggestedBy, s.Confidence, nullableString(s.Reason),
-	).Scan(&inverseExists)
+			s.SupersedingID, s.SupersededID, s.OrgID,
+			s.SuggestedBy, s.Confidence, nullableString(s.Reason),
+		).Scan(&inverseExists)
+	})
 	if err != nil {
 		return false, fmt.Errorf("storage: insert supersedes suggestion: %w", err)
 	}
@@ -80,10 +85,12 @@ func (db *DB) ListSupersedesSuggestionsForDecisions(ctx context.Context, orgID u
 	rows, err := db.pool.Query(ctx,
 		`SELECT superseding_id, superseded_id, suggested_by,
 		        suggested_confidence, suggested_reason, recorded_at
-		 FROM decision_supersedes
+		 FROM decision_supersedes ds
 		 WHERE org_id = $1
 		   AND relationship = 'suggested'
 		   AND superseding_id = ANY($2)
+		   AND NOT EXISTS (SELECT 1 FROM decision_erasures e
+		                   WHERE e.org_id=ds.org_id AND e.decision_id IN (ds.superseding_id, ds.superseded_id))
 		 ORDER BY superseding_id, recorded_at DESC`,
 		orgID, supersedingIDs)
 	if err != nil {
@@ -131,6 +138,8 @@ func (db *DB) ListPendingSupersedesSuggestions(ctx context.Context, orgID uuid.U
 		   AND ds.relationship = 'suggested'
 		   AND d_new.valid_to IS NULL
 		   AND d_old.valid_to IS NULL
+		   AND NOT EXISTS (SELECT 1 FROM decision_erasures e
+		                   WHERE e.org_id=ds.org_id AND e.decision_id IN (ds.superseding_id, ds.superseded_id))
 		 ORDER BY ds.recorded_at DESC
 		 LIMIT $2`,
 		orgID, limit,
@@ -180,13 +189,15 @@ func (db *DB) ConfirmSupersedesSuggestion(ctx context.Context, orgID, supersedin
 		// A suggestion may go stale between listing and confirmation. Lock both
 		// current decisions in a consistent order before promoting the link so
 		// a concurrent retraction cannot leave us retiring the only live side.
+		current, err := scoringPairCurrent(ctx, tx, orgID, supersedingID, supersededID)
+		if err != nil {
+			return err
+		}
+		if !current {
+			return ErrNotFound
+		}
 		tag, err := tx.Exec(ctx,
-			`WITH current_pair AS (
-			     SELECT id FROM decisions
-			     WHERE org_id = $1 AND id IN ($2, $3) AND valid_to IS NULL
-			     ORDER BY id FOR UPDATE
-			 )
-			 UPDATE decision_supersedes
+			`UPDATE decision_supersedes
 			 SET relationship = 'supersedes',
 			     is_primary = FALSE,
 			     suggested_by = NULL,
@@ -195,8 +206,7 @@ func (db *DB) ConfirmSupersedesSuggestion(ctx context.Context, orgID, supersedin
 			 WHERE org_id = $1
 			   AND superseding_id = $2
 			   AND superseded_id = $3
-			   AND relationship = 'suggested'
-			   AND (SELECT count(*) FROM current_pair) = 2`,
+			   AND relationship = 'suggested'`,
 			orgID, supersedingID, supersededID,
 		)
 		if err != nil {

@@ -1,3 +1,4 @@
+import { displaySides } from "@/lib/reviews";
 import { useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowUpRight, Check, Layers, RefreshCw } from "lucide-react";
@@ -126,7 +127,7 @@ export function ReviewImpact({ review }: { review: ReturnType<typeof useReview> 
               href={`/conflicts/${row.conflict_id}`}>
               {row.question || `Conflict ${row.conflict_id.slice(0, 8)}`} <ArrowUpRight className="size-3" />
             </a>
-            {(["a", "b"] as const).map((side) => {
+            {displaySides(row).map((side) => {
               const selected = row.winning_decision_id === row[`decision_${side}_id`];
               const similarity = row[`similarity_${side}`];
               return (

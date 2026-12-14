@@ -28,7 +28,15 @@ Everything below this line describes the full pipeline. **Local-lite mode
 project and decision type using text overlap. It recognizes some explicit negations
 such as “do not” and “must not”, ignores reordered copies of the same claims and
 distinguishes explicit environment suffixes such as “in staging” and “in production”.
-It can miss paraphrases. The following semantic scoring sections apply to the full server.
+Lite checks the latest 50 eligible decisions, excluding confirmed revision
+links before counting. For a single short instruction it can inspect another
+128 and admit up to 12 explicit opposites. For example, “Enable invoice
+watermarking” conflicts with “Disable invoice watermarking”. The detector
+treats “1 minute” and “60 seconds” as the same duration in matching settings.
+Older paraphrases and instructions with long rationales can be missed. See
+[the local evaluation](conflict-detection.md#quick-local-check-for-lite).
+
+The following semantic scoring sections apply to the full server.
 
 
 ## Significance scoring

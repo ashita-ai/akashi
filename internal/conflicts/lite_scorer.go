@@ -60,11 +60,11 @@ func (s *LiteScorer) ScoreForDecision(ctx context.Context, decisionID, orgID uui
 	revisionChain, err := queryRevisionChainIDs(ctx, s.db, decisionID, orgID)
 	if err != nil {
 		s.logger.Warn("lite conflict scorer: revision chain query failed", "decision_id", decisionID, "error", err)
-		revisionChain = nil
+		return
 	}
 
-	// 2. Load recent same-type decisions from any agent (candidate pool).
-	candidates, err := s.loadCandidates(ctx, orgID, src)
+	// 2. Load same-type, same-project candidates from any agent.
+	candidates, err := s.loadCandidates(ctx, orgID, src, revisionChain)
 	if err != nil {
 		s.logger.Warn("lite conflict scorer: load candidates failed", "decision_id", decisionID, "error", err)
 		return
@@ -75,10 +75,6 @@ func (s *LiteScorer) ScoreForDecision(ctx context.Context, decisionID, orgID uui
 
 	// 3. Score each candidate pair.
 	for _, cand := range candidates {
-		if _, inChain := revisionChain[cand.id]; inChain {
-			continue
-		}
-
 		candClaims := liteClaims(cand.outcome)
 		if len(candClaims) == 0 {
 			continue
@@ -158,57 +154,6 @@ func (s *LiteScorer) loadDecision(ctx context.Context, id, orgID uuid.UUID) (lit
 	}
 	d.transactionTime, _ = time.Parse(time.RFC3339Nano, txTime)
 	return d, nil
-}
-
-func (s *LiteScorer) loadCandidates(ctx context.Context, orgID uuid.UUID, src liteDecision) ([]liteDecision, error) {
-	// Load recent same-type decisions (last 50) from any agent.
-	// Excludes the source decision and superseded decisions.
-	q := `SELECT id, agent_id, decision_type, outcome, project, transaction_time
-	      FROM decisions
-	      WHERE org_id = ? AND decision_type = ? AND id != ?
-	        AND valid_to IS NULL`
-	args := []any{orgID.String(), src.decisionType, src.id.String()}
-
-	// Strict project scoping: a decision in project A is only scored against
-	// other decisions in project A; a decision with no project is only scored
-	// against other untagged decisions. This mirrors the cloud pre-filter in
-	// internal/search/local.go:163-181 (and the qdrant/PgCandidateFinder paths)
-	// shipped in #372, closing the cross-project FP gap (issue #714) for the
-	// SQLite/MCP-stdio path. Lite mode has no project_links table, so there is
-	// no opt-in for cross-project comparison here — the cloud Scorer handles
-	// that case via storage.LinkedProjects.
-	if src.project != nil {
-		q += ` AND project = ?`
-		args = append(args, *src.project)
-	} else {
-		q += ` AND project IS NULL`
-	}
-
-	q += ` ORDER BY valid_from DESC, id LIMIT 50`
-
-	rows, err := s.db.QueryContext(ctx, q, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close() //nolint:errcheck
-
-	var out []liteDecision
-	for rows.Next() {
-		var d liteDecision
-		var idStr string
-		var project sql.NullString
-		var txTime string
-		if err := rows.Scan(&idStr, &d.agentID, &d.decisionType, &d.outcome, &project, &txTime); err != nil {
-			return nil, err
-		}
-		d.id, _ = uuid.Parse(idStr)
-		if project.Valid {
-			d.project = &project.String
-		}
-		d.transactionTime, _ = time.Parse(time.RFC3339Nano, txTime)
-		out = append(out, d)
-	}
-	return out, rows.Err()
 }
 
 func nullableProject(project *string) sql.NullString {

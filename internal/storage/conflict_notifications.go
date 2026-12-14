@@ -64,40 +64,60 @@ func (db *DB) ListConflictNotifications(ctx context.Context, orgID uuid.UUID, af
 	return events, nil
 }
 
+// Check eligibility when claiming and again when loading the callback data.
+// An erasure can leave an active decision tombstone and an old explanation.
+// Do not pass that explanation to external hooks.
+const actionableConflictHook = `
+	n.hook_delivered_at IS NULL AND sc.status='open'
+	AND da.id IS NOT NULL AND db.id IS NOT NULL AND da.valid_to IS NULL AND db.valid_to IS NULL
+	AND NOT EXISTS (SELECT 1 FROM decision_erasures e
+		WHERE e.org_id=n.org_id AND e.decision_id IN (da.id,db.id))
+	AND NOT EXISTS (SELECT 1 FROM conflict_notifications newer
+		WHERE newer.org_id=n.org_id AND newer.conflict_id=n.conflict_id AND newer.position>n.position)`
+
 // ClaimConflictHook leases one actionable event. A crashed worker's lease
 // expires automatically. A later reopening supersedes any old pending lease.
 func (db *DB) ClaimConflictHook(ctx context.Context, orgID uuid.UUID) (uuid.UUID, *model.DecisionConflict, error) {
-	var eventID, conflictID uuid.UUID
+	var eventID uuid.UUID
+	var attempt int
 	err := db.pool.QueryRow(ctx, `
 		WITH candidate AS (
 			SELECT n.event_id FROM conflict_notifications n
 			JOIN scored_conflicts sc ON sc.id = n.conflict_id AND sc.org_id = n.org_id
-			JOIN decisions a ON a.id = sc.decision_a_id AND a.org_id = n.org_id
-			JOIN decisions b ON b.id = sc.decision_b_id AND b.org_id = n.org_id
-			WHERE n.org_id = $1 AND n.hook_delivered_at IS NULL AND n.hook_retry_at <= now()
-			  AND sc.status = 'open' AND a.valid_to IS NULL AND b.valid_to IS NULL
-			  AND NOT EXISTS (SELECT 1 FROM conflict_notifications newer
-				WHERE newer.org_id = n.org_id AND newer.conflict_id = n.conflict_id AND newer.position > n.position)
+			JOIN decisions da ON da.id = sc.decision_a_id AND da.org_id = n.org_id
+			JOIN decisions db ON db.id = sc.decision_b_id AND db.org_id = n.org_id
+			WHERE n.org_id = $1 AND n.hook_retry_at <= now() AND `+actionableConflictHook+`
 			ORDER BY n.position LIMIT 1 FOR UPDATE OF n SKIP LOCKED
 		)
 		UPDATE conflict_notifications AS n SET hook_attempts = hook_attempts + 1,
 			hook_retry_at = now() + interval '1 minute' * least(60, 1 << least(hook_attempts,6))
 		FROM candidate WHERE n.org_id = $1 AND n.event_id = candidate.event_id
-		RETURNING n.event_id,n.conflict_id`, orgID).Scan(&eventID, &conflictID)
+		RETURNING n.event_id,n.hook_attempts`, orgID).Scan(&eventID, &attempt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return uuid.Nil, nil, nil
 	}
 	if err != nil {
 		return uuid.Nil, nil, fmt.Errorf("storage: claim conflict hook: %w", err)
 	}
-	c, err := db.GetConflict(ctx, conflictID, orgID)
+	// The lease and the read run in separate snapshots. A concurrent
+	// reopen gives the same conflict a new event ID. Never pair that
+	// newer state with an old idempotency key or an expired lease.
+	rows, err := db.pool.Query(ctx, conflictSelectBase+`
+		JOIN conflict_notifications n ON n.org_id=sc.org_id AND n.conflict_id=sc.id
+		WHERE n.org_id=$1 AND n.event_id=$2 AND n.hook_attempts=$3
+		  AND n.hook_retry_at>now() AND `+actionableConflictHook, orgID, eventID, attempt)
+	if err != nil {
+		return uuid.Nil, nil, fmt.Errorf("storage: load claimed conflict hook: %w", err)
+	}
+	defer rows.Close()
+	conflicts, err := scanConflictRows(rows)
 	if err != nil {
 		return uuid.Nil, nil, err
 	}
-	if c == nil || c.Status != "open" {
+	if len(conflicts) == 0 {
 		return uuid.Nil, nil, nil
 	}
-	return eventID, c, nil
+	return eventID, &conflicts[0], nil
 }
 
 func (db *DB) CompleteConflictHook(ctx context.Context, orgID, eventID uuid.UUID) error {

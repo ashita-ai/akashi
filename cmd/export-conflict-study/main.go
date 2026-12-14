@@ -8,6 +8,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -29,23 +30,43 @@ type options struct {
 }
 
 func main() {
-	org := flag.String("org", "", "required organization UUID")
-	projects := flag.String("projects", "", "required comma-separated authorized project names")
-	out := flag.String("out", "", "new private JSON file")
-	history := flag.Bool("historical", false, "only blind gold pairs, including retired historical decisions")
-	k := flag.Int("k", 20, "previous semantic neighbors per decision")
-	floor := flag.Float64("floor", 0.70, "minimum cosine similarity")
-	flag.Parse()
+	os.Exit(command(os.Args[1:], os.Stderr))
+}
+
+func command(args []string, stderr io.Writer) int {
+	flags := flag.NewFlagSet("export-conflict-study", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	org := flags.String("org", "", "required organization UUID")
+	projects := flags.String("projects", "", "required comma-separated authorized project names")
+	out := flags.String("out", "", "new private JSON file")
+	history := flags.Bool("historical", false, "only blind gold pairs, including retired historical decisions")
+	k := flags.Int("k", 20, "previous semantic neighbors per decision")
+	floor := flags.Float64("floor", 0.70, "minimum cosine similarity")
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
 	id, err := uuid.Parse(*org)
-	if err != nil || *out == "" || *projects == "" {
-		flag.Usage()
-		os.Exit(2)
+	if err != nil || strings.TrimSpace(*out) == "" || flags.NArg() != 0 {
+		flags.Usage()
+		return 2
 	}
-	cfg := options{id, strings.Split(*projects, ","), *history, *k, *floor}
+	names := strings.Split(*projects, ",")
+	for i, name := range names {
+		names[i] = strings.TrimSpace(name)
+	}
+	cfg := options{id, names, *history, *k, *floor}
+	if err := cfg.validate(); err != nil {
+		_, _ = fmt.Fprintln(stderr, err)
+		return 2
+	}
 	if err := run(cfg, *out); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
+		_, _ = fmt.Fprintln(stderr, err)
+		return 1
 	}
+	return 0
 }
 
 func run(cfg options, output string) error {
@@ -77,15 +98,19 @@ func run(cfg options, output string) error {
 	return nil
 }
 
-func snapshot(ctx context.Context, conn *pgx.Conn, cfg options) ([]byte, error) {
+func (cfg options) validate() error {
 	if len(cfg.projects) == 0 || cfg.topK < 1 || cfg.topK > 1000 || !(cfg.floor >= 0 && cfg.floor <= 1) {
-		return nil, errors.New("specify projects, k in [1,1000] and floor in [0,1]")
+		return errors.New("specify projects, k in [1,1000] and floor in [0,1]")
 	}
 	for _, p := range cfg.projects {
-		if strings.TrimSpace(p) == "" || p == "*" {
-			return nil, errors.New("each project must be named explicitly")
+		if p == "" || p == "*" || p != strings.TrimSpace(p) {
+			return errors.New("each project must be named explicitly")
 		}
 	}
+	return nil
+}
+
+func snapshot(ctx context.Context, conn *pgx.Conn, cfg options) ([]byte, error) {
 	tx, err := conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return nil, err

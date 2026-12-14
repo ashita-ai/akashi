@@ -135,6 +135,31 @@ describe("ConflictDetail page", () => {
     });
   });
 
+  it("matches the queue's agent order while keeping the stored winner ID and label", async () => {
+    const user = userEvent.setup();
+    const pair = makeConflictDetail({
+      agent_a: "platform", agent_b: "infrastructure",
+      outcome_a: "Use 5 minutes", outcome_b: "Use 30 minutes",
+      recommendation: { suggested_winner: "dec-b", confidence: 0.7, reasons: ["B is more recent"] },
+    });
+    const writes: unknown[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
+      if (init?.method === "PATCH") writes.push(JSON.parse(String(init.body)));
+      return Response.json({ data: pair });
+    }));
+    renderDetail("c-detail-1");
+    expect(await screen.findByText("Akashi suggests side B")).toBeVisible();
+    const links = screen.getAllByRole("link", { name: "View decision" });
+    expect(links[0]).toHaveAttribute("href", "/decisions/run-b");
+    const choices = screen.getAllByRole("button", { name: /Side [AB]/ });
+    expect(choices[0]).toHaveTextContent(/Side B.*infrastructure.*30 minutes/);
+    await user.click(choices[0]!);
+    await user.click(screen.getByRole("button", { name: "Resolve" }));
+    await waitFor(() => expect(writes).toEqual([
+      expect.objectContaining({ winning_decision_id: "dec-b", cascade: false }),
+    ]));
+  });
+
   it.each([false, true])("reviews the winner before saving with cascade=%s", async (cascade) => {
     const user = userEvent.setup();
     const detail = makeConflictDetail({

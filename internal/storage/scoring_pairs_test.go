@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/pgvector/pgvector-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -182,4 +183,47 @@ func testScoringReplay(t *testing.T, pair storage.ScoringPair) {
 	require.NoError(t, err)
 	require.NotNil(t, next)
 	require.Equal(t, 1, next.Attempts)
+}
+
+func TestErasedDecisionRejectsLateScoringWork(t *testing.T) {
+	ctx := t.Context()
+	pair := createScoringPair(t)
+	_, err := testDB.EraseDecision(ctx, pair.OrgID, pair.SourceID, "test", "admin", nil)
+	require.NoError(t, err)
+	_, err = testDB.GetDecisionForScoring(ctx, pair.SourceID, pair.OrgID)
+	assert.ErrorIs(t, err, storage.ErrNotFound)
+	claim, err := testDB.BeginScoringPair(ctx, pair, false, 0)
+	require.NoError(t, err)
+	assert.Nil(t, claim, "an erased decision must not start a paid validation")
+	id, inserted, err := testDB.UpsertScoredConflict(ctx, model.DecisionConflict{
+		OrgID: pair.OrgID, ConflictKind: model.ConflictKindCrossAgent,
+		DecisionAID: pair.SourceID, DecisionBID: pair.CandidateID,
+		AgentA: "before-erasure", AgentB: "other", DecisionTypeA: "architecture", DecisionTypeB: "architecture",
+		OutcomeA: "pre-erasure text", OutcomeB: "other text",
+	})
+	require.NoError(t, err)
+	assert.False(t, inserted)
+	assert.Equal(t, uuid.Nil, id)
+	// A response to an embedding request made before erasure must neither
+	// restore the vectors nor cause the decision to be indexed again.
+	v := make([]float32, 1024)
+	v[0] = 1
+	vec := pgvector.NewVector(v)
+	require.NoError(t, testDB.BackfillEmbedding(ctx, pair.SourceID, pair.OrgID, vec))
+	require.NoError(t, testDB.BackfillOutcomeEmbedding(ctx, pair.SourceID, pair.OrgID, vec))
+	batch := []storage.EmbeddingBackfillItem{
+		{DecisionID: pair.SourceID, OrgID: pair.OrgID, Embedding: vec},
+		{DecisionID: pair.CandidateID, OrgID: pair.OrgID, Embedding: vec},
+	}
+	for _, write := range []func(context.Context, []storage.EmbeddingBackfillItem) (int, error){testDB.BackfillEmbeddingsBatch, testDB.BackfillOutcomeEmbeddingsBatch} {
+		n, err := write(ctx, batch)
+		require.NoError(t, err)
+		assert.Equal(t, 1, n)
+	}
+	var clear, queued bool
+	require.NoError(t, testDB.Pool().QueryRow(ctx, `SELECT embedding IS NULL AND outcome_embedding IS NULL,
+		EXISTS(SELECT 1 FROM search_outbox WHERE org_id=$1 AND decision_id=$2 AND operation='upsert')
+		FROM decisions WHERE org_id=$1 AND id=$2`, pair.OrgID, pair.SourceID).Scan(&clear, &queued))
+	assert.True(t, clear)
+	assert.False(t, queued)
 }

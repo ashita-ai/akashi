@@ -8384,7 +8384,7 @@ func TestFindRetriableClaimFailures_WithData(t *testing.T) {
 
 func TestGetConflictAnalytics_StructureValidation(t *testing.T) {
 	ctx := context.Background()
-	now := time.Now().UTC()
+	now := time.Date(2026, time.January, 9, 0, 0, 0, 0, time.UTC)
 	analytics, err := testDB.GetConflictAnalytics(ctx, uuid.Nil, storage.ConflictAnalyticsFilters{
 		From: now.Add(-7 * 24 * time.Hour),
 		To:   now,
@@ -8394,7 +8394,7 @@ func TestGetConflictAnalytics_StructureValidation(t *testing.T) {
 	assert.NotNil(t, analytics.ByDecisionType)
 	assert.NotNil(t, analytics.BySeverity)
 	assert.NotNil(t, analytics.Trend)
-	assert.Len(t, analytics.Trend, 7, "should have one trend point per day")
+	assert.Len(t, analytics.Trend, 7, "should have one trend point per day ending at exclusive midnight")
 }
 
 // ---------------------------------------------------------------------------
@@ -10909,7 +10909,7 @@ func TestGetConflictAnalytics_WithScoredConflict(t *testing.T) {
 	sig := 0.70
 	sev := "high"
 	cat := "factual"
-	_, err = testDB.InsertScoredConflict(ctx, model.DecisionConflict{
+	conflictID, err := testDB.InsertScoredConflict(ctx, model.DecisionConflict{
 		ConflictKind:      model.ConflictKindCrossAgent,
 		DecisionAID:       dA.ID,
 		DecisionBID:       dB.ID,
@@ -10929,15 +10929,31 @@ func TestGetConflictAnalytics_WithScoredConflict(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	// Query analytics for the org with a time range that includes now.
-	// The trend query uses generate_series(from::date, (to::date - '1 day')::date, '1 day'),
-	// so from and to must span at least 2 calendar days to produce rows.
-	now := time.Now().UTC()
+	// A conflict detected immediately before UTC midnight and resolved
+	// just after it belongs on different dates, even for offset inputs.
+	midnight := time.Date(2026, time.January, 2, 0, 0, 0, 0, time.UTC)
+	_, err = testDB.Pool().Exec(ctx, `UPDATE scored_conflicts
+		SET detected_at=$3, resolved_at=$4, status='resolved', resolved_by='reviewer'
+		WHERE org_id=$1 AND id=$2`, uuid.Nil, conflictID, midnight.Add(-time.Minute), midnight.Add(time.Minute))
+	require.NoError(t, err)
+	start := midnight.Add(-time.Hour).In(time.FixedZone("offset", 3*3600))
 	analytics, err := testDB.GetConflictAnalytics(ctx, uuid.Nil, storage.ConflictAnalyticsFilters{
-		From: now.Add(-24 * time.Hour),
-		To:   now.Add(24 * time.Hour),
+		From: start, To: midnight.Add(time.Hour), DecisionType: &decType,
 	})
 	require.NoError(t, err)
+	assert.Equal(t, []model.ConflictTrendPoint{
+		{Date: "2026-01-01", Detected: 1}, {Date: "2026-01-02", Resolved: 1},
+	}, analytics.Trend)
+	sameDay, err := testDB.GetConflictAnalytics(ctx, uuid.Nil, storage.ConflictAnalyticsFilters{
+		From: midnight.Add(time.Second), To: midnight.Add(2 * time.Minute), DecisionType: &decType,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []model.ConflictTrendPoint{{Date: "2026-01-02", Resolved: 1}}, sameDay.Trend)
+	untilMidnight, err := testDB.GetConflictAnalytics(ctx, uuid.Nil, storage.ConflictAnalyticsFilters{
+		From: start, To: midnight, DecisionType: &decType,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []model.ConflictTrendPoint{{Date: "2026-01-01", Detected: 1}}, untilMidnight.Trend)
 
 	// Summary should reflect at least the one conflict we inserted.
 	assert.GreaterOrEqual(t, analytics.Summary.TotalDetected, 1)

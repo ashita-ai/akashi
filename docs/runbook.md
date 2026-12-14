@@ -560,9 +560,11 @@ PostgreSQL records each new open conflict or reopening and sends a wakeup in the
 
 A new `GET /v1/subscribe` stream starts at the current head with an `id:` checkpoint. Save the last complete SSE frame's ID and supply it as `Last-Event-ID` when reconnecting to any instance sharing the database. Each `akashi_conflicts` frame carries the same UUID in `id:` and the JSON `event_id`. Use that UUID for deduplication. Reopening the same conflict produces a fresh UUID. Keep the checkpoint separate for each identity. Replay checks the current organization and both agents' grants. Decision events are live only.
 
-A 15-second heartbeat catches missed wakeups. The journal keeps up to 30 days of alerts under normal cleanup, and removing a conflict removes its events. An expired or unknown checkpoint yields `akashi_resync`. Refresh cached data from the API and continue from the new checkpoint. Replayed alerts describe past openings, so check current status before acting.
+A 15-second heartbeat catches missed wakeups. The journal keeps up to 30 days of alerts under normal cleanup, and removing a conflict removes its events. An expired, malformed or unknown checkpoint yields `akashi_resync` with the current head as its ID. Refresh cached data from the API and continue from the new checkpoint. Replayed alerts describe past openings, so check current status before acting.
 
-In-process `OnConflictDetected` hooks share a durable lease per event. Failed calls retry after one minute with exponential backoff up to one hour while the conflict is actionable and retained. All registered hooks must succeed for acknowledgment. Register the same handlers on each worker and use `akashi.ConflictEventID(ctx)` as an idempotency key for side effects. If a process stops after a side effect and before acknowledgment, another worker can retry that UUID.
+In-process `OnConflictDetected` hooks share a durable lease per event. Register the same handlers on each worker. Before dispatch, the worker checks that the conflict is still open, the event is its latest opening, and both decisions remain active and unerased. A reopening gets a new lease and event ID.
+
+The worker attempts each callback even if an earlier callback returns an error or panics. It acknowledges the event only when all callbacks succeed. A failed attempt or interrupted acknowledgment can cause **every callback** to run again, including those that succeeded. Retries start after one minute with exponential backoff up to one hour while the event remains eligible and retained. Deduplicate each side effect using the destination and `akashi.ConflictEventID(ctx)`.
 
 Run the disposable regression journeys with Docker available for the full build. The full test launches TimescaleDB and Qdrant, uses a deterministic validator, and checks authenticated HTTP requests and live SSE IDs. Lite invokes the MCP tools against a temporary SQLite database. Both builds check audit records, review, history, recurrence and project isolation.
 
@@ -785,8 +787,9 @@ The startup transaction clears eligible open conflicts, resets all decision
 discovery marks and clears the active scorer version’s pair ledger across
 **all organizations**. This also resets exhausted and scheduled work for
 that version. The window limits rediscovery only. Older open conflicts can
-disappear until discovery reaches them again. Reviewed resolutions, false
-positives, gold labels and other scorer versions’ ledgers remain intact.
+disappear until discovery reaches them again. The reset preserves binding
+conflicts, reviewed resolutions, false positives, adjudication and gold labels,
+and other scorer versions’ ledgers.
 Disable `AKASHI_FORCE_CONFLICT_RESCORE` after that restart. Each additional
 restart with the flag enabled can incur fresh validation charges.
 

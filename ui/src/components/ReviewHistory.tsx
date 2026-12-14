@@ -1,3 +1,4 @@
+import { ActionError } from "@/components/ActionError";
 import { refreshAfterReview } from "@/lib/reviews";
 import { useEffect, useState } from "react";
 import { Link, useLocation } from "react-router";
@@ -33,17 +34,17 @@ function Undo({ review }: { review: ReviewRecord }) {
     return <span className="text-xs text-muted-foreground">Updated since review</span>;
   }
   if (!confirm) {
-    return <Button size="sm" variant="outline" onClick={() => setConfirm(true)}><Undo2 className="size-3.5" /> Undo</Button>;
+    return <Button size="sm" variant="outline" aria-describedby={`review-link-${review.id}`} onClick={() => setConfirm(true)}><Undo2 className="size-3.5" /> Undo</Button>;
   }
   return (
     <div className="max-w-xs space-y-2 text-xs">
       <p>{review.synthesis
         ? `Retract the synthesis${review.mode === "replace" ? ", restore both originals" : ""} and reopen the full batch? Later edits will block undo.`
         : "Reopen unchanged conflicts? Later edits and independent labels will be preserved."}</p>
-      {mutation.error && <p role="alert" className="text-destructive">{mutation.error.message}</p>}
+      {mutation.error && <ActionError message={mutation.error.message} />}
       <div className="flex gap-2">
         <Button size="sm" disabled={mutation.isPending} onClick={() => mutation.mutate()}>Confirm undo</Button>
-        <Button size="sm" variant="ghost" disabled={mutation.isPending} onClick={() => setConfirm(false)}>Cancel</Button>
+        <Button size="sm" variant="ghost" disabled={mutation.isPending} onClick={() => { mutation.reset(); setConfirm(false); }}>Cancel</Button>
       </div>
     </div>
   );
@@ -134,8 +135,9 @@ export function ReviewHistory() {
         {records.map((r) => (
           <div key={r.id} id={`review-${r.id}`} tabIndex={-1} className="flex scroll-mt-4 flex-wrap items-center justify-between gap-3 px-4 py-4 target:bg-primary/5 target:ring-1 target:ring-inset target:ring-primary/40">
             <div className="min-w-0 flex-1 space-y-1.5">
-              <Link to={`/conflicts/${r.conflict_id}`} state={{ queue: search }} className="block text-sm font-medium hover:underline [overflow-wrap:anywhere]">
-                {r.question || `Conflict #${r.conflict_id.slice(0, 8)}`}
+              <Link id={`review-link-${r.id}`} to={`/conflicts/${r.conflict_id}`} state={{ queue: search }} className="block text-sm font-medium hover:underline [overflow-wrap:anywhere]">
+                {r.question || "Conflict"}
+                <span className="ml-2 font-mono text-xs text-muted-foreground">#{r.conflict_id.slice(0, 8)}</span>
               </Link>
               <div className="flex flex-wrap items-center gap-2 text-sm font-medium">
                 <Badge variant={r.mode === "dismiss" || r.undone_at ? "outline" : "success"}>{names[r.mode]}</Badge>

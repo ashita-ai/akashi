@@ -1,11 +1,12 @@
-import { FALSE_POSITIVE_LABEL_OPTIONS, refreshAfterReview } from "@/lib/reviews";
+import { ActionError } from "@/components/ActionError";
+import { displaySides, FALSE_POSITIVE_LABEL_OPTIONS, refreshAfterReview } from "@/lib/reviews";
 import { ReviewReceipt } from "@/components/ReviewHistory";
 import { useReview, ReviewImpact } from "@/components/ReviewImpact";
 import { ConflictWinner, type WinnerChoice } from "@/components/ConflictWinner";
 import { useLocation, useParams, Link } from "react-router";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { getConflictDetail, patchConflict, ApiError } from "@/lib/api";
-import type { FalsePositiveLabel } from "@/types/api";
+import type { DecisionConflict, FalsePositiveLabel } from "@/types/api";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge, decisionTypeBadgeVariant } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -30,29 +31,22 @@ const statusConfig: Record<string, { label: string; variant: "default" | "second
   false_positive: { label: "False Positive", variant: "secondary" },
 };
 
-function DecisionSide({
-  label,
-  agent,
-  outcome,
-  project,
-  claim,
-  reasoning,
-  confidence,
-  decidedAt,
-  runId,
-  isWinner,
-}: {
-  label: string;
-  agent: string;
-  outcome: string;
-  project?: string;
-  claim?: string;
-  reasoning: string | null;
-  confidence: number;
-  decidedAt: string;
-  runId: string | null;
-  isWinner: boolean;
+function DecisionSide({ conflict, side, queue }: {
+  conflict: DecisionConflict;
+  side: "a" | "b";
+  queue: string;
 }) {
+  const label = `Side ${side.toUpperCase()}`;
+  const agent = conflict[`agent_${side}`];
+  const project = conflict[`project_${side}`];
+  const outcome = conflict[`outcome_${side}`];
+  const claim = conflict[`claim_text_${side}`];
+  const reasoning = conflict[`reasoning_${side}`];
+  const confidence = conflict[`confidence_${side}`];
+  const decidedAt = conflict[`decided_at_${side}`];
+  const runId = conflict[`run_${side}`];
+  const decision = conflict[`decision_${side}_id`];
+  const isWinner = conflict.winning_decision_id === decision;
   return (
     <Card className={isWinner ? "ring-1 ring-emerald-500/50" : ""}>
       <CardHeader className="pb-2">
@@ -90,7 +84,7 @@ function DecisionSide({
         <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
           <span>{formatDate(decidedAt)}</span>
           {runId && (
-            <Link to={`/decisions/${runId}`} className="text-primary hover:underline">
+            <Link to={`/decisions/${runId}`} state={{ conflictId: conflict.id, queue, decision }} className="text-primary hover:underline">
               View decision
             </Link>
           )}
@@ -125,6 +119,7 @@ function ConflictReview({ conflictId }: { conflictId: string }) {
 
   const review = useReview(conflict?.status === "open" && !reconcileOpen ? conflict.id : undefined, resolveWinner);
   const resolveMutation = useMutation({
+    onMutate: () => setResolveError(null),
     mutationFn: (params: {
       status: string;
       resolution_note?: string;
@@ -184,8 +179,7 @@ function ConflictReview({ conflictId }: { conflictId: string }) {
   const rec = conflict.recommendation;
   const statusCfg = statusConfig[conflict.status] ?? { label: conflict.status, variant: "outline" as const };
   const isOpen = conflict.status === "open";
-  const winnerA = conflict.winning_decision_id === conflict.decision_a_id;
-  const winnerB = conflict.winning_decision_id === conflict.decision_b_id;
+  const [first, second] = displaySides(conflict);
 
   return (
     <div className="space-y-6 animate-page [overflow-wrap:anywhere]">
@@ -200,9 +194,9 @@ function ConflictReview({ conflictId }: { conflictId: string }) {
             <div className="flex items-center gap-2 flex-wrap">
               <Badge variant={statusCfg.variant}>{statusCfg.label}</Badge>
               <SeverityBadge severity={conflict.severity} />
-              <span className="font-semibold">{conflict.agent_a}</span>
+              <span className="font-semibold">{conflict[`agent_${first}`]}</span>
               <Swords className="h-3.5 w-3.5 text-muted-foreground/40" />
-              <span className="font-semibold">{conflict.agent_b}</span>
+              <span className="font-semibold">{conflict[`agent_${second}`]}</span>
               <Badge variant={decisionTypeBadgeVariant(conflict.decision_type)} className="font-mono text-xs">
                 {conflict.decision_type}
               </Badge>
@@ -254,7 +248,10 @@ function ConflictReview({ conflictId }: { conflictId: string }) {
               </div>
             )}
             {conflict.explanation && (
-              <p className="text-sm leading-relaxed text-foreground/90">{conflict.explanation}</p>
+              <p className="text-sm leading-relaxed text-foreground/90">
+                {!isOpen && <span className="font-medium">At detection · </span>}
+                {conflict.explanation}
+              </p>
             )}
           </CardContent>
         </Card>
@@ -262,33 +259,11 @@ function ConflictReview({ conflictId }: { conflictId: string }) {
 
       {/* Side-by-side decisions */}
       <div className="grid grid-cols-1 md:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] gap-4 items-start">
-        <DecisionSide
-          label="Side A"
-          agent={conflict.agent_a}
-          outcome={conflict.outcome_a}
-          claim={conflict.claim_text_a}
-          project={conflict.project_a}
-          reasoning={conflict.reasoning_a}
-          confidence={conflict.confidence_a}
-          decidedAt={conflict.decided_at_a}
-          runId={conflict.run_a}
-          isWinner={winnerA}
-        />
+        <DecisionSide conflict={conflict} side={first} queue={queue.search} />
         <div className="hidden md:flex items-center justify-center self-center">
           <span className="text-xs font-medium text-muted-foreground px-2">vs</span>
         </div>
-        <DecisionSide
-          label="Side B"
-          agent={conflict.agent_b}
-          outcome={conflict.outcome_b}
-          claim={conflict.claim_text_b}
-          project={conflict.project_b}
-          reasoning={conflict.reasoning_b}
-          confidence={conflict.confidence_b}
-          decidedAt={conflict.decided_at_b}
-          runId={conflict.run_b}
-          isWinner={winnerB}
-        />
+        <DecisionSide conflict={conflict} side={second} queue={queue.search} />
       </div>
 
       <ReviewReceipt batch={isOpen ? undefined : savedBatch} />
@@ -365,7 +340,7 @@ function ConflictReview({ conflictId }: { conflictId: string }) {
                 />
               </div>
               {resolveError && (
-                <p role="alert" className="text-xs text-destructive">{resolveError}</p>
+                <ActionError key={resolveMutation.submittedAt} message={resolveError} />
               )}
               <div className="flex flex-wrap gap-2">
                 <Button
@@ -380,7 +355,7 @@ function ConflictReview({ conflictId }: { conflictId: string }) {
                   disabled={resolveMutation.isPending || !review.ready}
                 >
                   <CheckCircle2 className="h-3 w-3 mr-1" />
-                  Resolve
+                  {resolveMutation.isPending && resolveMutation.variables?.status === "resolved" ? "Resolving…" : "Resolve"}
                 </Button>
                 <Button
                   variant="secondary"
@@ -404,7 +379,7 @@ function ConflictReview({ conflictId }: { conflictId: string }) {
                   disabled={resolveMutation.isPending}
                 >
                   <XCircle className="h-3 w-3 mr-1" />
-                  False Positive
+                  {resolveMutation.isPending && resolveMutation.variables?.status === "false_positive" ? "Dismissing…" : "False Positive"}
                 </Button>
               </div>
             </fieldset>

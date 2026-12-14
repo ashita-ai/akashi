@@ -142,6 +142,7 @@ export async function queryDecisions(
   });
   return {
     decisions: env.data,
+    has_more: env.has_more,
     total: env.total,
     count: env.data.length,
     limit: env.limit,
@@ -169,6 +170,7 @@ export async function getRecentDecisions(params?: {
   );
   return {
     decisions: env.data,
+    has_more: env.has_more,
     total: env.total,
     count: env.data.length,
     limit: env.limit,

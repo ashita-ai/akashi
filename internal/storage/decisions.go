@@ -54,6 +54,24 @@ func queueSearchOutbox(ctx context.Context, exec pgxExecer, decisionID, orgID uu
 	return err
 }
 
+// Replace both pending operations, allocating a fresh work ID so a worker
+// acknowledging a previously leased operation cannot delete the new intent.
+// A worker may already have sent a request to Qdrant. Respect its 60-second
+// lease before publishing the inverse operation, ignoring longer retry delays.
+func replaceSearchOutboxIntent(ctx context.Context, tx pgx.Tx, id, org uuid.UUID, op string) error {
+	_, err := tx.Exec(ctx, `
+		WITH replaced AS (
+			DELETE FROM search_outbox WHERE org_id=$1 AND decision_id=$2
+			RETURNING locked_until
+		)
+		INSERT INTO search_outbox(org_id,decision_id,operation,locked_until)
+		SELECT d.org_id,d.id,$3,(SELECT least(max(locked_until),now()+interval '60 seconds')
+			FROM replaced HAVING max(locked_until)>now())
+		FROM decisions d WHERE d.org_id=$1 AND d.id=$2
+		  AND ($3='delete' OR (d.valid_to IS NULL AND d.embedding IS NOT NULL))`, org, id, op)
+	return err
+}
+
 // CreateDecision inserts a decision and queues a search outbox entry if the
 // decision has an embedding. Both writes happen atomically in a single transaction.
 //
@@ -463,8 +481,9 @@ func (db *DB) EraseDecision(
 			return fmt.Errorf("storage: scrub claims: %w", err)
 		}
 
-		// Queue search index deletion.
-		if err := queueSearchOutbox(ctx, tx, decisionID, orgID, "delete"); err != nil {
+		// A pre-erasure indexing job may already be leased. Replace the
+		// obsolete upsert and let any in-flight request finish before deletion.
+		if err := replaceSearchOutboxIntent(ctx, tx, decisionID, orgID, "delete"); err != nil {
 			return fmt.Errorf("storage: queue search outbox delete in erasure: %w", err)
 		}
 

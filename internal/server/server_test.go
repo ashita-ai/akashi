@@ -4083,8 +4083,16 @@ func TestConflictAnalytics(t *testing.T) {
 		assert.NotNil(t, analytics.BySeverity)
 		assert.NotNil(t, analytics.ByDecisionType)
 		assert.NotNil(t, analytics.Trend)
-		// Trend should have 7 entries for a 7d period (one per day).
-		assert.Len(t, analytics.Trend, 7)
+		// Include both partial UTC dates of a rolling window.
+		first := analytics.Period.Start.UTC().Truncate(24 * time.Hour)
+		last := analytics.Period.End.UTC().Truncate(time.Microsecond).Add(-time.Microsecond).Truncate(24 * time.Hour)
+		require.Len(t, analytics.Trend, int(last.Sub(first)/(24*time.Hour))+1)
+		assert.Equal(t, last.Format(time.DateOnly), analytics.Trend[len(analytics.Trend)-1].Date)
+		total := 0
+		for _, point := range analytics.Trend {
+			total += point.Detected
+		}
+		assert.Equal(t, analytics.Summary.TotalDetected, total)
 	})
 
 	t.Run("explicit from/to", func(t *testing.T) {

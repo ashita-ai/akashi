@@ -1,3 +1,4 @@
+import userEvent from "@testing-library/user-event";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { screen, waitFor } from "@testing-library/react";
 import { renderWithProviders } from "@/test/test-utils";
@@ -51,6 +52,58 @@ describe("Dashboard", () => {
     expect(screen.getByText("Active Agents")).toBeInTheDocument();
     expect(screen.getByText("Open Conflicts")).toBeInTheDocument();
     expect(screen.getByText("Trace Health")).toBeInTheDocument();
+  });
+
+  it("shows one-day trends and sub-minute resolution times without requiring hover", async () => {
+    const date = "2026-01-04";
+    mockFetchResponses({
+      "/v1/query": {
+        data: [{ created_at: date, decision_type: "test", agent_id: "test-agent", completeness_score: 0.49 }],
+        total: 1,
+      },
+      "/v1/decisions/recent": { data: [] },
+      "/v1/conflicts/analytics": {
+        data: { summary: { mean_time_to_resolution_hours: 0.005 }, trend: [{ date, detected: 3, resolved: 2 }] },
+      },
+    });
+    renderWithProviders(<Dashboard />);
+    expect(await screen.findByText("49% complete")).toBeVisible();
+    expect(screen.getByText("1 decision")).toBeVisible();
+    expect(screen.getByText("3 detected · 2 resolved")).toBeVisible();
+    expect(screen.getByText("18s")).toBeVisible();
+    expect(screen.getByRole("link", { name: "Open Conflicts" })).toHaveAttribute("href", "/conflicts");
+  });
+
+  it("distinguishes a failed dashboard from empty history and supports retry", async () => {
+    const user = userEvent.setup();
+    let available = false;
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (!available) return new Response(null, { status: 503 });
+      if (url.includes("/analytics")) return Response.json({ data: {
+        summary: {}, trend: [
+          { date: "2026-01-04", detected: 0, resolved: 0 },
+          { date: "2026-01-05", detected: 0, resolved: 0 },
+        ],
+      } });
+      if (url.includes("trace-health")) return Response.json({ data: { conflicts: { open_groups: 0 } } });
+      return Response.json({ data: [], total: 0 });
+    }));
+    renderWithProviders(<Dashboard />);
+    expect(await screen.findByRole("alert")).toHaveTextContent(/data is unavailable/);
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("recent decisions"));
+    expect(screen.queryByText("No conflicts detected.")).toBeNull();
+    expect(screen.queryByText("No decisions recorded yet.")).toBeNull();
+    expect(screen.queryByText("No agent activity yet.")).toBeNull();
+    expect(screen.queryByText("No data yet.")).toBeNull();
+    available = true;
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    expect(await screen.findByText("No detections or resolutions in these daily totals.")).toBeVisible();
+    expect(screen.getByText("No decisions recorded yet.")).toBeVisible();
+    const period = screen.getByRole("button", { name: "7d" });
+    expect(period).toHaveAttribute("aria-pressed", "false");
+    await user.click(period);
+    expect(period).toHaveAttribute("aria-pressed", "true");
   });
 
   it("displays decision count from API", async () => {

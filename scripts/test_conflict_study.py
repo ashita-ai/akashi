@@ -255,6 +255,61 @@ print(json.dumps({"result":"other","cost_usd":0.2}))
             encoded = base64.b64encode(hashlib.sha256(block.encode()).digest()).decode()
             self.assertIn(f"{tag}-src 'sha256-{encoded}'", policy)
 
+    def test_lite_history_windows_exclude_lineage_before_limits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "lite.db"
+            org = str(uuid.UUID(int=0))
+            db = sqlite3.connect(path)
+            db.executescript("""
+                CREATE TABLE decisions(id,org_id,project,valid_from,valid_to,decision_type,outcome,supersedes_id);
+                CREATE TABLE decision_supersedes(org_id,superseding_id,superseded_id,relationship);
+                CREATE TABLE scored_conflicts(org_id,decision_a_id,decision_b_id,scoring_method);
+            """)
+            db.executemany(
+                "INSERT INTO decisions VALUES(?,?,'red',?,NULL,'policy','Keep audit logs',NULL)",
+                [(f"d{i:03d}", org, i) for i in range(181)],
+            )
+            db.executemany(
+                "INSERT INTO decisions VALUES(?,?,?,?,?,?,?,?)",
+                [
+                    ("bridge", org, "red", 181, 182, "policy", "retired", "d176"),
+                    ("short", org, "red", 182, None, "policy", "Do not keep audit logs", "d175"),
+                    ("long", org, "red", 183, None, "policy", "é" * 257, None),
+                    ("review", org, "red", 184, None, "review", "Enable TLS", None),
+                    ("private", org, "blue", 185, None, "policy", "secret", None),
+                ],
+            )
+            db.executemany(
+                "INSERT INTO decision_supersedes VALUES(?,?,?,?)",
+                [
+                    (org, "short", "bridge", "supersedes"),
+                    (org, "short", "d177", "suggested"),
+                    (org, "d178", "d175", "supersedes"),  # sibling, still eligible
+                    ("another", "short", "d179", "supersedes"),
+                ],
+            )
+            db.execute("INSERT INTO scored_conflicts VALUES(?,'short','d000','text_claims')", (org,))
+            db.commit()
+            db.close()
+
+            snapshot = study.lite_snapshot(path, org, "red")
+            docs = {d["id"]: d for d in snapshot["decisions"]}
+            self.assertNotIn("secret", json.dumps(snapshot))
+            self.assertNotIn("bridge", docs)
+            expected = [f"d{i:03d}" for i in range(180, 0, -1) if i not in (175, 176)]
+            self.assertEqual(expected, docs["short"]["neighbors"])
+            self.assertEqual(50, len(docs["long"]["neighbors"]))
+            self.assertFalse(docs["review"]["neighbors"])
+            rows = []
+            for _, ids, row in study.population(snapshot, docs, "shadow", ["red"]):
+                if ids[-1] == "short":
+                    rows.append(dict(row, id=ids[0]))
+            result = study.replay(rows, {}, 0)
+            self.assertEqual("alert", result["d000"][0])  # recorded hit outside the window
+            self.assertEqual("older_window_estimate", result["d001"][0])
+            self.assertEqual("text_filter", result["d177"][0])
+            self.assertEqual("retrieval", result["d175"][0])
+
     def test_lite_read_only(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "lite.db"

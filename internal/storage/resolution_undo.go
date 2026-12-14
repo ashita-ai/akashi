@@ -176,7 +176,7 @@ func undoSynthesis(ctx context.Context, tx pgx.Tx, org, batch, synthesis uuid.UU
 			return ErrReviewChanged
 		}
 		for _, id := range retired {
-			if err := replaceReviewIndexWork(ctx, tx, id, org, "upsert"); err != nil {
+			if err := replaceSearchOutboxIntent(ctx, tx, id, org, "upsert"); err != nil {
 				return err
 			}
 		}
@@ -184,30 +184,12 @@ func undoSynthesis(ctx context.Context, tx pgx.Tx, org, batch, synthesis uuid.UU
 	if _, err := tx.Exec(ctx, "UPDATE decisions SET valid_to=now() WHERE org_id=$1 AND id=$2 AND valid_to IS NULL", org, synthesis); err != nil {
 		return err
 	}
-	if err := replaceReviewIndexWork(ctx, tx, synthesis, org, "delete"); err != nil {
+	if err := replaceSearchOutboxIntent(ctx, tx, synthesis, org, "delete"); err != nil {
 		return err
 	}
 	_, err = tx.Exec(ctx, `
 		INSERT INTO agent_events(id,run_id,org_id,event_type,sequence_num,occurred_at,agent_id,payload,created_at)
 		VALUES($1,$2,$3,$4,nextval('event_sequence_num_seq'),now(),$5,$6,now())`, uuid.New(), run, org, string(model.EventDecisionRetracted), actor, map[string]any{"decision_id": synthesis, "retracted_by": actor, "restored_decisions": retired, "resolution_batch_id": batch})
-	return err
-}
-
-// Replace both pending operations, allocating a fresh work ID so a worker
-// acknowledging a previously leased operation cannot delete the new intent.
-// A worker may already have sent a request to Qdrant. Respect its 60-second
-// lease before publishing the inverse operation, ignoring longer retry delays.
-func replaceReviewIndexWork(ctx context.Context, tx pgx.Tx, id, org uuid.UUID, op string) error {
-	_, err := tx.Exec(ctx, `
-		WITH replaced AS (
-			DELETE FROM search_outbox WHERE org_id=$1 AND decision_id=$2
-			RETURNING locked_until
-		)
-		INSERT INTO search_outbox(org_id,decision_id,operation,locked_until)
-		SELECT d.org_id,d.id,$3,(SELECT least(max(locked_until),now()+interval '60 seconds')
-			FROM replaced HAVING max(locked_until)>now())
-		FROM decisions d WHERE d.org_id=$1 AND d.id=$2
-		  AND ($3='delete' OR (d.valid_to IS NULL AND d.embedding IS NOT NULL))`, org, id, op)
 	return err
 }
 

@@ -67,4 +67,19 @@ func TestConflictReplayAfterRestart(t *testing.T) {
 	require.Contains(t, other, "event: akashi_resync")
 	restricted := connect(cursor, &auth.Claims{AgentID: "unrelated", Role: model.RoleAgent})
 	require.NotContains(t, restricted, "event: akashi_conflicts")
+
+	// A stale client must refresh its snapshot instead of silently missing
+	// the expired range or replaying a misleading partial history.
+	_, err = testDB.Pool().Exec(t.Context(), `UPDATE conflict_notifications
+		SET created_at=now()-interval '31 days' WHERE org_id=$1 AND event_id=$2`, uuid.Nil, next)
+	require.NoError(t, err)
+	require.NoError(t, testDB.PruneConflictNotifications(t.Context(), uuid.Nil))
+	for _, invalid := range []string{next, "malformed-cursor"} {
+		require.Equal(t, "id: "+last+"\nevent: akashi_resync\ndata: {}\n\n", connect(invalid, admin))
+	}
+	_, _, fresh := seedConflict(t)
+	continued := connect(last, admin)
+	require.Equal(t, 1, strings.Count(continued, "event: akashi_conflicts"))
+	require.Contains(t, continued, fresh.String())
+	require.NotContains(t, continued, b.String())
 }

@@ -481,6 +481,23 @@ func (db *DB) InsertScoredConflict(ctx context.Context, c model.DecisionConflict
 // If either decision retired during validation the verdict is obsolete, so
 // return a nil UUID and no error. Retrying the same verdict cannot help.
 func (db *DB) UpsertScoredConflict(ctx context.Context, c model.DecisionConflict) (uuid.UUID, bool, error) {
+	var id uuid.UUID
+	var inserted bool
+	err := db.WithTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		current, err := scoringPairCurrent(ctx, tx, c.OrgID, c.DecisionAID, c.DecisionBID)
+		if err != nil || !current {
+			return err
+		}
+		id, inserted, err = upsertScoredConflictTx(ctx, tx, c)
+		return err
+	})
+	if err != nil {
+		return uuid.Nil, false, err
+	}
+	return id, inserted, nil
+}
+
+func upsertScoredConflictTx(ctx context.Context, tx pgx.Tx, c model.DecisionConflict) (uuid.UUID, bool, error) {
 	da, dbID := c.DecisionAID, c.DecisionBID
 	agentA, agentB := c.AgentA, c.AgentB
 	typeA, typeB := c.DecisionTypeA, c.DecisionTypeB
@@ -537,18 +554,9 @@ func (db *DB) UpsertScoredConflict(ctx context.Context, c model.DecisionConflict
 
 	// Both topic-aware and fallback scoring use the same guarded upsert.
 	// Group timestamps and reopening counts advance only on first detection.
-	// Lock the live pair in canonical order through the write. A revision
-	// that gets there first prevents insertion. One that waits for this
-	// statement can close the newly inserted conflict in its transaction.
-	var id *uuid.UUID
+	var id uuid.UUID
 	var inserted bool
-	err := db.pool.QueryRow(ctx, `WITH live AS (
-		     SELECT id FROM decisions
-		     WHERE org_id = $3 AND id IN ($1, $2) AND valid_to IS NULL
-		     ORDER BY id FOR SHARE
-		 ), eligible AS (
-		     SELECT 1 FROM live HAVING count(*) = 2
-		 ), existing AS (
+	err := tx.QueryRow(ctx, `WITH existing AS (
 		     SELECT id FROM conflict_groups
 		     WHERE org_id = $3 AND (
 		         id = $32::uuid OR
@@ -561,7 +569,6 @@ func (db *DB) UpsertScoredConflict(ctx context.Context, c model.DecisionConflict
 		     INSERT INTO conflict_groups
 		         (org_id, agent_a, agent_b, conflict_kind, decision_type, group_topic, first_detected_at, times_reopened)
 		     SELECT $3, $29, $30, $4, $31, $23, $25, ($24::uuid IS NOT NULL)::int
-		     FROM eligible
 		     WHERE $32 IS NULL AND NOT EXISTS (SELECT 1 FROM existing)
 		     RETURNING id
 		 ), grp AS (
@@ -580,7 +587,7 @@ func (db *DB) UpsertScoredConflict(ctx context.Context, c model.DecisionConflict
 		        $11, $12, $13, $14, $15, $16, $17, $18, $19, $20,
 		        $21, $22, grp.id, $24,
 		        $26, $27, $28
-		 FROM grp CROSS JOIN eligible
+		 FROM grp
 		 ON CONFLICT (decision_a_id, decision_b_id) DO UPDATE SET
 		     topic_similarity      = EXCLUDED.topic_similarity,
 		     outcome_divergence    = EXCLUDED.outcome_divergence,
@@ -610,9 +617,7 @@ func (db *DB) UpsertScoredConflict(ctx context.Context, c model.DecisionConflict
 		     FROM written w
 		     WHERE w.inserted AND cg.id = w.group_id AND cg.org_id = $3
 		 )
-		 SELECT id, inserted FROM written
-		 UNION ALL
-		 SELECT NULL::uuid, false WHERE NOT EXISTS (SELECT 1 FROM eligible)`,
+		 SELECT id, inserted FROM written`,
 		da, dbID, c.OrgID, string(c.ConflictKind),
 		agentA, agentB, typeA, typeB, outcomeA, outcomeB,
 		topicSim, outcomeDiv, sig, method, c.Explanation,
@@ -624,7 +629,7 @@ func (db *DB) UpsertScoredConflict(ctx context.Context, c model.DecisionConflict
 	if errors.Is(err, pgx.ErrNoRows) {
 		// A terminal decision or a declared binding blocked the update.
 		// Read the ID in a new snapshot in case a concurrent insert won.
-		err = db.pool.QueryRow(ctx,
+		err = tx.QueryRow(ctx,
 			`SELECT id FROM scored_conflicts WHERE decision_a_id = $1 AND decision_b_id = $2 AND org_id = $3`,
 			da, dbID, c.OrgID,
 		).Scan(&id)
@@ -632,10 +637,7 @@ func (db *DB) UpsertScoredConflict(ctx context.Context, c model.DecisionConflict
 	if err != nil {
 		return uuid.Nil, false, fmt.Errorf("storage: upsert scored conflict: %w", err)
 	}
-	if id == nil {
-		return uuid.Nil, false, nil
-	}
-	return *id, inserted, nil
+	return id, inserted, nil
 }
 
 // AutoResolveSupersededConflictsTx resolves all open conflicts

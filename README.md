@@ -40,7 +40,14 @@ claude mcp add akashi -- /absolute/path/to/bin/akashi-local
 ```
 
 `akashi_check` and `akashi_trace` work immediately. Conflict detection in this mode is
-text-based rather than semantic; see [Conflict Detection](docs/conflicts.md).
+text-based. See [Conflict Detection](docs/conflicts.md) for its scope.
+
+**Before upgrading Lite**, stop all clients and back up the database with SQLite's
+`.backup` command. On first open, the binary upgrades earlier
+Lite schemas in a transaction. It preserves decision history, review notes and
+confirmed revision links. If the upgrade fails, keep the original database
+and check the reported error. You can try the upgrade on your backup copy
+by setting `AKASHI_DB_PATH` to the copy's absolute path.
 
 ## Quick start (full stack)
 

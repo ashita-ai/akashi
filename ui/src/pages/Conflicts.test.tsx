@@ -134,6 +134,8 @@ describe("ConflictGroupCard", () => {
     const pair = within(screen.getByText(second.disputed_question!).closest("section")!);
     expect(pair.getByRole("link", { name: "Details" })).toHaveAttribute("href", "/conflicts/c2");
     expect(pair.getByText("Also in an earlier pair")).toBeInTheDocument();
+    expect(pair.getByRole("button", { name: "Adjudicate" })).toHaveAccessibleDescription(second.disputed_question!);
+    expect(pair.getByRole("button", { name: "Reconcile" })).toHaveAccessibleDescription(second.disputed_question!);
     await user.click(pair.getByRole("button", { name: "Adjudicate" }));
     expect(adjudicate).toHaveBeenCalledWith(second);
     await user.click(pair.getByRole("button", { name: "Reconcile" }));
@@ -357,6 +359,49 @@ describe("Conflicts page", () => {
     expect(save).toBeDisabled();
     await user.click(save);
     expect(writes).not.toHaveBeenCalled();
+  });
+
+  it("allows retrying inaccessible details before saving and focuses failed saves without losing the note", async () => {
+    const user = userEvent.setup();
+    const pair = makeConflict();
+    const group: ConflictGroup = {
+      id: "g1", agent_a: pair.agent_a, agent_b: pair.agent_b, conflict_kind: pair.conflict_kind,
+      decision_type: pair.decision_type, first_detected_at: pair.detected_at, last_detected_at: pair.detected_at,
+      conflict_count: 1, open_count: 1, representative: pair, open_conflicts: [pair],
+    };
+    let reads = 0;
+    const writes: unknown[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.includes("conflict-groups")) return Response.json({ data: [group], total: 1 });
+      if (init?.method === "PATCH") {
+        writes.push(JSON.parse(String(init.body)));
+        if (writes.length === 1) return Response.json({ error: { message: "Could not save your note" } }, { status: 503 });
+        return Response.json({ data: { ...pair, status: "resolved" } });
+      }
+      if (url.includes("/conflicts/c1")) {
+        if (++reads === 1) return new Response(null, { status: 403 });
+        return Response.json({ data: pair });
+      }
+      return Response.json({ data: [] });
+    }));
+    renderWithProviders(<Conflicts />);
+    await user.click(await screen.findByRole("button", { name: "Adjudicate" }));
+    const dialog = within(screen.getByRole("dialog"));
+    const retry = await dialog.findByRole("button", { name: "Retry details" });
+    const save = dialog.getByRole("button", { name: "Save" });
+    expect(save).toBeDisabled();
+    await user.click(retry);
+    await waitFor(() => expect(save).toBeEnabled());
+    const note = dialog.getByRole("textbox", { name: "Note (optional)" });
+    await user.type(note, "Agreed");
+    await user.click(save);
+    await waitFor(() => expect(dialog.getByRole("alert")).toHaveFocus());
+    expect(dialog.getByRole("alert")).toHaveTextContent("Could not save your note");
+    expect(note).toHaveValue("Agreed");
+    await user.click(save);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(writes).toHaveLength(2);
+    expect(writes[1]).toMatchObject({ resolution_note: "Agreed" });
   });
 
   it("invalidates dashboard, conflict-detail, conflicts, and conflict-groups after adjudication", async () => {

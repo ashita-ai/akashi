@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/ashita-ai/akashi/internal/model"
 )
@@ -237,6 +238,14 @@ func (db *DB) GetConflictAnalytics(ctx context.Context, orgID uuid.UUID, filters
 	var result model.ConflictAnalytics
 	result.Period = model.TimePeriod{Start: filters.From, End: filters.To}
 
+	// Summary, breakdowns and dates must describe the same set even while
+	// scoring and review workers are writing.
+	tx, err := db.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return result, fmt.Errorf("storage: start conflict analytics snapshot: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
 	baseWhere := "sc.org_id = $1 AND sc.detected_at >= $2 AND sc.detected_at < $3"
 	extraClause, extraArgs := analyticsWhere(filters, 4)
 	where := baseWhere + extraClause
@@ -261,7 +270,7 @@ func (db *DB) GetConflictAnalytics(ctx context.Context, orgID uuid.UUID, filters
 		FROM scored_conflicts sc
 		WHERE %s`, where)
 
-	if err := db.pool.QueryRow(ctx, summaryQuery, args...).Scan(
+	if err := tx.QueryRow(ctx, summaryQuery, args...).Scan(
 		&result.Summary.TotalDetected,
 		&result.Summary.TotalResolved,
 		&result.Summary.MeanTimeToResolutionHours,
@@ -282,7 +291,7 @@ func (db *DB) GetConflictAnalytics(ctx context.Context, orgID uuid.UUID, filters
 		ORDER BY count(*) DESC
 		LIMIT 50`, where)
 
-	pairRows, err := db.pool.Query(ctx, pairQuery, args...)
+	pairRows, err := tx.Query(ctx, pairQuery, args...)
 	if err != nil {
 		return result, fmt.Errorf("storage: conflict analytics by agent pair: %w", err)
 	}
@@ -311,7 +320,7 @@ func (db *DB) GetConflictAnalytics(ctx context.Context, orgID uuid.UUID, filters
 		ORDER BY count(*) DESC
 		LIMIT 50`, where)
 
-	typeRows, err := db.pool.Query(ctx, typeQuery, args...)
+	typeRows, err := tx.Query(ctx, typeQuery, args...)
 	if err != nil {
 		return result, fmt.Errorf("storage: conflict analytics by decision type: %w", err)
 	}
@@ -342,7 +351,7 @@ func (db *DB) GetConflictAnalytics(ctx context.Context, orgID uuid.UUID, filters
 			WHEN 'low'      THEN 4
 		END`, where)
 
-	sevRows, err := db.pool.Query(ctx, sevQuery, args...)
+	sevRows, err := tx.Query(ctx, sevQuery, args...)
 	if err != nil {
 		return result, fmt.Errorf("storage: conflict analytics by severity: %w", err)
 	}
@@ -365,23 +374,27 @@ func (db *DB) GetConflictAnalytics(ctx context.Context, orgID uuid.UUID, filters
 	// then left-joins detected (by detected_at) and resolved (by resolved_at).
 	// The resolved subquery matches on resolved_at within the period,
 	// regardless of when the conflict was detected.
-	nextArg := 4 + len(extraArgs)
 	resolvedWhere := "sc.org_id = $1 AND sc.resolved_at >= $2 AND sc.resolved_at < $3"
 	resolvedWhere += extraClause // same agent/type/kind filters apply
-	// We need a second copy of from/to for the resolved subquery's generate_series args.
+	// Generate UTC midnights intersecting [from, to). A rolling seven-day
+	// window normally covers eight dates. A midnight end excludes that date.
 	trendQuery := fmt.Sprintf(`
 		WITH days AS (
 			SELECT d::date AS date
-			FROM generate_series($%d::date, ($%d::date - interval '1 day')::date, '1 day') d
+			FROM generate_series(
+				date_trunc('day', $2::timestamptz AT TIME ZONE 'UTC'),
+				$3::timestamptz AT TIME ZONE 'UTC', interval '1 day'
+			) d
+			WHERE d < ($3::timestamptz AT TIME ZONE 'UTC') AND $2 < $3
 		),
 		detected AS (
-			SELECT date_trunc('day', sc.detected_at)::date AS date, count(*) AS cnt
+			SELECT (sc.detected_at AT TIME ZONE 'UTC')::date AS date, count(*) AS cnt
 			FROM scored_conflicts sc
 			WHERE %s
 			GROUP BY 1
 		),
 		resolved AS (
-			SELECT date_trunc('day', sc.resolved_at)::date AS date, count(*) AS cnt
+			SELECT (sc.resolved_at AT TIME ZONE 'UTC')::date AS date, count(*) AS cnt
 			FROM scored_conflicts sc
 			WHERE %s
 			GROUP BY 1
@@ -391,12 +404,9 @@ func (db *DB) GetConflictAnalytics(ctx context.Context, orgID uuid.UUID, filters
 		LEFT JOIN detected det ON days.date = det.date
 		LEFT JOIN resolved res ON days.date = res.date
 		ORDER BY days.date`,
-		nextArg, nextArg+1, where, resolvedWhere)
+		where, resolvedWhere)
 
-	// Args: base args (orgID, from, to, extraArgs...) + from, to for generate_series.
-	trendArgs := append(args, filters.From, filters.To) //nolint:gocritic // intentional append to new slice
-
-	trendRows, err := db.pool.Query(ctx, trendQuery, trendArgs...)
+	trendRows, err := tx.Query(ctx, trendQuery, args...)
 	if err != nil {
 		return result, fmt.Errorf("storage: conflict analytics trend: %w", err)
 	}
@@ -416,6 +426,9 @@ func (db *DB) GetConflictAnalytics(ctx context.Context, orgID uuid.UUID, filters
 		return result, fmt.Errorf("storage: conflict analytics trend rows: %w", err)
 	}
 
+	if err := tx.Commit(ctx); err != nil {
+		return result, fmt.Errorf("storage: finish conflict analytics snapshot: %w", err)
+	}
 	return result, nil
 }
 

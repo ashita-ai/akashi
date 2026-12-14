@@ -12,6 +12,7 @@ import (
 	"github.com/ashita-ai/akashi/internal/conflicts"
 	"github.com/ashita-ai/akashi/internal/model"
 	"github.com/ashita-ai/akashi/internal/search"
+	"github.com/ashita-ai/akashi/internal/server"
 )
 
 // runLoop runs fn on every tick of interval until ctx is cancelled.
@@ -281,17 +282,11 @@ func (a *App) conflictRefreshLoop(ctx context.Context) {
 // Acknowledge only after every hook succeeds. A crash between a side effect
 // and its acknowledgement retries with the same ConflictEventID.
 func (a *App) deliverConflictHook(ctx context.Context, eventID uuid.UUID, c model.DecisionConflict) {
-	defer func() {
-		if r := recover(); r != nil {
-			a.logger.Error("panic in OnConflictDetected hook", "event_id", eventID, "panic", r, "stack", string(debug.Stack()))
-		}
-	}()
 	hookCtx, cancel := context.WithTimeout(context.WithValue(ctx, conflictEventKey{}, eventID), 10*time.Second)
 	defer cancel()
 	ok := true
 	for _, hook := range a.decisionHooks {
-		if err := hook.OnConflictDetected(hookCtx, c); err != nil {
-			a.logger.Warn("event hook OnConflictDetected failed", "error", err, "event_id", eventID)
+		if !a.invokeConflictHook(hookCtx, hook, c) {
 			ok = false
 		}
 	}
@@ -300,6 +295,21 @@ func (a *App) deliverConflictHook(ctx context.Context, eventID uuid.UUID, c mode
 			a.logger.Warn("conflict hook acknowledgement failed", "error", err, "event_id", eventID)
 		}
 	}
+}
+
+// Recover per callback. A failing integration must leave the batch eligible
+// for retry without starving hooks registered after it.
+func (a *App) invokeConflictHook(ctx context.Context, hook server.DecisionHook, c model.DecisionConflict) bool {
+	defer func() {
+		if r := recover(); r != nil {
+			a.logger.Error("panic in OnConflictDetected hook", "event_id", ConflictEventID(ctx), "panic", r, "stack", string(debug.Stack()))
+		}
+	}()
+	if err := hook.OnConflictDetected(ctx, c); err != nil {
+		a.logger.Warn("event hook OnConflictDetected failed", "error", err, "event_id", ConflictEventID(ctx))
+		return false
+	}
+	return true
 }
 
 func (a *App) idempotencyCleanupLoop(ctx context.Context) {

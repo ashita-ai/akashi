@@ -1,3 +1,4 @@
+import { displaySides } from "@/lib/reviews";
 import { useId, useState } from "react";
 import { Link, useLocation } from "react-router";
 import { ChevronDown, ChevronUp, GitMerge, Swords } from "lucide-react";
@@ -98,6 +99,7 @@ function PairEvidence({ pair, side, expanded, repeated }: {
 }) {
   // Keep each field attached to the same stored decision when the display
   // order differs from the order in which this pair was detected.
+  const { search } = useLocation();
   const agent = pair[`agent_${side}`];
   const project = pair[`project_${side}`];
   const claim = pair[`claim_text_${side}`];
@@ -139,18 +141,18 @@ function PairEvidence({ pair, side, expanded, repeated }: {
   );
   const style = "min-w-0 space-y-2 rounded-md bg-muted/50 p-3";
   return expanded && run ? (
-    <Link to={`/decisions/${run}`} className={`group hover:bg-muted ${style}`}>{content}</Link>
+    <Link to={`/decisions/${run}`} state={{ queue: search, decision: pair[`decision_${side}_id`] }} className={`group hover:bg-muted ${style}`}>{content}</Link>
   ) : <div className={style}>{content}</div>;
 }
 
-function ConflictPair({ pair, firstAgent, expanded, repeated, onAdjudicate, onReconcile }: PairActions & {
+function ConflictPair({ pair, expanded, repeated, onAdjudicate, onReconcile }: PairActions & {
   pair: DecisionConflict;
-  firstAgent: string;
   expanded: boolean;
   repeated: Set<string>;
 }) {
   const { search } = useLocation();
-  const sides = pair.agent_a === firstAgent ? ["a", "b"] as const : ["b", "a"] as const;
+  const label = useId();
+  const sides = displaySides(pair);
   return (
     <section className="space-y-3 p-3 sm:px-5 sm:py-4">
       <div className="flex flex-wrap items-center gap-2">
@@ -164,8 +166,15 @@ function ConflictPair({ pair, firstAgent, expanded, repeated, onAdjudicate, onRe
           Detected {formatDate(pair.detected_at)}
         </time>}
       </div>
-      {pair.disputed_question && <h3 className="font-semibold leading-snug">{pair.disputed_question}</h3>}
+      {pair.disputed_question ? (
+        <h3 id={label} className="font-semibold leading-snug">{pair.disputed_question}</h3>
+      ) : (
+        <span id={label} className="sr-only">
+          {pair.agent_a} and {pair.agent_b}, {pair.decision_type}, conflict {pair.id.slice(0, 8)}
+        </span>
+      )}
       {pair.explanation && <p className="text-sm text-muted-foreground">
+        {pair.status !== "open" && <span className="font-medium">At detection · </span>}
         {expanded ? pair.explanation : truncate(pair.explanation, 220)}
       </p>}
       <div className="grid gap-2 sm:grid-cols-2">
@@ -176,16 +185,16 @@ function ConflictPair({ pair, firstAgent, expanded, repeated, onAdjudicate, onRe
       </div>
       {expanded && pair.resolution_note && <p className="whitespace-pre-wrap text-sm">{pair.resolution_note}</p>}
       <div className="flex flex-wrap items-center gap-2">
-        <Link to={`/conflicts/${pair.id}`} state={{ queue: search }}
+        <Link to={`/conflicts/${pair.id}`} state={{ queue: search }} aria-describedby={label}
           className="inline-flex min-h-9 items-center text-sm font-medium text-primary hover:underline">
           Details
         </Link>
         {pair.status === "open" && (
           <div className="flex flex-1 flex-wrap justify-end gap-2 sm:ml-auto sm:flex-none">
-            {onReconcile && <Button variant="outline" size="sm" className="max-sm:h-10" onClick={() => onReconcile(pair)}>
+            {onReconcile && <Button variant="outline" size="sm" className="max-sm:h-10" aria-describedby={label} onClick={() => onReconcile(pair)}>
               <GitMerge className="size-4" /> Reconcile
             </Button>}
-            <Button size="sm" className="max-sm:h-10" onClick={() => onAdjudicate(pair)}>Adjudicate</Button>
+            <Button size="sm" className="max-sm:h-10" aria-describedby={label} onClick={() => onAdjudicate(pair)}>Adjudicate</Button>
           </div>
         )}
       </div>
@@ -196,6 +205,8 @@ function ConflictPair({ pair, firstAgent, expanded, repeated, onAdjudicate, onRe
 export function ConflictGroupCard({ group, ...actions }: PairActions & { group: ConflictGroup }) {
   const [expanded, setExpanded] = useState(false);
   const evidenceId = useId();
+  const groupLabel = useId();
+  const [first, second] = displaySides(group);
   const open = group.open_conflicts ?? [];
   const rep = group.representative ?? open[0];
   const others = open.filter(pair => pair.id !== rep?.id);
@@ -205,10 +216,10 @@ export function ConflictGroupCard({ group, ...actions }: PairActions & { group: 
   return (
     <Card className="divide-y [overflow-wrap:anywhere]">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-1 sm:px-5">
-        <h2 className="flex flex-wrap items-center gap-2 text-sm font-semibold">
-          <span>{group.agent_a}</span>
+        <h2 id={groupLabel} className="flex flex-wrap items-center gap-2 text-sm font-semibold">
+          <span>{group[`agent_${first}`]}</span>
           {group.agent_a !== group.agent_b ? (
-            <><Swords className="size-3.5 text-muted-foreground" aria-label="versus" /><span>{group.agent_b}</span></>
+            <><Swords className="size-3.5 text-muted-foreground" aria-label="versus" /><span>{group[`agent_${second}`]}</span></>
           ) : <span className="text-xs font-normal text-muted-foreground">Same agent</span>}
         </h2>
         <div className="ml-auto flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
@@ -216,7 +227,7 @@ export function ConflictGroupCard({ group, ...actions }: PairActions & { group: 
           {group.open_count > 0 && <span className="font-medium text-foreground">{group.open_count} open</span>}
           {rep && (
             <Button variant="ghost" size="sm" className="px-1.5 text-foreground max-sm:h-10"
-              aria-expanded={expanded} aria-controls={evidenceId} onClick={() => setExpanded(!expanded)}>
+              aria-expanded={expanded} aria-controls={evidenceId} aria-describedby={groupLabel} onClick={() => setExpanded(!expanded)}>
               {expanded ? "Collapse" : others.length ? `View ${others.length + 1} pairs` : "Evidence"}
               {expanded ? <ChevronUp className="size-4" /> : <ChevronDown className="size-4" />}
             </Button>
@@ -225,12 +236,12 @@ export function ConflictGroupCard({ group, ...actions }: PairActions & { group: 
       </div>
       {rep && (
         <div id={evidenceId} className="divide-y">
-          <ConflictPair pair={rep} firstAgent={group.agent_a} expanded={expanded} repeated={new Set()} {...actions} />
+          <ConflictPair pair={rep} expanded={expanded} repeated={new Set()} {...actions} />
           {expanded && others.map(pair => {
             const ids = [pair.decision_a_id, pair.decision_b_id];
             const repeated = new Set(ids.filter(id => seen.has(id)));
             ids.forEach(id => seen.add(id));
-            return <ConflictPair key={pair.id} pair={pair} firstAgent={group.agent_a}
+            return <ConflictPair key={pair.id} pair={pair}
               expanded repeated={repeated} {...actions} />;
           })}
         </div>

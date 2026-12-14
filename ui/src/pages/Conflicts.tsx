@@ -1,7 +1,9 @@
-import { FALSE_POSITIVE_LABEL_OPTIONS, refreshAfterReview } from "@/lib/reviews";
+import { ActionError } from "@/components/ActionError";
+import { ListFilter, facetOptions } from "@/components/ListFilter";
+import { displaySides, FALSE_POSITIVE_LABEL_OPTIONS, refreshAfterReview } from "@/lib/reviews";
 import { ReviewReceipt, ReviewHistory } from "@/components/ReviewHistory";
 import { useReview, ReviewImpact } from "@/components/ReviewImpact";
-import { ConflictWinner, type WinnerChoice } from "@/components/ConflictWinner";
+import { ConflictAgents, ConflictWinner, type WinnerChoice } from "@/components/ConflictWinner";
 import { Link, useSearchParams } from "react-router";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import {
@@ -55,11 +57,13 @@ import { useState } from "react";
 function SupersedesSuggestionCard({
   suggestion,
   isBusy,
+  failure,
   onConfirm,
   onDismiss,
 }: {
   suggestion: SupersedesSuggestion;
   isBusy: boolean;
+  failure?: Error | null;
   onConfirm: (decisionId: string, supersededId: string) => void;
   onDismiss: (decisionId: string, supersededId: string) => void;
 }) {
@@ -147,7 +151,8 @@ function SupersedesSuggestionCard({
           </div>
         </div>
       </CardHeader>
-      <CardContent className="pt-0">
+      <CardContent className="space-y-2 pt-0">
+        {failure && <ActionError message={failure instanceof ApiError ? failure.message : "Could not update this suggestion. Try again."} />}
         <div className="rounded border overflow-hidden text-xs">
           <div className="grid sm:grid-cols-[1fr_auto_1fr]">
             <div className="p-3 min-w-0">
@@ -227,28 +232,6 @@ const tabs = [
 ] as const;
 type ConflictsTab = typeof tabs[number]["id"];
 
-function QueueFilter({ label, value, options, onChange }: {
-  label: string;
-  value: string;
-  options: [string, string][];
-  onChange: (value: string) => void;
-}) {
-  return (
-    <label className="min-w-0 space-y-1 text-xs font-medium text-muted-foreground">
-      <span>{label}</span>
-      <select className="block h-9 w-full truncate rounded-md border bg-background px-2 text-sm font-normal text-foreground focus-visible:ring-2 focus-visible:ring-ring"
-        value={value} onChange={(e) => onChange(e.target.value)}>
-        {value && !options.some(([v]) => v === value) && <option value={value}>{value}</option>}
-        {options.map(([key, name]) => <option key={key} value={key}>{name}</option>)}
-      </select>
-    </label>
-  );
-}
-
-function facetOptions(all: string, values: string[] = []): [string, string][] {
-  return [["", all], ...values.filter(Boolean).map((v): [string, string] => [v, v])];
-}
-
 export default function Conflicts() {
   const queryClient = useQueryClient();
   const [savedBatch, setSavedBatch] = useState<string>();
@@ -298,15 +281,20 @@ export default function Conflicts() {
 
   const [reconcileTarget, setReconcileTarget] =
     useState<DecisionConflict | null>(null);
-  const [suggestionError, setSuggestionError] = useState<string | null>(null);
 
-  const { data: conflictDetail, isFetching: isLoadingDetail } = useQuery({
+  const {
+    data: conflictDetail,
+    isFetching: isLoadingDetail,
+    error: detailError,
+    refetch: retryDetail,
+  } = useQuery({
     queryKey: ["conflict-detail", adjudicateTarget?.id],
     queryFn: () => getConflictDetail(adjudicateTarget!.id),
     enabled: adjudicateTarget !== null,
     staleTime: 30_000,
   });
-  const recommendation = conflictDetail?.recommendation ?? null;
+  const recommendation = detailError ? null : conflictDetail?.recommendation ?? null;
+  const inaccessible = detailError instanceof ApiError && [403, 404].includes(detailError.status);
   // A live update may close a conflict while its dialog is still open.
   const alreadyClosed = conflictDetail?.status === "resolved" || conflictDetail?.status === "false_positive";
 
@@ -339,6 +327,7 @@ export default function Conflicts() {
 
   const review = useReview(adjudicateTarget?.id, adjudicateWinner);
   const adjudicateMutation = useMutation({
+    onMutate: () => setAdjudicateError(null),
     mutationFn: (params: {
       id: string;
       status: string;
@@ -366,6 +355,7 @@ export default function Conflicts() {
     },
     onError: (err) => {
       if (review.handleStale(err)) return setAdjudicateError(null);
+      if (err instanceof ApiError && err.status === 409) void retryDetail();
       setAdjudicateError(
         err instanceof ApiError ? err.message : "Failed to update conflict",
       );
@@ -384,16 +374,8 @@ export default function Conflicts() {
         await dismissSupersedesSuggestion(params.decisionId, params.supersededId);
       }
     },
-    onMutate: () => setSuggestionError(null),
     onSuccess: () => {
       refreshAfterReview(queryClient, true);
-    },
-    onError: (err) => {
-      setSuggestionError(
-        err instanceof ApiError
-          ? err.message
-          : "Failed to process supersedes suggestion",
-      );
     },
   });
 
@@ -429,7 +411,7 @@ export default function Conflicts() {
   }
 
   function handleAdjudicate() {
-    if (!adjudicateTarget || alreadyClosed || !review.ready) return;
+    if (!adjudicateTarget || alreadyClosed || inaccessible || !review.ready) return;
     adjudicateMutation.mutate({
       id: adjudicateTarget.id,
       status: adjudicateStatus,
@@ -487,11 +469,6 @@ export default function Conflicts() {
         {activeTab !== "reviews" && <ReviewReceipt batch={savedBatch} />}
         {activeTab === "reviews" ? <ReviewHistory /> : activeTab === "supersedes" ? (
           <div className="space-y-4">
-            {suggestionError && (
-              <p role="alert" className="text-sm text-destructive">
-                {suggestionError}
-              </p>
-            )}
             {isSuggestionsPending ? (
               <div className="space-y-3">
                 {Array.from({ length: 3 }).map((_, i) => (
@@ -535,11 +512,14 @@ export default function Conflicts() {
                   const decisionId =
                     suggestion.superseding_id || suggestion.decision_id || "";
                   const rowKey = `${decisionId}:${suggestion.superseded_id}`;
+                  const attempted = suggestionActionMutation.variables;
+                  const matches = attempted?.decisionId === decisionId && attempted.supersededId === suggestion.superseded_id;
                   return (
                     <SupersedesSuggestionCard
                       key={rowKey}
                       suggestion={suggestion}
                       isBusy={suggestionActionMutation.isPending}
+                      failure={matches ? suggestionActionMutation.error : null}
                       onConfirm={(dId, sId) =>
                         suggestionActionMutation.mutate({
                           action: "confirm",
@@ -563,10 +543,10 @@ export default function Conflicts() {
         ) : (
           <>
             <div className="grid grid-cols-2 gap-x-3 gap-y-2 sm:grid-cols-3 xl:grid-cols-6">
-              <QueueFilter label="Status" value={filters.status ?? "all"}
+              <ListFilter label="Status" value={filters.status ?? "all"}
                 options={[["open", "Open"], ["resolved", "Resolved"], ["false_positive", "False positive"], ["all", "All statuses"]]}
                 onChange={v => changeParam("status", v === "open" ? "" : v)} />
-              <QueueFilter label="Severity" value={filters.severity ?? ""}
+              <ListFilter label="Severity" value={filters.severity ?? ""}
                 options={[["", "All severities"], ...Object.entries(severityConfig).map(([k, v]): [string, string] => [k, v.label])]}
                 onChange={v => changeParam("severity", v)} />
               <div className={`col-span-full flex items-center sm:order-last justify-between ${hasFilters ? "" : "sm:hidden"}`}>
@@ -582,16 +562,16 @@ export default function Conflicts() {
                 )}
               </div>
               <div id="extra-filters" className={showExtra ? "contents" : "hidden sm:contents"}>
-                <QueueFilter label="Project" value={filters.project ?? ""}
+                <ListFilter label="Project" value={filters.project ?? ""}
                   options={facetOptions("All projects", facets?.projects)}
                   onChange={v => changeParam("project", v)} />
-                <QueueFilter label="Agent" value={filters.agent_id ?? ""}
+                <ListFilter label="Agent" value={filters.agent_id ?? ""}
                   options={facetOptions("All agents", agentsData?.map(a => a.agent_id))}
                   onChange={v => changeParam("agent", v)} />
-                <QueueFilter label="Decision type" value={filters.decision_type ?? ""}
+                <ListFilter label="Decision type" value={filters.decision_type ?? ""}
                   options={facetOptions("All types", facets?.types)}
                   onChange={v => changeParam("decision_type", v)} />
-                <QueueFilter label="Conflict kind" value={filters.conflict_kind ?? ""}
+                <ListFilter label="Conflict kind" value={filters.conflict_kind ?? ""}
                   options={[["", "All kinds"], ["cross_agent", "Cross-agent"], ["self_contradiction", "Same agent"]]}
                   onChange={v => changeParam("conflict_kind", v)} />
               </div>
@@ -711,13 +691,7 @@ export default function Conflicts() {
             <DialogTitle>Adjudicate Conflict</DialogTitle>
             <DialogDescription>
               Update the status of this conflict between{" "}
-              <strong>{adjudicateTarget?.agent_a}</strong>
-              {adjudicateTarget?.agent_a !== adjudicateTarget?.agent_b && (
-                <>
-                  {" "}
-                  and <strong>{adjudicateTarget?.agent_b}</strong>
-                </>
-              )}{" "}
+              {adjudicateTarget && <ConflictAgents conflict={adjudicateTarget} />}{" "}
               on <strong>{adjudicateTarget?.decision_type}</strong>.
             </DialogDescription>
           </DialogHeader>
@@ -732,18 +706,21 @@ export default function Conflicts() {
               </div>
             )}
 
-            {/* Recommendation */}
-            {isLoadingDetail && (
-              <div className="rounded-md border border-dashed p-3">
-                <Skeleton className="h-4 w-48 mb-2" />
-                <Skeleton className="h-3 w-full" />
+            {isLoadingDetail ? (
+              <p role="status" className="text-sm text-muted-foreground">Checking current conflict status…</p>
+            ) : detailError && (
+              <div role="alert" className="flex flex-wrap items-center gap-2 rounded-md border border-amber-500/50 p-3 text-sm">
+                <p>{inaccessible
+                  ? "This conflict is no longer available. Check your access or return to the queue."
+                  : "Could not refresh the conflict status or recommendation. Showing the queue snapshot."}</p>
+                <Button type="button" variant="outline" size="sm" onClick={() => void retryDetail()}>Retry details</Button>
               </div>
             )}
             {adjudicateTarget && (adjudicateTarget.reasoning_a || adjudicateTarget.reasoning_b
               || adjudicateTarget.claim_text_a || adjudicateTarget.claim_text_b) && (
               <details className="space-y-2 rounded-md border p-3 text-sm">
                 <summary className="cursor-pointer font-medium">Claims and reasoning</summary>
-                {(["a", "b"] as const).map(side => {
+                {displaySides(adjudicateTarget).map(side => {
                   const claim = adjudicateTarget[`claim_text_${side}`];
                   const reasoning = adjudicateTarget[`reasoning_${side}`];
                   if (!claim && !reasoning) return null;
@@ -796,7 +773,7 @@ export default function Conflicts() {
                 onChange={setAdjudicateWinner}
               />
             )}
-            {!alreadyClosed && <ReviewImpact review={review} />}
+            {!alreadyClosed && !inaccessible && <ReviewImpact review={review} />}
             {adjudicateStatus === "false_positive" && (
               <div className="space-y-2">
                 <label
@@ -837,7 +814,7 @@ export default function Conflicts() {
               </p>
             )}
             {!alreadyClosed && adjudicateError && (
-              <p role="alert" className="text-sm text-destructive">{adjudicateError}</p>
+              <ActionError key={adjudicateMutation.submittedAt} message={adjudicateError} />
             )}
           </fieldset>
           <DialogFooter>
@@ -850,7 +827,7 @@ export default function Conflicts() {
             </Button>
             <Button
               onClick={handleAdjudicate}
-              disabled={adjudicateMutation.isPending || alreadyClosed || !review.ready}
+              disabled={adjudicateMutation.isPending || alreadyClosed || inaccessible || !review.ready}
             >
               <Check className="h-4 w-4 mr-1.5" />
               {adjudicateMutation.isPending ? "Saving\u2026" : "Save"}

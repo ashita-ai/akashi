@@ -1,6 +1,13 @@
 import type { FalsePositiveLabel } from "@/types/api";
 import type { QueryClient } from "@tanstack/react-query";
 
+// Keep each agent in the same column from the queue through adjudication.
+// A/B refer to the stored decision, including in recommendation explanations.
+// A self-contradiction keeps its original order.
+export function displaySides(pair: { agent_a: string; agent_b: string }) {
+  return pair.agent_a <= pair.agent_b ? ["a", "b"] as const : ["b", "a"] as const;
+}
+
 export const FALSE_POSITIVE_LABEL_OPTIONS: {
   value: FalsePositiveLabel;
   label: string;

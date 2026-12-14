@@ -32,6 +32,44 @@ type ScoringAttempt struct {
 	Attempts int
 }
 
+// Lock the current rows in one order before writing derived data. A worker
+// may have been waiting on an erasure transaction during the lock query.
+// Read the tombstones in a fresh statement so that commit is visible.
+func lockScoringTargets(ctx context.Context, tx pgx.Tx, ids, orgs []uuid.UUID) (int64, error) {
+	tag, err := tx.Exec(ctx, `SELECT d.id
+		FROM unnest($1::uuid[], $2::uuid[]) AS input(id,org_id)
+		JOIN decisions d ON d.id=input.id AND d.org_id=input.org_id
+		WHERE d.valid_to IS NULL ORDER BY d.id FOR NO KEY UPDATE OF d`, ids, orgs)
+	if err != nil {
+		return 0, fmt.Errorf("storage: lock scoring targets: %w", err)
+	}
+	return tag.RowsAffected(), nil
+}
+
+// All-or-nothing writes must reject the whole input if one side disappeared.
+func scoringTargetsCurrent(ctx context.Context, tx pgx.Tx, ids, orgs []uuid.UUID) (bool, error) {
+	n, err := lockScoringTargets(ctx, tx, ids, orgs)
+	if err != nil || int(n) != len(ids) {
+		return false, err
+	}
+	var current bool
+	err = tx.QueryRow(ctx, `SELECT NOT EXISTS (
+		SELECT 1 FROM unnest($1::uuid[], $2::uuid[]) AS input(id,org_id)
+		JOIN decision_erasures e ON e.decision_id=input.id AND e.org_id=input.org_id
+	)`, ids, orgs).Scan(&current)
+	if err != nil {
+		return false, fmt.Errorf("storage: check scoring tombstones: %w", err)
+	}
+	return current, nil
+}
+
+func scoringPairCurrent(ctx context.Context, tx pgx.Tx, org, a, b uuid.UUID) (bool, error) {
+	if a == b {
+		return false, nil
+	}
+	return scoringTargetsCurrent(ctx, tx, []uuid.UUID{a, b}, []uuid.UUID{org, org})
+}
+
 // BeginScoringPair claims a fresh pair or an explicitly scheduled retry.
 // A nil attempt means the pair was already claimed, completed or exhausted.
 // SELECTing both decisions scopes the insert to a single tenant and rejects
@@ -46,6 +84,7 @@ func (db *DB) BeginScoringPair(ctx context.Context, pair ScoringPair, retry bool
 		FROM decisions d JOIN decisions c ON c.org_id = d.org_id
 		WHERE d.org_id = $1 AND d.id = $2 AND c.id = $3 AND d.id <> c.id
 		  AND d.valid_to IS NULL AND c.valid_to IS NULL
+		  AND NOT EXISTS (SELECT 1 FROM decision_erasures e WHERE e.org_id=$1 AND e.decision_id IN(d.id,c.id))
 		ON CONFLICT DO NOTHING RETURNING attempts`
 	const reclaim = `
 		UPDATE conflict_scoring_pairs
@@ -115,7 +154,7 @@ func (db *DB) DueScoringPairs(ctx context.Context, version string, limit int) ([
 // writes. Reserve enough time for the bounded write context so a retry cannot
 // reclaim the pair while a conflict or suggestion is being saved.
 func (db *DB) CheckScoringLease(ctx context.Context, a *ScoringAttempt, writeBudget time.Duration) error {
-	var held bool
+	var held, current bool
 	err := db.pool.QueryRow(ctx, `
 		SELECT EXISTS (
 			SELECT 1 FROM conflict_scoring_pairs
@@ -123,12 +162,18 @@ func (db *DB) CheckScoringLease(ctx context.Context, a *ScoringAttempt, writeBud
 			   AND decision_b_id = GREATEST($2::uuid,$3::uuid) AND scorer_version = $4
 			   AND lease_id = $5 AND status = 'running'
 			   AND next_attempt_at > now() + $6 * interval '1 second'
-		)`, a.OrgID, a.SourceID, a.CandidateID, a.Version, a.Token, writeBudget.Seconds()).Scan(&held)
+		), (SELECT count(*)=2 FROM decisions d
+		    WHERE d.org_id=$1 AND d.id IN($2,$3) AND d.valid_to IS NULL
+		      AND NOT EXISTS (SELECT 1 FROM decision_erasures e WHERE e.org_id=d.org_id AND e.decision_id=d.id))
+		`, a.OrgID, a.SourceID, a.CandidateID, a.Version, a.Token, writeBudget.Seconds()).Scan(&held, &current)
 	if err != nil {
 		return fmt.Errorf("storage: check scoring lease: %w", err)
 	}
 	if !held {
 		return fmt.Errorf("storage: scoring lease no longer owned: %w", ErrNotFound)
+	}
+	if !current {
+		return ErrRevisedDecisions
 	}
 	return nil
 }

@@ -1,10 +1,10 @@
-import { useParams, Link } from "react-router";
+import { useEffect } from "react";
+import { useLocation, useParams, Link } from "react-router";
 import { useQuery } from "@tanstack/react-query";
 import { getRun, getDecision } from "@/lib/api";
 import type { Decision, DecisionConflict, DecisionEnrichments, LineageEntry } from "@/types/api";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge, decisionTypeBadgeVariant } from "@/components/ui/badge";
-import { cn } from "@/lib/utils";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
   Table,
@@ -14,7 +14,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { formatDate, formatRelativeTime, truncate } from "@/lib/utils";
+import { cn, formatDate, formatRelativeTime, truncate } from "@/lib/utils";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -190,6 +190,7 @@ const conflictStatusVariant: Record<string, "warning" | "secondary" | "success" 
 // ---------------------------------------------------------------------------
 
 function DecisionConflicts({ decisionId, enrichments }: { decisionId: string; enrichments?: DecisionEnrichments }) {
+  const { state } = useLocation();
   if (!enrichments) return null;
   const { items, count, has_more, degraded } = enrichments.conflicts;
   if (count === 0 && !degraded) return null;
@@ -214,14 +215,15 @@ function DecisionConflicts({ decisionId, enrichments }: { decisionId: string; en
             const isA = c.decision_a_id === decisionId;
             const otherAgent = isA ? c.agent_b : c.agent_a;
             const otherOutcome = isA ? c.outcome_b : c.outcome_a;
+            const otherDecision = isA ? c.decision_b_id : c.decision_a_id;
             const otherRunId = isA ? c.run_b : c.run_a;
             return (
               <div
                 key={c.id ?? `${c.decision_a_id}-${c.decision_b_id}`}
                 className="rounded-md border p-3 text-sm space-y-2"
               >
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <span className="text-xs text-muted-foreground">conflicts with</span>
                     <Badge variant="outline" className="font-mono text-xs">
                       {otherAgent}
@@ -230,7 +232,7 @@ function DecisionConflicts({ decisionId, enrichments }: { decisionId: string; en
                       <Badge variant="outline" className="text-[10px] px-1.5 py-0">self</Badge>
                     )}
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <Badge
                       variant={conflictStatusVariant[c.status] ?? "secondary"}
                       className="text-xs"
@@ -242,15 +244,23 @@ function DecisionConflicts({ decisionId, enrichments }: { decisionId: string; en
                     </span>
                   </div>
                 </div>
-                <p className="text-xs text-muted-foreground leading-relaxed">
+                {c.disputed_question && <p className="font-medium">{c.disputed_question}</p>}
+                <p className="text-sm text-muted-foreground leading-relaxed">
                   {truncate(otherOutcome, 160)}
                 </p>
-                <Link
-                  to={`/decisions/${otherRunId}`}
-                  className="text-xs text-primary hover:underline inline-flex items-center gap-1"
-                >
-                  View conflicting decision →
-                </Link>
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-sm font-medium text-primary">
+                  {c.id && (
+                    <Link to={`/conflicts/${c.id}`} state={{ queue: state?.queue }} className="py-1 hover:underline">
+                      {c.status === "open" ? "Review conflict" : "View resolution"} →
+                    </Link>
+                  )}
+                  {otherRunId && (
+                    <Link to={`/decisions/${otherRunId}`} state={{ ...state, decision: otherDecision }}
+                      className="py-1 hover:underline">
+                      View conflicting decision →
+                    </Link>
+                  )}
+                </div>
               </div>
             );
           })}
@@ -519,12 +529,25 @@ function OutcomeSignals({ decision }: { decision: Decision }) {
 
 export default function DecisionDetail() {
   const { runId } = useParams<{ runId: string }>();
+  const { state } = useLocation();
+  // A run can be opened from either list, or directly from an individual pair.
+  // Keep the route local and restore the originating list's query string.
+  const origin = typeof state?.conflictId === "string"
+    ? { label: "Conflict details", to: { pathname: `/conflicts/${encodeURIComponent(state.conflictId)}` } }
+    : typeof state?.queue === "string"
+      ? { label: "Conflicts", to: { pathname: "/conflicts", search: state.queue } }
+      : { label: "Decisions", to: { pathname: "/decisions", search: state?.decisionFilters } };
 
   const { data: run, isPending, error } = useQuery({
     queryKey: ["run", runId],
     queryFn: () => getRun(runId!, { includeEnrichments: true }),
     enabled: !!runId,
   });
+
+  const selected = (run?.decisions?.length ?? 0) > 1 ? state?.decision : undefined;
+  useEffect(() => {
+    if (selected) document.getElementById(`decision-${selected}`)?.focus();
+  }, [selected]);
 
   if (isPending) {
     return (
@@ -538,9 +561,9 @@ export default function DecisionDetail() {
   if (error || !run) {
     return (
       <div className="space-y-4">
-        <Link to="/decisions" className="flex items-center gap-2 text-sm text-muted-foreground hover:text-foreground">
+        <Link to={origin.to} state={{ queue: state?.queue }} className="flex items-center gap-2 text-sm text-muted-foreground hover:text-foreground">
           <ArrowLeft className="h-4 w-4" />
-          Back to decisions
+          Back to {origin.label.toLowerCase()}
         </Link>
         <p className="text-destructive">
           {error instanceof Error ? error.message : "Run not found"}
@@ -552,11 +575,11 @@ export default function DecisionDetail() {
   const enrichmentsMap = run.decision_enrichments;
 
   return (
-    <div className="space-y-8 animate-page">
-      <div className="page-header flex items-center gap-4">
-        <Link to="/decisions" className="flex items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground transition-colors">
+    <div className="space-y-5 sm:space-y-8 animate-page [overflow-wrap:anywhere]">
+      <div className="page-header flex flex-wrap items-center gap-3">
+        <Link to={origin.to} state={{ queue: state?.queue }} className="flex items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground transition-colors">
           <ArrowLeft className="h-3.5 w-3.5" />
-          Decisions
+          {origin.label}
         </Link>
         <span className="text-muted-foreground/30">/</span>
         <h1 className="text-2xl font-semibold">Agent Run</h1>
@@ -565,7 +588,7 @@ export default function DecisionDetail() {
       {/* Run header */}
       <Card>
         <CardHeader>
-          <div className="flex items-center justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <CardTitle className="font-mono text-sm">
               {run.id}
             </CardTitle>
@@ -668,9 +691,10 @@ export default function DecisionDetail() {
           {run.decisions.map((decision) => {
             const enrichments = enrichmentsMap?.[decision.id];
             return (
-              <Card key={decision.id}>
+              <Card key={decision.id} id={`decision-${decision.id}`} tabIndex={-1}
+                className={selected === decision.id ? "scroll-mt-4 ring-1 ring-primary/60" : undefined}>
                 <CardHeader>
-                  <div className="flex items-center justify-between">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <CardTitle className="text-sm font-medium">
                       Decision: {decision.decision_type}
                     </CardTitle>
@@ -687,7 +711,7 @@ export default function DecisionDetail() {
                     <h4 className="text-xs font-medium text-muted-foreground mb-1">
                       Outcome
                     </h4>
-                    <p className="text-sm">{decision.outcome}</p>
+                    <p className="whitespace-pre-wrap text-sm">{decision.outcome}</p>
                   </div>
 
                   {/* Decision metadata grid */}

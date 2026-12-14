@@ -83,6 +83,11 @@ func (s *Scorer) commitValidation(ctx context.Context, d model.Decision, refs []
 		defer cancel()
 		if res.isConflict || res.verdict.supersession != nil {
 			if err := s.db.CheckScoringLease(ctx, res.attempt, writeBudget); err != nil {
+				// A decision retired or was erased while the judge was running.
+				// Discard its result before even generating a topic group label.
+				if errors.Is(err, storage.ErrRevisedDecisions) {
+					return false, s.finishAttempt(ctx, res.attempt, "")
+				}
 				return false, err
 			}
 		}

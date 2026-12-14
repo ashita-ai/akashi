@@ -10,11 +10,17 @@ import subprocess
 import uuid
 from collections import Counter, defaultdict
 from hashlib import sha256
-from itertools import combinations
+from itertools import combinations, islice
 from pathlib import Path
 
 LABELS = {"contradiction", "supersession", "related_not_contradicting", "unrelated", "insufficient"}
 CHANNELS = ("declared", "extracted", "semantic", "lite")
+
+# Match the candidate windows in internal/conflicts/lite_retrieval.go.
+LITE_RECENT = 50
+LITE_OLDER = 128
+LITE_SOURCE_BYTES = 512
+LITE_EXTRA = 12
 
 
 def check(ok, message):
@@ -37,6 +43,48 @@ def read(path):
     return json.loads(Path(path).read_text())
 
 
+def lite_lineage(db, org, project):
+    """Find live same-project endpoints, including across retired intermediates."""
+    edges = []
+    if "supersedes_id" in {r[1] for r in db.execute("PRAGMA table_info(decisions)")}:
+        edges.append(
+            "SELECT id, supersedes_id FROM decisions WHERE org_id=:org AND supersedes_id IS NOT NULL"
+        )
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='decision_supersedes'").fetchone():
+        edges.append(
+            "SELECT superseding_id, superseded_id FROM decision_supersedes"
+            " WHERE org_id=:org AND relationship <> 'suggested'"
+        )
+
+    related = defaultdict(set)
+    if not edges:
+        return related
+    # Traverse ancestors only. Adding both directions after traversal keeps
+    # siblings eligible. No intermediate outcomes or IDs leave SQLite.
+    rows = db.execute(
+        f"""
+        WITH RECURSIVE edges(child, parent) AS ({" UNION ".join(edges)}),
+        chain(origin, node, depth) AS (
+            SELECT id, id, 0 FROM decisions
+             WHERE org_id=:org AND project=:project AND valid_to IS NULL AND outcome <> '[erased]'
+            UNION
+            SELECT c.origin, e.parent, c.depth + 1 FROM chain c
+              JOIN edges e ON e.child=c.node
+              JOIN decisions d ON d.id=e.parent AND d.org_id=:org
+             WHERE c.depth < 100
+        )
+        SELECT DISTINCT c.origin, c.node FROM chain c
+          JOIN decisions d ON d.id=c.node AND d.org_id=:org
+         WHERE c.origin<>c.node AND d.project=:project AND d.valid_to IS NULL AND d.outcome <> '[erased]'
+        """,
+        {"org": org, "project": project},
+    )
+    for child, parent in rows:
+        related[child].add(parent)
+        related[parent].add(child)
+    return related
+
+
 def lite_snapshot(path, org, project):
     """One held-out Lite project. Use recorded hits, never run the live scorer."""
     org = str(uuid.UUID(org))
@@ -45,15 +93,24 @@ def lite_snapshot(path, org, project):
     try:
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
-        decisions = []
-        recent = defaultdict(list)
-        for key, kind, outcome, created in db.execute(
+        rows = db.execute(
             """
             SELECT id,decision_type,outcome,valid_from FROM decisions
              WHERE org_id=? AND project=? AND valid_to IS NULL AND outcome <> '[erased]'
-             ORDER BY valid_from,id LIMIT 2001""",
+             ORDER BY valid_from, id DESC LIMIT 2001""",
             (org, project),
-        ):
+        ).fetchall()
+        check(len(rows) <= 2000, "select a smaller test project")
+        related = lite_lineage(db, org, project)
+        decisions = []
+        recent = defaultdict(list)
+        for key, kind, outcome, created in rows:
+            limit = LITE_RECENT
+            # Estimate the largest possible older window. The snapshot cannot
+            # reproduce the Go instruction parser or its 12-match early stop.
+            if len(outcome.encode("utf-8")) <= LITE_SOURCE_BYTES:
+                limit += LITE_OLDER
+            eligible = (d for d in reversed(recent[kind]) if d not in related[key])
             decisions.append(
                 {
                     "id": key,
@@ -61,12 +118,11 @@ def lite_snapshot(path, org, project):
                     "outcome": outcome,
                     "project": project,
                     "created": created,
-                    "neighbors": recent[kind][-50:],
+                    "neighbors": list(islice(eligible, limit)),
                     "bindings": [],
                 }
             )
             recent[kind].append(key)
-        check(len(decisions) <= 2000, "select a smaller test project")
         hits = list(
             db.execute(
                 """
@@ -84,7 +140,12 @@ def lite_snapshot(path, org, project):
             "decisions": decisions,
             "org": org,
             "hits": hits,
-            "thresholds": {"same_type_limit": 50},
+            "thresholds": {
+                "same_type_limit": LITE_RECENT,
+                "older_window": LITE_OLDER,
+                "older_source_bytes": LITE_SOURCE_BYTES,
+                "older_match_limit": LITE_EXTRA,
+            },
         }
     finally:
         db.close()
@@ -143,6 +204,9 @@ def population(data, docs, mode, holdouts):
         rules[pair(a, b)] = rule  # latest recorded suppression per unordered pair
     hits = {pair(*p) for p in data.get("hits", [])}
     neighbors = {key: set(d["neighbors"]) for key, d in docs.items()}
+    older = {}
+    if source == "lite":
+        older = {key: set(d["neighbors"][LITE_RECENT:]) for key, d in docs.items()}
     bindings = {}
     for key, d in docs.items():
         bindings[key] = {k: (v, prov) for k, v, prov in d["bindings"]}
@@ -158,11 +222,10 @@ def population(data, docs, mode, holdouts):
             retrieved = a in neighbors[b] or b in neighbors[a] or hit or bool(rule)
             channel = "lite" if source == "lite" else collision(bindings[a], bindings[b])
             stage = "suppressed" if rule else "candidate" if retrieved else "outside"
-            yield (
-                (split[a], project, channel, stage, rule),
-                (a, b),
-                {"split": split[a], "channel": channel, "retrieved": retrieved, "rule": rule, "hit": hit},
-            )
+            row = {"split": split[a], "channel": channel, "retrieved": retrieved, "rule": rule, "hit": hit}
+            if source == "lite":
+                row["older"] = a in older[b] or b in older[a]
+            yield ((split[a], project, channel, stage, rule), (a, b), row)
 
 
 def prepare(data, mode, seed, holdouts=(), per_stratum=100, suppression_rate=0.0):
@@ -374,7 +437,9 @@ def replay(rows, calls, budget, union=False, disable=None):
         elif r["rule"] and r["rule"] != disable:
             stage = "suppression/" + r["rule"]
         elif r["channel"] == "lite":
-            stage = "alert" if r["hit"] else "text_filter"
+            stage = "older_window_estimate" if r.get("older") else "text_filter"
+            if r["hit"]:
+                stage = "alert"
         elif not remaining:
             stage = "budget"
         else:

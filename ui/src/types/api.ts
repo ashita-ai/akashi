@@ -279,7 +279,8 @@ export interface QueryRequest {
 
 export interface PaginatedDecisions {
   decisions: Decision[];
-  total: number;
+  total?: number | null;
+  has_more?: boolean;
   count: number;
   limit: number;
   offset: number;

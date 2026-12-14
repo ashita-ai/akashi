@@ -1,3 +1,4 @@
+import { displaySides } from "@/lib/reviews";
 import { Check, Lightbulb } from "lucide-react";
 import type { DecisionConflict, Recommendation } from "@/types/api";
 
@@ -13,16 +14,28 @@ interface ConflictWinnerProps {
   onChange: (choice: WinnerChoice | null) => void;
 }
 
+export function ConflictAgents({ conflict }: { conflict: DecisionConflict }) {
+  const [first, second] = displaySides(conflict);
+  return (
+    <>
+      <strong>{conflict[`agent_${first}`]}</strong>
+      {conflict.agent_a !== conflict.agent_b && <> and <strong>{conflict[`agent_${second}`]}</strong></>}
+    </>
+  );
+}
+
 export function ConflictWinner({
   conflict,
   recommendation,
   value,
   onChange,
 }: ConflictWinnerProps) {
-  const sides = [
-    { label: "A", id: conflict.decision_a_id, agent: conflict.agent_a, outcome: conflict.outcome_a },
-    { label: "B", id: conflict.decision_b_id, agent: conflict.agent_b, outcome: conflict.outcome_b },
-  ];
+  const sides = displaySides(conflict).map(side => ({
+    label: side.toUpperCase(),
+    id: conflict[`decision_${side}_id`],
+    agent: conflict[`agent_${side}`],
+    outcome: conflict[`outcome_${side}`],
+  }));
   const suggested = sides.find((side) => side.id === recommendation?.suggested_winner);
 
   return (

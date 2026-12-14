@@ -1,6 +1,7 @@
+import { ActionError } from "@/components/ActionError";
 import { refreshAfterReview } from "@/lib/reviews";
 import { useReview, ReviewImpact } from "@/components/ReviewImpact";
-import { ConflictWinner, type WinnerChoice } from "@/components/ConflictWinner";
+import { ConflictAgents, ConflictWinner, type WinnerChoice } from "@/components/ConflictWinner";
 import { useEffect, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { adjudicateConflict, ApiError } from "@/lib/api";
@@ -49,6 +50,7 @@ export function ReconcileConflictDialog({
 
   const review = useReview(open ? conflict?.id : undefined, winner, replaceBoth);
   const reconcileMutation = useMutation({
+    onMutate: () => setErrorMsg(null),
     mutationFn: ({ id, ...body }: { id: string } & Parameters<typeof adjudicateConflict>[1]) =>
       adjudicateConflict(id, body),
     onSuccess: (result) => {
@@ -92,13 +94,7 @@ export function ReconcileConflictDialog({
           </DialogTitle>
           <DialogDescription>
             Record a synthesis decision that resolves the conflict between{" "}
-            <strong>{conflict?.agent_a}</strong>
-            {conflict?.agent_a !== conflict?.agent_b && (
-              <>
-                {" "}
-                and <strong>{conflict?.agent_b}</strong>
-              </>
-            )}{" "}
+            {conflict && <ConflictAgents conflict={conflict} />}{" "}
             on <strong>{conflict?.decision_type}</strong>.
           </DialogDescription>
         </DialogHeader>
@@ -170,11 +166,7 @@ export function ReconcileConflictDialog({
             )}
 
             <ReviewImpact review={review} />
-            {errorMsg && (
-              <p role="alert" className="text-sm text-destructive">
-                {errorMsg}
-              </p>
-            )}
+            {errorMsg && <ActionError key={reconcileMutation.submittedAt} message={errorMsg} />}
           </fieldset>
         )}
 
