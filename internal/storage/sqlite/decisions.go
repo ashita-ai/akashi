@@ -761,6 +761,13 @@ func (l *LiteDB) SearchDecisionsByText(ctx context.Context, orgID uuid.UUID, que
 		limit = 20
 	}
 
+	// A trailing question mark is prose, not FTS5 syntax. Sending it to
+	// MATCH forces a literal LIKE search and loses non-adjacent terms.
+	query = strings.TrimSpace(strings.TrimRight(strings.TrimSpace(query), "?？"))
+	if query == "" {
+		return []model.SearchResult{}, nil
+	}
+
 	// Build filter clause for the decisions table (aliased as d).
 	filterWhere, filterArgs := buildDecisionFilterWhere("d", filters)
 
@@ -866,7 +873,9 @@ func (l *LiteDB) SearchDecisionsByText(ctx context.Context, orgID uuid.UUID, que
 
 // searchDecisionsByLike is a fallback when FTS5 MATCH fails (e.g. bad query syntax).
 func (l *LiteDB) searchDecisionsByLike(ctx context.Context, orgID uuid.UUID, query string, filters model.QueryFilters, limit int) ([]model.SearchResult, error) {
-	pattern := "%" + query + "%"
+	// User input is literal here. In particular, "%" must not match every decision.
+	literal := strings.NewReplacer("!", "!!", "%", "!%", "_", "!_").Replace(query)
+	pattern := "%" + literal + "%"
 	filterWhere, filterArgs := buildDecisionFilterWhere("d", filters)
 
 	q := fmt.Sprintf( //nolint:gosec // G201
@@ -878,7 +887,7 @@ func (l *LiteDB) searchDecisionsByLike(ctx context.Context, orgID uuid.UUID, que
 		        1.0 AS relevance
 		 FROM decisions d
 		 WHERE d.org_id = ? AND d.valid_to IS NULL
-		   AND (d.outcome LIKE ? OR COALESCE(d.reasoning, '') LIKE ? OR d.decision_type LIKE ?)
+		   AND (d.outcome LIKE ? ESCAPE '!' OR COALESCE(d.reasoning, '') LIKE ? ESCAPE '!' OR d.decision_type LIKE ? ESCAPE '!')
 		   %s
 		 ORDER BY d.valid_from DESC
 		 LIMIT ?`,

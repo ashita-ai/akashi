@@ -654,6 +654,7 @@ func (h *Handlers) HandleCheck(w http.ResponseWriter, r *http.Request) {
 
 	// Concise format: compact the response using the same logic as the MCP layer.
 	if req.Format == "concise" {
+		h.decisionSvc.EnrichCheck(r.Context(), orgID, &resp)
 		canSuggestPrecedent := claims != nil && model.RoleAtLeast(claims.Role, model.RoleAgent)
 		writeJSON(w, r, http.StatusOK, compact.CheckResult(resp, canSuggestPrecedent))
 		return

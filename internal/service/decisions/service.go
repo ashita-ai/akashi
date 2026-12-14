@@ -990,18 +990,7 @@ func (s *Service) Check(ctx context.Context, orgID uuid.UUID, input CheckInput) 
 	go func() {
 		defer wg.Done()
 		if input.Query != "" {
-			results, err := s.Search(ctx, orgID, input.Query, true, filters, input.Limit)
-			if err != nil {
-				searchErr = fmt.Errorf("check: search: %w", err)
-				return
-			}
-			for _, sr := range results {
-				// Full-text ranks can be near zero even for literal matches.
-				// Keep the cutoff on semantic and loose substring results.
-				if sr.FullTextMatch || sr.SimilarityScore >= 0.3 {
-					decisions = append(decisions, sr.Decision)
-				}
-			}
+			decisions, searchErr = s.checkQueryMatches(ctx, orgID, input.Query, filters, input.Limit)
 		} else {
 			queried, _, err := s.db.QueryDecisions(ctx, orgID, model.QueryRequest{
 				Filters:  filters,
@@ -1107,6 +1096,36 @@ func (s *Service) Check(ctx context.Context, orgID uuid.UUID, input CheckInput) 
 	}
 
 	return resp, nil
+}
+
+func (s *Service) checkQueryMatches(ctx context.Context, orgID uuid.UUID, query string, filters model.QueryFilters, limit int) ([]model.Decision, error) {
+	results, err := s.Search(ctx, orgID, query, true, filters, limit)
+	if err != nil {
+		return nil, fmt.Errorf("check: search: %w", err)
+	}
+	var matches []model.Decision
+	for _, sr := range results {
+		// Full-text ranks can be near zero even for literal matches.
+		if sr.FullTextMatch || sr.SimilarityScore >= 0.3 {
+			matches = append(matches, sr.Decision)
+		}
+	}
+
+	// Search returns either vector or text results. Even a perfect vector
+	// match can fall below the cutoff after recency weighting. Retry once
+	// only for rejected vector results, keeping loose substring hits out.
+	if len(matches) == 0 && len(results) > 0 && results[0].QdrantRank > 0 {
+		text, err := s.db.SearchDecisionsByText(ctx, orgID, query, filters, limit)
+		if err != nil {
+			return nil, fmt.Errorf("check: search: full-text retry: %w", err)
+		}
+		for _, sr := range text {
+			if sr.FullTextMatch {
+				matches = append(matches, sr.Decision)
+			}
+		}
+	}
+	return matches, nil
 }
 
 // A stored suggestion can outlive its predecessor when another agent

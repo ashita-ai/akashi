@@ -84,11 +84,14 @@ func Decision(d model.Decision) map[string]any {
 
 // GenerateContextNote produces a human-readable signal note for a decision.
 // Rules are evaluated in priority order; first match wins. Returns "" when no rule fires.
-// Assessment rules take priority since they are explicit feedback, not indirect signals.
+// A recorded loss must remain visible even when the decision was popular.
 func GenerateContextNote(d model.Decision) string {
 	vel := d.SupersessionVelocityHours
 
-	// Assessment rules (explicit feedback — highest priority signal).
+	if d.ConflictFate.Lost > 0 {
+		return fmt.Sprintf("Overridden in %d conflict resolution(s).", d.ConflictFate.Lost)
+	}
+
 	if a := d.AssessmentSummary; a != nil && a.Total >= 2 {
 		majorityCorrect := a.Correct*2 > a.Total
 		majorityIncorrect := a.Incorrect*2 > a.Total
@@ -113,9 +116,6 @@ func GenerateContextNote(d model.Decision) string {
 	case vel != nil && *vel > 720: // > 30 days
 		days := int(math.Round(*vel / 24))
 		return fmt.Sprintf("Stood for %d days before revision.", days)
-
-	case d.ConflictFate.Lost >= 1 && d.ConflictFate.Won == 0:
-		return fmt.Sprintf("Overridden in %d conflict resolution(s).", d.ConflictFate.Lost)
 	}
 	return ""
 }
@@ -144,7 +144,13 @@ func Conflict(c model.DecisionConflict, consensusNote string) map[string]any {
 	m["outcome_a"] = Truncate(c.OutcomeA, MaxCompactReasoning)
 	m["outcome_b"] = Truncate(c.OutcomeB, MaxCompactReasoning)
 
-	// Winner: which decision prevailed (nil when not set or conflict is unresolved).
+	// Preserve pair orientation even when both sides have the same author.
+	if c.DecisionAID != uuid.Nil {
+		m["decision_a_id"] = c.DecisionAID.String()
+	}
+	if c.DecisionBID != uuid.Nil {
+		m["decision_b_id"] = c.DecisionBID.String()
+	}
 	setIfPresent(m, "winning_decision_id", c.WinningDecisionID)
 
 	// Consensus asymmetry note, when there's a meaningful corroboration imbalance.
@@ -210,6 +216,13 @@ func ConflictGroup(g model.ConflictGroup) map[string]any {
 		m["outcome_a"] = Truncate(r.OutcomeA, MaxCompactReasoning)
 		m["outcome_b"] = Truncate(r.OutcomeB, MaxCompactReasoning)
 		m["status"] = r.Status
+		// This is the result of the representative pair, not a group-wide vote.
+		if r.Status == "resolved" {
+			setIfPresent(m, "winning_decision_id", r.WinningDecisionID)
+			if r.ResolutionNote != nil && *r.ResolutionNote != "" {
+				m["resolution_note"] = Truncate(*r.ResolutionNote, MaxCompactReasoning)
+			}
+		}
 	}
 	return m
 }
@@ -249,11 +262,44 @@ func BuildConsensusNote(c model.DecisionConflict, agreementCounts map[[16]byte]i
 // GenerateCheckSummary creates a 1-3 sentence human-readable synthesis of check results.
 // Template-based, no LLM dependency. Includes consensus framing when material.
 func GenerateCheckSummary(decisions []model.Decision, conflicts []model.DecisionConflict) string {
+	resp := model.CheckResponse{Decisions: decisions, Conflicts: conflicts}
+	return checkSummary(resp, precedentCandidate(resp))
+}
+
+func describeTopMatch(resp model.CheckResponse, candidate *model.Decision) string {
+	// Semantic results are ranked by relevance, not necessarily by time.
+	d := resp.Decisions[0]
+	switch {
+	case d.ConflictFate.Lost > 0 && candidate != nil:
+		return fmt.Sprintf("The top match was overridden. The recorded winner was %q.", Truncate(candidate.Outcome, 100))
+	case d.ConflictFate.Lost > 0:
+		return "The top match was overridden. Review the resolved conflict before relying on it."
+	case resp.ConflictsUnavailable:
+		return "Check the conflict history again before citing a decision."
+	case needsReview(resp, d):
+		return "The top match is under review. Check both sides before acting."
+	}
+
+	signals := []string{fmt.Sprintf("%.0f%% reported confidence", d.Confidence*100)}
+	if d.SupersessionVelocityHours == nil {
+		signals = append(signals, "never superseded")
+	}
+	if d.PrecedentCitationCount >= 2 {
+		signals = append(signals, fmt.Sprintf("cited %d times", d.PrecedentCitationCount))
+	}
+	if a := d.AssessmentSummary; a != nil && a.Total > 0 {
+		signals = append(signals, fmt.Sprintf("assessed correct %d/%d", a.Correct, a.Total))
+	}
+	return fmt.Sprintf("Top match: %q (%s).", Truncate(d.Outcome, 100), strings.Join(signals, ", "))
+}
+
+func checkSummary(resp model.CheckResponse, candidate *model.Decision) string {
+	decisions, conflicts := resp.Decisions, resp.Conflicts
 	var parts []string
 
 	// Decision summary.
 	if len(decisions) == 0 {
-		parts = append(parts, "No prior decisions found.")
+		parts = append(parts, "No prior decisions found for this search. Try fewer terms or check recent project decisions.")
 	} else {
 		types := map[string]int{}
 		for _, d := range decisions {
@@ -266,27 +312,7 @@ func GenerateCheckSummary(decisions []model.Decision, conflicts []model.Decision
 			parts = append(parts, fmt.Sprintf("%d prior decisions across %d types.", len(decisions), len(types)))
 		}
 
-		// Most recent decision with outcome signals appended when material.
-		most := decisions[0] // decisions come sorted by valid_from desc
-		summaryLine := fmt.Sprintf("Most recent: \"%s\" (%.0f%% confidence",
-			Truncate(most.Outcome, 100), most.Confidence*100)
-
-		// Append outcome signal context when non-trivial.
-		var signals []string
-		if most.SupersessionVelocityHours == nil {
-			signals = append(signals, "never superseded")
-		}
-		if most.PrecedentCitationCount >= 2 {
-			signals = append(signals, fmt.Sprintf("cited %d times", most.PrecedentCitationCount))
-		}
-		if a := most.AssessmentSummary; a != nil && a.Total > 0 {
-			signals = append(signals, fmt.Sprintf("assessed correct %d/%d", a.Correct, a.Total))
-		}
-		if len(signals) > 0 {
-			summaryLine += ", " + strings.Join(signals, ", ")
-		}
-		summaryLine += ")."
-		parts = append(parts, summaryLine)
+		parts = append(parts, describeTopMatch(resp, candidate))
 	}
 
 	// Conflict summary with winner and consensus framing.
@@ -462,12 +488,13 @@ func CheckResult(resp model.CheckResponse, canSuggestPrecedent bool) map[string]
 		compactSuggestions[i] = entry
 	}
 
-	summary := GenerateCheckSummary(resp.Decisions, resp.Conflicts)
+	candidate := precedentCandidate(resp)
+	summary := checkSummary(resp, candidate)
 	if resp.ConflictsUnavailable {
 		summary += " ⚠ Conflict data unavailable due to a transient error — treat conflict list as incomplete."
 	}
 	if len(resp.PriorResolutions) > 0 {
-		summary += fmt.Sprintf(" %d prior conflict(s) for this decision type were formally resolved; winning approach(es) listed in prior_resolutions.", len(resp.PriorResolutions))
+		summary += fmt.Sprintf(" %d prior conflict(s) for this decision type were formally resolved. Check prior_resolutions for scope.", len(resp.PriorResolutions))
 	}
 
 	if len(resp.SupersedesSuggestions) > 0 {
@@ -489,17 +516,55 @@ func CheckResult(resp model.CheckResponse, canSuggestPrecedent bool) map[string]
 		result["conflicts_unavailable"] = true
 	}
 
-	// precedent_ref_hint: the UUID of the best candidate for precedent_ref in the
-	// subsequent akashi_trace call. We pick the most recent decision with fewer than
-	// 5 citations so that well-established precedents aren't over-attributed.
-	if canSuggestPrecedent && len(resp.Decisions) > 0 {
-		for _, d := range resp.Decisions {
-			if d.PrecedentCitationCount < 5 {
-				result["precedent_ref_hint"] = d.ID.String()
+	if canSuggestPrecedent && candidate != nil {
+		result["precedent_ref_hint"] = candidate.ID.String()
+	}
+
+	return result
+}
+
+// precedentCandidate follows at most one recorded resolution. Never substitute
+// an unrelated lower-ranked result, infer a winner from votes, or look outside
+// the caller's already authorized results.
+func precedentCandidate(resp model.CheckResponse) *model.Decision {
+	if resp.ConflictsUnavailable || len(resp.Decisions) == 0 {
+		return nil
+	}
+	d := &resp.Decisions[0]
+	if fate := d.ConflictFate; fate.Lost > 0 {
+		if fate.Lost != 1 || fate.OverriddenBy == uuid.Nil || needsReview(resp, *d) {
+			return nil
+		}
+		for i := range resp.Decisions {
+			if resp.Decisions[i].ID == fate.OverriddenBy {
+				d = &resp.Decisions[i]
 				break
 			}
 		}
 	}
+	if d.ID == uuid.Nil || d.ValidTo != nil || d.SupersessionVelocityHours != nil ||
+		d.ConflictFate.Lost > 0 || needsReview(resp, *d) || d.PrecedentCitationCount >= 5 {
+		return nil
+	}
+	if a := d.AssessmentSummary; a != nil && a.Incorrect*2 > a.Total {
+		return nil
+	}
+	return d
+}
 
-	return result
+func needsReview(resp model.CheckResponse, d model.Decision) bool {
+	if d.ConflictCount > 0 {
+		return true
+	}
+	for _, c := range resp.Conflicts {
+		if c.Status == "open" && (c.DecisionAID == d.ID || c.DecisionBID == d.ID) {
+			return true
+		}
+	}
+	for _, s := range resp.SupersedesSuggestions {
+		if s.SupersedingID == d.ID || s.SupersededID == d.ID {
+			return true
+		}
+	}
+	return false
 }

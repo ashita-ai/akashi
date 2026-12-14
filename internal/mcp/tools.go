@@ -623,6 +623,12 @@ func (s *Server) handleCheck(ctx context.Context, request mcplib.CallToolRequest
 		return errorResult("authentication required"), nil
 	}
 
+	// Even a failed lookup invalidates a previous recommendation.
+	offeredHint := false
+	if session := mcpserver.ClientSessionFromContext(ctx); session != nil && session.SessionID() != "" {
+		defer func() { s.checkCache.Store(session.SessionID(), offeredHint) }()
+	}
+
 	// Notify the IDE hook gate that this agent called akashi_check.
 	if s.onCheck != nil {
 		s.onCheck(claims.AgentID)
@@ -655,52 +661,18 @@ func (s *Server) handleCheck(ctx context.Context, request mcplib.CallToolRequest
 	}
 	authz.FilterCheckResponse(ctx, s.db, orgID, &resp, granted)
 
-	// Populate consensus scores, outcome signals, and assessment summaries for decisions.
-	if len(resp.Decisions) > 0 {
-		ids := make([]uuid.UUID, len(resp.Decisions))
-		for i := range resp.Decisions {
-			ids[i] = resp.Decisions[i].ID
-		}
-		if consensusMap, cErr := s.decisionSvc.ConsensusScoresBatch(ctx, resp.Decisions, orgID); cErr == nil {
-			for i := range resp.Decisions {
-				if scores, ok := consensusMap[resp.Decisions[i].ID]; ok {
-					resp.Decisions[i].AgreementCount = scores[0]
-					resp.Decisions[i].ConflictCount = scores[1]
-				}
-			}
-		}
-		if signalsMap, sErr := s.db.GetDecisionOutcomeSignalsBatch(ctx, ids, orgID); sErr == nil {
-			for i := range resp.Decisions {
-				if sig, ok := signalsMap[resp.Decisions[i].ID]; ok {
-					resp.Decisions[i].SupersessionVelocityHours = sig.SupersessionVelocityHours
-					resp.Decisions[i].PrecedentCitationCount = sig.PrecedentCitationCount
-					resp.Decisions[i].ConflictFate = sig.ConflictFate
-				}
-			}
-		}
-		// Assessment summaries: explicit correctness feedback. Non-fatal on error.
-		if assessments, aErr := s.db.GetAssessmentSummaryBatch(ctx, orgID, ids); aErr == nil {
-			for i := range resp.Decisions {
-				if sum, ok := assessments[resp.Decisions[i].ID]; ok {
-					cp := sum
-					resp.Decisions[i].AssessmentSummary = &cp
-				}
-			}
-		}
-	}
+	s.decisionSvc.EnrichCheck(ctx, orgID, &resp)
 
 	var result any = resp
 	if request.GetString("format", "concise") != "full" {
-		result = compact.CheckResult(resp, model.RoleAtLeast(claims.Role, model.RoleAgent))
+		concise := compact.CheckResult(resp, model.RoleAtLeast(claims.Role, model.RoleAgent))
+		_, offeredHint = concise["precedent_ref_hint"]
+		result = concise
 	}
-	resultData, _ := json.MarshalIndent(result, "", "  ")
-
-	// Cache whether the check returned results so handleTrace can nudge the
-	// agent to cite precedents. Both handlers share the same MCP session.
-	if session := mcpserver.ClientSessionFromContext(ctx); session != nil {
-		if sid := session.SessionID(); sid != "" {
-			s.checkCache.Store(sid, len(resp.Decisions) > 0)
-		}
+	resultData, err := json.Marshal(result)
+	if err != nil {
+		offeredHint = false
+		return errorResult("could not encode check results"), nil
 	}
 
 	return &mcplib.CallToolResult{
@@ -1361,27 +1333,19 @@ func (s *Server) formatTraceResponse(ctx context.Context, args parsedTraceArgs, 
 	decision.DecisionType = effectiveType
 	completenessScore := quality.Score(decision, args.precedentRef != nil)
 
-	// Precedent nudge: when the agent called akashi_check, got results, but
-	// didn't cite any precedent, flag the missed opportunity and add a tip
-	// without mutating completeness_score out of sync with the database.
-	checkHadResults := false
-	if args.precedentRef == nil {
-		if session := mcpserver.ClientSessionFromContext(ctx); session != nil {
-			if sid := session.SessionID(); sid != "" {
-				checkHadResults = s.checkCache.HadResults(sid)
-			}
-		}
+	// Consume the hint even on successful attribution. A later trace in the
+	// same session must not inherit a reminder from a completed decision.
+	missedHint := false
+	if session := mcpserver.ClientSessionFromContext(ctx); session != nil && session.SessionID() != "" {
+		missedHint = s.checkCache.TakeHint(session.SessionID()) && args.precedentRef == nil
 	}
 
 	hasModel := extractAgentContextString(agentContext, "model") != ""
 	missing := computeMissingFields(
 		effectiveType, args.outcome, args.confidence, args.reasoningPtr,
-		args.alternatives, args.evidence, args.precedentRef != nil,
+		args.alternatives, args.evidence, !missedHint,
 		hasModel, args.task != "", s.standardTypes, s.completenessProfiles,
 	)
-	if checkHadResults {
-		missing = append(missing, "akashi_check returned relevant precedents but you didn't cite any — pass precedent_ref to build the attribution graph")
-	}
 
 	responseMap := map[string]any{
 		"run_id":             result.RunID,
@@ -1407,7 +1371,7 @@ func (s *Server) formatTraceResponse(ctx context.Context, args parsedTraceArgs, 
 	if len(warnings) > 0 {
 		responseMap["warnings"] = warnings
 	}
-	if checkHadResults {
+	if missedHint {
 		responseMap["precedent_ref_missed"] = true
 	}
 
@@ -1485,7 +1449,7 @@ func pctGain(gain float32) int {
 // hasModel is true when the model field is either explicitly provided or
 // successfully inferred from session metadata / HTTP headers; tips are only
 // surfaced when neither source produced a value.
-func computeMissingFields(decisionType, outcome string, confidence float32, reasoning *string, alternatives []model.TraceAlternative, evidence []model.TraceEvidence, hasPrecedentRef, hasModel, hasTask bool, standardTypes map[string]bool, completenessProfiles map[string]quality.CompletenessProfile) []string {
+func computeMissingFields(decisionType, outcome string, confidence float32, reasoning *string, alternatives []model.TraceAlternative, evidence []model.TraceEvidence, skipPrecedentTip, hasModel, hasTask bool, standardTypes map[string]bool, completenessProfiles map[string]quality.CompletenessProfile) []string {
 	profile := quality.ProfileFor(decisionType, completenessProfiles)
 	var tips []string
 
@@ -1542,8 +1506,9 @@ func computeMissingFields(decisionType, outcome string, confidence float32, reas
 	}
 
 	// Precedent reference (0.10).
-	if gain := quality.PrecedentGain(hasPrecedentRef); gain > 0 {
-		tips = append(tips, fmt.Sprintf("Set precedent_ref to the precedent_ref_hint from akashi_check to build the attribution graph (+%d%%)", pctGain(gain)))
+	if !skipPrecedentTip {
+		gain := quality.PrecedentGain(false)
+		tips = append(tips, fmt.Sprintf("Set precedent_ref to the akashi_check hint only if this decision built on it (+%d%%)", pctGain(gain)))
 	}
 
 	// Model attribution (not scored, but critical for analysis).

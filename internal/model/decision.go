@@ -148,9 +148,12 @@ type Evidence struct {
 
 // ConflictFate tracks how a decision fared in resolved conflict pairs.
 type ConflictFate struct {
-	Won              int `json:"won"`
-	Lost             int `json:"lost"`
-	ResolvedNoWinner int `json:"resolved_no_winner"`
+	// OverriddenBy is set only for a single recorded loss. Never serialize it:
+	// the other decision may be outside the caller's grants or search scope.
+	OverriddenBy     uuid.UUID `json:"-"`
+	Won              int       `json:"won"`
+	Lost             int       `json:"lost"`
+	ResolvedNoWinner int       `json:"resolved_no_winner"`
 }
 
 // OutcomeSignals holds all computed outcome signal fields for a decision.

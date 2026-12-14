@@ -319,6 +319,19 @@ func TestSearchDecisionsByText(t *testing.T) {
 	assert.Len(t, results, 1)
 	assert.Contains(t, results[0].Decision.Outcome, "normalize")
 
+	// A question mark should not turn a keyword search into an exact
+	// substring lookup. The terms need not be adjacent.
+	results, err = db.SearchDecisionsByText(ctx, orgID, "Redis responses?", model.QueryFilters{}, 10)
+	require.NoError(t, err)
+	require.Len(t, results, 1)
+	assert.True(t, results[0].FullTextMatch)
+	assert.Contains(t, results[0].Decision.Outcome, "Redis")
+	for _, q := range []string{"?", "  ", "%", "Redis missingterm?"} {
+		got, err := db.SearchDecisionsByText(ctx, orgID, q, model.QueryFilters{}, 10)
+		require.NoError(t, err)
+		assert.Empty(t, got, "unmatched input %q must not select arbitrary precedents", q)
+	}
+
 	// FTS5 search for "caching".
 	results, err = db.SearchDecisionsByText(ctx, orgID, "caching", model.QueryFilters{}, 10)
 	require.NoError(t, err)

@@ -76,6 +76,24 @@ This is the core workflow:
 1. **Before** making a decision, the agent calls `akashi_check` with a description of what it is about to decide. Akashi returns any relevant precedents and known conflicts, so the agent can avoid contradicting prior work.
 2. **After** making a decision, the agent calls `akashi_trace` with the full decision record. Akashi stores it, computes embeddings, runs conflict detection, and makes it searchable for future agents.
 
+### Which result should my agent cite?
+
+In a concise `akashi_check` response, `has_precedent` means the search found
+history. Only pass `precedent_ref_hint` to `akashi_trace` if that decision
+actually informed your choice. A missing hint is a valid result.
+
+Suppose a reviewer chose a 15-minute cache lifetime over a newer 60-minute
+proposal. Both records remain searchable. While the conflict is open,
+neither gets a hint. After review, if both match and the winner is eligible,
+the hint points to the 15-minute rule. A search matching only the rejected
+proposal flags the override and leaves the hint out. Check
+`akashi_conflicts(status="resolved")` for the representative pair's
+`winning_decision_id` and `resolution_note`. Verify that the pair covers
+your decision before citing it.
+
+If a specific search comes up empty, try fewer terms in the same project.
+If `conflicts_unavailable` is true, retry before relying on the result.
+
 ### How does conflict detection work?
 
 When a new decision is traced, Akashi:

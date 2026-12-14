@@ -200,9 +200,11 @@ func TestConflict(t *testing.T) {
 	id := uuid.New()
 	winID := uuid.New()
 	reopenID := uuid.New()
+	left, right := uuid.New(), uuid.New()
 
 	c := model.DecisionConflict{
-		ID:                  id,
+		ID:          id,
+		DecisionAID: left, DecisionBID: right,
 		AgentA:              "planner",
 		AgentB:              "coder",
 		Status:              "open",
@@ -231,6 +233,8 @@ func TestConflict(t *testing.T) {
 	assert.Equal(t, "use Redis", m["outcome_a"])
 	assert.Equal(t, "use Memcached", m["outcome_b"])
 	assert.Equal(t, winID, m["winning_decision_id"])
+	assert.Equal(t, left.String(), m["decision_a_id"])
+	assert.Equal(t, right.String(), m["decision_b_id"])
 	assert.Equal(t, "Decision A has 3 corroborating decisions.", m["consensus_note"])
 	assert.Equal(t, reopenID, m["reopens_resolution_id"])
 
@@ -431,7 +435,7 @@ func TestBuildConsensusNote(t *testing.T) {
 
 func TestGenerateCheckSummaryAndHelpers(t *testing.T) {
 	t.Run("no decisions and no conflicts", func(t *testing.T) {
-		assert.Equal(t, "No prior decisions found.", compact.GenerateCheckSummary(nil, nil))
+		assert.Contains(t, compact.GenerateCheckSummary(nil, nil), "for this search")
 	})
 
 	t.Run("multiple types with signals and resolved conflicts with winner", func(t *testing.T) {
@@ -566,7 +570,7 @@ func TestCheckResult(t *testing.T) {
 	assert.Equal(t, true, out["action_needed"], "ConflictsUnavailable should force action_needed=true")
 	assert.Equal(t, true, out["conflicts_unavailable"])
 	assert.Equal(t, 2, out["relevant_count"])
-	assert.Equal(t, idHint.String(), out["precedent_ref_hint"], "should skip decisions with >= 5 citations")
+	assert.NotContains(t, out, "precedent_ref_hint")
 
 	summary, ok := out["summary"].(string)
 	require.True(t, ok)
@@ -579,10 +583,9 @@ func TestCheckResult(t *testing.T) {
 		"suggested_by": "judge", "reason": "replacement", "recorded_at": recordedAt,
 	}}, out["supersedes_suggestions"])
 
-	// canSuggestPrecedent=false omits precedent_ref_hint.
-	outNoHint := compact.CheckResult(resp, false)
-	_, hasHint := outNoHint["precedent_ref_hint"]
-	assert.False(t, hasHint)
+	clean := model.CheckResponse{Decisions: resp.Decisions[1:]}
+	assert.Equal(t, idHint.String(), compact.CheckResult(clean, true)["precedent_ref_hint"])
+	assert.NotContains(t, compact.CheckResult(clean, false), "precedent_ref_hint")
 }
 
 func TestCheckResultBoundsReplacementExcerpts(t *testing.T) {
@@ -598,4 +601,68 @@ func TestCheckResultBoundsReplacementExcerpts(t *testing.T) {
 	assert.NotContains(t, rows[1], "superseding_outcome")
 	assert.NotContains(t, rows[1], "superseded_outcome")
 	assert.Contains(t, out["summary"], "Both decisions remain active")
+}
+
+func TestCitationRequiresSafeTopMatchOrItsExactWinner(t *testing.T) {
+	winner, loser := uuid.New(), uuid.New()
+	positive := &model.AssessmentSummary{Total: 3, Correct: 3}
+	d := model.Decision{ID: loser, Outcome: "60m", PrecedentCitationCount: 4, AssessmentSummary: positive,
+		ConflictFate: model.ConflictFate{Won: 2, Lost: 1, OverriddenBy: winner}}
+	other := model.Decision{ID: uuid.New(), Outcome: "different policy", ConflictFate: model.ConflictFate{Won: 10}}
+	resp := model.CheckResponse{Decisions: []model.Decision{d, other}}
+	assert.Contains(t, compact.GenerateContextNote(d), "Overridden")
+	for _, v := range []any{resp, compact.CheckResult(resp, true)} {
+		data, err := json.Marshal(v)
+		require.NoError(t, err)
+		assert.NotContains(t, string(data), winner.String(), "out-of-scope winner must remain private")
+		assert.NotContains(t, string(data), "precedent_ref_hint")
+	}
+
+	resp.Decisions = append(resp.Decisions, model.Decision{ID: winner, Outcome: "15m"})
+	got := compact.CheckResult(resp, true)
+	assert.Equal(t, winner.String(), got["precedent_ref_hint"])
+	assert.Contains(t, got["summary"], "overridden")
+	assert.Contains(t, got["summary"], "15m")
+	assert.NotContains(t, got["summary"], "never superseded")
+	resp.Decisions[0].ConflictCount = 1
+	assert.NotContains(t, compact.CheckResult(resp, true), "precedent_ref_hint", "reopened dispute")
+	resp.Decisions[0].ConflictCount = 0
+	resp.Decisions[0].ConflictFate.Lost++
+	assert.NotContains(t, compact.CheckResult(resp, true), "precedent_ref_hint")
+	resp.Decisions[0].ConflictFate.Lost--
+	resp.Decisions[2].ConflictFate = model.ConflictFate{Lost: 1, OverriddenBy: other.ID}
+	assert.NotContains(t, compact.CheckResult(resp, true), "precedent_ref_hint", "do not follow chains")
+}
+
+func TestCitationAbstainsWithoutSubstitutingUnrelatedDecisions(t *testing.T) {
+	id := uuid.New()
+	for name, change := range map[string]func(*model.CheckResponse){
+		"unavailable": func(r *model.CheckResponse) { r.ConflictsUnavailable = true },
+		"open on left": func(r *model.CheckResponse) {
+			r.Conflicts = []model.DecisionConflict{{DecisionAID: id, Status: "open"}}
+		},
+		"open on right": func(r *model.CheckResponse) {
+			r.Conflicts = []model.DecisionConflict{{DecisionBID: id, Status: "open"}}
+		},
+		"open outside page": func(r *model.CheckResponse) { r.Decisions[0].ConflictCount = 1 },
+		"pending old": func(r *model.CheckResponse) {
+			r.SupersedesSuggestions = []model.SupersedesSuggestion{{SupersededID: id}}
+		},
+		"pending new": func(r *model.CheckResponse) {
+			r.SupersedesSuggestions = []model.SupersedesSuggestion{{SupersedingID: id}}
+		},
+		"revised": func(r *model.CheckResponse) { r.Decisions[0].SupersessionVelocityHours = f64Ptr(12) },
+		"incorrect": func(r *model.CheckResponse) {
+			r.Decisions[0].AssessmentSummary = &model.AssessmentSummary{Total: 3, Incorrect: 2}
+		},
+		"citation cap": func(r *model.CheckResponse) { r.Decisions[0].PrecedentCitationCount = 5 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := model.CheckResponse{HasPrecedent: true, Decisions: []model.Decision{{ID: id}, {ID: uuid.New()}}}
+			change(&r)
+			out := compact.CheckResult(r, true)
+			assert.NotContains(t, out, "precedent_ref_hint")
+			assert.Equal(t, true, out["has_precedent"])
+		})
+	}
 }

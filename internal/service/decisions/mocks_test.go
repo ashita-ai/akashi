@@ -1696,12 +1696,20 @@ func TestBackfillOutcomeEmbeddings_FindError(t *testing.T) {
 // Check — unit tests via mock store
 // ---------------------------------------------------------------------------
 
+type textLookup struct {
+	orgID   uuid.UUID
+	query   string
+	filters model.QueryFilters
+	limit   int
+}
+
 // checkStore extends mockStore for Check path coverage.
 type checkStore struct {
 	mockStore
 	queryDecisions    []model.Decision
 	queryDecisionsErr error
 	queryTotal        int
+	textLookups       []textLookup
 	searchResults     []model.SearchResult
 	searchErr         error
 	conflicts         []model.DecisionConflict
@@ -1715,7 +1723,8 @@ func (m *checkStore) QueryDecisions(_ context.Context, _ uuid.UUID, _ model.Quer
 	return m.queryDecisions, m.queryTotal, m.queryDecisionsErr
 }
 
-func (m *checkStore) SearchDecisionsByText(_ context.Context, _ uuid.UUID, _ string, _ model.QueryFilters, _ int) ([]model.SearchResult, error) {
+func (m *checkStore) SearchDecisionsByText(_ context.Context, orgID uuid.UUID, query string, filters model.QueryFilters, limit int) ([]model.SearchResult, error) {
+	m.textLookups = append(m.textLookups, textLookup{orgID, query, filters, limit})
 	return m.searchResults, m.searchErr
 }
 
@@ -1929,17 +1938,15 @@ func TestCheck_NoProjectFilterReturnsAllConflicts(t *testing.T) {
 // hydrateAndReScore — unit tests via mock store
 // ---------------------------------------------------------------------------
 
-// hydrateStore extends mockStore for hydrateAndReScore tests.
+// hydrateStore adds vector result hydration to the check store.
 type hydrateStore struct {
-	mockStore
+	checkStore
 	decisions      map[uuid.UUID]model.Decision
 	decisionsErr   error
 	signals        map[uuid.UUID]model.OutcomeSignals
 	signalsErr     error
 	assessments    map[uuid.UUID]model.AssessmentSummary
 	assessmentsErr error
-	searchResults  []model.SearchResult
-	searchErr      error
 }
 
 func (m *hydrateStore) GetDecisionsByIDs(_ context.Context, _ uuid.UUID, _ []uuid.UUID) (map[uuid.UUID]model.Decision, error) {
@@ -1952,10 +1959,6 @@ func (m *hydrateStore) GetDecisionOutcomeSignalsBatch(_ context.Context, _ []uui
 
 func (m *hydrateStore) GetAssessmentSummaryBatch(_ context.Context, _ uuid.UUID, _ []uuid.UUID) (map[uuid.UUID]model.AssessmentSummary, error) {
 	return m.assessments, m.assessmentsErr
-}
-
-func (m *hydrateStore) SearchDecisionsByText(_ context.Context, _ uuid.UUID, _ string, _ model.QueryFilters, _ int) ([]model.SearchResult, error) {
-	return m.searchResults, m.searchErr
 }
 
 type mockSearcherForHydrate struct {
@@ -2696,9 +2699,9 @@ func TestSearch_StaleVectorResultsFallBackToText(t *testing.T) {
 	t.Parallel()
 	current := model.Decision{ID: uuid.New(), Outcome: "use current settings"}
 	store := &hydrateStore{
-		decisions:     map[uuid.UUID]model.Decision{},
-		signalsErr:    fmt.Errorf("should not enrich missing decisions"),
-		searchResults: []model.SearchResult{{Decision: current, SimilarityScore: 0.9}},
+		decisions:  map[uuid.UUID]model.Decision{},
+		signalsErr: fmt.Errorf("should not enrich missing decisions"),
+		checkStore: checkStore{searchResults: []model.SearchResult{{Decision: current, SimilarityScore: 0.9}}},
 	}
 	index := &mockSearcherForHydrate{
 		results: []search.Result{{DecisionID: uuid.New(), Score: 0.99}},
@@ -2707,4 +2710,88 @@ func TestSearch_StaleVectorResultsFallBackToText(t *testing.T) {
 	got, err := svc.Search(context.Background(), uuid.Nil, "settings", true, model.QueryFilters{}, 10)
 	require.NoError(t, err)
 	assert.Equal(t, store.searchResults, got)
+}
+
+func TestCheck_RetryFullTextAfterWeakVectors(t *testing.T) {
+	t.Parallel()
+	orgID := uuid.New()
+	input := CheckInput{Query: "Redis sessions", DecisionType: "architecture", AgentID: "author", Project: "checkout", Limit: 3}
+	wantLookup := textLookup{orgID, input.Query, model.QueryFilters{
+		DecisionType: &input.DecisionType, AgentIDs: []string{input.AgentID}, Project: &input.Project,
+	}, input.Limit}
+	// Even a perfect vector match falls below 0.3 after the recency adjustment.
+	old := model.Decision{ID: uuid.New(), ValidFrom: time.Now().Add(-100 * 24 * time.Hour)}
+	recent := model.Decision{ID: uuid.New(), ValidFrom: time.Now()}
+	weak := []search.Result{{DecisionID: old.ID, Score: 1}}
+	exact := model.SearchResult{Decision: old, FullTextMatch: true, SimilarityScore: 0.01}
+	loose := model.SearchResult{Decision: recent, SimilarityScore: 0.9}
+	lookupErr := errors.New("text search unavailable")
+	for _, tc := range []struct {
+		name     string
+		vectors  []search.Result
+		text     model.SearchResult
+		err      error
+		want     uuid.UUID
+		skipText bool
+	}{
+		{name: "recover literal match", vectors: weak, text: exact, want: old.ID},
+		{name: "exclude loose substring on retry", vectors: weak, text: loose},
+		{name: "propagate retry failure", vectors: weak, err: lookupErr},
+		{name: "accepted vector skips retry", vectors: []search.Result{{DecisionID: recent.ID, Score: 1}}, skipText: true, want: recent.ID},
+		{name: "weak text fallback runs once", text: model.SearchResult{Decision: old, SimilarityScore: 0.1}},
+		{name: "ordinary text fallback retains substring behavior", text: loose, want: recent.ID},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &hydrateStore{
+				decisions:  map[uuid.UUID]model.Decision{old.ID: old, recent.ID: recent},
+				checkStore: checkStore{searchResults: []model.SearchResult{tc.text}, searchErr: tc.err},
+			}
+			index := &mockSearcherForHydrate{results: tc.vectors}
+			svc := New(store, &mockEmbedder{dims: 3}, index, testLogger(), nil)
+			got, err := svc.Check(t.Context(), orgID, input)
+			if tc.skipText {
+				assert.Empty(t, store.textLookups)
+			} else {
+				assert.Equal(t, []textLookup{wantLookup}, store.textLookups)
+			}
+			if tc.err != nil {
+				require.ErrorIs(t, err, tc.err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want != uuid.Nil, got.HasPrecedent)
+			if tc.want == uuid.Nil {
+				assert.Empty(t, got.Decisions)
+				return
+			}
+			require.Len(t, got.Decisions, 1)
+			assert.Equal(t, tc.want, got.Decisions[0].ID)
+		})
+	}
+}
+
+func TestEnrichCheckUnavailableHistory(t *testing.T) {
+	id := uuid.New()
+	for _, name := range []string{"counts", "fate", "missing row", "complete"} {
+		t.Run(name, func(t *testing.T) {
+			db := &hydrateStore{signals: map[uuid.UUID]model.OutcomeSignals{id: {ConflictFate: model.ConflictFate{Lost: 1}}}}
+			db.conflictCounts = map[uuid.UUID]int{id: 1}
+			switch name {
+			case "counts":
+				db.conflictCountsErr = errors.New("counts")
+			case "fate":
+				db.signalsErr = errors.New("fate")
+			case "missing row":
+				db.signals = nil
+			}
+			svc := newTestService(db, nil, nil)
+			r := model.CheckResponse{Decisions: []model.Decision{{ID: id}}}
+			svc.EnrichCheck(t.Context(), uuid.Nil, &r)
+			assert.Equal(t, name != "complete", r.ConflictsUnavailable)
+			if name == "complete" {
+				assert.Equal(t, 1, r.Decisions[0].ConflictFate.Lost)
+				assert.Equal(t, 1, r.Decisions[0].ConflictCount)
+			}
+		})
+	}
 }

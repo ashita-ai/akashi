@@ -7093,6 +7093,8 @@ func TestGetDecisionOutcomeSignalsBatch_WithConflictFate(t *testing.T) {
 	assert.Equal(t, 0, signals[dA.ID].ConflictFate.Lost, "dA should have 0 conflict losses")
 	assert.Equal(t, 0, signals[dB.ID].ConflictFate.Won, "dB should have 0 conflict wins")
 	assert.Equal(t, 1, signals[dB.ID].ConflictFate.Lost, "dB should have 1 conflict loss")
+	assert.Equal(t, dA.ID, signals[dB.ID].ConflictFate.OverriddenBy)
+	assert.Equal(t, uuid.Nil, signals[dA.ID].ConflictFate.OverriddenBy)
 }
 
 // ---------------------------------------------------------------------------

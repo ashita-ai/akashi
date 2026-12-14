@@ -64,7 +64,7 @@ type Server struct {
 	grantCache      *authz.GrantCache  // optional cache for LoadGrantedSet
 	logger          *slog.Logger
 	rootsCache      *rootsCache // caches MCP roots per session (one request per session)
-	checkCache      *checkCache // tracks whether akashi_check returned results per session for precedent nudge
+	checkCache      *checkCache // tracks whether akashi_check offered a citation hint
 	onCheck         func(agentID string)
 	onTraceComplete func(agentID string, isError bool, errMsg string)
 

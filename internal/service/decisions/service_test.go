@@ -1573,9 +1573,20 @@ func TestCheck_PostgresFullTextMatchFindsConflict(t *testing.T) {
 		DecisionTypeA: "architecture", DecisionTypeB: "architecture", ScoringMethod: "text",
 	})
 	require.NoError(t, err)
-	got, err := testSvc.Check(ctx, uuid.Nil, decisions.CheckInput{Query: "cobaltquorum", AgentID: agent})
+	input := decisions.CheckInput{Query: "cobaltquorum", AgentID: agent}
+	got, err := testSvc.Check(ctx, uuid.Nil, input)
 	require.NoError(t, err)
 	require.Len(t, got.Decisions, 1, "ts_rank on reasoning is below a cosine similarity cutoff")
+	assert.Equal(t, a, got.Decisions[0].ID)
+	require.Len(t, got.Conflicts, 1)
+	assert.Equal(t, conflictID, got.Conflicts[0].ID)
+
+	// An unrelated, weak vector hit must not hide the literal match or its conflict.
+	index := &mockSearcher{results: []search.Result{{DecisionID: b, Score: 0.1}}}
+	svc := decisions.New(testDB, &mockEmbedder{dims: 1024}, index, testutil.TestLogger(), nil)
+	got, err = svc.Check(ctx, uuid.Nil, input)
+	require.NoError(t, err)
+	require.Len(t, got.Decisions, 1)
 	assert.Equal(t, a, got.Decisions[0].ID)
 	require.Len(t, got.Conflicts, 1)
 	assert.Equal(t, conflictID, got.Conflicts[0].ID)

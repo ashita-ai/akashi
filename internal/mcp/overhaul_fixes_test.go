@@ -950,6 +950,34 @@ func TestComputeMissingFields_EveryTipPercentageEqualsExactScoreDelta(t *testing
 	}
 }
 
+func TestTraceReminderRequiresAnUnconsumedCitationHint(t *testing.T) {
+	ms := newMCPMockStore()
+	ms.agents["agent-1"] = model.Agent{AgentID: "agent-1", Role: model.RoleAgent}
+	srv, _ := newUnitMCPServer(ms)
+	sid := uuid.NewString()
+	ctx := withSession(unitClaimsCtx("agent-1", model.RoleAgent), sid)
+	trace := func(outcome string, cite bool) string {
+		t.Helper()
+		args := map[string]any{"decision_type": "architecture", "outcome": outcome, "confidence": 0.7}
+		if cite {
+			args["precedent_ref"] = uuid.NewString()
+		}
+		res, err := srv.handleTrace(ctx, mcplib.CallToolRequest{Params: mcplib.CallToolParams{Arguments: args}})
+		require.NoError(t, err)
+		require.False(t, res.IsError, toolResultText(t, res))
+		return toolResultText(t, res)
+	}
+	assert.NotContains(t, trace("No recommendation was made", false), "precedent_ref")
+	srv.checkCache.Store(sid, true)
+	assert.NotContains(t, trace("Build on the recommended precedent", true), "precedent_ref_missed")
+	assert.NotContains(t, trace("Independent decision after a citation", false), "precedent_ref")
+	srv.checkCache.Store(sid, true)
+	tip := trace("Review an earlier recommendation", false)
+	assert.Contains(t, tip, "precedent_ref_missed")
+	assert.Contains(t, tip, "only if this decision built on it")
+	assert.NotContains(t, trace("One reminder per check", false), "precedent_ref")
+}
+
 func TestHandleTrace_PostNormalizedTypeUsedForTipsAndScoreMatchesDB(t *testing.T) {
 	ms := newMCPMockStore()
 	ms.agents["agent-1"] = model.Agent{AgentID: "agent-1", Role: model.RoleAgent}

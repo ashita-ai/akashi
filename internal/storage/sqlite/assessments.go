@@ -221,7 +221,8 @@ func (l *LiteDB) GetDecisionOutcomeSignalsBatch(ctx context.Context, ids []uuid.
 		 SELECT target_id,
 		     SUM(CASE WHEN winning_decision_id = target_id THEN 1 ELSE 0 END),
 		     SUM(CASE WHEN winning_decision_id IS NOT NULL AND winning_decision_id != target_id THEN 1 ELSE 0 END),
-		     SUM(CASE WHEN winning_decision_id IS NULL AND status = 'resolved' THEN 1 ELSE 0 END)
+		     SUM(CASE WHEN winning_decision_id IS NULL AND status = 'resolved' THEN 1 ELSE 0 END),
+		     MIN(CASE WHEN status = 'resolved' AND winning_decision_id <> target_id THEN winning_decision_id END)
 		 FROM sides
 		 GROUP BY target_id`,
 		uuidStr(orgID), idsJSON, uuidStr(orgID), idsJSON,
@@ -233,12 +234,16 @@ func (l *LiteDB) GetDecisionOutcomeSignalsBatch(ctx context.Context, ids []uuid.
 	for cRows.Next() {
 		var idStr string
 		var won, lost, noWinner int
-		if err := cRows.Scan(&idStr, &won, &lost, &noWinner); err != nil {
+		var winner uuid.NullUUID
+		if err := cRows.Scan(&idStr, &won, &lost, &noWinner, &winner); err != nil {
 			return nil, fmt.Errorf("sqlite: scan conflict fate: %w", err)
 		}
 		id := parseUUID(idStr)
 		sig := result[id]
 		sig.ConflictFate = model.ConflictFate{Won: won, Lost: lost, ResolvedNoWinner: noWinner}
+		if lost == 1 && winner.Valid {
+			sig.ConflictFate.OverriddenBy = winner.UUID
+		}
 		result[id] = sig
 	}
 	if err := cRows.Err(); err != nil {
