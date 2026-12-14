@@ -3,6 +3,7 @@ package trace
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
@@ -14,34 +15,39 @@ import (
 )
 
 func TestBuffer_DrainWithoutStart_ReturnsImmediately(t *testing.T) {
-	cfg := testWALConfig(t)
-	wal, err := NewWAL(testLogger(), cfg)
-	require.NoError(t, err)
+	// Drain closes the real WAL, which may block in fsync on a busy disk.
+	// A virtual deadline detects waiting on an unstarted loop without
+	// turning disk or scheduler latency into a failure.
+	synctest.Test(t, func(t *testing.T) {
+		cfg := testWALConfig(t)
+		wal, err := NewWAL(testLogger(), cfg)
+		require.NoError(t, err)
 
-	buf := NewBuffer(nil, testLogger(), 100, 50*time.Millisecond, wal)
+		buf := NewBuffer(nil, testLogger(), 100, 50*time.Millisecond, wal)
 
-	// Calling Drain without Start must return immediately (not hang on <-b.done),
-	// even when passed context.Background() with no deadline.
-	done := make(chan error, 1)
-	go func() {
-		done <- buf.Drain(context.Background())
-	}()
+		// Calling Drain without Start must return immediately (not hang on <-b.done),
+		// even when passed context.Background() with no deadline.
+		done := make(chan error, 1)
+		go func() {
+			done <- buf.Drain(context.Background())
+		}()
 
-	select {
-	case drainErr := <-done:
-		require.NoError(t, drainErr)
-	case <-time.After(time.Second):
-		t.Fatal("Drain() without Start() hung instead of returning immediately")
-	}
+		select {
+		case drainErr := <-done:
+			require.NoError(t, drainErr)
+		case <-time.After(time.Second):
+			t.Fatal("Drain() without Start() hung instead of returning immediately")
+		}
 
-	assert.True(t, buf.draining.Load(), "Drain without Start should mark buffer as draining")
+		assert.True(t, buf.draining.Load(), "Drain without Start should mark buffer as draining")
 
-	// WAL should have been closed cleanly.
-	_, err = wal.Write(testEvents(1))
-	require.Error(t, err, "WAL should be closed after Drain without Start")
+		// WAL should have been closed cleanly.
+		_, err = wal.Write(testEvents(1))
+		require.Error(t, err, "WAL should be closed after Drain without Start")
 
-	// Calling Drain a second time without Start must also be idempotent.
-	require.NoError(t, buf.Drain(context.Background()))
+		// Calling Drain a second time without Start must also be idempotent.
+		require.NoError(t, buf.Drain(context.Background()))
+	})
 }
 
 func TestBuffer_DoubleDrain_WithStartAndWAL(t *testing.T) {
