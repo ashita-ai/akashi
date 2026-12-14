@@ -1,3 +1,4 @@
+import { useReviewDialog } from "@/components/useReviewDialog";
 import { ActionError } from "@/components/ActionError";
 import { refreshAfterReview } from "@/lib/reviews";
 import { useReview, ReviewImpact } from "@/components/ReviewImpact";
@@ -71,6 +72,12 @@ export function ReconcileConflictDialog({
     },
   });
 
+  const dialog = useReviewDialog({
+    dirty: Boolean(outcome.trim() || reasoning.trim()),
+    pending: reconcileMutation.isPending,
+    onDismiss: () => onOpenChange(false),
+  });
+
   function handleSubmit() {
     if (!conflict || !outcome.trim() || !review.ready) return;
     reconcileMutation.mutate({
@@ -85,8 +92,8 @@ export function ReconcileConflictDialog({
   }
 
   return (
-    <Dialog open={open && conflict !== null} onOpenChange={open => !reconcileMutation.isPending && onOpenChange(open)}>
-      <DialogContent className="[overflow-wrap:anywhere]">
+    <Dialog open={open && conflict !== null} onOpenChange={dialog.onOpenChange}>
+      <DialogContent {...dialog.focusProps} className="[overflow-wrap:anywhere]">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <GitMerge className="h-4 w-4 text-primary" />
@@ -173,7 +180,7 @@ export function ReconcileConflictDialog({
         <DialogFooter>
           <Button
             variant="outline"
-            onClick={() => onOpenChange(false)}
+            onClick={dialog.dismiss}
             disabled={reconcileMutation.isPending}
           >
             Cancel

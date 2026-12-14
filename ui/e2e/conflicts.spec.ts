@@ -239,6 +239,65 @@ test.describe("Conflicts page", () => {
     expect(saved[1]?.outcome).toBe("Archive invoices in PostgreSQL.");
   });
 
+  test("keeps unsaved reviews across Escape and backdrop taps until explicitly discarded", async ({ page }) => {
+    await page.setViewportSize({ width: 320, height: 640 });
+    await page.goto("/login");
+    await setupAuth(page);
+    const writes: string[] = [];
+    await page.route("**/v1/**", route => {
+      const url = new URL(route.request().url());
+      if (route.request().method() !== "GET") writes.push(url.pathname);
+      if (url.pathname.includes("/subscribe")) return route.abort();
+      if (url.pathname.endsWith("/conflict-groups")) {
+        return route.fulfill({ json: { data: [sampleConflictGroup], total: 1, has_more: false } });
+      }
+      if (url.pathname.endsWith("/c-001")) {
+        return route.fulfill({ json: { data: sampleConflictGroup.representative } });
+      }
+      return route.fulfill({ json: { data: [] } });
+    });
+
+    await page.goto("/conflicts");
+    const modal = page.getByRole("dialog");
+    const prompts: string[] = [];
+    let discard = false;
+    page.on("dialog", async dialog => {
+      prompts.push(dialog.message());
+      if (discard) await dialog.accept();
+      else await dialog.dismiss();
+    });
+
+    const adjudicate = page.getByRole("button", { name: "Adjudicate" });
+    await adjudicate.press("Enter");
+    const note = modal.getByLabel("Note (optional)");
+    await note.fill("Keep the payroll data in the EU.");
+    await note.press("Escape");
+    await expect.poll(() => prompts.length).toBe(1);
+    await expect(note).toHaveValue("Keep the payroll data in the EU.");
+    await expect(note).toBeFocused();
+    discard = true;
+    await modal.getByRole("button", { name: "Cancel" }).click();
+    await expect(adjudicate).toBeFocused();
+
+    discard = false;
+    const reconcile = page.getByRole("button", { name: "Reconcile" });
+    await reconcile.press("Enter");
+    const reasoning = modal.getByLabel("Reasoning (optional)");
+    await reasoning.fill("The audit policy changed.");
+    await page.mouse.click(8, 8);
+    await expect.poll(() => prompts.length).toBe(3);
+    await expect(reasoning).toHaveValue("The audit policy changed.");
+    discard = true;
+    await modal.getByRole("button", { name: "Close" }).click();
+    await expect(reconcile).toBeFocused();
+    await reconcile.press("Enter");
+    await expect(reasoning).toHaveValue("");
+    await page.keyboard.press("Escape");
+    await expect(reconcile).toBeFocused();
+    expect(prompts).toHaveLength(4);
+    expect(writes).toEqual([]);
+  });
+
   test("resolves only the selected conflict by default", async ({ page }) => {
     await page.goto("/login");
     await setupAuth(page);

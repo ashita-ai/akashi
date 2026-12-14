@@ -1,3 +1,4 @@
+import { useReviewDialog } from "@/components/useReviewDialog";
 import { ActionError } from "@/components/ActionError";
 import { ListFilter, facetOptions } from "@/components/ListFilter";
 import { displaySides, FALSE_POSITIVE_LABEL_OPTIONS, refreshAfterReview } from "@/lib/reviews";
@@ -362,6 +363,12 @@ export default function Conflicts() {
     },
   });
 
+  const adjudicateDialog = useReviewDialog({
+    dirty: Boolean(adjudicateNote.trim()),
+    pending: adjudicateMutation.isPending,
+    onDismiss: () => setAdjudicateTarget(null),
+  });
+
   const suggestionActionMutation = useMutation({
     mutationFn: async (params: {
       action: "confirm" | "dismiss";
@@ -684,9 +691,9 @@ export default function Conflicts() {
       {/* Adjudication dialog */}
       <Dialog
         open={adjudicateTarget !== null}
-        onOpenChange={(open) => !open && !adjudicateMutation.isPending && setAdjudicateTarget(null)}
+        onOpenChange={adjudicateDialog.onOpenChange}
       >
-        <DialogContent className="[overflow-wrap:anywhere]">
+        <DialogContent {...adjudicateDialog.focusProps} className="[overflow-wrap:anywhere]">
           <DialogHeader>
             <DialogTitle>Adjudicate Conflict</DialogTitle>
             <DialogDescription>
@@ -821,7 +828,7 @@ export default function Conflicts() {
             <Button
               variant="outline"
               disabled={adjudicateMutation.isPending}
-              onClick={() => setAdjudicateTarget(null)}
+              onClick={adjudicateDialog.dismiss}
             >
               {alreadyClosed ? "Close" : "Cancel"}
             </Button>
