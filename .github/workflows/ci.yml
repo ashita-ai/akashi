@@ -64,6 +64,7 @@ jobs:
           mkdir -p dist
           helm package charts/akashi --version "$VERSION" --app-version "$VERSION" --destination dist
           (cd dist && sha256sum ./*.tgz > checksums-chart.txt)
+          python3 scripts/verify_release.py dist "$VERSION" "$GITHUB_SHA" --part chart
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-chart
@@ -235,7 +236,7 @@ jobs:
           name: frontend
           path: ui/dist/
           if-no-files-found: error
-          retention-days: 2
+          retention-days: 7
 
       - name: Build Go binary with UI embed
         run: go build -tags ui -ldflags "-X main.version=ci" -o /dev/null ./cmd/akashi

@@ -18,21 +18,25 @@ gh workflow run ci.yml --ref main
 gh run list --workflow ci.yml --limit 5
 ```
 
-Use the successful run's ID as `RUN_ID`. The three release artifacts are
-available for seven days. Download them into a fresh directory.
+Use the successful run's ID as `RUN_ID` and check out the exact commit tested
+by CI. Pull requests may test a merge commit. The three release artifacts
+are available for seven days. Download them into a fresh directory.
 
 ```sh
+REVISION=$(git rev-parse HEAD)
+VERSION="0.0.0-ci-$(printf '%.12s' "$REVISION")"
 mkdir candidate
 for part in amd64 arm64 chart; do
   gh run download "$RUN_ID" --name "release-$part" --dir candidate
 done
-cd candidate
-for manifest in checksums-*.txt; do shasum -a 256 -c "$manifest" || exit 1; done
+python3 scripts/verify_release.py candidate "$VERSION" "$REVISION"
 ```
 
-Candidate versions contain the first 12 digits of the tested commit, which
-can be a pull request merge commit. Pick the archive for your operating
-system (`linux` or `darwin`) and architecture (`amd64` or `arm64`).
+The verifier requires exactly one checksum per expected file. It checks
+the chart version and app version, and compares each archive's `BUILDINFO`
+to the expected revision, version, operating system and architecture.
+A successful check prints the nine public checksums. Pick the archive for
+your operating system (`linux` or `darwin`) and architecture (`amd64` or `arm64`).
 `akashi` serves the embedded dashboard and needs PostgreSQL.
 `akashi-local` speaks MCP over stdio and stores data in SQLite.
 See [self-hosting](self-hosting.md) and the [chart guide](../charts/akashi/README.md).
@@ -67,8 +71,10 @@ public downloads, verify an anonymous image pull with a clean Docker config. The
      git push origin "refs/tags/$TAG"
    ```
 
-3. Watch the **CI** run for the tag. It repeats the gates, verifies checksums
-   and image revisions, publishes both Linux architectures to
+3. Watch the **CI** run for the tag. It repeats the gates and checks the saved
+   Docker archive checksums alongside the public files. Before logging in to GHCR,
+   CI verifies each image's OS, architecture, version and source revision.
+   It publishes both Linux architectures to
    `ghcr.io/ashita-ai/akashi` and creates a GitHub release with eight archives,
    the matching Helm chart and `SHA256SUMS`. Image tags omit the initial `v`.
 4. Verify the release in a clean directory. Record the multi-platform digest

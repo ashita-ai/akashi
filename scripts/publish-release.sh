@@ -5,24 +5,26 @@ set -euo pipefail
 version=$(bash scripts/release-version.sh)
 tag="v$version"
 [[ $GITHUB_EVENT_NAME == push && $GITHUB_REF == "refs/tags/$tag" && $GITHUB_REPOSITORY == ashita-ai/akashi ]]
-cd "${1:?missing artifact directory}"
+out=${1:?missing artifact directory}
+# Check every file before involving the Docker daemon or the GitHub API. Only
+# verified public checksums and names may enter the release asset list.
+checksums=$(python3 scripts/verify_release.py "$out" "$version" "$GITHUB_SHA" --images)
+cd "$out"
 registry=ghcr.io/ashita-ai/akashi
-assets=("akashi-$version.tgz")
-sha256sum -c checksums-chart.txt
+assets=()
+while read -r _ name; do assets+=("$name"); done <<< "$checksums"
+[[ ! -L SHA256SUMS ]]
+printf '%s\n' "$checksums" > SHA256SUMS
+for arch in amd64 arm64; do docker load --input "image-$arch.tar.gz"; done
 for arch in amd64 arm64; do
-  sha256sum -c "checksums-$arch.txt"
-  for os in linux darwin; do
-    for bin in akashi akashi-local; do
-      assets+=("$bin-$version-$os-$arch.tar.gz")
-    done
-  done
-  docker load --input "image-$arch.tar.gz"
   local_image="akashi-release:$version-$arch"
-  [[ $(docker inspect -f '{{.Architecture}}' "$local_image") == "$arch" ]]
-  [[ $(docker inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$local_image") == "$GITHUB_SHA" ]]
+  metadata=$(docker image inspect -f '{{.Os}}/{{.Architecture}} {{index .Config.Labels "org.opencontainers.image.version"}} {{index .Config.Labels "org.opencontainers.image.revision"}}' "$local_image")
+  if [[ $metadata != "linux/$arch $version $GITHUB_SHA" ]]; then
+    echo "Image metadata mismatch for $local_image" >&2
+    exit 1
+  fi
   docker tag "$local_image" "$registry:$version-$arch"
 done
-sha256sum "${assets[@]}" > SHA256SUMS
 # Treat lookup failures as a stop condition too. A failed "release view"
 # cannot distinguish a missing release from a transient GitHub API outage.
 releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name')
