@@ -1415,13 +1415,23 @@ func (s *Server) formatTraceResponse(ctx context.Context, args parsedTraceArgs, 
 	confAdj := quality.AdjustConfidence(args.confidence, len(args.evidence), len(args.alternatives), reasoningLen)
 	if confAdj.WasAdjusted {
 		responseMap["confidence_adjusted"] = true
-		responseMap["original_confidence"] = fmt.Sprintf("%.2f", confAdj.Original)
-		responseMap["stored_confidence"] = fmt.Sprintf("%.2f", confAdj.Adjusted)
+		responseMap["original_confidence"] = formatTraceConfidence(confAdj.Original)
+		responseMap["stored_confidence"] = formatTraceConfidence(confAdj.Adjusted)
 		responseMap["confidence_reasons"] = confAdj.Reasons
 	}
 
 	resultData, _ := json.Marshal(responseMap)
 	return resultData
+}
+
+// Keep the conventional two decimals on receipts without rounding a
+// finer score up to a threshold the decision would fail to meet.
+func formatTraceConfidence(score float32) string {
+	s := strconv.FormatFloat(float64(score), 'f', -1, 32)
+	if _, fraction, _ := strings.Cut(s, "."); len(fraction) < 2 {
+		return fmt.Sprintf("%.2f", score)
+	}
+	return s
 }
 
 // Once the transaction commits, a disconnect must not discard its replay

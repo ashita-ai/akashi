@@ -2,6 +2,7 @@ package quality
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 
@@ -728,16 +729,27 @@ func TestAdjustConfidence_HighConfShortReasoning(t *testing.T) {
 	assert.Len(t, adj.Reasons, 1)
 }
 
-func TestAdjustConfidence_AllRulesStack(t *testing.T) {
-	// conf 0.95, 0 evidence, 0 alts, 10-char reasoning → rules try to stack:
-	// Rule 1: 0.95 - 0.15 = ~0.80 (float32 gives 0.79999995).
-	// Rule 2: 0.7999 < 0.85, does NOT fire.
-	// Rule 3: 0.7999 < 0.8, does NOT fire (float32 precision).
-	// Only rule 1 fires.
-	adj := AdjustConfidence(0.95, 0, 0, 10)
-	assert.True(t, adj.WasAdjusted)
-	assert.InDelta(t, 0.80, adj.Adjusted, 0.001)
-	assert.Len(t, adj.Reasons, 1)
+func TestAdjustConfidence_StackAtDecimalThreshold(t *testing.T) {
+	// Both reductions reach exactly 0.80. Short reasoning must then
+	// trigger the next rule just as it would at an initial score of 0.80.
+	for _, tc := range []struct {
+		original float32
+		evidence int
+	}{
+		{0.95, 0},
+		{0.90, 1},
+	} {
+		at := AdjustConfidence(tc.original, tc.evidence, 0, 50)
+		require.Equal(t, float32(0.8), at.Adjusted)
+		require.Equal(t, tc.original, at.Original)
+		require.Len(t, at.Reasons, 1)
+		stacked := AdjustConfidence(tc.original, tc.evidence, 0, 49)
+		require.Equal(t, float32(0.7), stacked.Adjusted)
+		require.Len(t, stacked.Reasons, 2)
+		below := AdjustConfidence(math.Nextafter32(tc.original, 0), tc.evidence, 0, 49)
+		require.Less(t, below.Adjusted, float32(0.8))
+		require.Len(t, below.Reasons, 1)
+	}
 }
 
 func TestAdjustConfidence_EvidenceAndReasoningStack(t *testing.T) {

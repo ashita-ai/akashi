@@ -258,3 +258,51 @@ func TestLiteBindingJourney(t *testing.T) {
 	require.Equal(t, &first, resolved.WinningDecisionID)
 	require.Equal(t, &note, resolved.ResolutionNote)
 }
+
+// A caller should be able to reuse the stored score from a trace receipt
+// as an inclusive query threshold, even when the trace triggered a penalty.
+func TestLiteMCPConfidenceRoundTrip(t *testing.T) {
+	ctx := t.Context()
+	db, svc, call := openLiteJourney(t, filepath.Join(t.TempDir(), "confidence.db"))
+	defer db.Close(ctx)
+	require.NoError(t, db.EnsureDefaultOrg(ctx))
+	for _, tc := range []struct {
+		input   float64
+		stored  string
+		want    float64
+		outcome string
+	}{
+		{0.90, "0.80", 0.8, "Archive completed project notes."},
+		{0.899, "0.799", 0.799, "Export completed review notes."},
+	} {
+		t.Run(tc.stored, func(t *testing.T) {
+			raw := call(ctx, "akashi_trace", map[string]any{
+				"decision_type": "policy", "outcome": tc.outcome, "confidence": tc.input,
+				"reasoning": "This keeps completed records available for independent review later.",
+				"evidence":  `[{"source_type":"document","content":"Review policy"}]`,
+				"repo_url":  "https://example.com/team/gallery.git",
+			})
+			require.NoError(t, svc.DrainAsync(ctx))
+			var receipt struct {
+				ID     uuid.UUID `json:"decision_id"`
+				Stored string    `json:"stored_confidence"`
+			}
+			require.NoError(t, json.Unmarshal([]byte(raw), &receipt))
+			require.Equal(t, tc.stored, receipt.Stored)
+			find := func(minimum float64) []model.Decision {
+				t.Helper()
+				raw := call(ctx, "akashi_query", map[string]any{"outcome": tc.outcome, "confidence_min": minimum, "format": "full", "project": "gallery"})
+				var response struct {
+					Decisions []model.Decision `json:"decisions"`
+				}
+				require.NoError(t, json.Unmarshal([]byte(raw), &response))
+				return response.Decisions
+			}
+			got := find(tc.want)
+			require.Len(t, got, 1)
+			require.Equal(t, receipt.ID, got[0].ID)
+			require.Equal(t, float32(tc.want), got[0].Confidence)
+			require.Empty(t, find(tc.want+0.0001))
+		})
+	}
+}
