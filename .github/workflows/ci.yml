@@ -125,8 +125,7 @@ jobs:
       # The package jobs scan the actual UI and Lite binaries and block
       # delivery on findings. Keep test-only dependencies visible as well.
       - name: Audit source including test tooling
-        continue-on-error: true
-        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 -tags integration -test ./...
 
       # Fuzzing is NOT on the merge path. `go test` without -fuzz runs every
       # fuzz target's seed corpus as ordinary subtests (testing/fuzz.go, the
@@ -163,7 +162,7 @@ jobs:
         run: go test -race -count=1 -tags integration -coverpkg=./... -coverprofile=coverage.out ./...
 
       - name: Enforce coverage threshold
-        run: bash scripts/check_coverage.sh coverage.out 50
+        run: bash scripts/check_coverage.sh coverage.out
 
       - name: Upload coverage report
         if: always()
