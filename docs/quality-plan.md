@@ -55,8 +55,8 @@ for longitudinal comparisons so old reviews cannot drop out as new ones arrive.
 
 ## 4. Verify recovery and release readiness
 
-Apply PostgreSQL migrations 113–115 using the normal migration procedure before
-starting the updated server. Run server and UI from the same revision.
+Apply PostgreSQL migrations 113–116 before starting the updated server.
+Review the [erasure upgrade notes](erasure.md#what-gets-scrubbed) first. Run server and UI from the same revision.
 
 - [Scoring retries](scoring-retries.md) record work by pair and scorer version.
   Inspect exhausted pairs and replay one at a time after fixing the underlying cause.

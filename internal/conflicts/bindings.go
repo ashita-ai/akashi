@@ -47,7 +47,7 @@ func bindingConflictScoringMethod(cols []bindingCollision) string {
 type bindingStore interface {
 	GetBindingsByDecision(ctx context.Context, decisionID, orgID uuid.UUID) ([]model.Binding, error)
 	FindConflictingBindings(ctx context.Context, decisionID, orgID uuid.UUID, bindings []model.Binding) ([]storage.ConflictingBinding, error)
-	FindOrCreateTopicGroup(ctx context.Context, orgID uuid.UUID, agentA, agentB string, conflictKind model.ConflictKind, decisionType string, topicEmbedding pgvector.Vector, topicLabel string, earliestPossibleAt *time.Time) (uuid.UUID, error)
+	FindOrCreateTopicGroup(ctx context.Context, orgID uuid.UUID, agentA, agentB string, conflictKind model.ConflictKind, decisionType string, topicEmbedding pgvector.Vector, earliestPossibleAt *time.Time) (uuid.UUID, error)
 	UpsertScoredConflict(ctx context.Context, c model.DecisionConflict) (uuid.UUID, bool, error)
 }
 
@@ -238,10 +238,9 @@ func (s *Scorer) scoreBindingsWithStore(ctx context.Context, store bindingStore,
 	collided := make(map[uuid.UUID]struct{}, len(built))
 	for _, conflict := range built {
 		if d.Embedding != nil {
-			topicLabel := storage.TruncateOutcome(d.Outcome, 120)
 			groupID, grpErr := store.FindOrCreateTopicGroup(ctx,
 				orgID, d.AgentID, conflict.AgentB, conflict.ConflictKind,
-				d.DecisionType, *d.Embedding, topicLabel,
+				d.DecisionType, *d.Embedding,
 				conflict.EarliestPossibleAt,
 			)
 			if grpErr != nil {

@@ -141,7 +141,7 @@ func (q ConflictGroupQuery) Page(limit, offset int) (string, []any) {
 	s := `SELECT cg.id, cg.org_id, cg.agent_a, cg.agent_b, cg.conflict_kind, cg.decision_type,
 		cg.first_detected_at, cg.last_detected_at, COUNT(sc.id), COUNT(*) FILTER (WHERE sc.status = 'open')`
 	if !q.SQLite {
-		s += ", cg.group_topic, cg.times_reopened"
+		s += ", cg.times_reopened"
 	}
 	s += q.scope(a)
 	s += " ORDER BY cg.last_detected_at DESC, cg.id LIMIT " + a.bind(limit) + " OFFSET " + a.bind(offset)
@@ -192,9 +192,17 @@ func (q ConflictGroupQuery) Attach(groups []model.ConflictGroup, members []model
 		}
 		if g.Representative == nil {
 			g.Representative = m
-			// Group topics can be derived from a different project's outcome.
-			if q.Filters.Granted != nil || q.Filters.Project != nil || q.Filters.Category != nil || q.Filters.Severity != nil {
-				g.GroupTopic = m.DisputedQuestion
+			// A cached group topic can outlive an erasure or come from a
+			// project the reader cannot see. Use only the selected pair.
+			g.GroupTopic = m.DisputedQuestion
+			if !q.SQLite && (g.GroupTopic == nil || *g.GroupTopic == "") {
+				for _, outcome := range []string{m.OutcomeA, m.OutcomeB} {
+					if outcome != "" && outcome != ErasedSentinel {
+						label := TruncateOutcome(outcome, 120)
+						g.GroupTopic = &label
+						break
+					}
+				}
 			}
 		}
 		if m.Status == "open" {

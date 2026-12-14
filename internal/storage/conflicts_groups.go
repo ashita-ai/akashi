@@ -33,7 +33,6 @@ func (db *DB) FindOrCreateTopicGroup(
 	conflictKind model.ConflictKind,
 	decisionType string,
 	topicEmbedding pgvector.Vector,
-	topicLabel string,
 	earliestPossibleAt *time.Time,
 ) (uuid.UUID, error) {
 	// Normalize agent pair ordering.
@@ -109,10 +108,10 @@ func (db *DB) FindOrCreateTopicGroup(
 		}
 		err = tx.QueryRow(ctx,
 			`INSERT INTO conflict_groups
-			     (org_id, agent_a, agent_b, conflict_kind, decision_type, group_topic, first_detected_at)
-			 VALUES ($1, $2, $3, $4, $5, $6, $7)
+			     (org_id, agent_a, agent_b, conflict_kind, decision_type, first_detected_at)
+			 VALUES ($1, $2, $3, $4, $5, $6)
 			 RETURNING id`,
-			orgID, agentA, agentB, string(conflictKind), decisionType, topicLabel, firstDetected,
+			orgID, agentA, agentB, string(conflictKind), decisionType, firstDetected,
 		).Scan(&id)
 		if err != nil {
 			return fmt.Errorf("storage: create topic group: %w", err)
@@ -160,7 +159,7 @@ func (db *DB) ListConflictGroups(ctx context.Context, orgID uuid.UUID, f Conflic
 	for rows.Next() {
 		var g model.ConflictGroup
 		if err := rows.Scan(&g.ID, &g.OrgID, &g.AgentA, &g.AgentB, &g.ConflictKind, &g.DecisionType,
-			&g.FirstDetectedAt, &g.LastDetectedAt, &g.ConflictCount, &g.OpenCount, &g.GroupTopic, &g.TimesReopened); err != nil {
+			&g.FirstDetectedAt, &g.LastDetectedAt, &g.ConflictCount, &g.OpenCount, &g.TimesReopened); err != nil {
 			return nil, fmt.Errorf("storage: scan conflict group: %w", err)
 		}
 		groups = append(groups, g)

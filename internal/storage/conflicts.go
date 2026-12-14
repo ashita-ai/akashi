@@ -544,7 +544,6 @@ func upsertScoredConflictTx(ctx context.Context, tx pgx.Tx, c model.DecisionConf
 	if grpType == "" || (typeB != "" && typeB < grpType) {
 		grpType = typeB
 	}
-	topicLabel := TruncateOutcome(outcomeA, 120)
 
 	// Use earliest possible detection time for new group creation instead of now().
 	firstDetected := time.Now()
@@ -559,17 +558,17 @@ func upsertScoredConflictTx(ctx context.Context, tx pgx.Tx, c model.DecisionConf
 	err := tx.QueryRow(ctx, `WITH existing AS (
 		     SELECT id FROM conflict_groups
 		     WHERE org_id = $3 AND (
-		         id = $32::uuid OR
-		         ($32 IS NULL AND agent_a = $29 AND agent_b = $30
-		           AND conflict_kind = $4 AND LOWER(TRIM(decision_type)) = LOWER(TRIM($31)))
+		         id = $31::uuid OR
+		         ($31 IS NULL AND agent_a = $28 AND agent_b = $29
+		           AND conflict_kind = $4 AND LOWER(TRIM(decision_type)) = LOWER(TRIM($30)))
 		     )
 		     ORDER BY last_detected_at DESC
 		     LIMIT 1
 		 ), new_grp AS (
 		     INSERT INTO conflict_groups
-		         (org_id, agent_a, agent_b, conflict_kind, decision_type, group_topic, first_detected_at, times_reopened)
-		     SELECT $3, $29, $30, $4, $31, $23, $25, ($24::uuid IS NOT NULL)::int
-		     WHERE $32 IS NULL AND NOT EXISTS (SELECT 1 FROM existing)
+		         (org_id, agent_a, agent_b, conflict_kind, decision_type, first_detected_at, times_reopened)
+		     SELECT $3, $28, $29, $4, $30, $24, ($23::uuid IS NOT NULL)::int
+		     WHERE $31 IS NULL AND NOT EXISTS (SELECT 1 FROM existing)
 		     RETURNING id
 		 ), grp AS (
 		     SELECT id FROM existing
@@ -585,8 +584,8 @@ func upsertScoredConflictTx(ctx context.Context, tx pgx.Tx, c model.DecisionConf
 		      project_a, project_b, disputed_question)
 		 SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
 		        $11, $12, $13, $14, $15, $16, $17, $18, $19, $20,
-		        $21, $22, grp.id, $24,
-		        $26, $27, $28
+		        $21, $22, grp.id, $23,
+		        $25, $26, $27
 		 FROM grp
 		 ON CONFLICT (decision_a_id, decision_b_id) DO UPDATE SET
 		     topic_similarity      = EXCLUDED.topic_similarity,
@@ -613,7 +612,7 @@ func upsertScoredConflictTx(ctx context.Context, tx pgx.Tx, c model.DecisionConf
 		 ), touched AS (
 		     UPDATE conflict_groups cg SET
 		         last_detected_at = now(),
-		         times_reopened = cg.times_reopened + ($24::uuid IS NOT NULL)::int
+		         times_reopened = cg.times_reopened + ($23::uuid IS NOT NULL)::int
 		     FROM written w
 		     WHERE w.inserted AND cg.id = w.group_id AND cg.org_id = $3
 		 )
@@ -622,7 +621,7 @@ func upsertScoredConflictTx(ctx context.Context, tx pgx.Tx, c model.DecisionConf
 		agentA, agentB, typeA, typeB, outcomeA, outcomeB,
 		topicSim, outcomeDiv, sig, method, c.Explanation,
 		c.Category, c.Severity, c.Relationship, c.ConfidenceWeight, c.TemporalDecay,
-		claimTextA, claimTextB, topicLabel, c.ReopensResolutionID, firstDetected,
+		claimTextA, claimTextB, c.ReopensResolutionID, firstDetected,
 		projectA, projectB, c.DisputedQuestion,
 		grpAgentA, grpAgentB, grpType, c.GroupID,
 	).Scan(&id, &inserted)

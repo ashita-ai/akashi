@@ -39,7 +39,7 @@ func (m *mockBindingStore) FindConflictingBindings(_ context.Context, _, _ uuid.
 	return m.conflicting, m.conflictingErr
 }
 
-func (m *mockBindingStore) FindOrCreateTopicGroup(_ context.Context, _ uuid.UUID, _, _ string, _ model.ConflictKind, _ string, _ pgvector.Vector, _ string, _ *time.Time) (uuid.UUID, error) {
+func (m *mockBindingStore) FindOrCreateTopicGroup(_ context.Context, _ uuid.UUID, _, _ string, _ model.ConflictKind, _ string, _ pgvector.Vector, _ *time.Time) (uuid.UUID, error) {
 	m.groupCalls++
 	if m.groupErr != nil {
 		return uuid.Nil, m.groupErr

@@ -1374,10 +1374,9 @@ func (s *Scorer) persistConflictVerdict(
 	}
 
 	if d.Embedding != nil {
-		topicLabel := storage.TruncateOutcome(d.Outcome, 120)
 		groupID, grpErr := s.db.FindOrCreateTopicGroup(ctx,
 			orgID, d.AgentID, cand.AgentID, kind,
-			d.DecisionType, *d.Embedding, topicLabel,
+			d.DecisionType, *d.Embedding,
 			c.EarliestPossibleAt,
 		)
 		if grpErr != nil {
