@@ -255,6 +255,51 @@ an earlier decision should stay out of the open queue. The check includes
 project and decision type filtering and assumes each pair is in the recent
 window. Use `--save` to inspect individual predictions and explanations.
 
+To evaluate your own labeled outcomes offline, put one JSON object per
+line in a UTF-8 file such as `pairs.jsonl`.
+
+```jsonl
+{"a":"Enable daily digests.","b":"Disable daily digests.","conflict":true,"family":"preferences"}
+{"a":"Keep invoices for at least 30 days.","b":"Keep invoices for 45 days.","conflict":false,"why":"The minimum is satisfied."}
+```
+
+```sh
+go run ./cmd/eval-conflicts --mode=lite --pairs pairs.jsonl --check-order
+```
+
+Use `true` for incompatible standing decisions and `false` for decisions
+that can coexist. Each row represents two distinct active decisions in
+the same project, of the same type, with no revision link. Both outcomes
+must be nonblank strings of at most 32 KiB each. The boolean `conflict`
+is required. Optional `family` and `why` strings are ignored. Keep each
+line below 1 MiB. Empty files, blank lines and invalid rows fail the run
+without printing decision text or reporting partial metrics.
+
+Only Lite accepts `--pairs`. No decisions go to a server or model.
+The report counts TP, FP, TN and FN and shows precision, recall and F1.
+With `--check-order` it scores both directions separately and exits
+nonzero if swapping the outcomes changes any alert. For custom pairs,
+`--save` identifies predictions by line number and omits the supplied
+text, notes and scorer explanations.
+
+To reproduce the second regression set, run
+
+```sh
+go run ./cmd/eval-conflicts --mode=lite --pairs cmd/eval-conflicts/testdata/policy-pairs.jsonl --check-order
+```
+
+These 120 synthetic pairs cover ten topics with equal numbers of conflicts
+and compatible policies. They were generated separately from the built-in
+examples. Both sets have informed development. They test regressions and
+do not estimate performance on a real review queue. In particular, Lite
+misses many paraphrases that require interpreting intent.
+
+Lite compares explicit values and bounds, including strict inequalities,
+duration units and per-account limits. It can also recognize opposing access
+rules and some conflicting review findings for the same subject. Different
+rubrics, qualified verdicts and unrelated environments can change the result.
+For long lists it indexes shared words without truncating the claim set.
+
 For the SQLite retrieval path, run the following tests.
 
 ```sh

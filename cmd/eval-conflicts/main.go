@@ -60,7 +60,15 @@ func main() {
 
 func run() int {
 	mode := flag.String("mode", "validator", "evaluation mode: validator, scorer, lite, ollama, benchmark, or gold")
-	checkOrder := flag.Bool("check-order", false, "ollama mode: repeat each pair in reverse order (twice the calls)")
+	checkOrder := flag.Bool("check-order", false, "lite and ollama modes: repeat each pair in reverse order")
+	var pairsPath string
+	flag.Func("pairs", "lite mode only: read labeled pairs from a local JSONL file", func(path string) error {
+		if strings.TrimSpace(path) == "" {
+			return errors.New("expected a local JSONL file path")
+		}
+		pairsPath = path
+		return nil
+	})
 	goldLimit := flag.Int("gold-limit", 200, "gold mode: max labeled pairs to evaluate (0 = all)")
 	goldConc := flag.Int("gold-conc", 8, "gold mode: concurrent validator calls")
 	goldModel := flag.String("gold-model", "gpt-4o-mini", "gold mode: OpenAI model to evaluate")
@@ -73,6 +81,16 @@ func run() int {
 	labelSpec := flag.Float64("label-specificity", 0, "gold mode: measured specificity of the same labeller. Its complement is the labeller's false-flag rate, which must be below the observed base rate or the correction has no admissible answer at all.")
 	labelN := flag.Int("label-calibration-n", 0, "gold mode: size of the re-rate sample --label-sensitivity and --label-specificity were measured on. Printed with the correction so a reader can tell a measurement from an assumption.")
 	flag.Parse()
+
+	// Reject misplaced local inputs before any provider or server setup.
+	if flag.NArg() > 0 {
+		fmt.Fprintln(os.Stderr, "unexpected positional arguments (use --mode=lite --pairs PATH for local data)")
+		return 1
+	}
+	if pairsPath != "" && *mode != "lite" {
+		fmt.Fprintln(os.Stderr, "--pairs requires --mode=lite")
+		return 1
+	}
 
 	cal, err := parseLabelCalibration(*labelSens, *labelSpec, *labelN)
 	if err != nil {
@@ -89,15 +107,15 @@ func run() int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	if *checkOrder && *mode != "ollama" {
-		fmt.Fprintln(os.Stderr, "--check-order requires --mode=ollama")
+	if *checkOrder && *mode != "ollama" && *mode != "lite" {
+		fmt.Fprintln(os.Stderr, "--check-order requires --mode=lite or --mode=ollama")
 		return 1
 	}
 	if *mode == "ollama" {
 		return runOllama(ctx, *checkOrder, *save, *costRatio, *prevalence)
 	}
 	if *mode == "lite" {
-		return runLiteEval(*save, *costRatio, *prevalence)
+		return runLiteEval(ctx, pairsPath, *checkOrder, *save, *costRatio, *prevalence)
 	}
 
 	// Benchmark mode runs locally — no server or auth required.
@@ -968,20 +986,4 @@ func printLabelNoiseCorrection(observed float64, cal conflicts.LabelCalibration,
 	}
 	fmt.Printf("observed base rate %.3f%% → corrected %.3f%% (Rogan-Gladen; this calibration widens the interval %.2fx)\n",
 		observed*100, corrected*100, cal.VarianceAmplification())
-}
-
-func runLiteEval(save bool, costRatio, prevalence float64) int {
-	results := conflicts.EvaluateLite(conflicts.DefaultEvalDataset())
-	m := conflicts.ComputeMetrics(results)
-	fmt.Printf("Lite open-conflict evaluation on %d labeled pairs (includes type and project gates, excludes retrieval)\n", m.TotalPairs)
-	fmt.Printf("TP %d   FP %d   TN %d   FN %d\n", m.TruePositives, m.FalsePositives, m.TrueNegatives, m.FalseNegatives)
-	fmt.Printf("Precision %.1f%%   Recall %.1f%%   F1 %.1f%%\n", 100*m.ConflictPrec, 100*m.ConflictRecall, 100*m.ConflictF1)
-	printCostReport(m, costRatio, prevalence)
-	if save {
-		if err := saveResults("lite", results); err != nil {
-			fmt.Fprintf(os.Stderr, "failed to save Lite results: %v\n", err)
-			return 1
-		}
-	}
-	return 0
 }
