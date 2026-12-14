@@ -280,6 +280,9 @@ The report counts TP, FP, TN and FN and shows precision, recall and F1.
 It breaks down true and false alerts by the evidence that triggered them.
 `pattern` covers opposing instructions, incompatible settings and conflicting
 review findings. `word_overlap` flags similar wording with different details.
+Lite discounts a repeated event such as “during regional recovery” when
+two short instructions ask for independent checks on different objects.
+Explicit opposition and conflicting bindings still take precedence.
 Check whether the decisions actually exclude each other. For example, a
 default page size and a maximum page size can coexist. Each alert gets
 one `alert_basis` in saved results. Misses stay in the overall counts.

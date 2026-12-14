@@ -315,6 +315,7 @@ func meetsLiteThreshold(topicSim, outcomeDivergence float32) bool {
 }
 
 type liteClaim struct {
+	operation                      *liteOperation
 	schedule                       string
 	text, environment, prohibition string
 	directive                      directive
@@ -348,6 +349,7 @@ func prepareLiteOutcome(claims []string, outcome string) liteOutcome {
 		// and independently conditioned instructions. Keep exact checks.
 		if len(raw) >= 20 && !strings.HasSuffix(text, "?") &&
 			!strings.HasPrefix(text, "if ") && !strings.HasPrefix(text, "when ") && !strings.HasPrefix(text, "unless ") {
+			claim.operation = parseLiteOperation(text)
 			claim.words = uniqueWords(text)
 			claim.schedule = weeklySchedule(claim.words)
 			claim.prohibition = prohibitionKey(text)
@@ -468,11 +470,64 @@ func (index liteOverlapIndex) compare(ca *liteClaim, longer []*liteClaim) (match
 			continue
 		}
 		matchingPairs++
-		if pairOverlap < 0.7 {
+		// Keep the denominator unchanged. Removing a matching pair could
+		// otherwise turn a second weak claim into a new alert.
+		if pairOverlap < 0.7 && !parallelOperations(ca.operation, cb.operation) {
 			contradictions++
 		}
 	}
 	return matchingPairs, contradictions
+}
+
+// A shared event can dominate short independent instructions ("Check X
+// during rollout" and "Check Y during rollout"). Compare objects only for
+// additive operations with the same verb and the exact same event. Choices
+// such as "Use X for Y", values and qualified actions keep normal scoring.
+type liteOperation struct {
+	verb, event string
+	objects     map[string]bool
+}
+
+func parseLiteOperation(text string) *liteOperation {
+	verb, rest, _ := strings.Cut(text, " ")
+	switch verb {
+	case "apply", "audit", "check", "collect", "inspect", "log", "monitor", "record", "test", "track", "verify":
+	default:
+		return nil
+	}
+	for _, sep := range []string{" during ", " after ", " before ", " while ", " when "} {
+		objects, event, ok := strings.Cut(rest, sep)
+		if !ok {
+			continue
+		}
+		if event == "" || strings.Trim(objects, "abcdefghijklmnopqrstuvwxyz ") != "" {
+			return nil
+		}
+		words := uniqueWords(objects)
+		// Restrict the exception to short, plain objects. A qualifier,
+		// bound or alternative can change the meaning of the instruction.
+		if len(words) < 2 || len(words) > 3 || len(words) != len(strings.Fields(objects)) {
+			return nil
+		}
+		for word := range words {
+			switch word {
+			case "only", "except", "not", "never", "without", "instead", "must", "always", "unless",
+				"for", "with", "from", "than", "and", "ban", "allow", "deny", "block", "require", "prohibit",
+				"mandatory", "optional", "permission", "exclusive", "default", "maximum", "minimum":
+				return nil
+			}
+		}
+		return &liteOperation{verb, sep + event, words}
+	}
+	return nil
+}
+
+func parallelOperations(a, b *liteOperation) bool {
+	if a == nil || b == nil || a.verb != b.verb || a.event != b.event {
+		return false
+	}
+	// Apply the same overlap floor to the objects themselves.
+	return jaccardSimilarity(a.objects, b.objects) < 0.25
 }
 
 // Weekdays and weekends describe disjoint schedules. Avoid inferring a
