@@ -52,4 +52,8 @@ func TestOllamaJudgeSettingsVersionAndBudget(t *testing.T) {
 	assert.NotEqual(t, providerVersion(fast), providerVersion(directJSON))
 	assert.NotEqual(t, providerVersion(long), providerVersion(normalJSON))
 	assert.NotEqual(t, providerVersion(directJSON), providerVersion(normalJSON))
+	assert.Equal(t, "ollama:judge", providerVersion(baseline))
+	assert.Equal(t, "ollama(think=false):judge", providerVersion(fast))
+	assert.Contains(t, providerVersion(normalJSON), "parser=2")
+	assert.Contains(t, providerVersion(directJSON), "parser=2")
 }

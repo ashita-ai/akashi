@@ -29,7 +29,8 @@ func providerVersion(provider any) string {
 	case *OllamaValidator:
 		name := "ollama"
 		if v.structured {
-			name = fmt.Sprintf("ollama(schema=%x)", ollamaSchemaHash)
+			// Parser v2 rejects duplicate keys previously accepted as successes.
+			name = fmt.Sprintf("ollama(schema=%x,parser=2)", ollamaSchemaHash)
 		}
 		if v.think != nil {
 			name += fmt.Sprintf("(think=%t)", *v.think)

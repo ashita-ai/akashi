@@ -82,7 +82,11 @@ func TestOllamaSchemaInvalidOutput(t *testing.T) {
 	assert.Equal(t, "unrelated", got.Relationship)
 	assert.Empty(t, got.SharedQuestion)
 	for _, content := range []string{
-		"VERDICT: yes", "{}", valid + valid,
+		"VERDICT: yes", "{}", valid + valid, valid + "!", valid[:len(valid)-1],
+		"[" + valid + "]",
+		strings.Replace(valid, `"question":"none"`, `"question":{"x":"y"}`, 1),
+		strings.Replace(valid, "No link.", "\xff", 1),
+		strings.Replace(valid, "No link.", `A\u0000B`, 1),
 		strings.Replace(valid, `"question":"none",`, "", 1),
 		strings.Replace(valid, `"question":"none"`, `"question":null`, 1),
 		strings.Replace(valid, `"unrelated"`, `"unknown"`, 1),
@@ -91,7 +95,29 @@ func TestOllamaSchemaInvalidOutput(t *testing.T) {
 		strings.Replace(valid, `{`, `{"verdict":"yes",`, 1),
 	} {
 		_, err := parseOllamaVerdict(content)
-		require.Error(t, err)
+		require.Error(t, err, "accepted malformed verdict %q", content)
+	}
+}
+
+func TestOllamaSchemaRejectsDuplicateFields(t *testing.T) {
+	const valid = `{"relationship":"contradiction","question":"Which TTL?","replaces":"none","category":"factual","severity":"high","explanation":"It says \ufffd \"relationship\": \"other\"."}`
+	// An escaped name by itself is valid. A second spelling of that same
+	// name must not override the first, even with a valid final value.
+	escaped := strings.Replace(valid, "relationship", `relatio\u006eship`, 1)
+	res, err := parseOllamaVerdict(escaped)
+	require.NoError(t, err)
+	require.Equal(t, "contradiction", res.Relationship)
+	for _, tc := range []struct{ name, content string }{
+		{"contradictory", `{"relationship":"unrelated",` + valid[1:]},
+		{"escaped", `{"relationship":"unrelated",` + escaped[1:]},
+		{"question override", valid[:len(valid)-1] + `,"\u0071uestion":"none"}`},
+		{"same value", `{"category":"factual",` + valid[1:]},
+		{"null overwritten", `{"question":null,` + valid[1:]},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := parseOllamaVerdict(tc.content)
+			require.Error(t, err)
+		})
 	}
 }
 
