@@ -101,3 +101,21 @@ func TestScopedSearchStaleOwnerAndHiddenSignals(t *testing.T) {
 	assert.Zero(t, got[0].Decision.AgreementCount)
 	assert.Zero(t, got[0].Decision.ConflictFate)
 }
+
+func TestTaskMatchesDiscountSharedTemplate(t *testing.T) {
+	// The same rollout instructions occur in every decision.
+	var candidates []model.SearchResult
+	for _, topic := range []string{"invoice cache replication", "invoice cache eviction", "invoice cache statistics", "audit log rotation", "worker queue scheduling"} {
+		d := model.Decision{ID: uuid.New(), Outcome: "Check " + topic + " during the regional migration."}
+		candidates = append(candidates, model.SearchResult{Decision: d, FullTextMatch: true})
+	}
+	query := func(task string) []model.Decision {
+		return taskMatches(candidates, taskTerms("How should we manage "+task+" during the regional migration?"), 2)
+	}
+	assert.Empty(t, query("invoice cache codecs"))
+	require.Equal(t, []model.Decision{candidates[1].Decision}, query("invoice cache eviction"))
+	// The strongest match may arrive last. Keep same-rank ties in backend order.
+	candidates = append(candidates, model.SearchResult{Decision: model.Decision{ID: uuid.New(), Outcome: "Disable invoice cache eviction on Friday during the regional migration."}, FullTextMatch: true})
+	assert.Equal(t, []model.Decision{candidates[5].Decision}, query("Friday invoice cache eviction"))
+	assert.Equal(t, []model.Decision{candidates[1].Decision, candidates[5].Decision}, query("invoice cache eviction"))
+}
