@@ -4592,46 +4592,46 @@ func TestClaimEmbeddingFailureLifecycle(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestListGrants(t *testing.T) {
-	ctx := context.Background()
-	suffix := uuid.New().String()[:8]
-
+	ctx := t.Context()
+	orgID := isolatedTestOrg(t)
 	grantor, err := testDB.CreateAgent(ctx, model.Agent{
-		AgentID: "lg-grantor-" + suffix, Name: "Grantor", Role: model.RoleAdmin,
+		OrgID: orgID, AgentID: "lg-grantor", Name: "Grantor", Role: model.RoleAdmin,
 	})
 	require.NoError(t, err)
-
 	grantee, err := testDB.CreateAgent(ctx, model.Agent{
-		AgentID: "lg-grantee-" + suffix, Name: "Grantee", Role: model.RoleReader,
+		OrgID: orgID, AgentID: "lg-grantee", Name: "Grantee", Role: model.RoleReader,
 	})
 	require.NoError(t, err)
 
-	for i := range 3 {
-		resID := fmt.Sprintf("lg-resource-%d-%s", i, suffix)
+	// Three equal timestamps straddle a page boundary. Insert in a
+	// different order from both the timestamps and the ID tie-breaker.
+	now := time.Now().UTC().Truncate(time.Second)
+	for i, offset := range []int{0, 1, 0, -1, 0} {
+		resID := fmt.Sprintf("lg-resource-%d", i)
+		id := orgID
+		id[15] = byte(i)
 		_, err = testDB.CreateGrant(ctx, model.AccessGrant{
-			GrantorID:    grantor.ID,
-			GranteeID:    grantee.ID,
-			ResourceType: "agent_traces",
-			ResourceID:   &resID,
-			Permission:   "read",
+			ID: id, OrgID: orgID, GrantorID: grantor.ID, GranteeID: grantee.ID,
+			ResourceType: "agent_traces", ResourceID: &resID, Permission: "read",
+			GrantedAt: now.Add(time.Duration(offset) * time.Second),
 		})
 		require.NoError(t, err)
 	}
 
-	grants, total, err := testDB.ListGrants(ctx, uuid.Nil, 50, 0)
+	want := []string{"lg-resource-1", "lg-resource-4", "lg-resource-2", "lg-resource-0", "lg-resource-3"}
+	all, total, err := testDB.ListGrants(ctx, orgID, 50, 0)
 	require.NoError(t, err)
-	assert.GreaterOrEqual(t, total, 3)
-	assert.GreaterOrEqual(t, len(grants), 3)
-
-	// Verify pagination.
-	page1, _, err := testDB.ListGrants(ctx, uuid.Nil, 2, 0)
-	require.NoError(t, err)
-	assert.Len(t, page1, 2)
-
-	page2, _, err := testDB.ListGrants(ctx, uuid.Nil, 2, 2)
-	require.NoError(t, err)
-	assert.Len(t, page2, 2)
-	if len(page1) > 0 && len(page2) > 0 {
-		assert.NotEqual(t, page1[0].ID, page2[0].ID, "pages should not overlap")
+	require.Equal(t, len(want), total)
+	require.Len(t, all, len(want))
+	for i, grant := range all {
+		require.NotNil(t, grant.ResourceID)
+		assert.Equal(t, want[i], *grant.ResourceID)
+	}
+	for offset := 0; offset < total; offset += 2 {
+		page, count, err := testDB.ListGrants(ctx, orgID, 2, offset)
+		require.NoError(t, err)
+		assert.Equal(t, total, count)
+		assert.Equal(t, all[offset:min(offset+2, total)], page)
 	}
 }
 
