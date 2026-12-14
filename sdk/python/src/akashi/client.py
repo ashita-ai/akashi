@@ -928,14 +928,14 @@ class AkashiClient:
 
     async def purge_decisions(self, req: PurgeRequest) -> PurgeResponse:
         """Purge decisions matching criteria (supports dry_run)."""
-        data = await self._post("/v1/retention/purge", req.model_dump(exclude_none=True))
+        data = await self._post("/v1/retention/purge", req.model_dump(mode="json", exclude_none=True))
         return PurgeResponse.model_validate(data)
 
     async def create_hold(self, req: CreateHoldRequest) -> RetentionHold:
         """Create a retention hold to prevent purging."""
         data = await self._post(
             "/v1/retention/hold",
-            req.model_dump(by_alias=True, exclude_none=True),
+            req.model_dump(mode="json", by_alias=True, exclude_none=True),
         )
         return RetentionHold.model_validate(data)
 
@@ -1937,14 +1937,14 @@ class AkashiSyncClient:
 
     def purge_decisions(self, req: PurgeRequest) -> PurgeResponse:
         """Purge decisions matching criteria (supports dry_run)."""
-        data = self._post("/v1/retention/purge", req.model_dump(exclude_none=True))
+        data = self._post("/v1/retention/purge", req.model_dump(mode="json", exclude_none=True))
         return PurgeResponse.model_validate(data)
 
     def create_hold(self, req: CreateHoldRequest) -> RetentionHold:
         """Create a retention hold to prevent purging."""
         data = self._post(
             "/v1/retention/hold",
-            req.model_dump(by_alias=True, exclude_none=True),
+            req.model_dump(mode="json", by_alias=True, exclude_none=True),
         )
         return RetentionHold.model_validate(data)
 

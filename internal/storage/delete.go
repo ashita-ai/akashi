@@ -11,6 +11,27 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+// ErrAgentHasErasedDecisions prevents deleting a decision that anchors an
+// immutable decision_erasures record (migrations 055 and 083).
+var ErrAgentHasErasedDecisions = errors.New("agent has decisions protected by immutable erasure records")
+
+// replaceSearchDeletesSQL follows a targets(id) CTE scoped to organization $2.
+// As in replaceSearchOutboxIntent, retire both operations so a leased worker
+// cannot acknowledge the new delete. Wait for in-flight requests to finish,
+// capping longer retry delays at the worker's 60-second lease.
+const replaceSearchDeletesSQL = `
+	, replaced AS (
+		DELETE FROM search_outbox o USING targets t
+		WHERE o.org_id=$2 AND o.decision_id=t.id
+		RETURNING o.decision_id, o.locked_until
+	)
+	INSERT INTO search_outbox (decision_id, org_id, operation, locked_until)
+	SELECT t.id, $2, 'delete',
+		CASE WHEN max(r.locked_until) > statement_timestamp()
+			THEN least(max(r.locked_until), statement_timestamp() + interval '60 seconds') END
+	FROM targets t LEFT JOIN replaced r ON r.decision_id=t.id
+	GROUP BY t.id`
+
 // DeleteAgentResult contains the count of rows deleted per table.
 type DeleteAgentResult struct {
 	Evidence            int64 `json:"evidence"`
@@ -38,12 +59,34 @@ func (db *DB) DeleteAgentData(ctx context.Context, orgID uuid.UUID, agentID stri
 	txErr := db.WithTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		// Look up the agent's internal UUID for grant deletion.
 		var agentUUID uuid.UUID
-		err := tx.QueryRow(ctx, `SELECT id FROM agents WHERE org_id = $1 AND agent_id = $2`, orgID, agentID).Scan(&agentUUID)
+		err := tx.QueryRow(ctx, `SELECT id FROM agents WHERE org_id = $1 AND agent_id = $2 FOR UPDATE`, orgID, agentID).Scan(&agentUUID)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return fmt.Errorf("%w: %s", ErrAgentNotFound, agentID)
 			}
 			return fmt.Errorf("storage: lookup agent: %w", err)
+		}
+
+		// Lock decisions before touching dependent rows, in the same order as
+		// erasure. Check the proofs in a separate statement so a concurrent
+		// erasure that committed while we waited is visible at READ COMMITTED.
+		if _, err := tx.Exec(ctx, `
+			SELECT count(*) FROM (
+				SELECT id FROM decisions WHERE org_id=$1 AND agent_id=$2 ORDER BY id FOR UPDATE
+			) AS locked`, orgID, agentID); err != nil {
+			return fmt.Errorf("storage: lock agent decisions: %w", err)
+		}
+		var erased bool
+		if err := tx.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM decisions d
+				JOIN decision_erasures e ON e.org_id=d.org_id AND e.decision_id=d.id
+				WHERE d.org_id=$1 AND d.agent_id=$2
+			)`, orgID, agentID).Scan(&erased); err != nil {
+			return fmt.Errorf("storage: check agent erasure records: %w", err)
+		}
+		if erased {
+			return ErrAgentHasErasedDecisions
 		}
 
 		// 1. Delete evidence (via decision_id for this agent's decisions within the org).
@@ -121,10 +164,8 @@ func (db *DB) DeleteAgentData(ctx context.Context, orgID uuid.UUID, agentID stri
 		// 3b. Queue search index deletions for this agent's decisions.
 		// Insert outbox entries before deleting the decisions so the worker can remove them from Qdrant.
 		_, err = tx.Exec(ctx,
-			`INSERT INTO search_outbox (decision_id, org_id, operation)
-		 SELECT id, org_id, 'delete' FROM decisions WHERE org_id = $1 AND agent_id = $2
-		 ON CONFLICT (decision_id, operation) DO UPDATE SET created_at = now(), attempts = 0, locked_until = NULL`,
-			orgID, agentID)
+			`WITH targets AS (SELECT id FROM decisions WHERE agent_id=$1 AND org_id=$2)`+replaceSearchDeletesSQL,
+			agentID, orgID)
 		if err != nil {
 			return fmt.Errorf("storage: queue search outbox deletes: %w", err)
 		}
@@ -370,7 +411,7 @@ func (db *DB) DeleteAgentData(ctx context.Context, orgID uuid.UUID, agentID stri
 		// 10. Delete the agent itself.
 		_, err = tx.Exec(ctx,
 			`INSERT INTO deletion_audit_log (org_id, agent_id, table_name, record_id, record_data)
-		 SELECT $1, $2, 'agents', a.id::text, to_jsonb(a)
+		 SELECT $1, $2, 'agents', a.id::text, to_jsonb(a) - 'api_key_hash'
 		 FROM agents a
 		 WHERE a.org_id = $1 AND a.agent_id = $2`,
 			orgID, agentID,
@@ -387,6 +428,15 @@ func (db *DB) DeleteAgentData(ctx context.Context, orgID uuid.UUID, agentID stri
 
 		// Insert mutation audit inside the same transaction.
 		if audit != nil {
+			// A canceled request must never leave a committed agent deletion
+			// without the corresponding operation log. Record the exact counts
+			// from the response in the same transaction as the mutation.
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO deletion_log (org_id, trigger, initiated_by, criteria, deleted_counts, completed_at)
+				VALUES ($1, 'gdpr', $2, $3, $4, clock_timestamp())`,
+				orgID, audit.ActorAgentID, map[string]string{"agent_id": agentID}, result); err != nil {
+				return fmt.Errorf("storage: record agent deletion: %w", err)
+			}
 			audit.ResourceID = agentID
 			audit.AfterData = map[string]any{"deleted": result}
 			if err := InsertMutationAuditTx(ctx, tx, *audit); err != nil {

@@ -2444,3 +2444,75 @@ func TestSubscribeHandlesServerError(t *testing.T) {
 		t.Errorf("expected status 403, got %d", apiErr.StatusCode)
 	}
 }
+
+func TestRetentionPolicyAndHolds(t *testing.T) {
+	from := time.Date(2025, 6, 1, 0, 0, 0, 0, time.UTC)
+	to := from.Add(24 * time.Hour)
+	hold := map[string]any{
+		"id": uuid.New(), "org_id": uuid.New(), "reason": "audit", "from": from, "to": to,
+		"created_at": from, "created_by": "admin",
+	}
+	srv := mockServer(t, map[string]http.HandlerFunc{
+		"GET /v1/retention": func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(w, http.StatusOK, map[string]any{"data": map[string]any{
+				"retention_days": nil, "retention_exclude_types": []string{},
+				"last_run": nil, "last_run_deleted": nil, "next_run": nil, "holds": []any{},
+			}})
+		},
+		"POST /v1/retention/hold": func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(w, http.StatusCreated, map[string]any{"data": hold})
+		},
+		"PUT /v1/retention": func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(w, http.StatusOK, map[string]any{"data": map[string]any{
+				"retention_days": 90, "retention_exclude_types": []string{}, "holds": []any{hold},
+			}})
+		},
+	})
+	defer srv.Close()
+	client := newTestClient(t, srv.URL)
+	ctx := context.Background()
+	policy, err := client.GetRetention(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, []RetentionHold{}, policy.Holds)
+	assert.Nil(t, policy.LastRun)
+	created, err := client.CreateHold(ctx, CreateHoldRequest{Reason: "audit", From: from, To: to})
+	require.NoError(t, err)
+	assert.Equal(t, from, created.HoldFrom)
+	assert.Equal(t, to, created.HoldTo)
+	updated, err := client.SetRetention(ctx, SetRetentionRequest{RetentionDays: 90})
+	require.NoError(t, err)
+	assert.Equal(t, []RetentionHold{*created}, updated.Holds)
+}
+
+func TestPurgeDecisionsCountBranches(t *testing.T) {
+	for _, dryRun := range []bool{true, false} {
+		field := "deleted"
+		if dryRun {
+			field = "would_delete"
+		}
+		t.Run(field, func(t *testing.T) {
+			before := time.Date(2025, 6, 1, 0, 0, 0, 0, time.UTC)
+			data := map[string]any{"dry_run": dryRun, field: map[string]int{
+				"decisions": 1, "alternatives": 2, "evidence": 3,
+				"claims": 4, "assessments": 5, "events": 6,
+			}}
+			srv := mockServer(t, map[string]http.HandlerFunc{
+				"POST /v1/retention/purge": func(w http.ResponseWriter, r *http.Request) {
+					var body map[string]any
+					assert.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+					assert.Equal(t, dryRun, body["dry_run"])
+					writeJSON(w, http.StatusOK, map[string]any{"data": data})
+				},
+			})
+			defer srv.Close()
+			client := newTestClient(t, srv.URL)
+			got, err := client.PurgeDecisions(context.Background(), PurgeRequest{Before: before, DryRun: dryRun})
+			require.NoError(t, err)
+			want, err := json.Marshal(data)
+			require.NoError(t, err)
+			payload, err := json.Marshal(got)
+			require.NoError(t, err)
+			assert.JSONEq(t, string(want), string(payload))
+		})
+	}
+}

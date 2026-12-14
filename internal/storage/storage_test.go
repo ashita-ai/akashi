@@ -43,6 +43,17 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
+// Use a dedicated organization for tests that assert a whole history or
+// depend on the latest record. TestMain shares the database across tests.
+func isolatedTestOrg(t *testing.T) uuid.UUID {
+	t.Helper()
+	id := uuid.New()
+	_, err := testDB.Pool().Exec(t.Context(),
+		`INSERT INTO organizations (id, name, slug) VALUES ($1, $2, $2)`, id, "isolated-"+id.String())
+	require.NoError(t, err)
+	return id
+}
+
 func TestCreateAndGetRun(t *testing.T) {
 	ctx := context.Background()
 
@@ -417,12 +428,10 @@ func TestTemporalQuery(t *testing.T) {
 func TestAgentCRUD(t *testing.T) {
 	ctx := context.Background()
 
-	hash := "hashed_key_123"
 	agent, err := testDB.CreateAgent(ctx, model.Agent{
-		AgentID:    "crud-agent",
-		Name:       "CRUD Test Agent",
-		Role:       model.RoleAgent,
-		APIKeyHash: &hash,
+		AgentID: "crud-agent",
+		Name:    "CRUD Test Agent",
+		Role:    model.RoleAgent,
 	})
 	require.NoError(t, err)
 	assert.Equal(t, "crud-agent", agent.AgentID)
@@ -534,13 +543,11 @@ func TestNotify(t *testing.T) {
 func TestAgentTagsPersistence(t *testing.T) {
 	ctx := context.Background()
 
-	hash := "hashed_tag_test"
 	agent, err := testDB.CreateAgent(ctx, model.Agent{
-		AgentID:    "tag-agent-" + uuid.New().String()[:8],
-		Name:       "Tag Test Agent",
-		Role:       model.RoleAgent,
-		APIKeyHash: &hash,
-		Tags:       []string{"finance", "compliance"},
+		AgentID: "tag-agent-" + uuid.New().String()[:8],
+		Name:    "Tag Test Agent",
+		Role:    model.RoleAgent,
+		Tags:    []string{"finance", "compliance"},
 	})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"finance", "compliance"}, agent.Tags)
@@ -559,12 +566,10 @@ func TestAgentTagsPersistence(t *testing.T) {
 func TestAgentTagsDefaultEmpty(t *testing.T) {
 	ctx := context.Background()
 
-	hash := "hashed_default_tag"
 	agent, err := testDB.CreateAgent(ctx, model.Agent{
-		AgentID:    "no-tag-agent-" + uuid.New().String()[:8],
-		Name:       "No Tag Agent",
-		Role:       model.RoleAgent,
-		APIKeyHash: &hash,
+		AgentID: "no-tag-agent-" + uuid.New().String()[:8],
+		Name:    "No Tag Agent",
+		Role:    model.RoleAgent,
 	})
 	require.NoError(t, err)
 	assert.Equal(t, []string{}, agent.Tags)
@@ -579,31 +584,27 @@ func TestListAgentIDsBySharedTags(t *testing.T) {
 	suffix := uuid.New().String()[:8]
 
 	// Create three agents: two share "finance", one has only "legal".
-	hash := "hashed_shared_tags"
 	a1, err := testDB.CreateAgent(ctx, model.Agent{
-		AgentID:    "finance-1-" + suffix,
-		Name:       "Finance Agent 1",
-		Role:       model.RoleAgent,
-		APIKeyHash: &hash,
-		Tags:       []string{"finance", "compliance"},
+		AgentID: "finance-1-" + suffix,
+		Name:    "Finance Agent 1",
+		Role:    model.RoleAgent,
+		Tags:    []string{"finance", "compliance"},
 	})
 	require.NoError(t, err)
 
 	a2, err := testDB.CreateAgent(ctx, model.Agent{
-		AgentID:    "finance-2-" + suffix,
-		Name:       "Finance Agent 2",
-		Role:       model.RoleAgent,
-		APIKeyHash: &hash,
-		Tags:       []string{"finance"},
+		AgentID: "finance-2-" + suffix,
+		Name:    "Finance Agent 2",
+		Role:    model.RoleAgent,
+		Tags:    []string{"finance"},
 	})
 	require.NoError(t, err)
 
 	a3, err := testDB.CreateAgent(ctx, model.Agent{
-		AgentID:    "legal-1-" + suffix,
-		Name:       "Legal Agent",
-		Role:       model.RoleAgent,
-		APIKeyHash: &hash,
-		Tags:       []string{"legal"},
+		AgentID: "legal-1-" + suffix,
+		Name:    "Legal Agent",
+		Role:    model.RoleAgent,
+		Tags:    []string{"legal"},
 	})
 	require.NoError(t, err)
 
@@ -646,13 +647,11 @@ func TestListAgentIDsBySharedTags(t *testing.T) {
 func TestUpdateAgentTags(t *testing.T) {
 	ctx := context.Background()
 
-	hash := "hashed_update_tags"
 	agent, err := testDB.CreateAgent(ctx, model.Agent{
-		AgentID:    "update-tag-" + uuid.New().String()[:8],
-		Name:       "Update Tag Agent",
-		Role:       model.RoleAgent,
-		APIKeyHash: &hash,
-		Tags:       []string{"original"},
+		AgentID: "update-tag-" + uuid.New().String()[:8],
+		Name:    "Update Tag Agent",
+		Role:    model.RoleAgent,
+		Tags:    []string{"original"},
 	})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"original"}, agent.Tags)
@@ -681,22 +680,19 @@ func TestListAgentsIncludesTags(t *testing.T) {
 	ctx := context.Background()
 	suffix := uuid.New().String()[:8]
 
-	hash := "hashed_list_tags"
 	a1, err := testDB.CreateAgent(ctx, model.Agent{
-		AgentID:    "list-tag-1-" + suffix,
-		Name:       "List Tag Agent 1",
-		Role:       model.RoleAgent,
-		APIKeyHash: &hash,
-		Tags:       []string{"team-a"},
+		AgentID: "list-tag-1-" + suffix,
+		Name:    "List Tag Agent 1",
+		Role:    model.RoleAgent,
+		Tags:    []string{"team-a"},
 	})
 	require.NoError(t, err)
 
 	a2, err := testDB.CreateAgent(ctx, model.Agent{
-		AgentID:    "list-tag-2-" + suffix,
-		Name:       "List Tag Agent 2",
-		Role:       model.RoleAgent,
-		APIKeyHash: &hash,
-		Tags:       []string{"team-b", "team-c"},
+		AgentID: "list-tag-2-" + suffix,
+		Name:    "List Tag Agent 2",
+		Role:    model.RoleAgent,
+		Tags:    []string{"team-b", "team-c"},
 	})
 	require.NoError(t, err)
 
@@ -2057,13 +2053,14 @@ func TestGetSessionDecisions(t *testing.T) {
 
 func TestCreateIntegrityProof_And_GetLatest(t *testing.T) {
 	ctx := context.Background()
+	orgID := isolatedTestOrg(t)
 
 	now := time.Now().UTC()
 	batchStart := now.Add(-1 * time.Hour)
 	batchEnd := now
 
 	proof1 := storage.IntegrityProof{
-		OrgID:         uuid.Nil,
+		OrgID:         orgID,
 		BatchStart:    batchStart,
 		BatchEnd:      batchEnd,
 		DecisionCount: 10,
@@ -2075,7 +2072,7 @@ func TestCreateIntegrityProof_And_GetLatest(t *testing.T) {
 
 	prevRoot := "abc123hash_first"
 	proof2 := storage.IntegrityProof{
-		OrgID:         uuid.Nil,
+		OrgID:         orgID,
 		BatchStart:    batchEnd,
 		BatchEnd:      now.Add(1 * time.Hour),
 		DecisionCount: 5,
@@ -2087,7 +2084,7 @@ func TestCreateIntegrityProof_And_GetLatest(t *testing.T) {
 	require.NoError(t, err)
 
 	// GetLatestIntegrityProof should return the most recent one.
-	latest, err := testDB.GetLatestIntegrityProof(ctx, uuid.Nil)
+	latest, err := testDB.GetLatestIntegrityProof(ctx, orgID)
 	require.NoError(t, err)
 	require.NotNil(t, latest)
 	assert.Equal(t, "def456hash_second", latest.RootHash)
@@ -4878,10 +4875,29 @@ func TestRotateAPIKeyWithAudit(t *testing.T) {
 func TestMigrateAgentKeysToAPIKeys(t *testing.T) {
 	ctx := context.Background()
 
-	// Should be idempotent and succeed (even with no agents to migrate).
+	// The startup migration scans all organizations. Only this test should
+	// create a legacy key in the shared database.
+	hash := "legacy-hash-" + uuid.NewString()
+	agent, err := testDB.CreateAgent(ctx, model.Agent{
+		AgentID: "legacy-" + uuid.NewString(), Name: "Legacy agent",
+		Role: model.RoleAgent, APIKeyHash: &hash,
+	})
+	require.NoError(t, err)
 	migrated, err := testDB.MigrateAgentKeysToAPIKeys(ctx)
 	require.NoError(t, err)
-	assert.GreaterOrEqual(t, migrated, 0)
+	require.Equal(t, 1, migrated)
+
+	got, err := testDB.GetAgentByID(ctx, agent.ID, agent.OrgID)
+	require.NoError(t, err)
+	assert.Nil(t, got.APIKeyHash)
+	keys, err := testDB.GetAPIKeysByPrefixAndAgent(ctx, agent.AgentID, "legacy__", &agent.OrgID)
+	require.NoError(t, err)
+	require.Len(t, keys, 1)
+	assert.Equal(t, hash, keys[0].KeyHash)
+
+	migrated, err = testDB.MigrateAgentKeysToAPIKeys(ctx)
+	require.NoError(t, err)
+	assert.Zero(t, migrated, "a second startup must not migrate the same key again")
 }
 
 // ---------------------------------------------------------------------------
@@ -7492,10 +7508,30 @@ func TestFindRetriableClaimFailures_NoFailures(t *testing.T) {
 
 func TestFindRetriableClaimFailures_DefaultLimit(t *testing.T) {
 	ctx := context.Background()
-	// With limit=0, should default to 50. Just verify no error.
+	run, err := testDB.CreateRun(ctx, model.CreateRunRequest{AgentID: "retry-limit-" + uuid.NewString()})
+	require.NoError(t, err)
+	// The retry queue spans all organizations in TestMain's shared database.
+	// Remove only this run's fixtures, even if an assertion fails.
+	t.Cleanup(func() {
+		_, err := testDB.Pool().Exec(ctx, `DELETE FROM decisions WHERE org_id = $1 AND run_id = $2`, run.OrgID, run.ID)
+		assert.NoError(t, err)
+		_, err = testDB.Pool().Exec(ctx, `DELETE FROM agent_runs WHERE org_id = $1 AND id = $2`, run.OrgID, run.ID)
+		assert.NoError(t, err)
+	})
+
+	_, err = testDB.Pool().Exec(ctx, `
+		INSERT INTO decisions (org_id, run_id, agent_id, decision_type, outcome, confidence,
+			embedding, claim_embedding_attempts, claim_embeddings_failed_at)
+		SELECT $1, $2, $3, 'retry_limit', 'failed claims', 0.7, $4, 1, now() - n * interval '1 hour'
+		FROM generate_series(1, 51) AS n`,
+		run.OrgID, run.ID, run.AgentID, pgvector.NewVector(make([]float32, 1024)))
+	require.NoError(t, err)
+	all, err := testDB.FindRetriableClaimFailures(ctx, 3, 51)
+	require.NoError(t, err)
+	require.Len(t, all, 51)
 	refs, err := testDB.FindRetriableClaimFailures(ctx, 3, 0)
 	require.NoError(t, err)
-	assert.Empty(t, refs)
+	assert.Equal(t, all[:50], refs, "the default batch contains the 50 oldest failures")
 }
 
 // ---------------------------------------------------------------------------
@@ -8355,6 +8391,11 @@ func TestFindRetriableClaimFailures_WithData(t *testing.T) {
 	err = testDB.BackfillEmbedding(ctx, dec.ID, dec.OrgID, emb)
 	require.NoError(t, err)
 
+	// FindRetriableClaimFailures scans all orgs. Do not leave an eligible
+	// retry in the shared database for other tests to pick up.
+	t.Cleanup(func() {
+		assert.NoError(t, testDB.ClearClaimEmbeddingFailure(ctx, dec.ID, dec.OrgID))
+	})
 	err = testDB.MarkClaimEmbeddingFailed(ctx, dec.ID, dec.OrgID)
 	require.NoError(t, err)
 
@@ -10702,7 +10743,7 @@ func TestGetDecisionsByAgent_WithTimeRange(t *testing.T) {
 
 func TestMigrateAgentKeysToAPIKeys_NoLegacyKeys(t *testing.T) {
 	ctx := context.Background()
-	// All agents in tests use managed API keys, so migration should find nothing.
+	// A clean startup without legacy keys should leave managed keys alone.
 	migrated, err := testDB.MigrateAgentKeysToAPIKeys(ctx)
 	require.NoError(t, err)
 	assert.Equal(t, 0, migrated, "no agents should have legacy keys to migrate")
@@ -11183,8 +11224,7 @@ func strPtr(s string) *string {
 func TestCreateIntegrityViolation_And_GetViolations(t *testing.T) {
 	ctx := context.Background()
 
-	// Use the default test org (uuid.Nil).
-	orgID := uuid.Nil
+	orgID := isolatedTestOrg(t)
 
 	// We need a proof to reference.
 	proof := storage.IntegrityProof{
@@ -11321,7 +11361,7 @@ func TestVerifyBatchProof_DetectsTamperingIntegration(t *testing.T) {
 
 func TestIntegrityViolation_ChainLinkageDetection(t *testing.T) {
 	ctx := context.Background()
-	orgID := uuid.Nil
+	orgID := isolatedTestOrg(t)
 	now := time.Now().UTC()
 
 	// Create two proofs with correct chain linkage.
@@ -11350,20 +11390,10 @@ func TestIntegrityViolation_ChainLinkageDetection(t *testing.T) {
 	// Fetch recent proofs (newest-first).
 	proofs, err := testDB.GetRecentIntegrityProofs(ctx, orgID, 10)
 	require.NoError(t, err)
-	require.GreaterOrEqual(t, len(proofs), 2)
-
-	// Find our two proofs in the result (may have other proofs from other tests).
-	var newest, older *storage.IntegrityProof
-	for i := range proofs {
-		if proofs[i].RootHash == proof2.RootHash {
-			newest = &proofs[i]
-		}
-		if proofs[i].RootHash == proof1.RootHash {
-			older = &proofs[i]
-		}
-	}
-	require.NotNil(t, newest, "should find proof2 in recent proofs")
-	require.NotNil(t, older, "should find proof1 in recent proofs")
+	require.Len(t, proofs, 2)
+	newest, older := proofs[0], proofs[1]
+	require.Equal(t, proof2.RootHash, newest.RootHash)
+	require.Equal(t, proof1.RootHash, older.RootHash)
 
 	// Chain linkage should be valid.
 	require.NotNil(t, newest.PreviousRoot)
@@ -11386,14 +11416,9 @@ func TestIntegrityViolation_ChainLinkageDetection(t *testing.T) {
 	proofs, err = testDB.GetRecentIntegrityProofs(ctx, orgID, 10)
 	require.NoError(t, err)
 
-	var broken *storage.IntegrityProof
-	for i := range proofs {
-		if proofs[i].RootHash == proof3.RootHash {
-			broken = &proofs[i]
-			break
-		}
-	}
-	require.NotNil(t, broken)
+	require.Len(t, proofs, 3)
+	broken := proofs[0]
+	require.Equal(t, proof3.RootHash, broken.RootHash)
 	require.NotNil(t, broken.PreviousRoot)
 	// The broken proof's previous_root should NOT match proof2's root.
 	assert.NotEqual(t, proof2.RootHash, *broken.PreviousRoot,

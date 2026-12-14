@@ -471,17 +471,13 @@ Optional thresholds:
 
 When `QDRANT_URL` is set, the verifier also checks Postgres/Qdrant drift by running reconciliation in read-only mode.
 
-### Branch Protection Policy
+### Branch protection
 
-For protected branches (for example `main`), configure GitHub branch protection to require this status check before merge:
-
-- `Verify Exit Criteria`
-
-Recommended minimum required checks:
-
-- `CI`
-- `Build with UI`
-- `Verify Exit Criteria`
+Use the job names from [CI](../.github/workflows/ci.yml) as required checks.
+Include the build, integration, UI, SDK, workflow and chart checks, both
+architecture packaging jobs and `Verify Exit Criteria`. Exclude
+`Publish tagged release` because pull requests skip it. See the
+[release guide](releases.md) for tag controls and verification.
 
 ### GDPR / Right-to-Erasure (Delete Agent Data)
 
@@ -494,7 +490,25 @@ X-Akashi-Org-Id: <org-uuid>
 ```
 
 This performs a transactional delete of the agent and related records (runs, events, decisions, access grants), and clears supersedes links that point at deleted decisions.
-The endpoint is disabled by default; set `AKASHI_ENABLE_DESTRUCTIVE_DELETE=true` to allow execution.
+The endpoint is disabled by default. Set `AKASHI_ENABLE_DESTRUCTIVE_DELETE=true` to enable it.
+A hold or a decision with immutable [erasure evidence](erasure.md) blocks agent
+deletion with HTTP 409. The agent and keys remain in place. Revoke credentials
+separately when withdrawing access.
+
+### Retention purge checklist
+
+1. Confirm the organization, time cutoff and current backup. Review active
+   holds with `GET /v1/retention`. Include both
+   retention days and exclusions when replacing a policy with `PUT`.
+2. Preview `POST /v1/retention/purge` with `dry_run` set to `true`. Review
+   all six counts, especially events and assessments. Check the agent and
+   decision type filters. An omitted filter broadens the operation.
+3. When authorized, submit the same criteria with `dry_run` set to `false`.
+   The preview is a snapshot. Check the returned counts against the deletion
+   log and confirm that protected decisions still verify.
+4. If a run fails, check for an incomplete log or `deleted_counts.partial`.
+   Earlier batches may have committed. Preview the remaining scope before
+   retrying. See [data lifecycle operations](operations/data-lifecycle.md).
 
 ### Event Retention and Archival (TimescaleDB)
 

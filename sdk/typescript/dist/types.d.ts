@@ -606,8 +606,8 @@ export interface RetentionHold {
     id: string;
     org_id: string;
     reason: string;
-    hold_from: string;
-    hold_to: string;
+    from: string;
+    to: string;
     decision_types?: string[];
     agent_ids?: string[];
     created_by: string;
@@ -615,11 +615,11 @@ export interface RetentionHold {
     released_at?: string;
 }
 export interface RetentionPolicy {
-    retention_days: number;
+    retention_days: number | null;
     retention_exclude_types: string[];
-    last_run?: string;
-    last_run_deleted: number;
-    next_run?: string;
+    last_run?: string | null;
+    last_run_deleted: number | null;
+    next_run?: string | null;
     holds: RetentionHold[];
 }
 export interface SetRetentionRequest {
@@ -631,6 +631,7 @@ export interface PurgeCounts {
     alternatives: number;
     evidence: number;
     claims: number;
+    assessments: number;
     events: number;
 }
 export interface PurgeRequest {
@@ -639,11 +640,15 @@ export interface PurgeRequest {
     agent_id?: string;
     dry_run: boolean;
 }
-export interface PurgeResponse {
-    dry_run: boolean;
+export type PurgeResponse = {
+    dry_run: true;
     would_delete: PurgeCounts;
+    deleted?: never;
+} | {
+    dry_run: false;
     deleted: PurgeCounts;
-}
+    would_delete?: never;
+};
 export interface CreateHoldRequest {
     reason: string;
     from: string;

@@ -10,7 +10,16 @@ import httpx
 import pytest
 import respx
 
-from akashi import AdjudicateConflictRequest, ConflictStatusUpdate, ScorerMetrics, TimeRange, TraceBinding
+from akashi import (
+    AdjudicateConflictRequest,
+    ConflictStatusUpdate,
+    CreateHoldRequest,
+    PurgeRequest,
+    ScorerMetrics,
+    SetRetentionRequest,
+    TimeRange,
+    TraceBinding,
+)
 from akashi.client import AkashiClient, AkashiSyncClient, _handle_response, _USER_AGENT
 from akashi.exceptions import (
     AuthenticationError,
@@ -725,6 +734,75 @@ class TestDeleteGrant:
 
         with _make_client() as client:
             client.delete_grant(grant_id)
+
+
+class TestRetention:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("use_async", [True, False])
+    @respx.mock
+    async def test_policy_and_hold_dates(self, use_async: bool) -> None:
+        _mock_auth(respx)
+        endpoint = f"{BASE_URL}/v1/retention"
+        policy = {
+            "retention_days": None, "retention_exclude_types": [], "holds": [],
+            "last_run": None, "last_run_deleted": None, "next_run": None,
+        }
+        hold = {
+            "id": str(uuid.uuid4()), "org_id": ORG_ID, "reason": "audit",
+            "from": "2025-06-01T00:00:00Z", "to": "2025-06-02T00:00:00Z",
+            "created_at": NOW, "created_by": "admin",
+        }
+        respx.get(endpoint).respond(200, json={"data": policy})
+        create = respx.post(endpoint + "/hold").respond(201, json={"data": hold})
+        respx.put(endpoint).respond(200, json={
+            "data": {**policy, "retention_days": 90, "holds": [hold]},
+        })
+        req = CreateHoldRequest(
+            reason="audit",
+            from_time=datetime(2025, 6, 1, tzinfo=timezone.utc),
+            to_time=datetime(2025, 6, 2, tzinfo=timezone.utc),
+        )
+        update = SetRetentionRequest(retention_days=90)
+        if use_async:
+            async with _make_async_client() as client:
+                empty = await client.get_retention()
+                created = await client.create_hold(req)
+                updated = await client.set_retention(update)
+        else:
+            with _make_client() as sync_client:
+                empty = sync_client.get_retention()
+                created = sync_client.create_hold(req)
+                updated = sync_client.set_retention(update)
+        assert empty.holds == []
+        assert empty.retention_days is None and empty.last_run_deleted is None
+        body = json.loads(create.calls.last.request.content)
+        assert (body["from"], body["to"]) == (hold["from"], hold["to"])
+        assert (created.hold_from, created.hold_to) == (req.from_time, req.to_time)
+        assert updated.holds == [created]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("use_async", [True, False])
+    @pytest.mark.parametrize("dry_run", [True, False])
+    @respx.mock
+    async def test_purge_count_branches(self, use_async: bool, dry_run: bool) -> None:
+        _mock_auth(respx)
+        counts = {
+            "decisions": 1, "alternatives": 2, "evidence": 3,
+            "claims": 4, "assessments": 5, "events": 6,
+        }
+        data = {"dry_run": dry_run, "would_delete" if dry_run else "deleted": counts}
+        route = respx.post(f"{BASE_URL}/v1/retention/purge").respond(200, json={"data": data})
+        req = PurgeRequest(before=datetime(2025, 6, 1, tzinfo=timezone.utc), dry_run=dry_run)
+        if use_async:
+            async with _make_async_client() as client:
+                result = await client.purge_decisions(req)
+        else:
+            with _make_client() as sync_client:
+                result = sync_client.purge_decisions(req)
+        assert json.loads(route.calls.last.request.content) == {
+            "before": "2025-06-01T00:00:00Z", "dry_run": dry_run,
+        }
+        assert result.model_dump(exclude_none=True) == data
 
 
 class TestConflictResolution:

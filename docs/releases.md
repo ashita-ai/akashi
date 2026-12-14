@@ -1,7 +1,11 @@
 # Building and releasing Akashi
 
-Pull requests, merge queue entries, pushes to main and manual CI runs build
-candidates. Only a stable version tag pushed to `ashita-ai/akashi` can publish
+Pull requests, merge queue entries, pushes to main, weekly checks and manual
+CI runs build candidates. The weekly check shuffles integration tests. To
+reproduce a failure, run `go test -race -count=1 -tags integration -shuffle=SEED ./path/to/package`
+with the seed and package from the log.
+
+Only a stable version tag pushed to `ashita-ai/akashi` can publish
 a release. GitHub Pages has its own workflow for the public site on main.
 Application rollouts, database upgrades and SDK registry publishing stay separate.
 

@@ -75,6 +75,14 @@ Each erasure creates:
 3. A mutation audit entry capturing before/after state.
 4. A search outbox deletion (removes the decision from Qdrant).
 
+## Retention and agent deletion
+
+A retention purge preserves erased rows and their immutable erasure evidence.
+Other eligible decisions can still be purged. Deleting an agent who owns an
+erased decision returns HTTP 409 and leaves the account and credentials intact.
+Revoke keys separately if access must end. See the
+[operator checklist](runbook.md#retention-purge-checklist).
+
 ## Legal holds
 
 If a decision is covered by an active legal hold, erasure is blocked with `409 Conflict`.

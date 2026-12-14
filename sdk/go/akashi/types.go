@@ -1,6 +1,7 @@
 package akashi
 
 import (
+	"encoding/json"
 	"time"
 
 	"github.com/google/uuid"
@@ -964,7 +965,8 @@ type OrgSettingsData struct {
 	ConflictResolution *ConflictResolutionPolicy `json:"conflict_resolution,omitempty"`
 }
 
-// RetentionPolicy is the output of Client.GetRetention.
+// RetentionPolicy is returned by GetRetention and SetRetention.
+// RetentionDays is zero for indefinite retention. LastRun is nil before the first run.
 type RetentionPolicy struct {
 	RetentionDays         int             `json:"retention_days"`
 	RetentionExcludeTypes []string        `json:"retention_exclude_types"`
@@ -979,8 +981,8 @@ type RetentionHold struct {
 	ID            uuid.UUID  `json:"id"`
 	OrgID         uuid.UUID  `json:"org_id"`
 	Reason        string     `json:"reason"`
-	HoldFrom      time.Time  `json:"hold_from"`
-	HoldTo        time.Time  `json:"hold_to"`
+	HoldFrom      time.Time  `json:"from"`
+	HoldTo        time.Time  `json:"to"`
 	DecisionTypes []string   `json:"decision_types,omitempty"`
 	AgentIDs      []string   `json:"agent_ids,omitempty"`
 	CreatedBy     string     `json:"created_by"`
@@ -1008,14 +1010,31 @@ type PurgeCounts struct {
 	Alternatives int `json:"alternatives"`
 	Evidence     int `json:"evidence"`
 	Claims       int `json:"claims"`
+	Assessments  int `json:"assessments"`
 	Events       int `json:"events"`
 }
 
-// PurgeResponse is the output of Client.PurgeDecisions.
+// PurgeResponse is the output of Client.PurgeDecisions. DryRun selects
+// WouldDelete for previews or Deleted for real purges. The other field is zero.
 type PurgeResponse struct {
 	DryRun      bool        `json:"dry_run"`
 	WouldDelete PurgeCounts `json:"would_delete"`
 	Deleted     PurgeCounts `json:"deleted"`
+}
+
+// MarshalJSON keeps the value fields source-compatible while emitting only
+// the active counts, including when every count is zero.
+func (p PurgeResponse) MarshalJSON() ([]byte, error) {
+	if p.DryRun {
+		return json.Marshal(struct {
+			DryRun      bool        `json:"dry_run"`
+			WouldDelete PurgeCounts `json:"would_delete"`
+		}{true, p.WouldDelete})
+	}
+	return json.Marshal(struct {
+		DryRun  bool        `json:"dry_run"`
+		Deleted PurgeCounts `json:"deleted"`
+	}{false, p.Deleted})
 }
 
 // CreateHoldRequest is the input for Client.CreateHold.

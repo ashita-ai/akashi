@@ -451,14 +451,7 @@ func (a *App) runRetention(ctx context.Context) {
 			// Still complete the log even on partial failure so the run is recorded.
 		}
 
-		countMap := map[string]any{
-			"decisions":    counts.Decisions,
-			"alternatives": counts.Alternatives,
-			"evidence":     counts.Evidence,
-			"claims":       counts.Claims,
-			"events":       counts.Events,
-		}
-		if cerr := a.db.CompleteDeletionLog(opCtx, org.OrgID, logID, countMap); cerr != nil {
+		if cerr := a.db.CompletePurgeLog(opCtx, org.OrgID, logID, counts, err != nil); cerr != nil {
 			a.logger.Warn("retention: failed to complete deletion log", "org_id", org.OrgID, "error", cerr)
 		}
 

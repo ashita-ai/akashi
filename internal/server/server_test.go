@@ -116,6 +116,26 @@ func TestMain(m *testing.M) {
 	// Get admin token.
 	adminToken = getToken(testSrv.URL, "admin", "test-admin-key")
 
+	// Trace fixtures use the bare name "test-project". Establish it before
+	// any test can bootstrap a different repository in the shared org.
+	// Production accepts an unknown bare name only for the first project.
+	resp, err := authedRequest(http.MethodPost, testSrv.URL+"/v1/trace", adminToken, model.TraceRequest{
+		AgentID: "admin",
+		Decision: model.TraceDecision{
+			DecisionType: "test_setup",
+			Outcome:      "Establish the integration test project",
+			Confidence:   0.9,
+		},
+		Context: map[string]any{"repo_url": "https://example.invalid/tests/test-project.git"},
+	})
+	if err != nil {
+		panic(fmt.Errorf("seed test project: %w", err))
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		panic(fmt.Errorf("seed test project: %s", resp.Status))
+	}
+
 	// Create a test agent.
 	createAgent(testSrv.URL, adminToken, "test-agent", "Test Agent", "agent", "test-agent-key")
 	agentToken = getToken(testSrv.URL, "test-agent", "test-agent-key")
@@ -4166,6 +4186,8 @@ func TestHandleGetRetention_Default(t *testing.T) {
 	// Default org has no retention policy set, so retention_days should be nil.
 	assert.Nil(t, result.Data.RetentionDays, "default org should have nil retention_days")
 	assert.Nil(t, result.Data.LastRun, "no prior run expected")
+	assert.JSONEq(t, "[]", string(result.Data.Holds))
+	assert.NotNil(t, result.Data.RetentionExcludeTypes)
 }
 
 func TestHandleGetRetention_ForbiddenUnauthenticated(t *testing.T) {
@@ -4176,7 +4198,18 @@ func TestHandleGetRetention_ForbiddenUnauthenticated(t *testing.T) {
 	assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
 }
 
+func resetRetentionAfterTest(t *testing.T) {
+	t.Helper()
+	t.Cleanup(func() {
+		resp, err := authedRequest(http.MethodPut, testSrv.URL+"/v1/retention", adminToken, map[string]any{})
+		require.NoError(t, err)
+		_ = resp.Body.Close()
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+	})
+}
+
 func TestHandleSetRetention_Valid(t *testing.T) {
+	resetRetentionAfterTest(t)
 	days := 30
 	resp, err := authedRequest("PUT", testSrv.URL+"/v1/retention", adminToken, map[string]any{
 		"retention_days":          days,
@@ -4197,15 +4230,6 @@ func TestHandleSetRetention_Valid(t *testing.T) {
 	require.NotNil(t, result.Data.RetentionDays)
 	assert.Equal(t, 30, *result.Data.RetentionDays)
 	assert.Equal(t, []string{"security", "compliance"}, result.Data.RetentionExcludeTypes)
-
-	// Clean up: reset to nil so we don't affect other tests.
-	resetResp, err := authedRequest("PUT", testSrv.URL+"/v1/retention", adminToken, map[string]any{
-		"retention_days":          nil,
-		"retention_exclude_types": nil,
-	})
-	require.NoError(t, err)
-	defer func() { _ = resetResp.Body.Close() }()
-	assert.Equal(t, http.StatusOK, resetResp.StatusCode)
 }
 
 func TestHandleSetRetention_InvalidDays(t *testing.T) {
@@ -4235,6 +4259,26 @@ func TestHandleSetRetention_ForbiddenForAgent(t *testing.T) {
 	assert.Equal(t, http.StatusForbidden, resp.StatusCode)
 }
 
+// The server suite shares an organization. Release each fixture's hold
+// even when an assertion fails so it cannot block later erasure tests.
+func readTemporaryHold(t *testing.T, resp *http.Response) storage.RetentionHold {
+	t.Helper()
+	defer func() { _ = resp.Body.Close() }()
+	require.Equal(t, http.StatusCreated, resp.StatusCode)
+	var result struct {
+		Data storage.RetentionHold `json:"data"`
+	}
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&result))
+	require.NotEqual(t, uuid.Nil, result.Data.ID)
+	t.Cleanup(func() {
+		release, err := authedRequest(http.MethodDelete, testSrv.URL+"/v1/retention/hold/"+result.Data.ID.String(), adminToken, nil)
+		require.NoError(t, err)
+		_ = release.Body.Close()
+		assert.Equal(t, http.StatusNoContent, release.StatusCode)
+	})
+	return result.Data
+}
+
 func TestHandleCreateHold_Valid(t *testing.T) {
 	from := time.Now().Add(-24 * time.Hour).UTC().Truncate(time.Second)
 	to := time.Now().Add(24 * time.Hour).UTC().Truncate(time.Second)
@@ -4245,21 +4289,9 @@ func TestHandleCreateHold_Valid(t *testing.T) {
 		"to":     to.Format(time.RFC3339),
 	})
 	require.NoError(t, err)
-	defer func() { _ = resp.Body.Close() }()
-	assert.Equal(t, http.StatusCreated, resp.StatusCode)
-
-	var result struct {
-		Data struct {
-			ID        string `json:"id"`
-			Reason    string `json:"reason"`
-			CreatedBy string `json:"created_by"`
-		} `json:"data"`
-	}
-	body, _ := io.ReadAll(resp.Body)
-	require.NoError(t, json.Unmarshal(body, &result))
-	assert.NotEmpty(t, result.Data.ID, "hold should have an ID")
-	assert.Equal(t, "Legal review Q1", result.Data.Reason)
-	assert.NotEmpty(t, result.Data.CreatedBy)
+	hold := readTemporaryHold(t, resp)
+	assert.Equal(t, "Legal review Q1", hold.Reason)
+	assert.NotEmpty(t, hold.CreatedBy)
 }
 
 func TestHandleCreateHold_MissingReason(t *testing.T) {
@@ -4428,17 +4460,22 @@ func TestHandleGetRetention_ShowsHoldsAfterCreate(t *testing.T) {
 		"to":     to.Format(time.RFC3339),
 	})
 	require.NoError(t, err)
-	defer func() { _ = createResp.Body.Close() }()
-	require.Equal(t, http.StatusCreated, createResp.StatusCode)
+	holdID := readTemporaryHold(t, createResp).ID.String()
 
-	var created struct {
+	// Saving a policy must not make existing holds disappear from the UI.
+	resetRetentionAfterTest(t)
+	updated, err := authedRequest(http.MethodPut, testSrv.URL+"/v1/retention", adminToken, map[string]any{"retention_days": 30})
+	require.NoError(t, err)
+	defer func() { _ = updated.Body.Close() }()
+	require.Equal(t, http.StatusOK, updated.StatusCode)
+	var policy struct {
 		Data struct {
-			ID string `json:"id"`
+			Holds []storage.RetentionHold `json:"holds"`
 		} `json:"data"`
 	}
-	createBody, _ := io.ReadAll(createResp.Body)
-	require.NoError(t, json.Unmarshal(createBody, &created))
-	holdID := created.Data.ID
+	require.NoError(t, json.NewDecoder(updated.Body).Decode(&policy))
+	require.Len(t, policy.Data.Holds, 1)
+	assert.Equal(t, holdID, policy.Data.Holds[0].ID.String())
 
 	// GET /v1/retention should include the hold we just created.
 	getResp, err := authedRequest("GET", testSrv.URL+"/v1/retention", adminToken, nil)
@@ -5630,6 +5667,7 @@ func TestHandleGetRetention_Valid(t *testing.T) {
 }
 
 func TestHandleSetRetention_ValidDays(t *testing.T) {
+	resetRetentionAfterTest(t)
 	resp, err := authedRequest("PUT", testSrv.URL+"/v1/retention", adminToken,
 		map[string]any{"retention_days": 90})
 	require.NoError(t, err)
@@ -7132,6 +7170,7 @@ func TestHandleCompleteRun_WithMetadata(t *testing.T) {
 // ===========================================================================
 
 func TestHandleSetRetention_WithExcludeTypes(t *testing.T) {
+	resetRetentionAfterTest(t)
 	days := 90
 	resp, err := authedRequest("PUT", testSrv.URL+"/v1/retention", adminToken,
 		map[string]any{
@@ -7504,6 +7543,7 @@ func TestHandleDeleteAgent_BlockedByLegalHold(t *testing.T) {
 	})
 	require.NoError(t, err)
 	_ = traceResp.Body.Close()
+	require.Equal(t, http.StatusCreated, traceResp.StatusCode)
 
 	// Create a legal hold covering this agent.
 	holdResp, err := authedRequest("POST", testSrv.URL+"/v1/retention/hold", adminToken, map[string]any{
@@ -7513,8 +7553,7 @@ func TestHandleDeleteAgent_BlockedByLegalHold(t *testing.T) {
 		"agent_ids": []string{"hold-victim"},
 	})
 	require.NoError(t, err)
-	defer func() { _ = holdResp.Body.Close() }()
-	require.Equal(t, http.StatusCreated, holdResp.StatusCode)
+	readTemporaryHold(t, holdResp)
 
 	// Now try to delete — should be blocked by legal hold.
 	deleteResp, err := authedRequest("DELETE", testSrv.URL+"/v1/agents/hold-victim", adminToken, nil)
@@ -7636,8 +7675,7 @@ func TestHandleEraseDecision_BlockedByLegalHold(t *testing.T) {
 		"agent_ids":      []string{"test-agent"},
 	})
 	require.NoError(t, err)
-	_ = holdResp.Body.Close()
-	require.Equal(t, http.StatusCreated, holdResp.StatusCode)
+	readTemporaryHold(t, holdResp)
 
 	// Attempt erasure — should be blocked.
 	eraseResp, err := authedRequest("POST", testSrv.URL+"/v1/decisions/"+decisionID.String()+"/erase", orgOwnerToken,
@@ -7749,19 +7787,9 @@ func TestHandleCreateHold_WithDecisionTypesAndAgentIDs(t *testing.T) {
 		"agent_ids":      []string{"test-agent", "admin"},
 	})
 	require.NoError(t, err)
-	defer func() { _ = resp.Body.Close() }()
-	assert.Equal(t, http.StatusCreated, resp.StatusCode)
-
-	var result struct {
-		Data struct {
-			DecisionTypes []string `json:"decision_types"`
-			AgentIDs      []string `json:"agent_ids"`
-		} `json:"data"`
-	}
-	b, _ := io.ReadAll(resp.Body)
-	require.NoError(t, json.Unmarshal(b, &result))
-	assert.ElementsMatch(t, []string{"architecture", "security"}, result.Data.DecisionTypes)
-	assert.ElementsMatch(t, []string{"test-agent", "admin"}, result.Data.AgentIDs)
+	hold := readTemporaryHold(t, resp)
+	assert.ElementsMatch(t, []string{"architecture", "security"}, hold.DecisionTypes)
+	assert.ElementsMatch(t, []string{"test-agent", "admin"}, hold.AgentIDs)
 }
 
 // ===========================================================================
@@ -7780,6 +7808,7 @@ func TestHandleSetRetention_InvalidRetentionDays(t *testing.T) {
 }
 
 func TestHandleSetRetention_ValidUpdate(t *testing.T) {
+	resetRetentionAfterTest(t)
 	resp, err := authedRequest("PUT", testSrv.URL+"/v1/retention", adminToken, map[string]any{
 		"retention_days":          90,
 		"retention_exclude_types": []string{"audit"},
@@ -9270,18 +9299,8 @@ func TestHandleCreateHold_ValidHold(t *testing.T) {
 			"agent_ids":      []string{"test-agent"},
 		})
 	require.NoError(t, err)
-	defer func() { _ = resp.Body.Close() }()
-	assert.Equal(t, http.StatusCreated, resp.StatusCode)
-
-	var result struct {
-		Data struct {
-			ID     string `json:"id"`
-			Reason string `json:"reason"`
-		} `json:"data"`
-	}
-	body, _ := io.ReadAll(resp.Body)
-	require.NoError(t, json.Unmarshal(body, &result))
-	assert.Equal(t, "litigation hold for Q1", result.Data.Reason)
+	hold := readTemporaryHold(t, resp)
+	assert.Equal(t, "litigation hold for Q1", hold.Reason)
 }
 
 func TestHandleReleaseHold_InvalidUUID(t *testing.T) {
@@ -9346,6 +9365,7 @@ func TestHandleSetRetention_NegativeRetentionDays(t *testing.T) {
 }
 
 func TestHandleSetRetention_ValidUpdateCov(t *testing.T) {
+	resetRetentionAfterTest(t)
 	resp, err := authedRequest("PUT", testSrv.URL+"/v1/retention", adminToken,
 		map[string]any{
 			"retention_days":          90,
@@ -10577,6 +10597,7 @@ func TestHandleCompleteRun_AgentCannotCompleteOtherAgentRun(t *testing.T) {
 // ===========================================================================
 
 func TestHandleSetRetention_WithExcludeTypesAndNilDays(t *testing.T) {
+	resetRetentionAfterTest(t)
 	resp, err := authedRequest("PUT", testSrv.URL+"/v1/retention", adminToken,
 		map[string]any{
 			"retention_exclude_types": []string{"security_audit", "compliance"},
@@ -11323,7 +11344,7 @@ func TestHandleTrace_ProjectUnchangedWhenCanonical(t *testing.T) {
 				"confidence":    0.7,
 			},
 			"context": map[string]any{
-				"project": "akashi",
+				"project": "test-project",
 			},
 		})
 	require.NoError(t, err)
@@ -11350,7 +11371,7 @@ func TestHandleTrace_ProjectUnchangedWhenCanonical(t *testing.T) {
 	body, _ = io.ReadAll(getResp.Body)
 	require.NoError(t, json.Unmarshal(body, &result))
 	require.NotNil(t, result.Data.Project)
-	assert.Equal(t, "akashi", *result.Data.Project)
+	assert.Equal(t, "test-project", *result.Data.Project)
 }
 
 func TestHandleTrace_WorkspaceNamesSameRepoGetSameProject(t *testing.T) {

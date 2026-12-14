@@ -7,7 +7,7 @@ from enum import Enum
 from typing import Any
 from uuid import UUID
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class ConflictFate(BaseModel):
@@ -743,11 +743,13 @@ class OrgSettingsData(BaseModel):
 
 
 class RetentionHold(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
     id: UUID
     org_id: UUID
     reason: str
-    hold_from: datetime
-    hold_to: datetime
+    hold_from: datetime = Field(alias="from")
+    hold_to: datetime = Field(alias="to")
     decision_types: list[str] = Field(default_factory=list)
     agent_ids: list[str] = Field(default_factory=list)
     created_by: str = ""
@@ -756,10 +758,10 @@ class RetentionHold(BaseModel):
 
 
 class RetentionPolicy(BaseModel):
-    retention_days: int = 0
+    retention_days: int | None = None
     retention_exclude_types: list[str] = Field(default_factory=list)
     last_run: datetime | None = None
-    last_run_deleted: int = 0
+    last_run_deleted: int | None = None
     next_run: datetime | None = None
     holds: list[RetentionHold] = Field(default_factory=list)
 
@@ -774,6 +776,7 @@ class PurgeCounts(BaseModel):
     alternatives: int = 0
     evidence: int = 0
     claims: int = 0
+    assessments: int = 0
     events: int = 0
 
 
@@ -786,11 +789,13 @@ class PurgeRequest(BaseModel):
 
 class PurgeResponse(BaseModel):
     dry_run: bool
-    would_delete: PurgeCounts = Field(default_factory=PurgeCounts)
-    deleted: PurgeCounts = Field(default_factory=PurgeCounts)
+    would_delete: PurgeCounts | None = None
+    deleted: PurgeCounts | None = None
 
 
 class CreateHoldRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
     reason: str
     from_time: datetime = Field(alias="from")
     to_time: datetime = Field(alias="to")

@@ -500,14 +500,18 @@ func (h *Handlers) HandleDeleteAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	initiatedBy := claims.ActorID()
-
 	audit := h.buildAuditEntry(r, orgID, "delete_agent", "agent", agentID,
 		map[string]any{"agent_id": agentID}, nil, nil)
+	audit.ActorAgentID = claims.ActorID()
 	result, err := h.db.DeleteAgentData(r.Context(), orgID, agentID, &audit)
 	if err != nil {
 		if errors.Is(err, storage.ErrAgentNotFound) {
 			writeError(w, r, http.StatusNotFound, model.ErrCodeNotFound, "agent not found")
+			return
+		}
+		if errors.Is(err, storage.ErrAgentHasErasedDecisions) {
+			writeError(w, r, http.StatusConflict, model.ErrCodeConflict,
+				"agent cannot be deleted because immutable erasure records must be preserved")
 			return
 		}
 		h.writeInternalError(w, r, "failed to delete agent data", err)
@@ -518,20 +522,6 @@ func (h *Handlers) HandleDeleteAgent(w http.ResponseWriter, r *http.Request) {
 	// the deleted agent may have been cached for other callers.
 	if h.grantCache != nil {
 		h.grantCache.InvalidateOrg(orgID.String())
-	}
-
-	// Record the GDPR erasure in the operation-level deletion log.
-	logID, lerr := h.db.StartDeletionLog(r.Context(), orgID, "gdpr", initiatedBy,
-		map[string]any{"agent_id": agentID})
-	if lerr == nil {
-		countMap := map[string]any{
-			"decisions":    result.Decisions,
-			"alternatives": result.Alternatives,
-			"evidence":     result.Evidence,
-			"claims":       result.Claims,
-			"events":       result.Events,
-		}
-		_ = h.db.CompleteDeletionLog(r.Context(), orgID, logID, countMap)
 	}
 
 	writeJSON(w, r, http.StatusOK, model.DeleteAgentResponse{

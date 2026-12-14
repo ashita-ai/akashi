@@ -350,8 +350,9 @@ paths:
       summary: Delete an agent and all associated data
       description: |
         Permanently deletes the agent and all associated runs, events,
-        decisions, evidence, alternatives, and access grants. This is a
-        GDPR-compliant erasure operation. Cannot delete the "admin" agent.
+        decisions, evidence, alternatives, and access grants. Requires
+        AKASHI_ENABLE_DESTRUCTIVE_DELETE. The admin agent, active holds
+        and immutable erasure records prevent deletion.
         Requires `admin` role or higher.
       parameters:
         - $ref: "#/components/parameters/AgentIDPath"
@@ -369,7 +370,7 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
-          description: Agent data is covered by an active legal hold and cannot be deleted.
+          description: The agent owns data under an active hold or an immutable erasure record. The agent and credentials remain in place.
           content:
             application/json:
               schema:
@@ -2616,9 +2617,9 @@ paths:
       tags: [Retention]
       summary: Update retention policy
       description: |
-        Create or update the organisation's retention policy. At least one of
-        `retention_days` or `retention_exclude_types` must be provided.
-        `retention_days` must be >= 1. Requires `admin` role.
+        Replace the organisation's retention policy. Omitted or null days
+        disable automatic purging. Omitted exclusions clear the list.
+        When set, `retention_days` must be >= 1. Requires `admin` role.
       requestBody:
         required: true
         content:
@@ -2645,8 +2646,10 @@ paths:
       description: |
         Delete decisions older than a given timestamp, optionally filtered by
         decision type and/or agent. Supports dry-run mode to preview the
-        impact before committing. Decisions under active legal holds are
-        excluded. Requires `admin` role.
+        impact before committing. Active holds and erasure tombstones are
+        protected. A decision type filter also restricts event deletion to
+        runs that can safely be associated with the selected decisions.
+        Counts can change between preview and execution. Requires `admin` role.
       requestBody:
         required: true
         content:
@@ -6773,6 +6776,7 @@ components:
         retention_days:
           type: integer
           minimum: 1
+          nullable: true
           description: Number of days to retain decisions.
         retention_exclude_types:
           type: array
@@ -6787,7 +6791,7 @@ components:
         before:
           type: string
           format: date-time
-          description: Delete decisions with `valid_from` before this timestamp.
+          description: Delete decisions created before this timestamp.
         decision_type:
           type: string
           description: Optional filter by decision type.
@@ -6814,7 +6818,7 @@ components:
 
     PurgeCounts:
       type: object
-      required: [decisions, alternatives, evidence, claims, events]
+      required: [decisions, alternatives, evidence, claims, assessments, events]
       properties:
         decisions:
           type: integer
@@ -6823,6 +6827,8 @@ components:
         evidence:
           type: integer
         claims:
+          type: integer
+        assessments:
           type: integer
         events:
           type: integer

@@ -21,11 +21,22 @@ import type {
   Grant,
   DecisionConflict,
   HealthResponse,
+  PurgeCounts,
+  PurgeResponse,
+  RetentionHold,
+  RetentionPolicy,
 } from "../src/types.js";
 
 // Mock fetch globally.
 const mockFetch = vi.fn();
 vi.stubGlobal("fetch", mockFetch);
+
+// A missing request should fail with its position before inspecting its body.
+function fetchCall(index = -1) {
+  const call = mockFetch.mock.calls.at(index);
+  if (!call) throw new Error(`Expected fetch call at index ${index}, got ${mockFetch.mock.calls.length} calls`);
+  return call;
+}
 
 // Minimal Headers stub for mock responses.
 function mockHeaders(entries: Record<string, string> = {}): Headers {
@@ -68,6 +79,24 @@ const TOKEN_RESPONSE = {
   },
 };
 
+function sampleDecision(agent: string): Decision {
+  const timestamp = "2024-01-01T00:00:00Z";
+  return {
+    id: "dec-1",
+    org_id: "org-1",
+    agent_id: agent,
+    run_id: "run-1",
+    decision_type: "model",
+    outcome: "gpt-4o",
+    confidence: 0.9,
+    completeness_score: 1,
+    metadata: {},
+    valid_from: timestamp,
+    transaction_time: timestamp,
+    created_at: timestamp,
+  };
+}
+
 describe("AkashiClient", () => {
   let client: AkashiClient;
 
@@ -94,6 +123,57 @@ describe("AkashiClient", () => {
     mockFetch.mockResolvedValueOnce(mockResponse(200, TOKEN_RESPONSE));
     mockFetch.mockResolvedValueOnce(mockResponse(200, { data }));
     expect((await client.scorerEval()).by_scoring_method?.binding_v1).toEqual(metrics);
+  });
+
+  describe("retention", () => {
+    const before = "2025-06-01T00:00:00Z";
+
+    it("reads empty policies and the same hold timestamps after a policy update", async () => {
+      const policy: RetentionPolicy = {
+        retention_days: null, retention_exclude_types: [], holds: [],
+        last_run: null, last_run_deleted: null, next_run: null,
+      };
+      const hold: RetentionHold = {
+        id: "hold-1", org_id: "org-1", reason: "audit",
+        from: before, to: "2025-06-02T00:00:00Z", created_at: before, created_by: "admin",
+      };
+      mockFetch
+        .mockResolvedValueOnce(mockResponse(200, TOKEN_RESPONSE))
+        .mockResolvedValueOnce(mockResponse(200, { data: policy }))
+        .mockResolvedValueOnce(mockResponse(201, { data: hold }))
+        .mockResolvedValueOnce(mockResponse(200, {
+          data: { ...policy, retention_days: 90, holds: [hold] },
+        }));
+      expect(await client.getRetention()).toEqual(policy);
+      const created = await client.createHold({ reason: "audit", from: hold.from, to: hold.to });
+      expect(created.from).toBe(hold.from);
+      expect(created.to).toBe(hold.to);
+      const updated = await client.setRetention({ retention_days: 90 });
+      expect(updated.holds).toEqual([created]);
+      expect(mockFetch).toHaveBeenLastCalledWith(
+        "http://localhost:8080/v1/retention",
+        expect.objectContaining({ method: "PUT" }),
+      );
+    });
+
+    it.each([true, false])("preserves only the active purge counts for dry_run=%s", async dry_run => {
+      const counts: PurgeCounts = {
+        decisions: 1, alternatives: 2, evidence: 3, claims: 4, assessments: 5, events: 6,
+      };
+      const data: PurgeResponse = dry_run
+        ? { dry_run, would_delete: counts }
+        : { dry_run, deleted: counts };
+      mockFetch
+        .mockResolvedValueOnce(mockResponse(200, TOKEN_RESPONSE))
+        .mockResolvedValueOnce(mockResponse(200, { data }));
+      const result = await client.purgeDecisions({ before, dry_run });
+      expect(result).toStrictEqual(data);
+      expect((result.dry_run ? result.would_delete : result.deleted).assessments).toBe(5);
+      expect(mockFetch).toHaveBeenLastCalledWith(
+        "http://localhost:8080/v1/retention/purge",
+        expect.objectContaining({ method: "POST", body: JSON.stringify({ before, dry_run }) }),
+      );
+    });
   });
 
   describe("authentication", () => {
@@ -238,7 +318,7 @@ describe("AkashiClient", () => {
 
       await client.check("arch", "storage", { agentId: "other", limit: 10 });
 
-      const lastCall = mockFetch.mock.calls[mockFetch.mock.calls.length - 1];
+      const lastCall = fetchCall();
       const body = JSON.parse(lastCall[1].body);
       expect(body).toEqual({
         decision_type: "arch",
@@ -266,8 +346,8 @@ describe("AkashiClient", () => {
         confidence: 0.92,
         reasoning: "best for summarization",
         alternatives: [
-          { label: "gpt-4o", selected: true, score: 0.92 },
-          { label: "claude-3-haiku", selected: false, score: 0.78 },
+          { label: "gpt-4o-mini", rejection_reason: "lower accuracy" },
+          { label: "claude-3-haiku", rejection_reason: "lower recall" },
         ],
         evidence: [
           { source_type: "benchmark", content: "94% accuracy on eval set" },
@@ -278,11 +358,11 @@ describe("AkashiClient", () => {
 
       expect(result).toEqual(traceResponse);
 
-      const lastCall = mockFetch.mock.calls[mockFetch.mock.calls.length - 1];
+      const lastCall = fetchCall();
       const body = JSON.parse(lastCall[1].body);
       expect(body.agent_id).toBe("test-agent");
       expect(body.decision.decision_type).toBe("model_selection");
-      expect(body.decision.alternatives).toHaveLength(2);
+      expect(body.decision.alternatives).toEqual(request.alternatives);
       expect(body.decision.evidence).toHaveLength(1);
     });
 
@@ -297,7 +377,7 @@ describe("AkashiClient", () => {
         confidence: 1.0,
       });
 
-      const lastCall = mockFetch.mock.calls[mockFetch.mock.calls.length - 1];
+      const lastCall = fetchCall();
       const headers = lastCall[1].headers;
       expect(headers["User-Agent"]).toBe("akashi-typescript/0.2.0");
       expect(headers["X-Akashi-Session"]).toBeDefined();
@@ -323,7 +403,7 @@ describe("AkashiClient", () => {
         },
       });
 
-      const lastCall = mockFetch.mock.calls[mockFetch.mock.calls.length - 1];
+      const lastCall = fetchCall();
       const body = JSON.parse(lastCall[1].body);
       expect(body.context).toEqual({
         model: "gpt-4o",
@@ -353,9 +433,9 @@ describe("AkashiClient", () => {
 
       // Skip token call (index 0), trace calls are 1 and 2.
       const session1 =
-        mockFetch.mock.calls[1][1].headers["X-Akashi-Session"];
+        fetchCall(1)[1].headers["X-Akashi-Session"];
       const session2 =
-        mockFetch.mock.calls[2][1].headers["X-Akashi-Session"];
+        fetchCall(2)[1].headers["X-Akashi-Session"];
       expect(session1).toBe(session2);
     });
 
@@ -370,7 +450,7 @@ describe("AkashiClient", () => {
         confidence: 1.0,
       });
 
-      const lastCall = mockFetch.mock.calls[mockFetch.mock.calls.length - 1];
+      const lastCall = fetchCall();
       const body = JSON.parse(lastCall[1].body);
       expect(body.decision.reasoning).toBeUndefined();
       expect(body.decision.alternatives).toBeUndefined();
@@ -395,7 +475,7 @@ describe("AkashiClient", () => {
         metadata: { env: "prod" },
       });
 
-      const lastCall = mockFetch.mock.calls[mockFetch.mock.calls.length - 1];
+      const lastCall = fetchCall();
       const body = JSON.parse(lastCall[1].body);
       expect(body).toEqual({
         agent_id: "test-agent",
@@ -432,7 +512,7 @@ describe("AkashiClient", () => {
         confidence: 1.0,
       });
 
-      const lastCall = mockFetch.mock.calls[mockFetch.mock.calls.length - 1];
+      const lastCall = fetchCall();
       expect(lastCall[1].headers["X-Akashi-Session"]).toBe(
         "11111111-1111-1111-1111-111111111111",
       );
@@ -445,32 +525,22 @@ describe("AkashiClient", () => {
     });
 
     it("queries with filters", async () => {
-      const decisions: Decision[] = [
-        {
-          id: "dec-1",
-          agent_id: "test",
-          run_id: "run-1",
-          decision_type: "model",
-          outcome: "gpt-4o",
-          confidence: 0.9,
-          valid_from: "2024-01-01T00:00:00Z",
-        },
-      ];
+      const decisions = [sampleDecision("test")];
       mockFetch.mockResolvedValueOnce(
         mockResponse(200, { data: decisions, total: 1, has_more: false, limit: 20, offset: 10 }),
       );
 
       const result = await client.query(
-        { agentId: "test", decisionType: "model", minConfidence: 0.8 },
+        { agent_id: ["test"], decision_type: "model", confidence_min: 0.8 },
         { limit: 20, offset: 10 },
       );
 
       expect(result.decisions).toEqual(decisions);
       expect(result.total).toBe(1);
 
-      const lastCall = mockFetch.mock.calls[mockFetch.mock.calls.length - 1];
+      const lastCall = fetchCall();
       const body = JSON.parse(lastCall[1].body);
-      expect(body.filters.agentId).toBe("test");
+      expect(body.filters).toEqual({ agent_id: ["test"], decision_type: "model", confidence_min: 0.8 });
       expect(body.limit).toBe(20);
       expect(body.offset).toBe(10);
     });
@@ -482,7 +552,7 @@ describe("AkashiClient", () => {
 
       await client.query();
 
-      const lastCall = mockFetch.mock.calls[mockFetch.mock.calls.length - 1];
+      const lastCall = fetchCall();
       const body = JSON.parse(lastCall[1].body);
       expect(body.limit).toBe(50);
       expect(body.offset).toBe(0);
@@ -500,7 +570,7 @@ describe("AkashiClient", () => {
         { orderBy: "created_at", orderDir: "asc" },
       );
 
-      const lastCall = mockFetch.mock.calls[mockFetch.mock.calls.length - 1];
+      const lastCall = fetchCall();
       expect(lastCall[0]).toBe("http://localhost:8080/v1/query");
       expect(lastCall[1].method).toBe("POST");
       const body = JSON.parse(lastCall[1].body);
@@ -537,7 +607,7 @@ describe("AkashiClient", () => {
 
       expect(response.results).toEqual(results);
 
-      const lastCall = mockFetch.mock.calls[mockFetch.mock.calls.length - 1];
+      const lastCall = fetchCall();
       const body = JSON.parse(lastCall[1].body);
       expect(body.query).toBe("which model for text tasks");
       expect(body.limit).toBe(10);
@@ -551,7 +621,7 @@ describe("AkashiClient", () => {
 
       await client.search("find decisions about storage");
 
-      const lastCall = mockFetch.mock.calls[mockFetch.mock.calls.length - 1];
+      const lastCall = fetchCall();
       expect(lastCall[0]).toBe("http://localhost:8080/v1/search");
       expect(lastCall[1].method).toBe("POST");
       const body = JSON.parse(lastCall[1].body);
@@ -569,17 +639,7 @@ describe("AkashiClient", () => {
     });
 
     it("fetches recent decisions with query params", async () => {
-      const decisions: Decision[] = [
-        {
-          id: "dec-1",
-          agent_id: "test",
-          run_id: "run-1",
-          decision_type: "model",
-          outcome: "gpt-4o",
-          confidence: 0.9,
-          valid_from: "2024-01-01T00:00:00Z",
-        },
-      ];
+      const decisions = [sampleDecision("test")];
       mockFetch.mockResolvedValueOnce(
         mockResponse(200, { data: decisions, total: 1, has_more: false, limit: 5, offset: 0 }),
       );
@@ -595,7 +655,7 @@ describe("AkashiClient", () => {
         expect.stringContaining("/v1/decisions/recent?"),
         expect.objectContaining({ method: "GET" }),
       );
-      const url = mockFetch.mock.calls[mockFetch.mock.calls.length - 1][0];
+      const url = fetchCall()[0];
       expect(url).toContain("limit=5");
       expect(url).toContain("agent_id=test");
       expect(url).toContain("decision_type=model");
@@ -608,7 +668,7 @@ describe("AkashiClient", () => {
 
       await client.recent();
 
-      const url = mockFetch.mock.calls[mockFetch.mock.calls.length - 1][0];
+      const url = fetchCall()[0];
       expect(url).toContain("limit=10");
     });
   });
@@ -637,7 +697,7 @@ describe("AkashiClient", () => {
       const result = await client.createRun();
 
       expect(result).toEqual(run);
-      const lastCall = mockFetch.mock.calls[mockFetch.mock.calls.length - 1];
+      const lastCall = fetchCall();
       expect(lastCall[0]).toBe("http://localhost:8080/v1/runs");
       expect(lastCall[1].method).toBe("POST");
       const body = JSON.parse(lastCall[1].body);
@@ -665,7 +725,7 @@ describe("AkashiClient", () => {
       });
 
       expect(result).toEqual(run);
-      const lastCall = mockFetch.mock.calls[mockFetch.mock.calls.length - 1];
+      const lastCall = fetchCall();
       const body = JSON.parse(lastCall[1].body);
       expect(body).toEqual({
         agent_id: "test-agent",
@@ -693,7 +753,7 @@ describe("AkashiClient", () => {
         },
       ]);
 
-      const lastCall = mockFetch.mock.calls[mockFetch.mock.calls.length - 1];
+      const lastCall = fetchCall();
       expect(lastCall[0]).toBe(
         "http://localhost:8080/v1/runs/run-1/events",
       );
@@ -716,7 +776,7 @@ describe("AkashiClient", () => {
 
       await client.appendEvents("run-1", [{ eventType: "start" }]);
 
-      const lastCall = mockFetch.mock.calls[mockFetch.mock.calls.length - 1];
+      const lastCall = fetchCall();
       const body = JSON.parse(lastCall[1].body);
       expect(body.events[0]).toEqual({ event_type: "start" });
       expect(body.events[0].occurred_at).toBeUndefined();
@@ -748,7 +808,7 @@ describe("AkashiClient", () => {
       });
 
       expect(result).toEqual(run);
-      const lastCall = mockFetch.mock.calls[mockFetch.mock.calls.length - 1];
+      const lastCall = fetchCall();
       expect(lastCall[0]).toBe(
         "http://localhost:8080/v1/runs/run-1/complete",
       );
@@ -774,7 +834,7 @@ describe("AkashiClient", () => {
 
       await client.completeRun("run-1", { status: "failed" });
 
-      const lastCall = mockFetch.mock.calls[mockFetch.mock.calls.length - 1];
+      const lastCall = fetchCall();
       const body = JSON.parse(lastCall[1].body);
       expect(body).toEqual({ status: "failed" });
       expect(body.metadata).toBeUndefined();
@@ -823,7 +883,7 @@ describe("AkashiClient", () => {
       expect(result.run.status).toBe("running");
       expect(result.events).toEqual([]);
       expect(result.decisions).toHaveLength(1);
-      const lastCall = mockFetch.mock.calls[mockFetch.mock.calls.length - 1];
+      const lastCall = fetchCall();
       expect(lastCall[0]).toBe("http://localhost:8080/v1/runs/run-1");
       expect(lastCall[1].method).toBe("GET");
     });
@@ -861,7 +921,7 @@ describe("AkashiClient", () => {
       });
 
       expect(result).toEqual(agent);
-      const lastCall = mockFetch.mock.calls[mockFetch.mock.calls.length - 1];
+      const lastCall = fetchCall();
       expect(lastCall[0]).toBe("http://localhost:8080/v1/agents");
       expect(lastCall[1].method).toBe("POST");
       const body = JSON.parse(lastCall[1].body);
@@ -895,7 +955,7 @@ describe("AkashiClient", () => {
         apiKey: "key-456",
       });
 
-      const lastCall = mockFetch.mock.calls[mockFetch.mock.calls.length - 1];
+      const lastCall = fetchCall();
       const body = JSON.parse(lastCall[1].body);
       expect(body.metadata).toBeUndefined();
     });
@@ -936,7 +996,7 @@ describe("AkashiClient", () => {
       const result = await client.listAgents();
 
       expect(result).toEqual(agents);
-      const lastCall = mockFetch.mock.calls[mockFetch.mock.calls.length - 1];
+      const lastCall = fetchCall();
       expect(lastCall[0]).toBe("http://localhost:8080/v1/agents");
       expect(lastCall[1].method).toBe("GET");
     });
@@ -952,7 +1012,7 @@ describe("AkashiClient", () => {
 
       await client.deleteAgent("agent-to-delete");
 
-      const lastCall = mockFetch.mock.calls[mockFetch.mock.calls.length - 1];
+      const lastCall = fetchCall();
       expect(lastCall[0]).toBe(
         "http://localhost:8080/v1/agents/agent-to-delete",
       );
@@ -964,7 +1024,7 @@ describe("AkashiClient", () => {
 
       await client.deleteAgent("agent/with spaces");
 
-      const lastCall = mockFetch.mock.calls[mockFetch.mock.calls.length - 1];
+      const lastCall = fetchCall();
       expect(lastCall[0]).toBe(
         "http://localhost:8080/v1/agents/agent%2Fwith%20spaces",
       );
@@ -981,20 +1041,7 @@ describe("AkashiClient", () => {
     });
 
     it("queries decisions at a point in time", async () => {
-      const decisions: Decision[] = [
-        {
-          id: "dec-1",
-          agent_id: "test",
-          run_id: "run-1",
-          decision_type: "model",
-          outcome: "gpt-4o",
-          confidence: 0.9,
-          valid_from: "2024-01-01T00:00:00Z",
-          metadata: {},
-          transaction_time: "2024-01-01T00:00:00Z",
-          created_at: "2024-01-01T00:00:00Z",
-        },
-      ];
+      const decisions = [sampleDecision("test")];
       mockFetch.mockResolvedValueOnce(
         mockResponse(200, { data: decisions }),
       );
@@ -1004,7 +1051,7 @@ describe("AkashiClient", () => {
       });
 
       expect(result).toEqual(decisions);
-      const lastCall = mockFetch.mock.calls[mockFetch.mock.calls.length - 1];
+      const lastCall = fetchCall();
       expect(lastCall[0]).toBe(
         "http://localhost:8080/v1/query/temporal",
       );
@@ -1021,7 +1068,7 @@ describe("AkashiClient", () => {
 
       await client.temporalQuery("2024-06-01T00:00:00Z");
 
-      const lastCall = mockFetch.mock.calls[mockFetch.mock.calls.length - 1];
+      const lastCall = fetchCall();
       const body = JSON.parse(lastCall[1].body);
       expect(body).toEqual({ as_of: "2024-06-01T00:00:00Z" });
       expect(body.filters).toBeUndefined();
@@ -1033,7 +1080,7 @@ describe("AkashiClient", () => {
       const date = new Date("2024-06-01T12:00:00.000Z");
       await client.temporalQuery(date);
 
-      const lastCall = mockFetch.mock.calls[mockFetch.mock.calls.length - 1];
+      const lastCall = fetchCall();
       const body = JSON.parse(lastCall[1].body);
       expect(body.as_of).toBe("2024-06-01T12:00:00.000Z");
     });
@@ -1049,20 +1096,7 @@ describe("AkashiClient", () => {
     });
 
     it("fetches agent history with limit", async () => {
-      const decisions: Decision[] = [
-        {
-          id: "dec-1",
-          agent_id: "coder",
-          run_id: "run-1",
-          decision_type: "model",
-          outcome: "gpt-4o",
-          confidence: 0.9,
-          valid_from: "2024-01-01T00:00:00Z",
-          metadata: {},
-          transaction_time: "2024-01-01T00:00:00Z",
-          created_at: "2024-01-01T00:00:00Z",
-        },
-      ];
+      const decisions = [sampleDecision("coder")];
       mockFetch.mockResolvedValueOnce(
         mockResponse(200, { data: decisions }),
       );
@@ -1070,7 +1104,7 @@ describe("AkashiClient", () => {
       const result = await client.agentHistory("coder", 25);
 
       expect(result).toEqual(decisions);
-      const lastCall = mockFetch.mock.calls[mockFetch.mock.calls.length - 1];
+      const lastCall = fetchCall();
       expect(lastCall[0]).toBe(
         "http://localhost:8080/v1/agents/coder/history?limit=25",
       );
@@ -1082,7 +1116,7 @@ describe("AkashiClient", () => {
 
       await client.agentHistory("planner");
 
-      const lastCall = mockFetch.mock.calls[mockFetch.mock.calls.length - 1];
+      const lastCall = fetchCall();
       expect(lastCall[0]).toBe(
         "http://localhost:8080/v1/agents/planner/history",
       );
@@ -1121,7 +1155,7 @@ describe("AkashiClient", () => {
       });
 
       expect(result).toEqual(grant);
-      const lastCall = mockFetch.mock.calls[mockFetch.mock.calls.length - 1];
+      const lastCall = fetchCall();
       expect(lastCall[0]).toBe("http://localhost:8080/v1/grants");
       expect(lastCall[1].method).toBe("POST");
       const body = JSON.parse(lastCall[1].body);
@@ -1152,7 +1186,7 @@ describe("AkashiClient", () => {
         permission: "write",
       });
 
-      const lastCall = mockFetch.mock.calls[mockFetch.mock.calls.length - 1];
+      const lastCall = fetchCall();
       const body = JSON.parse(lastCall[1].body);
       expect(body.resource_id).toBeUndefined();
       expect(body.expires_at).toBeUndefined();
@@ -1169,7 +1203,7 @@ describe("AkashiClient", () => {
 
       await client.deleteGrant("grant-123");
 
-      const lastCall = mockFetch.mock.calls[mockFetch.mock.calls.length - 1];
+      const lastCall = fetchCall();
       expect(lastCall[0]).toBe(
         "http://localhost:8080/v1/grants/grant-123",
       );
@@ -1202,6 +1236,8 @@ describe("AkashiClient", () => {
     it("lists conflicts without options", async () => {
       const conflicts: DecisionConflict[] = [
         {
+          id: "conflict-1",
+          status: "open",
           conflict_kind: "cross_agent",
           decision_a_id: "dec-1",
           decision_b_id: "dec-2",
@@ -1227,7 +1263,7 @@ describe("AkashiClient", () => {
       const result = await client.listConflicts();
 
       expect(result).toEqual(conflicts);
-      const lastCall = mockFetch.mock.calls[mockFetch.mock.calls.length - 1];
+      const lastCall = fetchCall();
       expect(lastCall[0]).toBe("http://localhost:8080/v1/conflicts");
       expect(lastCall[1].method).toBe("GET");
     });
@@ -1241,7 +1277,7 @@ describe("AkashiClient", () => {
         offset: 5,
       });
 
-      const lastCall = mockFetch.mock.calls[mockFetch.mock.calls.length - 1];
+      const lastCall = fetchCall();
       const url = lastCall[0] as string;
       expect(url).toContain("decision_type=model");
       expect(url).toContain("limit=10");
@@ -1273,7 +1309,7 @@ describe("AkashiClient", () => {
 
       expect(result.valid).toBe(true);
       expect(result.stored_hash).toBe("sha256:abc123");
-      const lastCall = mockFetch.mock.calls[mockFetch.mock.calls.length - 1];
+      const lastCall = fetchCall();
       expect(lastCall[0]).toBe("http://localhost:8080/v1/verify/dec-1");
       expect(lastCall[1].method).toBe("GET");
     });
@@ -1324,7 +1360,7 @@ describe("AkashiClient", () => {
 
       expect(result.count).toBe(2);
       expect(result.revisions).toHaveLength(2);
-      const lastCall = mockFetch.mock.calls[mockFetch.mock.calls.length - 1];
+      const lastCall = fetchCall();
       expect(lastCall[0]).toBe(
         "http://localhost:8080/v1/decisions/dec-1/revisions",
       );
@@ -1356,7 +1392,7 @@ describe("AkashiClient", () => {
       ]);
 
       expect(result.tags).toEqual(["backend", "infra"]);
-      const lastCall = mockFetch.mock.calls[mockFetch.mock.calls.length - 1];
+      const lastCall = fetchCall();
       expect(lastCall[0]).toBe(
         "http://localhost:8080/v1/agents/tagger/tags",
       );
@@ -1389,7 +1425,7 @@ describe("AkashiClient", () => {
       expect(result).toEqual(healthResp);
       // Only one fetch call (no auth token request).
       expect(mockFetch).toHaveBeenCalledTimes(1);
-      const lastCall = mockFetch.mock.calls[0];
+      const lastCall = fetchCall(0);
       expect(lastCall[0]).toBe("http://localhost:8080/health");
       expect(lastCall[1].method).toBe("GET");
       // No Authorization header, but User-Agent is still sent.
@@ -1542,6 +1578,7 @@ describe("AkashiClient", () => {
         decision_id: "dec-1",
         org_id: "org-1",
         assessor_agent_id: "test-agent",
+        source: "manual",
         outcome: "correct",
         notes: "all tests passed",
         created_at: "2024-01-01T00:00:00Z",
@@ -1554,7 +1591,7 @@ describe("AkashiClient", () => {
       });
 
       expect(result).toEqual(resp);
-      const lastCall = mockFetch.mock.calls[mockFetch.mock.calls.length - 1];
+      const lastCall = fetchCall();
       expect(lastCall[0]).toBe(
         "http://localhost:8080/v1/decisions/dec-1/assess",
       );
@@ -1569,6 +1606,7 @@ describe("AkashiClient", () => {
         decision_id: "dec-2",
         org_id: "org-1",
         assessor_agent_id: "test-agent",
+        source: "manual",
         outcome: "incorrect",
         created_at: "2024-01-01T00:00:00Z",
       };
@@ -1576,7 +1614,7 @@ describe("AkashiClient", () => {
 
       await client.assess("dec-2", { outcome: "incorrect" });
 
-      const lastCall = mockFetch.mock.calls[mockFetch.mock.calls.length - 1];
+      const lastCall = fetchCall();
       const body = JSON.parse(lastCall[1].body);
       expect(body.notes).toBeUndefined();
       expect(body.outcome).toBe("incorrect");
@@ -1590,6 +1628,7 @@ describe("AkashiClient", () => {
             decision_id: "d",
             org_id: "o",
             assessor_agent_id: "test-agent",
+            source: "manual",
             outcome: "correct",
             created_at: "2024-01-01T00:00:00Z",
           },
@@ -1598,7 +1637,7 @@ describe("AkashiClient", () => {
 
       await client.assess("decision/with spaces", { outcome: "correct" });
 
-      const lastCall = mockFetch.mock.calls[mockFetch.mock.calls.length - 1];
+      const lastCall = fetchCall();
       expect(lastCall[0]).toBe(
         "http://localhost:8080/v1/decisions/decision%2Fwith%20spaces/assess",
       );
@@ -1617,6 +1656,7 @@ describe("AkashiClient", () => {
           decision_id: "dec-1",
           org_id: "org-1",
           assessor_agent_id: "reviewer",
+          source: "manual",
           outcome: "partially_correct",
           notes: "needs more evidence",
           created_at: "2024-01-02T00:00:00Z",
@@ -1626,6 +1666,7 @@ describe("AkashiClient", () => {
           decision_id: "dec-1",
           org_id: "org-1",
           assessor_agent_id: "reviewer",
+          source: "manual",
           outcome: "correct",
           notes: "updated verdict",
           created_at: "2024-01-01T00:00:00Z",
@@ -1643,10 +1684,8 @@ describe("AkashiClient", () => {
 
       const result = await client.listAssessments("dec-1");
 
-      expect(result).toHaveLength(2);
-      expect(result[0].outcome).toBe("partially_correct");
-      expect(result[1].outcome).toBe("correct");
-      const lastCall = mockFetch.mock.calls[mockFetch.mock.calls.length - 1];
+      expect(result.map(row => row.outcome)).toEqual(["partially_correct", "correct"]);
+      const lastCall = fetchCall();
       expect(lastCall[0]).toBe(
         "http://localhost:8080/v1/decisions/dec-1/assessments",
       );
@@ -1692,8 +1731,7 @@ describe("AkashiClient", () => {
           confidence: 0.8,
         });
 
-        const traceCall =
-          mockFetch.mock.calls[mockFetch.mock.calls.length - 1];
+        const traceCall = fetchCall();
         const body = JSON.parse(traceCall[1].body);
         expect(body.decision.decision_type).toBe(want);
       }
@@ -1745,7 +1783,7 @@ describe("withAkashi middleware", () => {
     expect(mockFetch).toHaveBeenCalledTimes(3);
 
     // Verify trace was called with correct body.
-    const traceCall = mockFetch.mock.calls[2];
+    const traceCall = fetchCall(2);
     expect(traceCall[0]).toBe("http://localhost:8080/v1/trace");
     const body = JSON.parse(traceCall[1].body);
     expect(body.decision.decision_type).toBe("model_selection");

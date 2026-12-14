@@ -143,18 +143,47 @@ func TestHandlersCritical_PurgeRespectsLegalHolds(t *testing.T) {
 		"agent_ids": []string{agentIDForHold},
 	})
 	require.NoError(t, err)
-	defer func() { _ = holdResp.Body.Close() }()
-	require.Equal(t, http.StatusCreated, holdResp.StatusCode)
+	readTemporaryHold(t, holdResp)
 
-	// Purge with a cutoff right now — without holds, this would delete the just-created decision.
+	// Include an unheld control to distinguish enforcement from a no-op.
+	// Only this test's records should be eligible in the shared database.
+	control := traceDecisionCritical(t, testSrv.URL, adminToken, "admin", uniqueType, "should be purged")
+
 	// Use RFC3339Nano so the cutoff is strictly after decision creation while not in the future.
-	purgeResp, err := authedRequest("POST", testSrv.URL+"/v1/retention/purge", adminToken, map[string]any{
-		"before":  time.Now().UTC().Format(time.RFC3339Nano),
-		"dry_run": false,
-	})
+	before := time.Now().UTC().Format(time.RFC3339Nano)
+	for _, preview := range []bool{true, false} {
+		resp, err := authedRequest("POST", testSrv.URL+"/v1/retention/purge", adminToken, map[string]any{
+			"before": before, "decision_type": uniqueType, "dry_run": preview,
+		})
+		require.NoError(t, err)
+		body, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, resp.StatusCode, "%s", body)
+		var result struct {
+			Data struct {
+				DryRun  bool             `json:"dry_run"`
+				Preview map[string]int64 `json:"would_delete"`
+				Deleted map[string]int64 `json:"deleted"`
+			} `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(body, &result))
+		assert.Equal(t, preview, result.Data.DryRun)
+		counts := result.Data.Deleted
+		if preview {
+			require.Nil(t, result.Data.Deleted)
+			counts = result.Data.Preview
+		} else {
+			require.Nil(t, result.Data.Preview)
+		}
+		assert.Equal(t, int64(1), counts["decisions"])
+		assert.Contains(t, counts, "assessments")
+	}
+
+	removed, err := authedRequest("GET", testSrv.URL+"/v1/decisions/"+control.String(), adminToken, nil)
 	require.NoError(t, err)
-	defer func() { _ = purgeResp.Body.Close() }()
-	require.Equal(t, http.StatusOK, purgeResp.StatusCode)
+	_ = removed.Body.Close()
+	assert.Equal(t, http.StatusNotFound, removed.StatusCode)
 
 	// The held decision must survive the purge.
 	verifyResp, err := authedRequest("GET", testSrv.URL+"/v1/decisions/"+decisionID.String(), adminToken, nil)
@@ -467,14 +496,6 @@ func TestHandlersCritical_DeleteAgentCreatesDeletionLog(t *testing.T) {
 	// Trace something so there's data to delete.
 	traceDecisionCritical(t, testSrv.URL, adminToken, delAgentID, "del-log-test", "will be deleted")
 
-	// Count deletion_log rows before.
-	var beforeCount int
-	err := testDB.Pool().QueryRow(ctx,
-		`SELECT count(*) FROM deletion_log WHERE org_id = $1 AND trigger = 'gdpr'`,
-		uuid.Nil,
-	).Scan(&beforeCount)
-	require.NoError(t, err)
-
 	// Delete the agent.
 	delResp, err := authedRequest("DELETE", testSrv.URL+"/v1/agents/"+delAgentID, adminToken, nil)
 	require.NoError(t, err)
@@ -483,24 +504,30 @@ func TestHandlersCritical_DeleteAgentCreatesDeletionLog(t *testing.T) {
 
 	var delResult struct {
 		Data struct {
-			AgentID string `json:"agent_id"`
-			Deleted struct {
-				Decisions int `json:"decisions"`
-			} `json:"deleted"`
+			AgentID string           `json:"agent_id"`
+			Deleted map[string]int64 `json:"deleted"`
 		} `json:"data"`
 	}
 	delBody, _ := io.ReadAll(delResp.Body)
 	require.NoError(t, json.Unmarshal(delBody, &delResult))
 	assert.Equal(t, delAgentID, delResult.Data.AgentID)
 
-	// Verify deletion_log was written.
-	var afterCount int
-	err = testDB.Pool().QueryRow(ctx,
-		`SELECT count(*) FROM deletion_log WHERE org_id = $1 AND trigger = 'gdpr'`,
-		uuid.Nil,
-	).Scan(&afterCount)
+	// Verify the exact operation, including counts absent from older logs.
+	var logged map[string]int64
+	err = testDB.Pool().QueryRow(ctx, `
+		SELECT deleted_counts FROM deletion_log
+		WHERE org_id = $1 AND trigger = 'gdpr' AND criteria->>'agent_id' = $2
+		  AND initiated_by = 'admin' AND completed_at IS NOT NULL`, uuid.Nil, delAgentID).Scan(&logged)
 	require.NoError(t, err)
-	assert.Greater(t, afterCount, beforeCount, "agent deletion must create a GDPR deletion_log entry")
+	assert.Equal(t, delResult.Data.Deleted, logged)
+	assert.Equal(t, int64(1), logged["agents"])
+	assert.Contains(t, logged, "assessments")
+	var archivedHash bool
+	err = testDB.Pool().QueryRow(ctx, `
+		SELECT record_data ? 'api_key_hash' FROM deletion_audit_log
+		WHERE org_id = $1 AND table_name = 'agents' AND agent_id = $2`, uuid.Nil, delAgentID).Scan(&archivedHash)
+	require.NoError(t, err)
+	assert.False(t, archivedHash)
 }
 
 // ===========================================================================
@@ -735,6 +762,7 @@ func TestHandlersCritical_SetRetentionValidation(t *testing.T) {
 	})
 
 	t.Run("valid retention_days succeeds", func(t *testing.T) {
+		resetRetentionAfterTest(t)
 		resp, err := authedRequest("PUT", testSrv.URL+"/v1/retention", adminToken, map[string]any{
 			"retention_days": 90,
 		})
@@ -750,15 +778,6 @@ func TestHandlersCritical_SetRetentionValidation(t *testing.T) {
 		body, _ := io.ReadAll(resp.Body)
 		require.NoError(t, json.Unmarshal(body, &result))
 		assert.Equal(t, 90, result.Data.RetentionDays)
-
-		// Reset to nil so downstream tests (e.g. TestHandleGetRetention_Default)
-		// that assert on a clean default org are not contaminated.
-		t.Cleanup(func() {
-			r, err := authedRequest("PUT", testSrv.URL+"/v1/retention", adminToken, map[string]any{})
-			if err == nil {
-				_ = r.Body.Close()
-			}
-		})
 	})
 
 	t.Run("agent role forbidden", func(t *testing.T) {

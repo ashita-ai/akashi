@@ -6,6 +6,9 @@ on:
     tags: ["v*.*.*"]
   merge_group:
   workflow_dispatch:
+  # Catch dependency advisories and test fixture leaks between pushes.
+  schedule:
+    - cron: "23 10 * * 1"
   pull_request:
     branches: [main]
 
@@ -159,7 +162,10 @@ jobs:
 
       # Exercise coverage across package boundaries, e.g. storage called by HTTP tests.
       - name: Integration tests including the PostgreSQL and Qdrant conflict journey
-        run: go test -race -count=1 -tags integration -coverpkg=./... -coverprofile=coverage.out ./...
+        env:
+          # Go prints the seed for replay when a shuffled package fails.
+          SHUFFLE: ${{ github.event_name == 'schedule' && 'on' || 'off' }}
+        run: go test -race -count=1 -shuffle="$SHUFFLE" -tags integration -coverpkg=./... -coverprofile=coverage.out ./...
 
       - name: Enforce coverage threshold
         run: bash scripts/check_coverage.sh coverage.out
@@ -274,6 +280,7 @@ jobs:
         working-directory: sdk/typescript
         run: |
           npm ci
+          npm run typecheck
           npm test
           npm run build
           node --test tests/dist.test.mjs
