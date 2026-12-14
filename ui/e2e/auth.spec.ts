@@ -36,88 +36,59 @@ test.describe("Authentication flow", () => {
     await expect(page.getByRole("alert")).toContainText("Invalid credentials");
   });
 
-  test("successful login redirects to dashboard", async ({ page }) => {
+  test("successful login opens the dashboard without a reload or waiting for data", async ({ page }) => {
+    const documents: string[] = [];
+    page.on("request", request => {
+      if (request.isNavigationRequest()) documents.push(new URL(request.url()).pathname);
+    });
+    const token = "tok_test_123";
+    await page.route("**/auth/token", route => route.fulfill({
+      json: { data: { token, expires_at: new Date(Date.now() + 86_400_000).toISOString() } },
+    }));
+
+    // Hold every data response until the authenticated page is usable. A
+    // sidebar link alone must not satisfy the heading assertion.
+    let release!: () => void;
+    const ready = new Promise<void>(resolve => { release = resolve; });
+    const requests: string[] = [];
+    const responses: Record<string, unknown> = {
+      "/v1/decisions/recent": { data: [], total: 0, has_more: false, limit: 5, offset: 0 },
+      "/v1/query": { data: [], total: 0, has_more: false, limit: 500, offset: 0 },
+      "/v1/conflicts/analytics": { data: { summary: {}, trend: [] } },
+      "/v1/trace-health": { data: { status: "insufficient_data", conflicts: { open_groups: 0 }, gaps: [] } },
+    };
+    await page.route("**/v1/**", async route => {
+      const request = route.request();
+      const path = new URL(request.url()).pathname;
+      if (path === "/v1/subscribe") return route.abort();
+      requests.push(path);
+      expect(request.headers().authorization).toBe(`Bearer ${token}`);
+      await ready;
+      return route.fulfill({ json: responses[path] });
+    });
+
     await page.goto("/login");
-
-    const expiresAt = new Date(
-      Date.now() + 24 * 60 * 60 * 1000,
-    ).toISOString();
-
-    // Mock auth endpoint.
-    await page.route("**/auth/token", (route) =>
-      route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify({
-          data: { token: "tok_test_123", expires_at: expiresAt },
-          meta: { request_id: "r1", timestamp: new Date().toISOString() },
-        }),
-      }),
-    );
-
-    // Mock dashboard API calls so the page loads.
-    await page.route("**/v1/decisions/recent*", (route) =>
-      route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify({
-          data: [],
-          total: 0,
-          has_more: false,
-          limit: 10,
-          offset: 0,
-        }),
-      }),
-    );
-    await page.route("**/v1/agents*", (route) =>
-      route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify({
-          data: { agents: [] },
-          meta: { request_id: "r1", timestamp: new Date().toISOString() },
-        }),
-      }),
-    );
-    await page.route("**/v1/trace-health*", (route) =>
-      route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify({
-          data: {
-            status: "insufficient_data",
-            completeness: {
-              total_decisions: 0,
-              avg_completeness: 0,
-              below_half: 0,
-              below_third: 0,
-              with_reasoning: 0,
-              reasoning_pct: 0,
-              with_alternatives: 0,
-              alternatives_pct: 0,
-            },
-            evidence: {
-              total_decisions: 0,
-              total_records: 0,
-              avg_per_decision: 0,
-              with_evidence: 0,
-              without_evidence: 0,
-              coverage_pct: 0,
-            },
-            gaps: [],
-          },
-          meta: { request_id: "r1", timestamp: new Date().toISOString() },
-        }),
-      }),
-    );
-    await page.route("**/v1/subscribe*", (route) => route.abort());
-
     await page.getByLabel("Agent ID").fill("admin");
     await page.getByLabel("API Key").fill("valid-key");
     await page.getByRole("button", { name: /sign in/i }).click();
+    const dashboard = page.getByRole("main");
+    const heading = dashboard.getByRole("heading", { level: 1, name: "Dashboard" });
+    try {
+      await expect(heading).toBeVisible();
+      await expect(heading).toBeFocused();
+      await expect(page).toHaveURL("/");
+      await expect(dashboard.getByRole("status")).toHaveText("Loading dashboard…");
+      await expect.poll(() => [...requests].sort()).toEqual(Object.keys(responses).sort());
+    } finally {
+      release();
+    }
 
-    // After login, window.location.replace("/") fires, so we end up at "/".
-    await page.waitForURL("/");
-    await expect(page.getByText("Dashboard")).toBeVisible();
+    await expect(dashboard.getByRole("status")).toHaveText("Dashboard loaded.");
+    await expect(dashboard.getByText("No decisions recorded yet.")).toBeVisible();
+    await expect(dashboard.getByRole("alert")).toHaveCount(0);
+    await page.getByRole("button", { name: "Logout" }).click();
+    await expect(page.getByLabel("Agent ID")).toBeFocused();
+    await expect(page).toHaveURL("/login");
+    expect(documents).toEqual(["/login"]);
   });
 });

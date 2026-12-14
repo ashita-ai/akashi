@@ -40,7 +40,8 @@ export function useAuth(): AuthContextValue {
 
 // Normalize RFC3339Nano (9 fractional digits) to millisecond precision.
 // Go's time.Time JSON marshals with nanosecond precision; JS Date only supports milliseconds.
-function parseExpiresAt(raw: string): Date | null {
+function parseExpiresAt(raw: unknown): Date | null {
+  if (typeof raw !== "string") return null;
   const normalized = raw.replace(/(\.\d{3})\d*/, "$1");
   const d = new Date(normalized);
   return Number.isFinite(d.getTime()) ? d : null;
@@ -72,7 +73,10 @@ function persistAuth(token: string, agentId: string, expiresAt: Date): void {
     // Other tabs listen for this key, so write it last.
     localStorage.setItem(STORAGE_KEY_TOKEN, token);
   } catch {
-    // localStorage may be unavailable (private browsing, quota exceeded).
+    // The HTTP client reads storage directly. Never enter the dashboard with
+    // an unavailable token or a partially written session.
+    clearPersistedAuth();
+    throw new Error("Could not save your session. Enable site storage and sign in again.");
   }
 }
 
@@ -136,8 +140,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const login = useCallback(async (agentId: string, apiKey: string) => {
     const result = await apiLogin(agentId, apiKey);
     const expiresAt = parseExpiresAt(result.expires_at);
-    if (!expiresAt || !Number.isFinite(expiresAt.getTime())) {
-      throw new Error("Invalid token expiration from server");
+    if (!result.token?.trim() || !expiresAt || expiresAt.getTime() <= Date.now()) {
+      throw new Error("The server returned an invalid or expired session. Sign in again.");
     }
     queryClient.clear();
     persistAuth(result.token, agentId, expiresAt);

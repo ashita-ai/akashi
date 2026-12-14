@@ -106,6 +106,45 @@ describe("Dashboard", () => {
     expect(period).toHaveAttribute("aria-pressed", "true");
   });
 
+  it("keeps keyboard focus during a partial retry and treats restricted metrics separately", async () => {
+    const user = userEvent.setup();
+    let complete!: (response: Response) => void;
+    const retry = new Promise<Response>(resolve => { complete = resolve; });
+    let recentCalls = 0;
+    let healthCalls = 0;
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (url.includes("trace-health")) {
+        healthCalls++;
+        return new Response(null, { status: 403 });
+      }
+      if (url.includes("/decisions/recent")) {
+        return ++recentCalls === 1 ? new Response(null, { status: 503 }) : retry;
+      }
+      if (url.includes("/analytics")) return Response.json({ data: { summary: {}, trend: [] } });
+      return Response.json({ data: [], total: 42 });
+    }));
+    renderWithProviders(<Dashboard />);
+    expect(await screen.findByText("Admin only")).toBeVisible();
+    expect(await screen.findByText("42")).toBeVisible();
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("recent decisions");
+    expect(alert).not.toHaveTextContent("trace health");
+    const button = screen.getByRole("button", { name: "Retry" });
+    button.focus();
+    await user.keyboard("{Enter}");
+    expect(button).toHaveFocus();
+    expect(button).toHaveAttribute("aria-disabled", "true");
+    expect(screen.getByRole("status")).toHaveTextContent("Retrying dashboard requests");
+    await user.keyboard("{Enter}");
+    complete(Response.json({ data: [], total: 0 }));
+    expect(await screen.findByText("Dashboard loaded.")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Dashboard" })).toHaveFocus();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+    expect(healthCalls).toBe(1);
+    expect(recentCalls).toBe(2);
+  });
+
   it("displays decision count from API", async () => {
     const decision = {
       id: "d1",

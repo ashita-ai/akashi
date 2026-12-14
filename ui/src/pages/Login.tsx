@@ -21,8 +21,8 @@ export default function Login() {
     setError(null);
     setLoading(true);
     try {
+      // GuestOnly replaces the route when AuthProvider publishes the session.
       await login(agentId, apiKey);
-      window.location.replace("/");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Login failed");
       setLoading(false);
@@ -78,6 +78,7 @@ export default function Login() {
                   onChange={(e) => setAgentId(e.target.value)}
                   placeholder="admin"
                   required
+                  readOnly={loading}
                   autoFocus
                   autoComplete="username"
                 />
@@ -91,6 +92,7 @@ export default function Login() {
                   onChange={(e) => setApiKey(e.target.value)}
                   placeholder="your-api-key"
                   required
+                  readOnly={loading}
                   autoComplete="current-password"
                 />
               </div>

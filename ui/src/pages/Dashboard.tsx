@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  ApiError,
   getRecentDecisions,
   getTraceHealth,
   getConflictAnalytics,
@@ -464,6 +465,13 @@ function AgentScorecard({ agents }: { agents: ScorecardAgent[] }) {
 export default function Dashboard() {
   const [period, setPeriod] = useState<Period>("30d");
   const [tipsOpen, setTipsOpen] = useState(false);
+  const [retrying, setRetrying] = useState(false);
+  const heading = useRef<HTMLHeadingElement>(null);
+  useEffect(() => {
+    // The login form unmounts on sign-in. Give keyboard users a starting
+    // point without stealing focus from an active navigation control.
+    if (document.activeElement === document.body) heading.current?.focus();
+  }, []);
 
   const recent = useQuery({
     queryKey: ["dashboard", "recent"],
@@ -472,6 +480,8 @@ export default function Dashboard() {
   const traceHealth = useQuery({
     queryKey: ["dashboard", "trace-health", period],
     queryFn: () => getTraceHealth(periodToTimeRange(period)),
+    // The trace health endpoint is admin-only. A retry cannot grant access.
+    retry: (count, error) => count < 1 && !(error instanceof ApiError && error.status === 403),
     staleTime: 30_000,
   });
   const conflictAnalytics = useQuery({
@@ -493,14 +503,15 @@ export default function Dashboard() {
     staleTime: 60_000,
   });
 
-  const healthConfig = healthStatusConfig[traceHealth.data?.status ?? ""] ?? {
+  const restricted = traceHealth.error instanceof ApiError && traceHealth.error.status === 403;
+  const health = restricted ? undefined : traceHealth.data;
+  const healthConfig = healthStatusConfig[health?.status ?? ""] ?? {
     label: "Unknown",
     color: "text-muted-foreground",
     ring: "stroke-muted-foreground",
   };
-  const completeness = traceHealth.data?.completeness?.avg_completeness ?? 0;
+  const completeness = health?.completeness?.avg_completeness ?? 0;
 
-  const health = traceHealth.data;
   const analytics = conflictAnalytics.data;
   const decisionList = decisionsTrend.data?.decisions ?? [];
   const dailyStats = useMemo(() => buildDailyStats(decisionList), [decisionList]);
@@ -623,26 +634,42 @@ export default function Dashboard() {
       ? (os.cited_at_least_once / os.decisions_total) * 100
       : null;
   const mttrHours = analytics?.summary?.mean_time_to_resolution_hours;
-  const failed = [
-    { label: "trace health", query: traceHealth },
+  const sources = [
+    { label: "trace health", query: traceHealth, restricted },
     { label: "decision trends", query: decisionsTrend },
     { label: "conflict analytics", query: conflictAnalytics },
     { label: "recent decisions", query: recent },
-  ].filter(source => source.query.isError);
-  const retrying = failed.some(source => source.query.isFetching);
+  ];
+  const failed = sources.filter(source => source.query.isError && !source.restricted);
+  const loading = sources.some(source => source.query.isPending);
+
+  async function retryFailed(trigger: HTMLButtonElement) {
+    if (retrying) return;
+    setRetrying(true);
+    try {
+      const results = await Promise.all(failed.map(source => source.query.refetch()));
+      // The retry control will disappear on success. Leave focus alone if
+      // the user has moved on while a request was in flight.
+      if (results.every(result => result.isSuccess) && document.activeElement === trigger) {
+        heading.current?.focus();
+      }
+    } finally {
+      setRetrying(false);
+    }
+  }
 
   return (
     <div className="space-y-5 sm:space-y-8 animate-page">
       <div className="page-header flex flex-wrap items-start justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-semibold">Dashboard</h1>
+          <h1 ref={heading} tabIndex={-1} className="text-2xl font-semibold">Dashboard</h1>
           <p className="mt-1 text-sm text-muted-foreground">
             Decision audit trail and agent coordination health
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-3">
           <PeriodSelector value={period} onChange={setPeriod} />
-          {traceHealth.data && (
+          {health && (
             <div className="flex items-center gap-2 rounded-full border px-3 py-1.5 text-[11px] font-medium text-muted-foreground bg-muted/30 uppercase tracking-wider">
               <span className={`h-1.5 w-1.5 rounded-full ${healthConfig.color.replace("text-", "bg-")}`} />
               {healthConfig.label}
@@ -651,11 +678,25 @@ export default function Dashboard() {
         </div>
       </div>
 
-      {failed.length > 0 && (
-        <div role="alert" className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-500/50 p-3 text-sm">
-          <p>Some dashboard data is unavailable. Could not refresh {failed.map(source => source.label).join(", ")}.</p>
-          <button className="font-medium text-primary hover:underline disabled:opacity-50" type="button"
-            onClick={() => failed.forEach(source => void source.query.refetch())} disabled={retrying}>
+      <p role="status" className="sr-only">
+        {retrying ? "Retrying dashboard requests…" : loading ? "Loading dashboard…" : failed.length ? "" : "Dashboard loaded."}
+      </p>
+      {restricted && (
+        <p className="text-sm text-muted-foreground">
+          Trace health and organization-wide conflict counts require admin access.
+        </p>
+      )}
+      {(failed.length > 0 || retrying) && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-500/50 p-3 text-sm">
+          {retrying ? <p>Refreshing unavailable data…</p> : (
+            <p role="alert">Some dashboard data is unavailable. Could not refresh {failed.map(source => source.label).join(", ")}.</p>
+          )}
+          <button
+            className="min-h-9 rounded px-2 font-medium text-primary hover:underline aria-disabled:opacity-50"
+            type="button"
+            onClick={event => void retryFailed(event.currentTarget)}
+            aria-disabled={retrying}
+          >
             {retrying ? "Retrying…" : "Retry"}
           </button>
         </div>
@@ -727,7 +768,7 @@ export default function Dashboard() {
             {traceHealth.isPending ? (
               <Skeleton className="h-8 w-20" />
             ) : traceHealth.error ? (
-              <p className="text-sm text-muted-foreground">Unavailable</p>
+              <p className="text-sm text-muted-foreground">{restricted ? "Admin only" : "Unavailable"}</p>
             ) : (
               <div className="flex items-center gap-3">
                 <ProgressRing
@@ -749,7 +790,7 @@ export default function Dashboard() {
       </div>
 
       {/* ── Coverage tips (collapsible) ── */}
-      {traceHealth.data?.gaps && traceHealth.data.gaps.length > 0 && (
+      {health?.gaps && health.gaps.length > 0 && (
         <div className="rounded-lg border border-amber-500/20 bg-amber-500/[0.03]">
           <button
             type="button"
@@ -763,7 +804,7 @@ export default function Dashboard() {
               Coverage Tips
             </span>
             <span className="text-[11px] font-normal normal-case tracking-normal text-muted-foreground/60">
-              {traceHealth.data.gaps.length} suggestion{traceHealth.data.gaps.length !== 1 ? "s" : ""}
+              {health.gaps.length} suggestion{health.gaps.length !== 1 ? "s" : ""}
             </span>
             <ChevronDown
               className={cn(
@@ -775,7 +816,7 @@ export default function Dashboard() {
           {tipsOpen && (
             <div className="px-4 pb-4" id="coverage-tips">
               <ul className="space-y-1.5">
-                {traceHealth.data.gaps.map((gap, i) => (
+                {health.gaps.map((gap, i) => (
                   <li
                     key={i}
                     className="flex items-start gap-2.5 rounded-md px-3 py-2 text-sm bg-muted/40 border border-border/50"
