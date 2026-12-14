@@ -23,6 +23,8 @@ func TestQueueFiltersMatchOneMemberBeforePagination(t *testing.T) {
 	_, err := testDB.Pool().Exec(ctx, `UPDATE scored_conflicts SET
 		project_a = CASE WHEN id = $3 THEN $4 ELSE 'unrelated' END,
 		project_b = NULL,
+		decision_type_a = 'architecture',
+		decision_type_b = CASE WHEN id = $3 THEN 'deployment' ELSE 'policy' END,
 		severity = CASE WHEN id = $3 THEN 'low' ELSE 'critical' END,
 		category = CASE WHEN id = $3 THEN 'factual' ELSE 'strategic' END,
 		significance = CASE WHEN id = $3 THEN 0.25 ELSE 0.95 END
@@ -43,6 +45,16 @@ func TestQueueFiltersMatchOneMemberBeforePagination(t *testing.T) {
 		require.Equal(t, expected, page.Total)
 		require.Len(t, page.Data, expected)
 		return page.Data
+	}
+	// Each decision type must match the same pair as the project filter.
+	fetch("&decision_type=policy", 0)
+	for _, kind := range []string{"architecture", "deployment"} {
+		match := fetch("&decision_type="+kind, 1)[0]
+		require.Equal(t, 1, match.ConflictCount)
+		require.NotNil(t, match.Representative)
+		require.Equal(t, ids[0], match.Representative.ID)
+		require.Len(t, match.OpenConflicts, 1)
+		require.Equal(t, ids[0], match.OpenConflicts[0].ID)
 	}
 	fetch("&severity=critical", 0)
 	fetch("&category=strategic", 0)

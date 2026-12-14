@@ -51,15 +51,16 @@ func TestConflictGroupWhere_SeverityAndCategory(t *testing.T) {
 			DetectedSince: &since,
 		}}).Count()
 
-		assert.Contains(t, clause, "cg.decision_type = $2")
-		assert.Contains(t, clause, "(cg.agent_a = $3 OR cg.agent_b = $3)")
-		assert.Contains(t, clause, "cg.conflict_kind = $4")
+		assert.Contains(t, clause, "(cg.agent_a = $2 OR cg.agent_b = $2)")
+		assert.Contains(t, clause, "cg.conflict_kind = $3")
+		assert.Contains(t, clause, "LOWER(TRIM(sc.decision_type_a)) = LOWER(TRIM($4))")
+		assert.Contains(t, clause, "OR LOWER(TRIM(sc.decision_type_b)) = LOWER(TRIM($4))")
 		assert.Contains(t, clause, "(sc.project_a = $5 OR sc.project_b = $5)")
 		assert.Contains(t, clause, "sc.severity = $6")
 		assert.Contains(t, clause, "sc.category = $7")
 		assert.Contains(t, clause, "cg.last_detected_at >= $8")
 		require.Len(t, args, 8)
-		assert.Equal(t, []any{uuid.Nil, dt, agent, kind, proj, sev, cat, since}, args)
+		assert.Equal(t, []any{uuid.Nil, agent, kind, dt, proj, sev, cat, since}, args)
 	})
 }
 
