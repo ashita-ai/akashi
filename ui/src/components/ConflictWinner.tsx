@@ -54,7 +54,7 @@ export function ConflictWinner({
             >
               <span className="flex items-center gap-2 font-medium">
                 Side {label}
-                <span className="truncate font-mono text-muted-foreground">{agent}</span>
+                <span className="font-mono text-muted-foreground [overflow-wrap:anywhere]">{agent}</span>
                 {selected && <Check className="ml-auto h-4 w-4 shrink-0 text-primary" />}
               </span>
               <span className="mt-1.5 block whitespace-pre-wrap [overflow-wrap:anywhere]">{outcome}</span>
@@ -62,6 +62,9 @@ export function ConflictWinner({
           );
         })}
       </div>
+      {!value && (
+        <p className="text-xs text-muted-foreground">Without a winner, only this conflict will close.</p>
+      )}
       {value && (
         <label className="flex items-start gap-2 rounded-md border p-3 text-xs">
           <input

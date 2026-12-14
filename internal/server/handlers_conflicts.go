@@ -69,6 +69,13 @@ func (h *Handlers) HandleListConflictGroups(w http.ResponseWriter, r *http.Reque
 	limit := queryLimit(r, 25)
 	offset := queryOffset(r)
 
+	// Filter before counting or applying the offset. Post-filtering a limited
+	// page could hide reachable results and expose the unfiltered total.
+	filters.Granted, err = authz.LoadGrantedSet(r.Context(), h.db, claims, nil)
+	if err != nil {
+		h.writeInternalError(w, r, "authorization check failed", err)
+		return
+	}
 	total, err := h.db.CountConflictGroups(r.Context(), orgID, filters)
 	if err != nil {
 		h.writeInternalError(w, r, "failed to count conflict groups", err)
@@ -81,15 +88,7 @@ func (h *Handlers) HandleListConflictGroups(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	preFilterCount := len(groups)
-	groups, err = filterConflictGroupsByAccess(r.Context(), h.db, claims, groups, h.grantCache)
-	if err != nil {
-		h.writeInternalError(w, r, "authorization check failed", err)
-		return
-	}
-
-	ptotal, hasMore := computePagination(len(groups), preFilterCount, limit, offset, total)
-	writeListJSON(w, r, groups, ptotal, hasMore, limit, offset)
+	writeListJSON(w, r, groups, &total, offset+len(groups) < total, limit, offset)
 }
 
 // cascadeSimilarityThreshold is the minimum cosine similarity between a
@@ -152,12 +151,11 @@ func (h *Handlers) HandlePatchConflict(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	filteredExisting, authErr := filterConflictsByAccess(r.Context(), h.db, claims, []model.DecisionConflict{*existing}, h.grantCache)
-	if authErr != nil {
-		h.writeInternalError(w, r, "authorization check failed", authErr)
+	granted, ok := h.resolutionGrants(w, r)
+	if !ok {
 		return
 	}
-	if len(filteredExisting) == 0 {
+	if granted != nil && (!granted[existing.AgentA] || !granted[existing.AgentB]) {
 		writeError(w, r, http.StatusNotFound, model.ErrCodeNotFound, "conflict not found")
 		return
 	}
@@ -181,7 +179,7 @@ func (h *Handlers) HandlePatchConflict(w http.ResponseWriter, r *http.Request) {
 		nil, nil,
 		map[string]any{"new_status": req.Status, "resolved_by": resolvedBy},
 	)
-	review, ok := h.reviewOptions(w, r, req.Review, req.Cascade, req.WinningDecisionID, false)
+	review, ok := reviewOptions(w, r, granted, req.Review, req.Cascade, req.WinningDecisionID, false)
 	if !ok {
 		return
 	}
@@ -325,7 +323,7 @@ func (h *Handlers) HandleResolveConflictGroup(w http.ResponseWriter, r *http.Req
 			writeError(w, r, http.StatusNotFound, model.ErrCodeNotFound, "conflict group not found")
 			return
 		}
-		allowed, authErr := filterConflictsByAccess(r.Context(), h.db, claims, members, h.grantCache)
+		allowed, authErr := filterConflictsByAccess(r.Context(), h.db, claims, members, nil)
 		if authErr != nil {
 			h.writeInternalError(w, r, "authorization check failed", authErr)
 			return
@@ -436,12 +434,11 @@ func (h *Handlers) HandleAdjudicateConflict(w http.ResponseWriter, r *http.Reque
 		writeError(w, r, http.StatusNotFound, model.ErrCodeNotFound, "conflict not found")
 		return
 	}
-	allowedConflict, authErr := filterConflictsByAccess(r.Context(), h.db, claims, []model.DecisionConflict{*conflict}, h.grantCache)
-	if authErr != nil {
-		h.writeInternalError(w, r, "authorization check failed", authErr)
+	granted, ok := h.resolutionGrants(w, r)
+	if !ok {
 		return
 	}
-	if len(allowedConflict) == 0 {
+	if granted != nil && (!granted[conflict.AgentA] || !granted[conflict.AgentB]) {
 		writeError(w, r, http.StatusNotFound, model.ErrCodeNotFound, "conflict not found")
 		return
 	}
@@ -466,7 +463,7 @@ func (h *Handlers) HandleAdjudicateConflict(w http.ResponseWriter, r *http.Reque
 		writeError(w, r, http.StatusBadRequest, model.ErrCodeInvalidInput, "Reviewed replacement requires both original decisions.")
 		return
 	}
-	review, ok := h.reviewOptions(w, r, req.Review, req.Cascade, req.WinningDecisionID, len(req.Supersedes) > 0)
+	review, ok := reviewOptions(w, r, granted, req.Review, req.Cascade, req.WinningDecisionID, len(req.Supersedes) > 0)
 	if !ok {
 		return
 	}
@@ -516,6 +513,7 @@ func (h *Handlers) HandleAdjudicateConflict(w http.ResponseWriter, r *http.Reque
 		APIKeyID:      claims.APIKeyID,
 		AuditMeta:     h.buildAuditMeta(r, orgID),
 	}, storage.AdjudicateConflictInTraceParams{
+		Granted:           granted,
 		Review:            review,
 		ConflictID:        id,
 		ResolvedBy:        resolverAgent,
@@ -639,12 +637,13 @@ func (h *Handlers) HandleGetConflict(w http.ResponseWriter, r *http.Request) {
 		} else if res != nil {
 			// The previous review may involve different agents. Visibility
 			// of today's pair does not grant access to yesterday's evidence.
-			grants, grantErr := authz.LoadGrantedSet(r.Context(), h.db, claims, h.grantCache)
+			grants, grantErr := authz.LoadGrantedSet(r.Context(), h.db, claims, nil)
 			if grantErr == nil && (grants == nil || grants[res.WinningAgent] && grants[res.LosingAgent]) {
 				detail.ReopensResolution = res
-			} else {
-				detail.ReopensResolutionID = nil
 			}
+		}
+		if detail.ReopensResolution == nil {
+			detail.ReopensResolutionID = nil
 		}
 	}
 

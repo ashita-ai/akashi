@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"maps"
 	"strings"
 	"time"
 
@@ -35,7 +34,7 @@ func NewLiteScorer(db *sql.DB, logger *slog.Logger) *LiteScorer {
 }
 
 // ScoreForDecision finds and scores potential conflicts for a newly traced decision.
-// It compares against recent same-type decisions from different agents.
+// It compares against recent same-type decisions from the same project.
 func (s *LiteScorer) ScoreForDecision(ctx context.Context, decisionID, orgID uuid.UUID) {
 	// 1. Load the source decision.
 	src, err := s.loadDecision(ctx, decisionID, orgID)
@@ -45,8 +44,8 @@ func (s *LiteScorer) ScoreForDecision(ctx context.Context, decisionID, orgID uui
 	}
 
 	// Extract claims from the source decision.
-	srcClaims := SplitClaims(src.outcome)
-	if len(srcClaims) == 0 {
+	srcClaims := prepareLiteOutcome(liteClaims(src.outcome), src.outcome)
+	if len(srcClaims.claims) == 0 {
 		return
 	}
 
@@ -64,7 +63,7 @@ func (s *LiteScorer) ScoreForDecision(ctx context.Context, decisionID, orgID uui
 		revisionChain = nil
 	}
 
-	// 2. Load recent same-type decisions from other agents (candidate pool).
+	// 2. Load recent same-type decisions from any agent (candidate pool).
 	candidates, err := s.loadCandidates(ctx, orgID, src)
 	if err != nil {
 		s.logger.Warn("lite conflict scorer: load candidates failed", "decision_id", decisionID, "error", err)
@@ -80,15 +79,15 @@ func (s *LiteScorer) ScoreForDecision(ctx context.Context, decisionID, orgID uui
 			continue
 		}
 
-		candClaims := SplitClaims(cand.outcome)
+		candClaims := liteClaims(cand.outcome)
 		if len(candClaims) == 0 {
 			continue
 		}
 
-		topicSim, outcomeDivergence, explanation := scoreClaimOverlap(srcClaims, candClaims, src.outcome, cand.outcome)
+		topicSim, outcomeDivergence, explanation := scoreLiteOutcomes(srcClaims, prepareLiteOutcome(candClaims, cand.outcome))
 
 		// Threshold: need meaningful topic overlap with outcome divergence.
-		if topicSim < 0.3 || outcomeDivergence < 0.2 {
+		if !meetsLiteThreshold(topicSim, outcomeDivergence) {
 			continue
 		}
 
@@ -185,7 +184,7 @@ func (s *LiteScorer) loadCandidates(ctx context.Context, orgID uuid.UUID, src li
 		q += ` AND project IS NULL`
 	}
 
-	q += ` ORDER BY valid_from DESC LIMIT 50`
+	q += ` ORDER BY valid_from DESC, id LIMIT 50`
 
 	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
@@ -250,7 +249,8 @@ func (s *LiteScorer) insertConflict(ctx context.Context, orgID uuid.UUID, confli
 			project_a, project_b
 		)
 		SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-		WHERE (SELECT COUNT(*) FROM decisions WHERE org_id = ? AND id IN (?, ?) AND valid_to IS NULL) = 2
+		WHERE (SELECT COUNT(*) FROM decisions WHERE org_id = ? AND id IN (?, ?) AND valid_to IS NULL
+		           AND COALESCE(project, '') = COALESCE(?, '')) = 2
 		  AND NOT EXISTS (
 		      SELECT 1 FROM scored_conflicts WHERE org_id = ? AND decision_a_id = ? AND decision_b_id = ?
 		  )
@@ -263,7 +263,7 @@ func (s *LiteScorer) insertConflict(ctx context.Context, orgID uuid.UUID, confli
 		topicSim, outcomeDivergence, significance,
 		"text_claims", explanation, now, severity, "open",
 		groupID.String(), nullableProject(a.project), nullableProject(b.project),
-		orgID.String(), a.id.String(), b.id.String(),
+		orgID.String(), a.id.String(), b.id.String(), nullableProject(a.project),
 		orgID.String(), b.id.String(), a.id.String(),
 	)
 	if err != nil {
@@ -334,94 +334,130 @@ func findOrCreateLiteGroup(ctx context.Context, tx *sql.Tx, orgID uuid.UUID, a, 
 	return groupID, nil
 }
 
-// liteClaim retains word order for exact comparisons. A bag of words alone
-// makes "must" and "must not" look nearly identical.
+// Short directives like "Enable TLS" are useful for exact comparison but
+// should not be treated as general embedding claims or loose text matches.
+func liteClaims(outcome string) []string {
+	return splitClaimFragments(outcome, 1)
+}
+
+func meetsLiteThreshold(topicSim, outcomeDivergence float32) bool {
+	return topicSim >= 0.3 && outcomeDivergence >= 0.2
+}
+
 type liteClaim struct {
-	text, affirmative, environment string
+	text, environment, prohibition string
+	directive                      directive
 	words                          map[string]bool
 }
 
-func prepareLiteClaims(claims []string) ([]liteClaim, map[string]bool) {
-	out := make([]liteClaim, 0, len(claims))
-	texts := make(map[string]bool, len(claims))
-	for _, raw := range claims {
-		text := strings.TrimSuffix(strings.Join(strings.Fields(strings.ToLower(raw)), " "), ".")
-		if text == "" || texts[text] {
-			continue
-		}
-		texts[text] = true
-		c := liteClaim{text: text, words: uniqueWords(text)}
-		for _, env := range []string{"production", "staging", "development", "test"} {
-			if strings.HasSuffix(text, " in "+env) {
-				c.environment = env
-				break
-			}
-		}
-		switch {
-		case strings.HasPrefix(text, "do not "):
-			c.affirmative = strings.TrimPrefix(text, "do not ")
-		case strings.Contains(text, " must not "), strings.Contains(text, " should not "):
-			c.affirmative = strings.NewReplacer(" must not ", " must ", " should not ", " should ").Replace(text)
-		}
-		out = append(out, c)
-	}
-	return out, texts
+type liteOutcome struct {
+	claims       []liteClaim
+	texts, words map[string]bool
 }
 
-// scoreClaimOverlap compares two sets of claims to estimate topic overlap and
-// outcome divergence. Returns (topicSimilarity, outcomeDivergence, explanation).
-//
-// Topic similarity measures how many claims address the same subject.
-// Outcome divergence measures how much the claims disagree once on the same topic.
-func scoreClaimOverlap(claimsA, claimsB []string, outcomeA, outcomeB string) (topicSim, outcomeDivergence float32, explanation string) {
-	if len(claimsA) == 0 || len(claimsB) == 0 {
+// Parse the source once per scoring pass, even with a full candidate window.
+func prepareLiteOutcome(claims []string, outcome string) liteOutcome {
+	out := liteOutcome{
+		claims: make([]liteClaim, 0, len(claims)),
+		texts:  make(map[string]bool, len(claims)),
+		words:  uniqueWords(outcome),
+	}
+	for _, raw := range claims {
+		text := normalizeInstruction(raw)
+		if text == "" || out.texts[text] {
+			continue
+		}
+		out.texts[text] = true
+		claim := liteClaim{text: text, directive: parseDirective(text), environment: instructionEnvironment(text)}
+		if len(raw) >= 20 {
+			claim.words = uniqueWords(text)
+			claim.prohibition = prohibitionKey(text)
+		}
+		out.claims = append(out.claims, claim)
+	}
+	return out
+}
+
+func scoreClaimOverlap(claimsA, claimsB []string, outcomeA, outcomeB string) (float32, float32, string) {
+	return scoreLiteOutcomes(prepareLiteOutcome(claimsA, outcomeA), prepareLiteOutcome(claimsB, outcomeB))
+}
+
+// scoreLiteOutcomes compares exact instructions before using the general
+// word-overlap heuristic. An explicit contradiction in one sentence remains
+// evidence even when two decisions give very different rationales.
+func scoreLiteOutcomes(a, b liteOutcome) (topicSim, outcomeDivergence float32, explanation string) {
+	if len(a.claims) == 0 || len(b.claims) == 0 {
 		return 0, 0, ""
 	}
+	topicSim = jaccardSimilarity(a.words, b.words)
 
-	// Measure word-level overlap between outcomes for topic similarity.
-	wordsA := uniqueWords(outcomeA)
-	wordsB := uniqueWords(outcomeB)
-	topicSim = jaccardSimilarity(wordsA, wordsB)
-
-	if topicSim < 0.15 {
-		return topicSim, 0, "topics too dissimilar"
+	// Index exact comparisons by subject so many short commands do not
+	// introduce a quadratic scan. Only substantial claims need fuzzy matching.
+	bySubject := make(map[string][]liteClaim)
+	bySetting := make(map[string][]liteClaim)
+	var longer []liteClaim
+	for _, cb := range b.claims {
+		// Cancel identical claims before pairing any additional details.
+		if a.texts[cb.text] {
+			continue
+		}
+		if subject := cb.directive.subject; subject != "" {
+			bySubject[subject] = append(bySubject[subject], cb)
+		}
+		if setting := cb.directive.setting; setting != nil {
+			bySetting[setting.key] = append(bySetting[setting.key], cb)
+		}
+		if cb.words != nil {
+			longer = append(longer, cb)
+		}
 	}
-
-	// Identical claims in different order should not be compared against
-	// each other as a Cartesian product of unrelated sentences.
-	a, textsA := prepareLiteClaims(claimsA)
-	b, textsB := prepareLiteClaims(claimsB)
-	if maps.Equal(textsA, textsB) {
-		return topicSim, 0, "same claims"
-	}
-
 	var matchingPairs, contradictions int
-	for _, ca := range a {
-		for _, cb := range b {
-			if ca.environment != "" && cb.environment != "" && ca.environment != cb.environment {
+	for _, ca := range a.claims {
+		if b.texts[ca.text] {
+			continue
+		}
+		if x := ca.directive.setting; x != nil {
+			for _, cb := range bySetting[x.key] {
+				if sameEnvironment(ca.environment, cb.environment) && disjointSettings(x, cb.directive.setting) {
+					return 1, 1, "incompatible values for the same setting"
+				}
+			}
+		}
+		for _, cb := range bySubject[ca.directive.subject] {
+			if opposed, _ := compareDirectives(ca.directive, cb.directive); opposed && sameEnvironment(ca.environment, cb.environment) {
+				return 1, 1, "opposite instructions for the same subject"
+			}
+		}
+		if ca.words == nil || topicSim < 0.15 {
+			continue
+		}
+		for _, cb := range longer {
+			if !sameEnvironment(ca.environment, cb.environment) {
 				continue
 			}
-			if ca.affirmative == cb.text || cb.affirmative == ca.text {
-				return topicSim, 1, "one decision explicitly negates the same instruction"
+			if ca.prohibition != "" && ca.prohibition == cb.prohibition {
+				continue
+			}
+			if _, known := compareDirectives(ca.directive, cb.directive); known {
+				continue
 			}
 			pairOverlap := jaccardSimilarity(ca.words, cb.words)
 			if pairOverlap < 0.25 {
-				continue // different topics
+				continue
 			}
 			matchingPairs++
-			// Same topic — check if the claims meaningfully differ.
 			if pairOverlap < 0.7 {
 				contradictions++
 			}
 		}
 	}
-
-	if matchingPairs == 0 {
-		return topicSim, 0, "no matching claim pairs"
+	if topicSim < 0.15 {
+		return topicSim, 0, "topics too dissimilar"
 	}
-
+	if matchingPairs == 0 {
+		return topicSim, 0, "no divergent claim pairs"
+	}
 	outcomeDivergence = float32(contradictions) / float32(matchingPairs)
-
 	explanation = fmt.Sprintf("%d/%d claim pairs diverge (topic overlap %.2f)", contradictions, matchingPairs, topicSim)
 	return topicSim, outcomeDivergence, explanation
 }
@@ -462,7 +498,8 @@ func jaccardSimilarity(a, b map[string]bool) float32 {
 // and backward (decisions this one supersedes), capped at 100 hops in each
 // direction. The result excludes the input ID itself. Mirrors the PostgreSQL
 // helper at internal/storage/decisions.go:GetRevisionChainIDs so that lite mode
-// has the same explicit chain-exclusion contract as full mode.
+// has the same explicit chain-exclusion contract as full mode. UNION avoids
+// revisiting each path to the same decision at a given depth in a merged DAG.
 func queryRevisionChainIDs(ctx context.Context, db *sql.DB, id, orgID uuid.UUID) (map[uuid.UUID]struct{}, error) {
 	const q = `
 	WITH RECURSIVE
@@ -478,7 +515,7 @@ func queryRevisionChainIDs(ctx context.Context, db *sql.DB, id, orgID uuid.UUID)
 	),
 	forward_chain(id, supersedes_id, depth) AS (
 		SELECT id, supersedes_id, 0 FROM decisions WHERE id = ? AND org_id = ?
-		UNION ALL
+		UNION
 		SELECT d.id, d.supersedes_id, fc.depth + 1
 		FROM edges e
 		INNER JOIN decisions d ON d.id = e.superseding_id AND d.org_id = e.org_id
@@ -487,7 +524,7 @@ func queryRevisionChainIDs(ctx context.Context, db *sql.DB, id, orgID uuid.UUID)
 	),
 	backward_chain(id, supersedes_id, depth) AS (
 		SELECT id, supersedes_id, 0 FROM decisions WHERE id = ? AND org_id = ?
-		UNION ALL
+		UNION
 		SELECT d.id, d.supersedes_id, bc.depth + 1
 		FROM edges e
 		INNER JOIN decisions d ON d.id = e.superseded_id AND d.org_id = e.org_id

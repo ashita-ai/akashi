@@ -118,7 +118,7 @@ test.describe("Conflicts page", () => {
     await expect(
       page.getByText("Agents disagree on the database choice"),
     ).toBeVisible();
-    await expect(page.getByText("High", { exact: true })).toBeVisible();
+    await expect(page.locator("section").getByText("High", { exact: true })).toBeVisible();
   });
 
   test("shows empty state when no conflicts", async ({ page }) => {
@@ -155,6 +155,88 @@ test.describe("Conflicts page", () => {
     await expect(
       page.getByText("No open conflicts", { exact: true }),
     ).toBeVisible();
+  });
+
+  test("navigates filtered evidence at phone width and refreshes a stale synthesis without losing work", async ({ page }) => {
+    await page.setViewportSize({ width: 320, height: 700 });
+    await page.goto("/login");
+    await setupAuth(page);
+    const pair = {
+      ...sampleConflictGroup.representative,
+      disputed_question: "Where do we store invoices?",
+      claim_text_a: "Only relational storage meets the reporting requirement.",
+      project_a: "alpha/beta", project_b: "alpha/beta",
+      reasoning_a: "invoice_".repeat(45),
+    };
+    let previews = 0;
+    const saved: Array<{ review: { preview_token: string }; outcome: string }> = [];
+    await page.route("**/v1/**", async (route) => {
+      const url = new URL(route.request().url());
+      if (url.pathname.includes("/subscribe")) return route.abort();
+      if (url.pathname.endsWith("/facets")) {
+        return route.fulfill({ json: { data: { projects: ["alpha/beta"], types: [] } } });
+      }
+      if (url.pathname.endsWith("/conflict-groups")) {
+        return route.fulfill({ json: {
+          data: [{ ...sampleConflictGroup, representative: pair, open_conflicts: [pair] }],
+          total: 1, has_more: false, limit: 25, offset: 0,
+        } });
+      }
+      if (url.pathname.endsWith("/preview")) {
+        return route.fulfill({ json: { data: { token: `preview-${++previews}`, related: [] } } });
+      }
+      if (url.pathname.endsWith("/adjudicate")) {
+        saved.push(route.request().postDataJSON());
+        if (saved.length === 1) {
+          return route.fulfill({ status: 409, json: { error: { code: "CONFLICT", message: "Impact changed" } } });
+        }
+        return route.fulfill({ json: { data: { ...pair, status: "resolved" } } });
+      }
+      if (url.pathname.endsWith("/c-001")) return route.fulfill({ json: { data: pair } });
+      return route.fulfill({ json: { data: [] } });
+    });
+
+    await page.goto("/conflicts");
+    const menu = page.getByRole("button", { name: "Open sidebar" });
+    await menu.click();
+    await expect(page.getByRole("button", { name: "Close sidebar" })).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(menu).toBeFocused();
+    await expect(page.getByRole("navigation")).toHaveCount(0);
+    await page.getByRole("button", { name: "More filters" }).click();
+    await page.keyboard.press("Tab");
+    const project = page.getByRole("combobox", { name: "Project" });
+    await expect(project).toBeFocused();
+    await project.selectOption("alpha/beta");
+    await page.getByRole("button", { name: "Evidence" }).click();
+    await expect(page.getByText(pair.claim_text_a)).toBeVisible();
+    const main = page.getByRole("main");
+    expect(await main.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    await page.getByRole("link", { name: "Details" }).click();
+    await expect(page.getByText(pair.claim_text_a)).toBeVisible();
+    expect(await main.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    await page.getByRole("link", { name: "Back to conflicts" }).click();
+    await expect(project).toHaveValue("alpha/beta");
+    await page.getByRole("button", { name: "Reconcile" }).click();
+    const modal = page.getByRole("dialog");
+    const outcome = modal.getByLabel(/Synthesis outcome/);
+    await outcome.fill("Archive invoices in PostgreSQL.");
+    await modal.getByRole("checkbox", { name: /Replace both/ }).check();
+    const submit = modal.getByRole("button", { name: "Reconcile", exact: true });
+    await submit.click();
+    const refresh = modal.getByRole("button", { name: "Refresh preview" });
+    await expect(refresh).toBeInViewport();
+    await expect(submit).toBeDisabled();
+    await refresh.click();
+    const acknowledge = modal.getByRole("button", { name: "I reviewed the changes" });
+    await expect(acknowledge).toBeVisible();
+    await expect(submit).toBeDisabled();
+    await expect(outcome).toHaveValue("Archive invoices in PostgreSQL.");
+    await acknowledge.click();
+    await submit.click();
+    await expect(modal).toBeHidden();
+    expect(saved.map(row => row.review.preview_token)).toEqual(["preview-1", "preview-2"]);
+    expect(saved[1]?.outcome).toBe("Archive invoices in PostgreSQL.");
   });
 
   test("resolves only the selected conflict by default", async ({ page }) => {

@@ -105,8 +105,9 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      # Exercise coverage across package boundaries, e.g. storage called by HTTP tests.
       - name: Integration tests including the PostgreSQL and Qdrant conflict journey
-        run: go test -race -count=1 -tags integration -coverprofile=coverage.out ./...
+        run: go test -race -count=1 -tags integration -coverpkg=./... -coverprofile=coverage.out ./...
 
       - name: Enforce coverage threshold
         run: bash scripts/check_coverage.sh coverage.out 50
@@ -128,7 +129,8 @@ jobs:
 
   build-ui:
     name: Build with UI
-    runs-on: ubuntu-latest
+    # The locked Playwright version ships a Chromium shell for Ubuntu 24.04.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
 

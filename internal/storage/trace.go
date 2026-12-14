@@ -39,6 +39,14 @@ func (db *DB) CreateTraceAndAdjudicateConflictTx(ctx context.Context, traceParam
 	var run model.AgentRun
 	var d model.Decision
 	supersedesIDs := uniqueUUIDs(conflictParams.SupersedesIDs)
+	// The undo batch records both originals for replacement and none for
+	// synthesis. Never commit a different set through a direct storage call.
+	if r := conflictParams.Review; r != nil {
+		if r.Replace && (len(supersedesIDs) != 2 || len(conflictParams.SupersedesIDs) != 2) ||
+			!r.Replace && (len(conflictParams.SupersedesIDs) != 0 || traceParams.Decision.SupersedesID != nil) {
+			return model.AgentRun{}, model.Decision{}, ErrSupersededDecisionNotInConflict
+		}
+	}
 	if len(supersedesIDs) > 0 {
 		if traceParams.Decision.SupersedesID == nil {
 			primary := supersedesIDs[0]
@@ -111,6 +119,34 @@ func (db *DB) CreateTraceAndAdjudicateConflictTx(ctx context.Context, traceParam
 				if err := invalidateSupersededDecisionInTraceTx(ctx, tx, run.ID, traceParams.OrgID, traceParams.AgentID, supersededID, d.ID, d.ValidFrom); err != nil {
 					return err
 				}
+			}
+		}
+		// Supersession also closes open conflicts that reference either
+		// original. Verify the exact rows changed in this transaction, even
+		// when callers use the legacy path without a review preview.
+		if conflictParams.Granted != nil || plan != nil && plan.review.Replace {
+			var expected []uuid.UUID
+			if plan != nil {
+				expected = plan.ids()
+			}
+			var unauthorized, unexpected bool
+			err := tx.QueryRow(ctx, `
+				SELECT coalesce(bool_or(da.id IS NULL OR db.id IS NULL OR
+					($3::text[] IS NOT NULL AND NOT (da.agent_id=ANY($3) AND db.agent_id=ANY($3)))),false),
+					coalesce(bool_or($4::uuid[] IS NOT NULL AND NOT sc.id=ANY($4)),false)
+				FROM scored_conflicts sc
+				LEFT JOIN decisions da ON da.id=sc.decision_a_id AND da.org_id=sc.org_id
+				LEFT JOIN decisions db ON db.id=sc.decision_b_id AND db.org_id=sc.org_id
+				WHERE sc.org_id=$1 AND sc.resolution_decision_id=$2 AND sc.resolved_at=now()`,
+				traceParams.OrgID, d.ID, grantedAgentIDs(conflictParams.Granted), expected).Scan(&unauthorized, &unexpected)
+			if err != nil {
+				return err
+			}
+			if unauthorized {
+				return ErrReviewAccess
+			}
+			if unexpected {
+				return ErrReviewChanged
 			}
 		}
 		if plan != nil {

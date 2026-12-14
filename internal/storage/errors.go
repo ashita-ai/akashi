@@ -5,6 +5,9 @@ import (
 	"fmt"
 )
 
+// ErrReviewAccess prevents a resolution that would affect a hidden conflict.
+var ErrReviewAccess = errors.New("cannot review the entire conflict set")
+
 // ErrNotFound is returned when a requested entity does not exist.
 var ErrNotFound = errors.New("storage: not found")
 

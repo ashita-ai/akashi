@@ -1717,6 +1717,8 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "403":
           description: Cannot access every affected decision.
+        "404":
+          $ref: "#/components/responses/NotFound"
         "409":
           description: Conflict is no longer open or a decision is no longer active.
 
@@ -2724,8 +2726,9 @@ paths:
       description: |
         Returns deduplicated conflict groups — one entry per logical cluster of
         related conflicts. Each group includes the highest-significance
-        representative conflict and all open conflicts in the group. Supports
-        filtering by decision type, agent, conflict kind, and status.
+        representative conflict and its matching open conflicts. Project, severity
+        and category must match the same member. Counts and status are scoped to
+        those members. Group timestamps describe the entire cluster.
         Access-filtered by grants. Requires `reader` role or higher.
       parameters:
         - name: decision_type
@@ -2747,7 +2750,21 @@ paths:
           schema:
             type: string
             enum: [open, resolved, false_positive]
-          description: Filter by lifecycle status.
+          description: Open requires an open member. Resolved means all matching members are closed. False positive additionally requires at least one dismissal.
+        - name: project
+          in: query
+          schema: {type: string}
+          description: Match either side of a conflict in this project.
+        - name: severity
+          in: query
+          schema: {type: string, enum: [critical, high, medium, low]}
+        - name: category
+          in: query
+          schema: {type: string}
+        - name: detected_since
+          in: query
+          schema: {type: string, format: date-time}
+          description: Earliest last detection time of the group.
         - name: limit
           in: query
           schema:

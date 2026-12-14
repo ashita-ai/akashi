@@ -67,7 +67,7 @@ test-integration: ## Run integration tests only (requires Docker)
 	$(GO) test $(GOFLAGS) -tags integration -run 'Test' ./internal/storage/ ./internal/server/ ./internal/authz/ ./internal/conflicts/ ./internal/mcp/ ./internal/service/... ./internal/search/ -v
 
 coverage: ## Run all tests with coverage and enforce 50% threshold
-	$(GO) test $(GOFLAGS) -tags integration -coverprofile=coverage.out ./...
+	$(GO) test $(GOFLAGS) -tags integration -coverpkg=./... -coverprofile=coverage.out ./...
 	bash scripts/check_coverage.sh coverage.out 50
 
 # NOTE: CI uses golangci-lint v2.11.0. Install locally with:

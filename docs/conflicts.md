@@ -177,6 +177,19 @@ A new pair can reopen a prior disagreement while preserving the original review.
 Matching requires a still-active winner and similar outcomes on **both** sides
 within the same project. Untagged decisions match only untagged history.
 
+## Narrow the review queue
+
+The web queue and `GET /v1/conflict-groups` apply project, severity and category
+to the same pair. Counts, open members and the representative use that subset.
+For example, an open critical conflict in one project and an open low-severity
+conflict in another cannot satisfy a request for critical conflicts in the latter.
+Access grants apply before pagination. The page total includes only visible groups.
+
+Status applies to the selected members. Open means at least one remains open.
+Resolved means all are closed. False positive also requires at least one dismissal.
+The group dates cover the entire cluster. Use individual review for a filtered
+subset. The batch group endpoint affects the whole group.
+
 ## Resolution methods
 
 The web app uses [reviewed resolutions](reviewed-resolutions.md). Preview related

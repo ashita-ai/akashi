@@ -4,6 +4,7 @@
 //
 //	--mode=validator  (default) Runs the hardcoded eval dataset through the LLM validator.
 //	--mode=scorer     Computes scorer precision from adjudication labels.
+//	--mode=lite       Measures Lite on labeled pairs locally, without a server or API keys.
 //	--mode=benchmark  Runs the local scoring benchmark; no server or auth needed.
 //	--mode=gold       Runs blind gold labels through the LLM validator. Talks to the
 //	                  database directly (AKASHI_DB_DSN + OPENAI_API_KEY), not the server.
@@ -58,7 +59,7 @@ func main() {
 }
 
 func run() int {
-	mode := flag.String("mode", "validator", "evaluation mode: validator, scorer, benchmark, or gold")
+	mode := flag.String("mode", "validator", "evaluation mode: validator, scorer, lite, benchmark, or gold")
 	goldLimit := flag.Int("gold-limit", 200, "gold mode: max labeled pairs to evaluate (0 = all)")
 	goldConc := flag.Int("gold-conc", 8, "gold mode: concurrent validator calls")
 	goldModel := flag.String("gold-model", "gpt-4o-mini", "gold mode: OpenAI model to evaluate")
@@ -86,6 +87,10 @@ func run() int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	if *mode == "lite" {
+		return runLiteEval(*save, *costRatio, *prevalence)
+	}
 
 	// Benchmark mode runs locally — no server or auth required.
 	if *mode == "benchmark" {
@@ -126,7 +131,7 @@ func run() int {
 	case "scorer":
 		return runScorerEval(ctx, baseURL, token, *save)
 	default:
-		fmt.Fprintf(os.Stderr, "unknown mode: %s (use 'validator', 'scorer', 'benchmark', or 'gold')\n", *mode)
+		fmt.Fprintf(os.Stderr, "unknown mode: %s (use 'validator', 'scorer', 'lite', 'benchmark', or 'gold')\n", *mode)
 		return 1
 	}
 }
@@ -949,4 +954,20 @@ func printLabelNoiseCorrection(observed float64, cal conflicts.LabelCalibration,
 	}
 	fmt.Printf("observed base rate %.3f%% → corrected %.3f%% (Rogan-Gladen; this calibration widens the interval %.2fx)\n",
 		observed*100, corrected*100, cal.VarianceAmplification())
+}
+
+func runLiteEval(save bool, costRatio, prevalence float64) int {
+	results := conflicts.EvaluateLite(conflicts.DefaultEvalDataset())
+	m := conflicts.ComputeMetrics(results)
+	fmt.Printf("Lite open-conflict evaluation on %d labeled pairs (includes type and project gates, excludes retrieval)\n", m.TotalPairs)
+	fmt.Printf("TP %d   FP %d   TN %d   FN %d\n", m.TruePositives, m.FalsePositives, m.TrueNegatives, m.FalseNegatives)
+	fmt.Printf("Precision %.1f%%   Recall %.1f%%   F1 %.1f%%\n", 100*m.ConflictPrec, 100*m.ConflictRecall, 100*m.ConflictF1)
+	printCostReport(m, costRatio, prevalence)
+	if save {
+		if err := saveResults("lite", results); err != nil {
+			fmt.Fprintf(os.Stderr, "failed to save Lite results: %v\n", err)
+			return 1
+		}
+	}
+	return 0
 }

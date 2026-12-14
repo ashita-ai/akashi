@@ -539,3 +539,31 @@ func TestSupersessionClosesOnlyOpenConflicts(t *testing.T) {
 		})
 	}
 }
+
+func TestAdjudicationRequiresAccessToEveryRetiredPair(t *testing.T) {
+	db := newTestDB(t)
+	ctx := t.Context()
+	require.NoError(t, db.EnsureDefaultOrg(ctx))
+	org := uuid.Nil
+	a := createTestDecision(t, db, org, "app", "Use a queue")
+	b := createTestDecision(t, db, org, "infra", "Use a cron job")
+	c := createTestDecision(t, db, org, "platform", "Schedule jobs directly")
+	root := insertConflict(t, db, org, a.ID, b.ID, nil)
+	other := insertConflict(t, db, org, b.ID, c.ID, nil)
+	params := storage.CreateTraceParams{OrgID: org, AgentID: "reviewer", Decision: model.Decision{DecisionType: "implementation", Outcome: "Schedule the queue", Confidence: 0.95}}
+	req := storage.AdjudicateConflictInTraceParams{
+		Granted:    map[string]bool{"app": true, "infra": true},
+		ConflictID: root, ResolvedBy: "reviewer", SupersedesIDs: []uuid.UUID{a.ID, b.ID}, Relationship: "reconciles",
+		Audit: storage.MutationAuditEntry{OrgID: org, ActorAgentID: "reviewer", ActorRole: "agent", Operation: "adjudicate", ResourceType: "conflict"},
+	}
+	_, _, err := db.CreateTraceAndAdjudicateConflictTx(ctx, params, req)
+	require.ErrorIs(t, err, storage.ErrReviewAccess)
+	for _, id := range []uuid.UUID{root, other} {
+		pair, err := db.GetConflict(ctx, id, org)
+		require.NoError(t, err)
+		require.Equal(t, "open", pair.Status)
+	}
+	req.Granted["platform"] = true
+	_, _, err = db.CreateTraceAndAdjudicateConflictTx(ctx, params, req)
+	require.NoError(t, err)
+}

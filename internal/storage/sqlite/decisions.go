@@ -53,6 +53,34 @@ func (l *LiteDB) CreateTraceAndAdjudicateConflictTx(ctx context.Context, tracePa
 	}
 	defer tx.Rollback() //nolint:errcheck
 
+	if conflictParams.Granted != nil {
+		// Replacing an original closes every open pair that references it.
+		// Check the source decisions in the same transaction as retirement.
+		rows, err := tx.QueryContext(ctx, `
+			WITH retired AS (SELECT value AS id FROM json_each(?))
+			SELECT da.agent_id, db.agent_id FROM scored_conflicts sc
+			LEFT JOIN decisions da ON da.org_id=sc.org_id AND da.id=sc.decision_a_id
+			LEFT JOIN decisions db ON db.org_id=sc.org_id AND db.id=sc.decision_b_id
+			WHERE sc.org_id=? AND (sc.id=? OR (sc.status='open' AND
+				(sc.decision_a_id IN (SELECT id FROM retired) OR sc.decision_b_id IN (SELECT id FROM retired))))`,
+			uuidSliceToJSON(supersedesIDs), uuidStr(traceParams.OrgID), uuidStr(conflictParams.ConflictID))
+		if err != nil {
+			return model.AgentRun{}, model.Decision{}, fmt.Errorf("sqlite: check adjudication access: %w", err)
+		}
+		defer rows.Close() //nolint:errcheck
+		for rows.Next() {
+			var a, b sql.NullString
+			if err := rows.Scan(&a, &b); err != nil {
+				return model.AgentRun{}, model.Decision{}, err
+			}
+			if !a.Valid || !b.Valid || !conflictParams.Granted[a.String] || !conflictParams.Granted[b.String] {
+				return model.AgentRun{}, model.Decision{}, storage.ErrReviewAccess
+			}
+		}
+		if err := rows.Err(); err != nil {
+			return model.AgentRun{}, model.Decision{}, err
+		}
+	}
 	if len(supersedesIDs) > 0 {
 		if err := validateAdjudicationSupersedes(ctx, tx, traceParams.OrgID, conflictParams.ConflictID, supersedesIDs); err != nil {
 			return model.AgentRun{}, model.Decision{}, err

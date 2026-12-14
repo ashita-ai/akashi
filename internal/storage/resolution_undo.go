@@ -26,7 +26,7 @@ func (db *DB) UndoReview(ctx context.Context, org, batch uuid.UUID, actor string
 		var undone bool
 		err := tx.QueryRow(ctx, `
 			SELECT synthesis_id,retired_ids,undone_at IS NOT NULL FROM resolution_batches
-			WHERE org_id=$1 AND id=$2 AND actor=$3 FOR UPDATE`, org, batch, actor).Scan(&synthesis, &retired, &undone)
+			WHERE org_id=$1 AND id=$2 AND actor=$3 FOR UPDATE NOWAIT`, org, batch, actor).Scan(&synthesis, &retired, &undone)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}
@@ -41,10 +41,10 @@ func (db *DB) UndoReview(ctx context.Context, org, batch uuid.UUID, actor string
 		for _, q := range []string{
 			`
 				SELECT sc.id FROM resolution_members m JOIN scored_conflicts sc ON sc.org_id=m.org_id AND sc.id=m.conflict_id
-				WHERE m.org_id=$1 AND m.batch_id=$2 ORDER BY sc.id FOR UPDATE OF sc`,
+				WHERE m.org_id=$1 AND m.batch_id=$2 ORDER BY sc.id FOR UPDATE OF sc NOWAIT`,
 			`
 				SELECT l.scored_conflict_id FROM resolution_members m JOIN conflict_labels l ON l.org_id=m.org_id AND l.scored_conflict_id=m.conflict_id
-				WHERE m.org_id=$1 AND m.batch_id=$2 ORDER BY l.scored_conflict_id FOR UPDATE OF l`,
+				WHERE m.org_id=$1 AND m.batch_id=$2 ORDER BY l.scored_conflict_id FOR UPDATE OF l NOWAIT`,
 		} {
 			if _, err := tx.Exec(ctx, q, org, batch); err != nil {
 				return err
@@ -54,18 +54,20 @@ func (db *DB) UndoReview(ctx context.Context, org, batch uuid.UUID, actor string
 		if err := tx.QueryRow(ctx, "SELECT count(*) FROM resolution_members WHERE org_id=$1 AND batch_id=$2", org, batch).Scan(&total); err != nil {
 			return err
 		}
+		// Authorize every member before choosing the unchanged subset. A
+		// revoked grant must not silently turn a review into a partial undo.
 		rows, err := tx.Query(ctx, `
-			SELECT sc.id,da.agent_id,db.agent_id,m.created_label
+			SELECT sc.id,da.agent_id,db.agent_id,m.created_label,
+				m.conflict_version=sc.xmin::text AND m.label_version=coalesce(l.xmin::text,'')
+				AND sc.status<>'open' AND (da.valid_to IS NULL OR da.id=ANY($3))
+				AND (db.valid_to IS NULL OR db.id=ANY($3))
+				AND NOT EXISTS(SELECT 1 FROM decision_erasures e WHERE e.org_id=m.org_id AND e.decision_id IN (da.id,db.id))
 			FROM resolution_members m JOIN scored_conflicts sc ON sc.org_id=m.org_id AND sc.id=m.conflict_id
 			JOIN decisions da ON da.org_id=sc.org_id AND da.id=sc.decision_a_id
 			JOIN decisions db ON db.org_id=sc.org_id AND db.id=sc.decision_b_id
 			LEFT JOIN conflict_labels l ON l.org_id=sc.org_id AND l.scored_conflict_id=sc.id
-			WHERE m.org_id=$1 AND m.batch_id=$2 AND m.conflict_version=sc.xmin::text
-			 AND m.label_version=coalesce(l.xmin::text,'') AND sc.status<>'open'
-			 AND (da.valid_to IS NULL OR da.id=ANY($3))
-			 AND (db.valid_to IS NULL OR db.id=ANY($3))
-			 AND NOT EXISTS(SELECT 1 FROM decision_erasures e WHERE e.org_id=m.org_id AND e.decision_id IN (da.id,db.id))
-			ORDER BY sc.id FOR SHARE OF da,db`, org, batch, retired)
+			WHERE m.org_id=$1 AND m.batch_id=$2
+			ORDER BY sc.id FOR UPDATE OF da,db NOWAIT`, org, batch, retired)
 		if err != nil {
 			return err
 		}
@@ -74,12 +76,15 @@ func (db *DB) UndoReview(ctx context.Context, org, batch uuid.UUID, actor string
 		for rows.Next() {
 			var id uuid.UUID
 			var a, b string
-			var created bool
-			if err := rows.Scan(&id, &a, &b, &created); err != nil {
+			var created, unchanged bool
+			if err := rows.Scan(&id, &a, &b, &created, &unchanged); err != nil {
 				return err
 			}
 			if granted != nil && (!granted[a] || !granted[b]) {
 				return ErrReviewAccess
+			}
+			if !unchanged {
+				continue
 			}
 			ids = append(ids, id)
 			if created {
@@ -103,6 +108,14 @@ func (db *DB) UndoReview(ctx context.Context, org, batch uuid.UUID, actor string
 				return err
 			}
 		}
+		// The batch stores versions only. Archive the actual resolution
+		// before clearing the reviewer, note, timestamp and winner.
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO conflict_resolutions(conflict_id,org_id,resolved_by,resolved_at,resolution_note,winning_decision_id)
+			SELECT id,org_id,resolved_by,resolved_at,resolution_note,winning_decision_id
+			FROM scored_conflicts WHERE org_id=$1 AND id=ANY($2)`, org, ids); err != nil {
+			return err
+		}
 		if len(labels) > 0 {
 			if _, err := tx.Exec(ctx, "DELETE FROM conflict_labels WHERE org_id=$1 AND scored_conflict_id=ANY($2)", org, labels); err != nil {
 				return err
@@ -119,12 +132,15 @@ func (db *DB) UndoReview(ctx context.Context, org, batch uuid.UUID, actor string
 		audit.AfterData = map[string]any{"reopened": ids, "skipped": result.Skipped, "restored_decisions": retired, "retracted_synthesis": synthesis}
 		return InsertMutationAuditTx(ctx, tx, audit)
 	})
-	return result, err
+	if err != nil {
+		return UndoResult{}, reviewLockError(err)
+	}
+	return result, nil
 }
 
 func undoSynthesis(ctx context.Context, tx pgx.Tx, org, batch, synthesis uuid.UUID, retired []uuid.UUID, actor string) error {
 	var run uuid.UUID
-	err := tx.QueryRow(ctx, `SELECT run_id FROM decisions WHERE org_id=$1 AND id=$2 AND valid_to IS NULL AND agent_id=$3 FOR UPDATE`, org, synthesis, actor).Scan(&run)
+	err := tx.QueryRow(ctx, `SELECT run_id FROM decisions WHERE org_id=$1 AND id=$2 AND valid_to IS NULL AND agent_id=$3 FOR UPDATE NOWAIT`, org, synthesis, actor).Scan(&run)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrReviewChanged
 	}
@@ -135,9 +151,13 @@ func undoSynthesis(ctx context.Context, tx pgx.Tx, org, batch, synthesis uuid.UU
 	if err := tx.QueryRow(ctx, `
 		SELECT EXISTS(SELECT 1 FROM decision_erasures WHERE org_id=$1 AND decision_id=$2)
 		OR EXISTS(SELECT 1 FROM scored_conflicts WHERE org_id=$1 AND $2 IN(decision_a_id,decision_b_id))
+		OR EXISTS(SELECT 1 FROM scored_conflicts sc WHERE sc.org_id=$1 AND sc.resolution_decision_id=$2
+			AND NOT EXISTS(SELECT 1 FROM resolution_members m
+				WHERE m.org_id=sc.org_id AND m.batch_id=$3 AND m.conflict_id=sc.id))
 		OR EXISTS(SELECT 1 FROM decisions WHERE org_id=$1 AND (supersedes_id=$2 OR precedent_ref=$2))
 		OR EXISTS(SELECT 1 FROM decision_assessments WHERE org_id=$1 AND decision_id=$2)
-		OR EXISTS(SELECT 1 FROM decision_supersedes WHERE org_id=$1 AND superseded_id=$2 AND relationship<>'suggested')`, org, synthesis).Scan(&dependent); err != nil {
+		OR EXISTS(SELECT 1 FROM decision_supersedes WHERE org_id=$1 AND relationship<>'suggested'
+			AND (superseded_id=$2 OR (superseding_id=$2 AND NOT superseded_id=ANY($4))))`, org, synthesis, batch, retired).Scan(&dependent); err != nil {
 		return err
 	}
 	if dependent {
@@ -156,7 +176,7 @@ func undoSynthesis(ctx context.Context, tx pgx.Tx, org, batch, synthesis uuid.UU
 			return ErrReviewChanged
 		}
 		for _, id := range retired {
-			if err := queueSearchOutbox(ctx, tx, id, org, "upsert"); err != nil {
+			if err := replaceReviewIndexWork(ctx, tx, id, org, "upsert"); err != nil {
 				return err
 			}
 		}
@@ -164,12 +184,30 @@ func undoSynthesis(ctx context.Context, tx pgx.Tx, org, batch, synthesis uuid.UU
 	if _, err := tx.Exec(ctx, "UPDATE decisions SET valid_to=now() WHERE org_id=$1 AND id=$2 AND valid_to IS NULL", org, synthesis); err != nil {
 		return err
 	}
-	if err := queueSearchOutbox(ctx, tx, synthesis, org, "delete"); err != nil {
+	if err := replaceReviewIndexWork(ctx, tx, synthesis, org, "delete"); err != nil {
 		return err
 	}
 	_, err = tx.Exec(ctx, `
 		INSERT INTO agent_events(id,run_id,org_id,event_type,sequence_num,occurred_at,agent_id,payload,created_at)
 		VALUES($1,$2,$3,$4,nextval('event_sequence_num_seq'),now(),$5,$6,now())`, uuid.New(), run, org, string(model.EventDecisionRetracted), actor, map[string]any{"decision_id": synthesis, "retracted_by": actor, "restored_decisions": retired, "resolution_batch_id": batch})
+	return err
+}
+
+// Replace both pending operations, allocating a fresh work ID so a worker
+// acknowledging a previously leased operation cannot delete the new intent.
+// A worker may already have sent a request to Qdrant. Respect its 60-second
+// lease before publishing the inverse operation, ignoring longer retry delays.
+func replaceReviewIndexWork(ctx context.Context, tx pgx.Tx, id, org uuid.UUID, op string) error {
+	_, err := tx.Exec(ctx, `
+		WITH replaced AS (
+			DELETE FROM search_outbox WHERE org_id=$1 AND decision_id=$2
+			RETURNING locked_until
+		)
+		INSERT INTO search_outbox(org_id,decision_id,operation,locked_until)
+		SELECT d.org_id,d.id,$3,(SELECT least(max(locked_until),now()+interval '60 seconds')
+			FROM replaced HAVING max(locked_until)>now())
+		FROM decisions d WHERE d.org_id=$1 AND d.id=$2
+		  AND ($3='delete' OR (d.valid_to IS NULL AND d.embedding IS NOT NULL))`, org, id, op)
 	return err
 }
 
@@ -190,34 +228,33 @@ type ReviewRecord struct {
 	Synthesis    bool       `json:"synthesis"`
 }
 
+// Preserve the distinction between SQL NULL (unrestricted) and an empty
+// array (no grants), including when the map contains explicit denials.
 func (db *DB) ReviewHistory(ctx context.Context, org uuid.UUID, actor string, granted map[string]bool) ([]ReviewRecord, error) {
-	var agents []string
-	if granted != nil {
-		agents = []string{}
-		for a, allowed := range granted {
-			if allowed {
-				agents = append(agents, a)
-			}
-		}
-	}
 	rows, err := db.pool.Query(ctx, `
 		SELECT b.id,b.conflict_id,b.mode,b.active_ms,b.reviewed_at,b.undone_at,
 		count(*),count(*) FILTER (WHERE m.conflict_version<>sc.xmin::text OR m.label_version<>coalesce(l.xmin::text,'')),
-		bool_or(EXISTS(SELECT 1 FROM scored_conflicts newer WHERE newer.org_id=m.org_id AND newer.reopens_resolution_id=sc.id
+		bool_or(EXISTS(SELECT 1 FROM scored_conflicts newer
+		 JOIN decisions na ON na.org_id=newer.org_id AND na.id=newer.decision_a_id
+		 JOIN decisions nb ON nb.org_id=newer.org_id AND nb.id=newer.decision_b_id
+		 WHERE newer.org_id=m.org_id AND newer.reopens_resolution_id=sc.id
+		 AND NOT EXISTS(SELECT 1 FROM decision_erasures e WHERE e.org_id=newer.org_id AND e.decision_id IN (na.id,nb.id))
 		 AND newer.detected_at>=b.reviewed_at AND newer.detected_at<b.reviewed_at+interval '30 days'
-		 AND ($3::text[] IS NULL OR (newer.agent_a=ANY($3) AND newer.agent_b=ANY($3))))),
+		 AND ($3::text[] IS NULL OR (na.agent_id=ANY($3) AND nb.agent_id=ANY($3))))),
 		bool_or(m.conflict_id=b.conflict_id AND l.label='genuine' IS TRUE AND sc.status='resolved'),
 		b.synthesis_id IS NOT NULL,
-		max(coalesce(nullif(sc.disputed_question,''),sc.decision_type_a || ' · ' || sc.agent_a || ' / ' || sc.agent_b)) FILTER(WHERE sc.id=b.conflict_id),
+		max(coalesce(nullif(sc.disputed_question,''),sc.decision_type_a || ' · ' || da.agent_id || ' / ' || db.agent_id)) FILTER(WHERE sc.id=b.conflict_id),
 		greatest(0,extract(epoch FROM (b.reviewed_at-min(sc.detected_at) FILTER(WHERE sc.id=b.conflict_id)))*1000)::bigint
 		FROM resolution_batches b JOIN resolution_members m ON m.batch_id=b.id AND m.org_id=b.org_id
 		LEFT JOIN scored_conflicts sc ON sc.id=m.conflict_id AND sc.org_id=m.org_id
+		LEFT JOIN decisions da ON da.id=sc.decision_a_id AND da.org_id=sc.org_id
+		LEFT JOIN decisions db ON db.id=sc.decision_b_id AND db.org_id=sc.org_id
 		LEFT JOIN conflict_labels l ON l.org_id=m.org_id AND l.scored_conflict_id=m.conflict_id
 		WHERE b.org_id=$1 AND b.actor=$2
-		GROUP BY b.id HAVING bool_and(sc.id IS NOT NULL
+		GROUP BY b.id HAVING bool_and(sc.id IS NOT NULL AND da.id IS NOT NULL AND db.id IS NOT NULL
 		AND NOT EXISTS(SELECT 1 FROM decision_erasures e WHERE e.org_id=b.org_id AND e.decision_id IN(sc.decision_a_id,sc.decision_b_id))
-		AND ($3::text[] IS NULL OR (sc.agent_a=ANY($3) AND sc.agent_b=ANY($3))))
-		ORDER BY b.reviewed_at DESC,b.id LIMIT 100`, org, actor, agents)
+		AND ($3::text[] IS NULL OR (da.agent_id=ANY($3) AND db.agent_id=ANY($3))))
+		ORDER BY b.reviewed_at DESC,b.id LIMIT 100`, org, actor, grantedAgentIDs(granted))
 	if err != nil {
 		return nil, err
 	}

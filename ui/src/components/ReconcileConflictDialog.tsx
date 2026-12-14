@@ -62,6 +62,7 @@ export function ReconcileConflictDialog({
       onOpenChange(false);
     },
     onError: (err) => {
+      if (review.handleStale(err)) return setErrorMsg(null);
       setErrorMsg(
         err instanceof ApiError ? err.message : "Failed to reconcile conflict",
       );
@@ -82,8 +83,8 @@ export function ReconcileConflictDialog({
   }
 
   return (
-    <Dialog open={open && conflict !== null} onOpenChange={onOpenChange}>
-      <DialogContent>
+    <Dialog open={open && conflict !== null} onOpenChange={open => !reconcileMutation.isPending && onOpenChange(open)}>
+      <DialogContent className="[overflow-wrap:anywhere]">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <GitMerge className="h-4 w-4 text-primary" />
@@ -103,7 +104,7 @@ export function ReconcileConflictDialog({
         </DialogHeader>
 
         {conflict && (
-          <div className="space-y-4 py-2">
+          <fieldset disabled={reconcileMutation.isPending} className="min-w-0 space-y-4 py-2">
             {conflict.disputed_question && (
               <div className="rounded-md border bg-amber-500/5 border-amber-500/20 p-3 flex items-start gap-2">
                 <HelpCircle className="h-4 w-4 text-amber-500 shrink-0 mt-0.5" />
@@ -174,7 +175,7 @@ export function ReconcileConflictDialog({
                 {errorMsg}
               </p>
             )}
-          </div>
+          </fieldset>
         )}
 
         <DialogFooter>

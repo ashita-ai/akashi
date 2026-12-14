@@ -59,6 +59,8 @@ type CreateTraceParams struct {
 // AdjudicateConflictInTraceParams holds data needed for the conflict adjudication
 // that should be committed atomically with the trace.
 type AdjudicateConflictInTraceParams struct {
+	// Granted is the caller's fresh grant set. Nil means unrestricted.
+	Granted           map[string]bool
 	Review            *ResolutionReview
 	ConflictID        uuid.UUID
 	ResolvedBy        string
@@ -131,6 +133,9 @@ type FalsePositiveRate struct {
 
 // ConflictGroupFilters holds optional filters for conflict group queries.
 type ConflictGroupFilters struct {
+	// Granted is supplied by the caller after authorization. An empty set
+	// denies all groups. Nil is unrestricted within the organization.
+	Granted      map[string]bool `json:"-"`
 	DecisionType *string
 	AgentID      *string
 	ConflictKind *string
@@ -143,9 +148,9 @@ type ConflictGroupFilters struct {
 	// Category restricts results to groups that have at least one member
 	// conflict matching the given category (e.g. "factual", "assessment", "strategic", "temporal").
 	Category *string
-	// Status restricts results to groups that have at least one member
-	// conflict matching this exact status (e.g. "open", "resolved",
-	// "false_positive"). When nil, all groups are returned.
+	// Status is evaluated over the members matching all the above filters.
+	// Open requires an open pair. Resolved requires all closed. False
+	// positive additionally requires at least one dismissed pair.
 	Status *string
 	// DetectedSince restricts results to groups whose last_detected_at is
 	// at or after this timestamp. Used by the SessionStart hook to keep old,
@@ -523,4 +528,19 @@ type ResolutionReview struct {
 	Cascade  bool
 	Replace  bool
 	Granted  map[string]bool
+}
+
+// grantedAgentIDs preserves the difference between unrestricted (nil) and
+// no access (empty array) when binding agent IDs as a query parameter.
+func grantedAgentIDs(granted map[string]bool) []string {
+	var agents []string
+	if granted != nil {
+		agents = []string{}
+		for a, allowed := range granted {
+			if allowed {
+				agents = append(agents, a)
+			}
+		}
+	}
+	return agents
 }

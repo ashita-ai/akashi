@@ -279,6 +279,8 @@ export async function listConflicts(params?: {
 
 // Conflict groups
 export async function listConflictGroups(params?: {
+  project?: string;
+  severity?: string;
   decision_type?: string;
   agent_id?: string;
   conflict_kind?: "cross_agent" | "self_contradiction";
@@ -289,6 +291,8 @@ export async function listConflictGroups(params?: {
   const searchParams = new URLSearchParams();
   if (params?.limit) searchParams.set("limit", String(params.limit));
   if (params?.offset) searchParams.set("offset", String(params.offset));
+  if (params?.project) searchParams.set("project", params.project);
+  if (params?.severity) searchParams.set("severity", params.severity);
   if (params?.decision_type)
     searchParams.set("decision_type", params.decision_type);
   if (params?.agent_id) searchParams.set("agent_id", params.agent_id);
@@ -301,6 +305,7 @@ export async function listConflictGroups(params?: {
   );
   return {
     conflict_groups: env.data,
+    has_more: env.has_more,
     total: env.total,
     limit: env.limit,
     offset: env.offset,

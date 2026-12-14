@@ -14,16 +14,7 @@ import (
 	"github.com/ashita-ai/akashi/internal/storage"
 )
 
-// ListConflicts returns filtered conflicts.
-func (l *LiteDB) ListConflicts(ctx context.Context, orgID uuid.UUID, filters storage.ConflictFilters, limit, offset int) ([]model.DecisionConflict, error) {
-	if limit <= 0 {
-		limit = 20
-	}
-
-	where, args := conflictWhere(orgID, filters)
-
-	q := fmt.Sprintf( //nolint:gosec // G201
-		`SELECT sc.id, sc.conflict_kind, sc.decision_a_id, sc.decision_b_id, sc.org_id,
+const conflictSelectBase = `SELECT sc.id, sc.conflict_kind, sc.decision_a_id, sc.decision_b_id, sc.org_id,
 		        sc.agent_a, sc.agent_b, sc.decision_type_a, sc.decision_type_b,
 		        sc.outcome_a, sc.outcome_b,
 		        sc.topic_similarity, sc.outcome_divergence, sc.significance, sc.scoring_method,
@@ -36,13 +27,19 @@ func (l *LiteDB) ListConflicts(ctx context.Context, orgID uuid.UUID, filters sto
 		        da.run_id, db.run_id, da.confidence, db.confidence,
 		        da.reasoning, db.reasoning, da.valid_from, db.valid_from
 		 FROM scored_conflicts sc
-		 LEFT JOIN decisions da ON da.id = sc.decision_a_id
-		 LEFT JOIN decisions db ON db.id = sc.decision_b_id
-		 %s
-		 ORDER BY sc.detected_at DESC
-		 LIMIT ? OFFSET ?`,
-		where,
-	)
+		 LEFT JOIN decisions da ON da.id = sc.decision_a_id AND da.org_id = sc.org_id
+		 LEFT JOIN decisions db ON db.id = sc.decision_b_id AND db.org_id = sc.org_id`
+
+// ListConflicts returns filtered conflicts.
+func (l *LiteDB) ListConflicts(ctx context.Context, orgID uuid.UUID, filters storage.ConflictFilters, limit, offset int) ([]model.DecisionConflict, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+
+	where, args := conflictWhere(orgID, filters)
+
+	// conflictWhere binds all user values through the args slice.
+	q := conflictSelectBase + " " + where + " ORDER BY sc.detected_at DESC, sc.id LIMIT ? OFFSET ?" //nolint:gosec // G202: only fixed predicates
 	args = append(args, limit, offset)
 
 	rows, err := l.db.QueryContext(ctx, q, args...)
@@ -54,109 +51,25 @@ func (l *LiteDB) ListConflicts(ctx context.Context, orgID uuid.UUID, filters sto
 	return scanConflictRows(rows)
 }
 
-// conflictGroupWhere builds the shared WHERE clause for ListConflictGroups
-// and CountConflictGroups. Pre-pends "cg.org_id = ?" so callers don't have
-// to. Status is intentionally excluded — it requires aggregation over
-// scored_conflicts and is built per-call as a HAVING clause.
-func conflictGroupWhere(orgID uuid.UUID, filters storage.ConflictGroupFilters) (string, []any) {
-	conds := []string{"cg.org_id = ?"}
-	args := []any{uuidStr(orgID)}
-
-	if filters.DecisionType != nil {
-		conds = append(conds, "cg.decision_type = ?")
-		args = append(args, *filters.DecisionType)
-	}
-	if filters.AgentID != nil {
-		conds = append(conds, "(cg.agent_a = ? OR cg.agent_b = ?)")
-		args = append(args, *filters.AgentID, *filters.AgentID)
-	}
-	if filters.ConflictKind != nil {
-		conds = append(conds, "cg.conflict_kind = ?")
-		args = append(args, *filters.ConflictKind)
-	}
-	if filters.Project != nil {
-		conds = append(conds, "EXISTS (SELECT 1 FROM scored_conflicts sc_p WHERE sc_p.group_id = cg.id AND sc_p.org_id = cg.org_id AND (sc_p.project_a = ? OR sc_p.project_b = ?))")
-		args = append(args, *filters.Project, *filters.Project)
-	}
-	if filters.Severity != nil {
-		conds = append(conds, "EXISTS (SELECT 1 FROM scored_conflicts sc_s WHERE sc_s.group_id = cg.id AND sc_s.org_id = cg.org_id AND sc_s.severity = ?)")
-		args = append(args, *filters.Severity)
-	}
-	if filters.Category != nil {
-		conds = append(conds, "EXISTS (SELECT 1 FROM scored_conflicts sc_c WHERE sc_c.group_id = cg.id AND sc_c.org_id = cg.org_id AND sc_c.category = ?)")
-		args = append(args, *filters.Category)
-	}
-	if filters.DetectedSince != nil {
-		// last_detected_at is written by the column DEFAULT (datetime('now'),
-		// space-separated, no fractional seconds). Callers pass RFC3339Nano
-		// (T-separated, with Z). These don't compare correctly as raw text:
-		// space (0x20) sorts before T (0x54), so a stale local-format time
-		// can collate after a fresher ISO time. Wrap both sides in datetime()
-		// to canonicalize to UTC second precision.
-		conds = append(conds, "datetime(cg.last_detected_at) >= datetime(?)")
-		args = append(args, filters.DetectedSince.UTC().Format(time.RFC3339Nano))
-	}
-
-	return "WHERE " + strings.Join(conds, " AND "), args
-}
-
-// ListConflictGroups returns grouped conflicts.
+// ListConflictGroups batch-loads the representatives and all open members of
+// this page in a single SQLite snapshot.
 func (l *LiteDB) ListConflictGroups(ctx context.Context, orgID uuid.UUID, filters storage.ConflictGroupFilters, limit, offset int) ([]model.ConflictGroup, error) {
 	if limit <= 0 {
 		limit = 20
 	}
-
-	where, args := conflictGroupWhere(orgID, filters)
-
-	// Status filter semantics:
-	//   - "open": groups with at least one open conflict
-	//   - "resolved": groups with no open conflicts (fully closed)
-	//   - "false_positive": groups with no open conflicts and at least one false_positive
-	// Uses EXISTS subqueries so the conflict_count/open_count aggregations
-	// still reflect the full group, not just the filtered status.
-	having := ""
-	var havingArgs []any
-	if filters.Status != nil {
-		switch *filters.Status {
-		case "open":
-			having = "HAVING EXISTS (SELECT 1 FROM scored_conflicts sc2 WHERE sc2.group_id = cg.id AND sc2.status = ?)"
-			havingArgs = append(havingArgs, *filters.Status)
-		case "resolved":
-			having = "HAVING NOT EXISTS (SELECT 1 FROM scored_conflicts sc2 WHERE sc2.group_id = cg.id AND sc2.status = 'open')" +
-				" AND COUNT(DISTINCT sc.id) > 0"
-		case "false_positive":
-			having = "HAVING NOT EXISTS (SELECT 1 FROM scored_conflicts sc2 WHERE sc2.group_id = cg.id AND sc2.status = 'open')" +
-				" AND EXISTS (SELECT 1 FROM scored_conflicts sc3 WHERE sc3.group_id = cg.id AND sc3.status = 'false_positive')"
-		default:
-			having = "HAVING EXISTS (SELECT 1 FROM scored_conflicts sc2 WHERE sc2.group_id = cg.id AND sc2.status = ?)"
-			havingArgs = append(havingArgs, *filters.Status)
-		}
+	scope := storage.ConflictGroupQuery{OrgID: orgID, Filters: filters, SQLite: true}
+	tx, err := l.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: read conflict groups: %w", err)
 	}
-
-	q := fmt.Sprintf( //nolint:gosec // G201
-		`SELECT cg.id, cg.org_id, cg.agent_a, cg.agent_b, cg.conflict_kind, cg.decision_type,
-		        cg.first_detected_at, cg.last_detected_at,
-		        COUNT(DISTINCT sc.id) AS conflict_count,
-		        SUM(CASE WHEN sc.status = 'open' THEN 1 ELSE 0 END) AS open_count
-		 FROM conflict_groups cg
-		 LEFT JOIN scored_conflicts sc ON sc.group_id = cg.id
-		 %s
-		 GROUP BY cg.id, cg.org_id, cg.agent_a, cg.agent_b, cg.conflict_kind, cg.decision_type,
-		          cg.first_detected_at, cg.last_detected_at
-		 %s
-		 ORDER BY cg.last_detected_at DESC
-		 LIMIT ? OFFSET ?`,
-		where, having,
-	)
-	args = append(args, havingArgs...)
-	args = append(args, limit, offset)
-
-	rows, err := l.db.QueryContext(ctx, q, args...)
+	defer func() { _ = tx.Rollback() }()
+	q, args := scope.Page(limit, offset)
+	rows, err := tx.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: list conflict groups: %w", err)
 	}
 	defer rows.Close() //nolint:errcheck
-
+	var ids []uuid.UUID
 	groups := make([]model.ConflictGroup, 0)
 	for rows.Next() {
 		var (
@@ -183,110 +96,32 @@ func (l *LiteDB) ListConflictGroups(ctx context.Context, orgID uuid.UUID, filter
 		return nil, fmt.Errorf("sqlite: conflict group rows: %w", err)
 	}
 
-	// Load representative and open conflicts for each group.
-	for i := range groups {
-		rep, err := l.loadRepresentativeConflict(ctx, groups[i].ID)
+	if len(groups) > 0 {
+		for _, g := range groups {
+			ids = append(ids, g.ID)
+		}
+		join, args := scope.Members(uuidSliceToJSON(ids))
+		rows, err := tx.QueryContext(ctx, conflictSelectBase+join, args...)
+		if err != nil {
+			return nil, fmt.Errorf("sqlite: list conflict group members: %w", err)
+		}
+		defer rows.Close() //nolint:errcheck
+		members, err := scanConflictRows(rows)
 		if err != nil {
 			return nil, err
 		}
-		groups[i].Representative = rep
+		scope.Attach(groups, members)
 	}
-
-	if len(groups) == 0 {
-		return []model.ConflictGroup{}, nil
-	}
-	return groups, nil
+	return groups, tx.Commit()
 }
 
-// CountConflictGroups returns the total number of conflict groups matching
-// the filters. Mirrors the Postgres semantics: when Status is set, the count
-// reflects groups whose member scored_conflicts satisfy the status predicate
-// ("open" = at least one open; "resolved" = all closed; "false_positive" =
-// all closed and at least one labeled false_positive).
 func (l *LiteDB) CountConflictGroups(ctx context.Context, orgID uuid.UUID, filters storage.ConflictGroupFilters) (int, error) {
-	where, args := conflictGroupWhere(orgID, filters)
-
-	if filters.Status == nil {
-		q := fmt.Sprintf( //nolint:gosec // G201
-			`SELECT COUNT(*) FROM conflict_groups cg %s`, where,
-		)
-		var n int
-		if err := l.db.QueryRowContext(ctx, q, args...).Scan(&n); err != nil {
-			return 0, fmt.Errorf("sqlite: count conflict groups: %w", err)
-		}
-		return n, nil
-	}
-
-	// Status branch: wrap the per-group filter in a sub-SELECT and apply the
-	// same EXISTS-based predicates ListConflictGroups uses, so counts and
-	// listings always agree.
-	var statusPred string
-	switch *filters.Status {
-	case "open":
-		statusPred = "EXISTS (SELECT 1 FROM scored_conflicts sc WHERE sc.group_id = cg.id AND sc.status = ?)"
-		args = append(args, *filters.Status)
-	case "resolved":
-		statusPred = "NOT EXISTS (SELECT 1 FROM scored_conflicts sc WHERE sc.group_id = cg.id AND sc.status = 'open')" +
-			" AND EXISTS (SELECT 1 FROM scored_conflicts sc WHERE sc.group_id = cg.id)"
-	case "false_positive":
-		statusPred = "NOT EXISTS (SELECT 1 FROM scored_conflicts sc WHERE sc.group_id = cg.id AND sc.status = 'open')" +
-			" AND EXISTS (SELECT 1 FROM scored_conflicts sc WHERE sc.group_id = cg.id AND sc.status = 'false_positive')"
-	default:
-		statusPred = "EXISTS (SELECT 1 FROM scored_conflicts sc WHERE sc.group_id = cg.id AND sc.status = ?)"
-		args = append(args, *filters.Status)
-	}
-
-	q := fmt.Sprintf( //nolint:gosec // G201
-		`SELECT COUNT(*) FROM conflict_groups cg %s AND %s`,
-		where, statusPred,
-	)
-
+	q, args := (storage.ConflictGroupQuery{OrgID: orgID, Filters: filters, SQLite: true}).Count()
 	var n int
 	if err := l.db.QueryRowContext(ctx, q, args...).Scan(&n); err != nil {
-		return 0, fmt.Errorf("sqlite: count conflict groups (status=%s): %w", *filters.Status, err)
+		return 0, fmt.Errorf("sqlite: count conflict groups: %w", err)
 	}
 	return n, nil
-}
-
-// loadRepresentativeConflict loads the most significant open conflict in a group.
-func (l *LiteDB) loadRepresentativeConflict(ctx context.Context, groupID uuid.UUID) (*model.DecisionConflict, error) {
-	rows, err := l.db.QueryContext(ctx,
-		`SELECT sc.id, sc.conflict_kind, sc.decision_a_id, sc.decision_b_id, sc.org_id,
-		        sc.agent_a, sc.agent_b, sc.decision_type_a, sc.decision_type_b,
-		        sc.outcome_a, sc.outcome_b,
-		        sc.topic_similarity, sc.outcome_divergence, sc.significance, sc.scoring_method,
-		        sc.explanation, sc.detected_at,
-		        sc.category, sc.severity, sc.status,
-		        sc.resolved_by, sc.resolved_at, sc.resolution_note,
-		        sc.relationship, sc.confidence_weight, sc.temporal_decay,
-		        sc.resolution_decision_id, sc.winning_decision_id, sc.group_id,
-		        sc.project_a, sc.project_b,
-		        da.run_id, db.run_id, da.confidence, db.confidence,
-		        da.reasoning, db.reasoning, da.valid_from, db.valid_from
-		 FROM scored_conflicts sc
-		 LEFT JOIN decisions da ON da.id = sc.decision_a_id
-		 LEFT JOIN decisions db ON db.id = sc.decision_b_id
-		 WHERE sc.group_id = ?
-		 ORDER BY
-		     CASE WHEN sc.status = 'open' THEN 0 ELSE 1 END ASC,
-		     sc.significance DESC,
-		     sc.detected_at DESC
-		 LIMIT 1`,
-		uuidStr(groupID),
-	)
-	if err != nil {
-		return nil, fmt.Errorf("sqlite: load representative conflict: %w", err)
-	}
-	defer rows.Close() //nolint:errcheck
-
-	conflicts, err := scanConflictRows(rows)
-	if err != nil {
-		return nil, err
-	}
-	if len(conflicts) == 0 {
-		return nil, nil
-	}
-	return &conflicts[0], nil
 }
 
 // GetConflictCount returns the number of open conflicts for a decision.
@@ -396,22 +231,7 @@ func (l *LiteDB) GetResolvedConflictsByType(ctx context.Context, orgID uuid.UUID
 
 // GetConflict returns a single conflict by ID.
 func (l *LiteDB) GetConflict(ctx context.Context, id, orgID uuid.UUID) (*model.DecisionConflict, error) {
-	q := `SELECT sc.id, sc.conflict_kind, sc.decision_a_id, sc.decision_b_id, sc.org_id,
-		        sc.agent_a, sc.agent_b, sc.decision_type_a, sc.decision_type_b,
-		        sc.outcome_a, sc.outcome_b,
-		        sc.topic_similarity, sc.outcome_divergence, sc.significance, sc.scoring_method,
-		        sc.explanation, sc.detected_at,
-		        sc.category, sc.severity, sc.status,
-		        sc.resolved_by, sc.resolved_at, sc.resolution_note,
-		        sc.relationship, sc.confidence_weight, sc.temporal_decay,
-		        sc.resolution_decision_id, sc.winning_decision_id, sc.group_id,
-		        sc.project_a, sc.project_b,
-		        da.run_id, db.run_id, da.confidence, db.confidence,
-		        da.reasoning, db.reasoning, da.valid_from, db.valid_from
-		 FROM scored_conflicts sc
-		 LEFT JOIN decisions da ON da.id = sc.decision_a_id
-		 LEFT JOIN decisions db ON db.id = sc.decision_b_id
-		 WHERE sc.id = ? AND sc.org_id = ?`
+	q := conflictSelectBase + ` WHERE sc.id = ? AND sc.org_id = ?`
 	rows, err := l.db.QueryContext(ctx, q, uuidStr(id), uuidStr(orgID))
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: get conflict: %w", err)

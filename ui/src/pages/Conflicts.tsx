@@ -1,4 +1,4 @@
-import { refreshAfterReview } from "@/lib/reviews";
+import { FALSE_POSITIVE_LABEL_OPTIONS, refreshAfterReview } from "@/lib/reviews";
 import { ReviewReceipt, ReviewHistory } from "@/components/ReviewHistory";
 import { useReview, ReviewImpact } from "@/components/ReviewImpact";
 import { ConflictWinner, type WinnerChoice } from "@/components/ConflictWinner";
@@ -9,13 +9,13 @@ import {
   patchConflict,
   getConflictDetail,
   listAgents,
+  listDecisionFacets,
   listSupersedesSuggestions,
   confirmSupersedesSuggestion,
   dismissSupersedesSuggestion,
   ApiError,
 } from "@/lib/api";
 import type {
-  ConflictGroup,
   DecisionConflict,
   FalsePositiveLabel,
   SupersedesSuggestion,
@@ -33,14 +33,8 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
-import { formatDate } from "@/lib/utils";
+import { ConflictGroupCard, severityConfig } from "@/components/ConflictGroupCard";
+import { formatDate, truncate } from "@/lib/utils";
 import {
   AlertTriangle,
   ArrowRight,
@@ -50,578 +44,11 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronUp,
-  Eye,
-  GitMerge,
   HelpCircle,
   RefreshCw,
-  Swords,
   XCircle,
 } from "lucide-react";
 import { useState } from "react";
-
-function truncate(text: string, maxLen: number): string {
-  if (text.length <= maxLen) return text;
-  return text.slice(0, maxLen).trimEnd() + "\u2026";
-}
-
-const severityConfig: Record<
-  string,
-  {
-    variant:
-      | "default"
-      | "secondary"
-      | "destructive"
-      | "success"
-      | "warning"
-      | "outline";
-    label: string;
-  }
-> = {
-  critical: { variant: "destructive", label: "Critical" },
-  high: { variant: "warning", label: "High" },
-  medium: { variant: "secondary", label: "Medium" },
-  low: { variant: "outline", label: "Low" },
-};
-
-function SeverityBadge({ severity }: { severity: string | null }) {
-  if (!severity) return null;
-  const cfg = severityConfig[severity] ?? {
-    variant: "secondary" as const,
-    label: severity,
-  };
-  return (
-    <Badge variant={cfg.variant} className="text-xs font-semibold uppercase tracking-wide shrink-0">
-      {cfg.label}
-    </Badge>
-  );
-}
-
-export const FALSE_POSITIVE_LABEL_OPTIONS: {
-  value: FalsePositiveLabel;
-  label: string;
-}[] = [
-  { value: "unrelated_false_positive", label: "Unrelated false positive" },
-  { value: "related_not_contradicting", label: "Related, not contradicting" },
-];
-
-export function ScoringMethodBadge({ method }: { method?: string | null }) {
-  if (!method) return null;
-  if (method === "binding_v1") {
-    return (
-      <Badge
-        variant="default"
-        className="text-[10px] font-medium shrink-0"
-        title="Exact parameter binding conflict (binding_v1)"
-      >
-        Exact binding
-      </Badge>
-    );
-  }
-  if (method === "binding_extracted_v1") {
-    return (
-      <Badge
-        variant="outline"
-        className="text-[10px] font-medium shrink-0 border-indigo-500/30 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300"
-        title="Extracted binding conflict (binding_extracted_v1)"
-      >
-        Extracted binding
-      </Badge>
-    );
-  }
-  if (method.startsWith("llm")) {
-    return (
-      <Badge
-        variant="outline"
-        className="text-[10px] font-medium text-muted-foreground shrink-0"
-        title={`Detected by LLM judge (${method})`}
-      >
-        LLM
-      </Badge>
-    );
-  }
-  return (
-    <Badge
-      variant="outline"
-      className="text-[10px] font-mono text-muted-foreground shrink-0"
-      title={`Scoring method: ${method}`}
-    >
-      {method}
-    </Badge>
-  );
-}
-
-// ── Conflict pair helpers ────────────────────────────────────────────────────
-
-/** Count distinct run IDs across all conflict pairs. */
-function countDistinctTraces(conflicts: DecisionConflict[]): number {
-  const runs = new Set<string>();
-  for (const c of conflicts) {
-    if (c.run_a) runs.add(c.run_a);
-    if (c.run_b) runs.add(c.run_b);
-  }
-  return runs.size;
-}
-
-/** Count distinct decision IDs across all conflict pairs. */
-function countDistinctDecisions(conflicts: DecisionConflict[]): number {
-  const ids = new Set<string>();
-  for (const c of conflicts) {
-    if (c.decision_a_id) ids.add(c.decision_a_id);
-    if (c.decision_b_id) ids.add(c.decision_b_id);
-  }
-  return ids.size;
-}
-
-// ── Conflict pair row ────────────────────────────────────────────────────────
-//
-// Shows one explicit conflict: which exact decision from agent A is paired
-// against which exact decision from agent B. groupAgentA normalises the
-// display so the same agent always appears on the same side regardless of
-// how the conflict was stored internally. repeatedLeft/repeatedRight flag
-// decisions that already appeared in an earlier pair in this group.
-
-function ConflictPairRow({
-  c,
-  groupAgentA,
-  repeatedLeft,
-  repeatedRight,
-  onAdjudicate,
-  onReconcile,
-}: {
-  c: DecisionConflict;
-  groupAgentA: string;
-  repeatedLeft: boolean;
-  repeatedRight: boolean;
-  onAdjudicate: (c: DecisionConflict) => void;
-  onReconcile?: (c: DecisionConflict) => void;
-}) {
-  const [showReasoning, setShowReasoning] = useState(false);
-
-  // Normalise: always show groupAgentA on the left.
-  const flip = c.agent_a !== groupAgentA;
-  const left = {
-    agent: flip ? c.agent_b : c.agent_a,
-    decidedAt: flip ? c.decided_at_b : c.decided_at_a,
-    confidence: flip ? c.confidence_b : c.confidence_a,
-    outcome: flip ? c.outcome_b : c.outcome_a,
-    reasoning: flip ? c.reasoning_b : c.reasoning_a,
-    runId: flip ? c.run_b : c.run_a,
-  };
-  const right = {
-    agent: flip ? c.agent_a : c.agent_b,
-    decidedAt: flip ? c.decided_at_a : c.decided_at_b,
-    confidence: flip ? c.confidence_a : c.confidence_b,
-    outcome: flip ? c.outcome_a : c.outcome_b,
-    reasoning: flip ? c.reasoning_a : c.reasoning_b,
-    runId: flip ? c.run_a : c.run_b,
-  };
-
-  const hasReasoning = !!(left.reasoning || right.reasoning);
-
-  const canAdjudicate = c.status === "open";
-
-  function Side({
-    side,
-    repeated,
-  }: {
-    side: typeof left;
-    repeated: boolean;
-  }) {
-    return (
-      <Link
-        to={`/decisions/${side.runId}`}
-        className={`p-3 block transition-colors hover:bg-muted/50 min-w-0 ${repeated ? "opacity-50" : ""}`}
-      >
-        <div className="flex items-center gap-1.5 mb-1.5 flex-wrap">
-          <Badge variant="outline" className="font-mono text-[10px] shrink-0">
-            {side.agent}
-          </Badge>
-          <span className="text-[10px] text-muted-foreground tabular-nums">
-            {formatDate(side.decidedAt)}
-          </span>
-          {repeated && (
-            <span className="text-[10px] text-muted-foreground italic shrink-0">
-              same as above
-            </span>
-          )}
-          <Badge variant="secondary" className="text-[10px] shrink-0 ml-auto">
-            {(side.confidence * 100).toFixed(0)}%
-          </Badge>
-        </div>
-        <p className={`leading-snug ${repeated ? "text-muted-foreground" : "text-foreground/80"}`}>
-          {truncate(side.outcome, 120)}
-        </p>
-        {showReasoning && side.reasoning && (
-          <p className="mt-1.5 text-[11px] text-muted-foreground leading-snug italic border-l-2 border-muted pl-2">
-            {truncate(side.reasoning, 200)}
-          </p>
-        )}
-      </Link>
-    );
-  }
-
-  return (
-    <div className="rounded border overflow-hidden text-xs">
-      {(c.disputed_question || c.scoring_method) && (
-        <div className="flex items-center justify-between gap-2 border-b px-3 py-1.5 bg-muted/20">
-          {c.disputed_question ? (
-            <p className="flex items-center gap-1.5 text-[11px] font-medium text-foreground/90 min-w-0">
-              <HelpCircle className="h-3 w-3 text-amber-500 shrink-0" />
-              <span className="truncate">{c.disputed_question}</span>
-            </p>
-          ) : (
-            <span />
-          )}
-          <ScoringMethodBadge method={c.scoring_method} />
-        </div>
-      )}
-      <div className="grid grid-cols-[1fr_auto_1fr]">
-        <Side side={left} repeated={repeatedLeft} />
-        <div className="flex items-center justify-center px-2 border-x bg-muted/30">
-          <span className="text-[10px] font-medium text-muted-foreground">vs</span>
-        </div>
-        <Side side={right} repeated={repeatedRight} />
-      </div>
-
-      {(canAdjudicate || hasReasoning) && (
-        <div className="flex justify-between border-t px-3 py-1.5 bg-muted/20">
-          <div>
-            {hasReasoning && (
-              <Button
-                variant="ghost"
-                size="sm"
-                className="h-6 text-[10px]"
-                onClick={() => setShowReasoning(!showReasoning)}
-              >
-                {showReasoning ? (
-                  <ChevronUp className="h-3 w-3 mr-1" />
-                ) : (
-                  <ChevronDown className="h-3 w-3 mr-1" />
-                )}
-                {showReasoning ? "Hide reasoning" : "Show reasoning"}
-              </Button>
-            )}
-          </div>
-          <div className="flex items-center gap-1">
-            <Link to={`/conflicts/${c.id}`} className="inline-flex items-center h-6 px-2 text-[10px] text-muted-foreground hover:text-foreground transition-colors">
-              Details
-            </Link>
-            {canAdjudicate && onReconcile && (
-              <Button
-                variant="ghost"
-                size="sm"
-                className="h-6 text-[10px]"
-                onClick={() => onReconcile(c)}
-              >
-                <GitMerge className="h-3 w-3 mr-1" />
-                Reconcile
-              </Button>
-            )}
-            {canAdjudicate && (
-              <Button
-                variant="ghost"
-                size="sm"
-                className="h-6 text-[10px]"
-                onClick={() => onAdjudicate(c)}
-              >
-                <Eye className="h-3 w-3 mr-1" />
-                Adjudicate this pair
-              </Button>
-            )}
-          </div>
-        </div>
-      )}
-    </div>
-  );
-}
-
-// ── Group card ──────────────────────────────────────────────────────────────
-
-export function ConflictGroupCard({
-  group,
-  onAdjudicate,
-  onReconcile,
-}: {
-  group: ConflictGroup;
-  onAdjudicate: (conflict: DecisionConflict) => void;
-  onReconcile?: (conflict: DecisionConflict) => void;
-}) {
-  const [expanded, setExpanded] = useState(false);
-
-  const rep = group.representative;
-  const openConflicts = group.open_conflicts ?? [];
-  const isSelf = group.conflict_kind === "self_contradiction";
-
-  // Normalise representative pair to match group.agent_a / group.agent_b ordering
-  // so Agent A's outcome and decision ID are never attributed to Agent B.
-  const flipRep = rep ? rep.agent_a !== group.agent_a : false;
-  const alignedRep = rep
-    ? {
-        agentA: flipRep ? rep.agent_b : rep.agent_a,
-        agentB: flipRep ? rep.agent_a : rep.agent_b,
-        outcomeA: flipRep ? rep.outcome_b : rep.outcome_a,
-        outcomeB: flipRep ? rep.outcome_a : rep.outcome_b,
-        decisionAId: flipRep ? rep.decision_b_id : rep.decision_a_id,
-        decisionBId: flipRep ? rep.decision_a_id : rep.decision_b_id,
-        runA: flipRep ? rep.run_b : rep.run_a,
-        runB: flipRep ? rep.run_a : rep.run_b,
-        decidedAtA: flipRep ? rep.decided_at_b : rep.decided_at_a,
-        decidedAtB: flipRep ? rep.decided_at_a : rep.decided_at_b,
-      }
-    : null;
-
-  const traceCount = countDistinctTraces(openConflicts);
-  const decisionCount = countDistinctDecisions(openConflicts);
-
-  const canAdjudicate =
-    rep && rep.status === "open";
-
-  return (
-    <Card>
-      <CardHeader className="pb-3">
-        {/* ── Row 1: severity · agents · topic ── */}
-        <div className="flex items-start justify-between gap-4">
-          <div className="space-y-1.5 min-w-0">
-            <div className="flex items-center gap-2 flex-wrap">
-              {rep?.severity && <SeverityBadge severity={rep.severity} />}
-              <span className="font-semibold text-sm">{group.agent_a}</span>
-              {!isSelf ? (
-                <>
-                  <Swords className="h-3.5 w-3.5 text-muted-foreground/40 shrink-0" />
-                  <span className="font-semibold text-sm">{group.agent_b}</span>
-                </>
-              ) : (
-                <Badge variant="outline" className="text-[10px]">
-                  self
-                </Badge>
-              )}
-              <Badge variant={decisionTypeBadgeVariant(group.decision_type)} className="font-mono text-xs">
-                {group.decision_type}
-              </Badge>
-              <ScoringMethodBadge method={rep?.scoring_method} />
-            </div>
-
-            {/* ── Row 2: counts ── */}
-            <div className="flex items-center gap-3 text-xs text-muted-foreground flex-wrap">
-              {group.open_count > 0 && (
-                <Badge variant="warning" className="text-xs">
-                  {group.open_count} open
-                </Badge>
-              )}
-              {decisionCount > 0 && (
-                <span>
-                  {decisionCount} decision{decisionCount !== 1 ? "s" : ""} in
-                  conflict
-                </span>
-              )}
-              {traceCount > 0 && (
-                <span>
-                  {traceCount} trace{traceCount !== 1 ? "s" : ""}
-                </span>
-              )}
-              <span className="text-muted-foreground/60">
-                Last {formatDate(group.last_detected_at)}
-              </span>
-            </div>
-          </div>
-
-          {/* ── Actions ── */}
-          <div className="flex items-center gap-1 shrink-0">
-            {canAdjudicate && onReconcile && (
-              <Button
-                variant="ghost"
-                size="sm"
-                className="h-7 text-xs"
-                onClick={() => onReconcile(rep)}
-              >
-                <GitMerge className="h-3 w-3 mr-1" />
-                Reconcile
-              </Button>
-            )}
-            {canAdjudicate && (
-              <Button
-                variant="ghost"
-                size="sm"
-                className="h-7 text-xs"
-                onClick={() => onAdjudicate(rep)}
-              >
-                <Eye className="h-3 w-3 mr-1" />
-                Adjudicate
-              </Button>
-            )}
-            <Button
-              variant="ghost"
-              size="sm"
-              className="h-7 w-7 p-0"
-              onClick={() => setExpanded(!expanded)}
-              aria-label={expanded ? "Collapse" : "Expand"}
-            >
-              {expanded ? (
-                <ChevronUp className="h-3.5 w-3.5" />
-              ) : (
-                <ChevronDown className="h-3.5 w-3.5" />
-              )}
-            </Button>
-          </div>
-        </div>
-
-        {/* ── Conflict summary — disputed question & explanation first, outcomes as context ── */}
-        {rep && alignedRep && (rep.disputed_question || rep.explanation || alignedRep.outcomeA || alignedRep.outcomeB) && (
-          <div className="space-y-2 text-xs">
-            {rep.disputed_question && (
-              <p className="flex items-start gap-1.5 text-sm font-medium text-foreground leading-snug">
-                <HelpCircle className="h-3.5 w-3.5 text-amber-500 shrink-0 mt-0.5" />
-                <span>{rep.disputed_question}</span>
-              </p>
-            )}
-            {rep.explanation && (
-              <p className="text-sm text-foreground/80 leading-snug">
-                {truncate(rep.explanation, 220)}
-              </p>
-            )}
-            <div className="space-y-1">
-              {alignedRep.outcomeA && (
-                <div className="flex gap-2 items-start">
-                  <Badge variant="outline" className="font-mono text-[10px] shrink-0 mt-0.5">
-                    {group.agent_a}
-                  </Badge>
-                  <span className="text-muted-foreground leading-snug">
-                    {truncate(alignedRep.outcomeA, 140)}
-                  </span>
-                </div>
-              )}
-              {alignedRep.outcomeB && (
-                <div className="flex gap-2 items-start">
-                  <Badge variant="outline" className="font-mono text-[10px] shrink-0 mt-0.5">
-                    {!isSelf ? group.agent_b : group.agent_a}
-                  </Badge>
-                  <span className="text-muted-foreground leading-snug">
-                    {truncate(alignedRep.outcomeB, 140)}
-                  </span>
-                </div>
-              )}
-            </div>
-          </div>
-        )}
-      </CardHeader>
-
-      {/* ── Expanded: explicit conflict pairs ── */}
-      {expanded && (
-        <CardContent className="pt-0">
-          <div className="border-t pt-4 space-y-3">
-            {openConflicts.length === 0 ? (
-              <div className="space-y-2">
-                <p className="text-xs text-muted-foreground italic">
-                  All conflicts in this group have been resolved.
-                </p>
-                {rep && alignedRep && (
-                  <div className="rounded border overflow-hidden text-xs">
-                    <div className="grid grid-cols-[1fr_auto_1fr]">
-                      <Link
-                        to={`/decisions/${alignedRep.runA ?? alignedRep.decisionAId}`}
-                        className="p-3 block transition-colors hover:bg-muted/50 min-w-0"
-                      >
-                        <div className="flex items-center gap-1.5 mb-1.5 flex-wrap">
-                          <Badge variant="outline" className="font-mono text-[10px] shrink-0">
-                            {alignedRep.agentA}
-                          </Badge>
-                          {alignedRep.decidedAtA && (
-                            <span className="text-[10px] text-muted-foreground tabular-nums">
-                              {formatDate(alignedRep.decidedAtA)}
-                            </span>
-                          )}
-                        </div>
-                        <p className="leading-snug text-foreground/80">
-                          {truncate(alignedRep.outcomeA, 120)}
-                        </p>
-                      </Link>
-                      <div className="flex items-center justify-center px-2 border-x bg-muted/30">
-                        <span className="text-[10px] font-medium text-muted-foreground">vs</span>
-                      </div>
-                      <Link
-                        to={`/decisions/${alignedRep.runB ?? alignedRep.decisionBId}`}
-                        className="p-3 block transition-colors hover:bg-muted/50 min-w-0"
-                      >
-                        <div className="flex items-center gap-1.5 mb-1.5 flex-wrap">
-                          <Badge variant="outline" className="font-mono text-[10px] shrink-0">
-                            {alignedRep.agentB}
-                          </Badge>
-                          {alignedRep.decidedAtB && (
-                            <span className="text-[10px] text-muted-foreground tabular-nums">
-                              {formatDate(alignedRep.decidedAtB)}
-                            </span>
-                          )}
-                        </div>
-                        <p className="leading-snug text-foreground/80">
-                          {truncate(alignedRep.outcomeB, 120)}
-                        </p>
-                      </Link>
-                    </div>
-                    {rep.resolution_note && (
-                      <div className="border-t px-3 py-2 bg-muted/20">
-                        <span className="text-[10px] text-muted-foreground">
-                          <CheckCircle2 className="h-3 w-3 inline mr-1 text-emerald-500" />
-                          {rep.resolution_note}
-                        </span>
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
-            ) : (
-              <>
-                <p className="text-[10px] text-muted-foreground">
-                  {isSelf
-                    ? `${openConflicts.length} self-contradicting decision pair${openConflicts.length !== 1 ? "s" : ""}`
-                    : `${openConflicts.length} conflicting pair${openConflicts.length !== 1 ? "s" : ""} — each row is one specific decision vs one specific decision`}
-                </p>
-                {(() => {
-                  const sorted = [...openConflicts].sort((a, b) => {
-                    const latestA = Math.max(
-                      new Date(a.decided_at_a).getTime(),
-                      new Date(a.decided_at_b).getTime(),
-                    );
-                    const latestB = Math.max(
-                      new Date(b.decided_at_a).getTime(),
-                      new Date(b.decided_at_b).getTime(),
-                    );
-                    return latestB - latestA;
-                  });
-
-                  // Track which decision IDs have already been shown on each
-                  // side so we can mark repeats.
-                  const seenLeft = new Set<string>();
-                  const seenRight = new Set<string>();
-
-                  return sorted.map((c) => {
-                    const flip = c.agent_a !== group.agent_a;
-                    const leftId = flip ? c.decision_b_id : c.decision_a_id;
-                    const rightId = flip ? c.decision_a_id : c.decision_b_id;
-                    const repeatedLeft = seenLeft.has(leftId);
-                    const repeatedRight = seenRight.has(rightId);
-                    seenLeft.add(leftId);
-                    seenRight.add(rightId);
-                    return (
-                      <ConflictPairRow
-                        key={c.id}
-                        c={c}
-                        groupAgentA={group.agent_a}
-                        repeatedLeft={repeatedLeft}
-                        repeatedRight={repeatedRight}
-                        onAdjudicate={onAdjudicate}
-                        onReconcile={onReconcile}
-                      />
-                    );
-                  });
-                })()}
-              </>
-            )}
-          </div>
-        </CardContent>
-      )}
-    </Card>
-  );
-}
 
 // ── Supersedes suggestion card ───────────────────────────────────────────────
 
@@ -648,9 +75,9 @@ function SupersedesSuggestionCard({
     suggestion.decision_type;
 
   return (
-    <Card>
+    <Card className="[overflow-wrap:anywhere]">
       <CardHeader className="pb-3">
-        <div className="flex items-start justify-between gap-4">
+        <div className="flex flex-col sm:flex-row items-start justify-between gap-4">
           <div className="space-y-1.5 min-w-0">
             <div className="flex items-center gap-2 flex-wrap">
               {displayAgent && (
@@ -722,7 +149,7 @@ function SupersedesSuggestionCard({
       </CardHeader>
       <CardContent className="pt-0">
         <div className="rounded border overflow-hidden text-xs">
-          <div className="grid grid-cols-[1fr_auto_1fr]">
+          <div className="grid sm:grid-cols-[1fr_auto_1fr]">
             <div className="p-3 min-w-0">
               <div className="flex items-center justify-between gap-2 mb-1">
                 <span className="text-[10px] font-medium uppercase tracking-wider text-emerald-600 dark:text-emerald-400">
@@ -750,8 +177,8 @@ function SupersedesSuggestionCard({
                 </Link>
               )}
             </div>
-            <div className="flex flex-col items-center justify-center px-2.5 border-x bg-muted/30 gap-0.5">
-              <ArrowRight className="h-3.5 w-3.5 text-muted-foreground" />
+            <div className="flex flex-col items-center justify-center px-2.5 py-1.5 sm:border-x bg-muted/30 gap-0.5">
+              <ArrowRight className="rotate-90 sm:rotate-0 h-3.5 w-3.5 text-muted-foreground" />
               <span className="text-[9px] uppercase tracking-wider text-muted-foreground">
                 supersedes
               </span>
@@ -793,21 +220,64 @@ function SupersedesSuggestionCard({
 // ── Page ────────────────────────────────────────────────────────────────────
 
 const PAGE_SIZE = 25;
-const ALL_AGENTS = "__all__";
-type ConflictsTab = "conflicts" | "supersedes" | "reviews";
+const tabs = [
+  { id: "conflicts", label: "Conflict Groups", short: "Groups" },
+  { id: "supersedes", label: "Supersedes Suggestions", short: "Suggestions" },
+  { id: "reviews", label: "My reviews", short: "My reviews" },
+] as const;
+type ConflictsTab = typeof tabs[number]["id"];
+
+function QueueFilter({ label, value, options, onChange }: {
+  label: string;
+  value: string;
+  options: [string, string][];
+  onChange: (value: string) => void;
+}) {
+  return (
+    <label className="min-w-0 space-y-1 text-xs font-medium text-muted-foreground">
+      <span>{label}</span>
+      <select className="block h-9 w-full truncate rounded-md border bg-background px-2 text-sm font-normal text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+        value={value} onChange={(e) => onChange(e.target.value)}>
+        {value && !options.some(([v]) => v === value) && <option value={value}>{value}</option>}
+        {options.map(([key, name]) => <option key={key} value={key}>{name}</option>)}
+      </select>
+    </label>
+  );
+}
+
+function facetOptions(all: string, values: string[] = []): [string, string][] {
+  return [["", all], ...values.filter(Boolean).map((v): [string, string] => [v, v])];
+}
 
 export default function Conflicts() {
   const queryClient = useQueryClient();
   const [savedBatch, setSavedBatch] = useState<string>();
   const [searchParams, setSearchParams] = useSearchParams();
 
-  const activeTab: ConflictsTab =
-    searchParams.get("tab") === "reviews" ? "reviews" : searchParams.get("tab") === "supersedes" ? "supersedes" : "conflicts";
-  const page = Math.max(1, Number.parseInt(searchParams.get("page") ?? "1", 10) || 1);
-  const agentFilter = searchParams.get("agent") ?? "";
-  // Default to "open" so the page loads showing actionable conflicts.
-  // "all" is an explicit param value; absence of the param means "open".
-  const statusFilter = searchParams.get("status") ?? "open";
+  const activeTab = tabs.find(tab => tab.id === searchParams.get("tab"))?.id ?? "conflicts";
+  const pageParam = Number(searchParams.get("page"));
+  const page = Number.isSafeInteger(pageParam * PAGE_SIZE) && Number.isInteger(pageParam) && pageParam > 0 ? pageParam : 1;
+  const kind = searchParams.get("conflict_kind");
+  const status = searchParams.get("status");
+  const severity = searchParams.get("severity");
+  const filters = {
+    agent_id: searchParams.get("agent") || undefined,
+    project: searchParams.get("project") || undefined,
+    decision_type: searchParams.get("decision_type") || undefined,
+    severity: severity && Object.hasOwn(severityConfig, severity) ? severity : undefined,
+    conflict_kind: kind === "cross_agent" || kind === "self_contradiction" ? kind : undefined,
+    status: status === "all" ? undefined : status === "resolved" || status === "false_positive" ? status : "open",
+  } satisfies NonNullable<Parameters<typeof listConflictGroups>[0]>;
+  const extraCount = [filters.agent_id, filters.project, filters.decision_type, filters.conflict_kind].filter(Boolean).length;
+  const hasFilters = extraCount > 0 || filters.status !== "open" || filters.severity;
+  const [showExtra, setShowExtra] = useState(extraCount > 0);
+
+  const { data: facets } = useQuery({
+    queryKey: ["decision-facets"],
+    queryFn: listDecisionFacets,
+    enabled: activeTab === "conflicts",
+    staleTime: 60_000,
+  });
 
   const { data: agentsData } = useQuery({
     queryKey: ["agents"],
@@ -829,7 +299,6 @@ export default function Conflicts() {
   const [reconcileTarget, setReconcileTarget] =
     useState<DecisionConflict | null>(null);
   const [suggestionError, setSuggestionError] = useState<string | null>(null);
-  const [pendingSuggestionKey, setPendingSuggestionKey] = useState<string | null>(null);
 
   const { data: conflictDetail, isFetching: isLoadingDetail } = useQuery({
     queryKey: ["conflict-detail", adjudicateTarget?.id],
@@ -838,17 +307,17 @@ export default function Conflicts() {
     staleTime: 30_000,
   });
   const recommendation = conflictDetail?.recommendation ?? null;
+  // A live update may close a conflict while its dialog is still open.
+  const alreadyClosed = conflictDetail?.status === "resolved" || conflictDetail?.status === "false_positive";
 
   const { data, isPending, isError, error, refetch } = useQuery({
-    queryKey: ["conflict-groups", page, agentFilter, statusFilter],
+    queryKey: ["conflict-groups", page, filters],
     enabled: activeTab === "conflicts",
     queryFn: () =>
       listConflictGroups({
         limit: PAGE_SIZE,
         offset: (page - 1) * PAGE_SIZE,
-        ...(agentFilter ? { agent_id: agentFilter } : {}),
-        // "all" is the UI sentinel for no filter; don't forward it to the API.
-        ...(statusFilter && statusFilter !== "all" ? { status: statusFilter } : {}),
+        ...filters,
       }),
   });
 
@@ -866,7 +335,7 @@ export default function Conflicts() {
   });
 
   const groups = data?.conflict_groups;
-  const totalPages = data ? Math.ceil(data.total / PAGE_SIZE) : 0;
+  const hasNext = data?.has_more ?? (data?.total != null && page * PAGE_SIZE < data.total);
 
   const review = useReview(adjudicateTarget?.id, adjudicateWinner);
   const adjudicateMutation = useMutation({
@@ -892,10 +361,11 @@ export default function Conflicts() {
       setAdjudicateTarget(null);
       setAdjudicateNote("");
       setAdjudicateWinner(null);
-      setFalsePositiveLabel("related_not_contradicting");
+      setFalsePositiveLabel("unrelated_false_positive");
       setAdjudicateError(null);
     },
     onError: (err) => {
+      if (review.handleStale(err)) return setAdjudicateError(null);
       setAdjudicateError(
         err instanceof ApiError ? err.message : "Failed to update conflict",
       );
@@ -914,10 +384,7 @@ export default function Conflicts() {
         await dismissSupersedesSuggestion(params.decisionId, params.supersededId);
       }
     },
-    onMutate: (params) => {
-      setSuggestionError(null);
-      setPendingSuggestionKey(`${params.decisionId}:${params.supersededId}`);
-    },
+    onMutate: () => setSuggestionError(null),
     onSuccess: () => {
       refreshAfterReview(queryClient, true);
     },
@@ -928,47 +395,24 @@ export default function Conflicts() {
           : "Failed to process supersedes suggestion",
       );
     },
-    onSettled: () => {
-      setPendingSuggestionKey(null);
-    },
   });
 
-  function setTab(nextTab: ConflictsTab) {
-    const params: Record<string, string> = {};
-    if (nextTab !== "conflicts") {
-      params.tab = nextTab;
-    } else {
-      if (agentFilter) params.agent = agentFilter;
-      if (statusFilter !== "open") params.status = statusFilter;
-    }
+  function changeParam(key: string, value: string) {
+    const params = new URLSearchParams(searchParams);
+    if (key !== "page" && key !== "tab") params.delete("page");
+    if (value) params.set(key, value);
+    else params.delete(key);
+    setSearchParams(params);
+  }
+
+  function setTab(tab: ConflictsTab) {
     setSavedBatch(undefined);
-    setSearchParams(params);
+    changeParam("tab", tab === "conflicts" ? "" : tab);
   }
 
-  function selectAgent(value: string) {
-    const agent = value === ALL_AGENTS ? "" : value;
-    const params: Record<string, string> = {};
-    if (agent) params.agent = agent;
-    if (statusFilter) params.status = statusFilter;
-    setSearchParams(params);
-  }
-
-  function setStatus(value: string) {
-    const params: Record<string, string> = {};
-    if (agentFilter) params.agent = agentFilter;
-    // Always write status to the URL so "all" can be distinguished from the
-    // default "open" (absence of the param means open, not all).
-    params.status = value;
-    setSearchParams(params);
-  }
-
-  function goToPage(p: number) {
-    const nextPage = Math.max(1, p);
-    const params: Record<string, string> = {};
-    if (agentFilter) params.agent = agentFilter;
-    if (statusFilter) params.status = statusFilter;
-    if (nextPage > 1) params.page = String(nextPage);
-    setSearchParams(params);
+  function goToPage(next: number) {
+    changeParam("page", next > 1 ? String(next) : "");
+    document.getElementById("queue-start")?.focus();
   }
 
   function openAdjudicateDialog(conflict: DecisionConflict) {
@@ -985,7 +429,7 @@ export default function Conflicts() {
   }
 
   function handleAdjudicate() {
-    if (!adjudicateTarget || !review.ready) return;
+    if (!adjudicateTarget || alreadyClosed || !review.ready) return;
     adjudicateMutation.mutate({
       id: adjudicateTarget.id,
       status: adjudicateStatus,
@@ -998,296 +442,271 @@ export default function Conflicts() {
   }
 
   return (
-    <div className="space-y-8 animate-page">
+    <div className="space-y-3 sm:space-y-5 animate-page">
       <div className="page-header flex items-start justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-semibold">Conflicts</h1>
-          <p className="mt-1 text-sm text-muted-foreground">Contradictions detected between agent decisions</p>
+          <h1 id="queue-start" tabIndex={-1} className="outline-none text-2xl font-semibold">Conflicts</h1>
+          <p className="mt-1 hidden text-sm text-muted-foreground sm:block">Contradictions detected between agent decisions</p>
         </div>
         {activeTab === "conflicts" && data?.total != null && data.total > 0 && (
-          <Badge variant="outline" className="shrink-0 mt-1 text-[11px]">
+          <Badge role="status" variant="outline" className="shrink-0 mt-1 text-xs">
             {data.total} group{data.total !== 1 ? "s" : ""}
           </Badge>
         )}
       </div>
 
-      {/* Tabs */}
-      <div
-        role="tablist"
-        aria-label="Conflict triage views"
-        className="flex flex-wrap items-center gap-1 border-b"
-      >
-        <button
-          type="button"
-          role="tab"
-          aria-label="Conflict Groups"
-          aria-selected={activeTab === "conflicts"}
-          onClick={() => setTab("conflicts")}
-          className={`px-3 py-2 text-sm font-medium border-b-2 -mb-px transition-colors ${
-            activeTab === "conflicts"
-              ? "border-primary text-foreground"
-              : "border-transparent text-muted-foreground hover:text-foreground"
-          }`}
-        >
-          <span className="max-sm:sr-only">Conflict </span>Groups
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-label="Supersedes Suggestions"
-          aria-selected={activeTab === "supersedes"}
-          onClick={() => setTab("supersedes")}
-          className={`inline-flex items-center gap-2 px-3 py-2 text-sm font-medium border-b-2 -mb-px transition-colors ${
-            activeTab === "supersedes"
-              ? "border-primary text-foreground"
-              : "border-transparent text-muted-foreground hover:text-foreground"
-          }`}
-        >
-          <span className="max-sm:sr-only">Supersedes </span>Suggestions
-          {supersedesSuggestions.length > 0 && (
-            <Badge variant="warning" className="text-[10px] px-1.5 py-0">
-              {supersedesSuggestions.length}
-            </Badge>
-          )}
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === "reviews"}
-          onClick={() => setTab("reviews")}
-          className="border-b-2 border-transparent px-3 py-2 -mb-px text-sm font-medium text-muted-foreground hover:text-foreground aria-selected:border-primary aria-selected:text-foreground"
-        >
-          My reviews
-        </button>
+      <div role="tablist" aria-label="Conflict triage views" className="flex flex-wrap items-center border-b">
+        {tabs.map(({ id, label, short }, index) => (
+          <button key={id} id={`tab-${id}`} type="button" role="tab" aria-controls="triage-panel"
+            aria-selected={activeTab === id} tabIndex={activeTab === id ? 0 : -1} aria-label={label}
+            onClick={() => setTab(id)}
+            onKeyDown={(event) => {
+              let target = index;
+              switch (event.key) {
+                case "ArrowLeft": target = (index + tabs.length - 1) % tabs.length; break;
+                case "ArrowRight": target = (index + 1) % tabs.length; break;
+                case "Home": target = 0; break;
+                case "End": target = tabs.length - 1; break;
+                default: return;
+              }
+              event.preventDefault();
+              const next = tabs[target]!.id;
+              document.getElementById(`tab-${next}`)?.focus();
+              setTab(next);
+            }}
+            className="inline-flex flex-1 items-center justify-center gap-1 whitespace-nowrap border-b-2 border-transparent px-1 py-2 -mb-px text-xs font-medium text-muted-foreground hover:text-foreground aria-selected:border-primary aria-selected:text-foreground sm:flex-none sm:px-3 sm:text-sm">
+            <span className="sm:hidden">{short}</span><span className="hidden sm:inline">{label}</span>
+            {id === "supersedes" && supersedesSuggestions.length > 0 && (
+              <Badge variant="warning" className="px-1.5 py-0 text-xs">{supersedesSuggestions.length}</Badge>
+            )}
+          </button>
+        ))}
       </div>
 
-      {activeTab !== "reviews" && <ReviewReceipt batch={savedBatch} />}
-      {activeTab === "reviews" ? <ReviewHistory /> : activeTab === "supersedes" ? (
-        <div role="tabpanel" aria-label="Supersedes Suggestions" className="space-y-4">
-          {suggestionError && (
-            <p role="alert" className="text-sm text-destructive">
-              {suggestionError}
-            </p>
-          )}
-          {isSuggestionsPending ? (
-            <div className="space-y-3">
-              {Array.from({ length: 3 }).map((_, i) => (
-                <Skeleton key={i} className="h-28 w-full" />
-              ))}
-            </div>
-          ) : isSuggestionsError ? (
-            <div role="alert" className="flex flex-col items-center py-14 text-center">
-              <AlertTriangle className="h-10 w-10 text-destructive/60 mb-3" />
-              <p className="text-sm font-medium text-foreground">
-                Failed to load supersedes suggestions
+      <div id="triage-panel" role="tabpanel" aria-labelledby={`tab-${activeTab}`} className="space-y-4">
+        {activeTab !== "reviews" && <ReviewReceipt batch={savedBatch} />}
+        {activeTab === "reviews" ? <ReviewHistory /> : activeTab === "supersedes" ? (
+          <div className="space-y-4">
+            {suggestionError && (
+              <p role="alert" className="text-sm text-destructive">
+                {suggestionError}
               </p>
-              <p className="text-xs text-muted-foreground mt-1 max-w-md">
-                {suggestionsError instanceof Error
-                  ? suggestionsError.message
-                  : "An unexpected error occurred."}
-              </p>
-              <Button
-                variant="outline"
-                size="sm"
-                className="mt-4"
-                onClick={() => refetchSuggestions()}
-              >
-                <RefreshCw className="h-3.5 w-3.5 mr-1.5" />
-                Retry
-              </Button>
+            )}
+            {isSuggestionsPending ? (
+              <div className="space-y-3">
+                {Array.from({ length: 3 }).map((_, i) => (
+                  <Skeleton key={i} className="h-28 w-full" />
+                ))}
+              </div>
+            ) : isSuggestionsError ? (
+              <div role="alert" className="flex flex-col items-center py-14 text-center">
+                <AlertTriangle className="h-10 w-10 text-destructive/60 mb-3" />
+                <p className="text-sm font-medium text-foreground">
+                  Failed to load supersedes suggestions
+                </p>
+                <p className="text-xs text-muted-foreground mt-1 max-w-md">
+                  {suggestionsError instanceof Error
+                    ? suggestionsError.message
+                    : "An unexpected error occurred."}
+                </p>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="mt-4"
+                  onClick={() => refetchSuggestions()}
+                >
+                  <RefreshCw className="h-3.5 w-3.5 mr-1.5" />
+                  Retry
+                </Button>
+              </div>
+            ) : supersedesSuggestions.length === 0 ? (
+              <div className="flex flex-col items-center py-14 text-center">
+                <CheckCircle2 className="h-10 w-10 text-emerald-500/30 mb-3" />
+                <p className="text-sm font-medium text-muted-foreground">
+                  No pending supersedes suggestions
+                </p>
+                <p className="text-xs text-muted-foreground/60 mt-1 max-w-md">
+                  When the detector identifies a newer decision refining an older one, suggestions appear here for confirmation.
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {supersedesSuggestions.map((suggestion) => {
+                  const decisionId =
+                    suggestion.superseding_id || suggestion.decision_id || "";
+                  const rowKey = `${decisionId}:${suggestion.superseded_id}`;
+                  return (
+                    <SupersedesSuggestionCard
+                      key={rowKey}
+                      suggestion={suggestion}
+                      isBusy={suggestionActionMutation.isPending}
+                      onConfirm={(dId, sId) =>
+                        suggestionActionMutation.mutate({
+                          action: "confirm",
+                          decisionId: dId,
+                          supersededId: sId,
+                        })
+                      }
+                      onDismiss={(dId, sId) =>
+                        suggestionActionMutation.mutate({
+                          action: "dismiss",
+                          decisionId: dId,
+                          supersededId: sId,
+                        })
+                      }
+                    />
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        ) : (
+          <>
+            <div className="grid grid-cols-2 gap-x-3 gap-y-2 sm:grid-cols-3 xl:grid-cols-6">
+              <QueueFilter label="Status" value={filters.status ?? "all"}
+                options={[["open", "Open"], ["resolved", "Resolved"], ["false_positive", "False positive"], ["all", "All statuses"]]}
+                onChange={v => changeParam("status", v === "open" ? "" : v)} />
+              <QueueFilter label="Severity" value={filters.severity ?? ""}
+                options={[["", "All severities"], ...Object.entries(severityConfig).map(([k, v]): [string, string] => [k, v.label])]}
+                onChange={v => changeParam("severity", v)} />
+              <div className={`col-span-full flex items-center sm:order-last justify-between ${hasFilters ? "" : "sm:hidden"}`}>
+                <Button variant="ghost" size="sm" className="sm:hidden" aria-expanded={showExtra}
+                  aria-controls="extra-filters" onClick={() => setShowExtra(!showExtra)}>
+                  {showExtra ? <ChevronUp className="size-4" /> : <ChevronDown className="size-4" />}
+                  {showExtra ? "Fewer filters" : "More filters"}{extraCount ? ` (${extraCount})` : ""}
+                </Button>
+                {hasFilters && (
+                  <Button variant="ghost" size="sm" className="sm:ml-auto" onClick={() => setSearchParams({})}>
+                    Clear filters
+                  </Button>
+                )}
+              </div>
+              <div id="extra-filters" className={showExtra ? "contents" : "hidden sm:contents"}>
+                <QueueFilter label="Project" value={filters.project ?? ""}
+                  options={facetOptions("All projects", facets?.projects)}
+                  onChange={v => changeParam("project", v)} />
+                <QueueFilter label="Agent" value={filters.agent_id ?? ""}
+                  options={facetOptions("All agents", agentsData?.map(a => a.agent_id))}
+                  onChange={v => changeParam("agent", v)} />
+                <QueueFilter label="Decision type" value={filters.decision_type ?? ""}
+                  options={facetOptions("All types", facets?.types)}
+                  onChange={v => changeParam("decision_type", v)} />
+                <QueueFilter label="Conflict kind" value={filters.conflict_kind ?? ""}
+                  options={[["", "All kinds"], ["cross_agent", "Cross-agent"], ["self_contradiction", "Same agent"]]}
+                  onChange={v => changeParam("conflict_kind", v)} />
+              </div>
             </div>
-          ) : supersedesSuggestions.length === 0 ? (
-            <div className="flex flex-col items-center py-14 text-center">
-              <CheckCircle2 className="h-10 w-10 text-emerald-500/30 mb-3" />
-              <p className="text-sm font-medium text-muted-foreground">
-                No pending supersedes suggestions
-              </p>
-              <p className="text-xs text-muted-foreground/60 mt-1 max-w-md">
-                When the detector identifies a newer decision refining an older one, suggestions appear here for confirmation.
-              </p>
-            </div>
-          ) : (
-            <div className="space-y-3">
-              {supersedesSuggestions.map((suggestion) => {
-                const decisionId =
-                  suggestion.superseding_id || suggestion.decision_id || "";
-                const rowKey = `${decisionId}:${suggestion.superseded_id}`;
-                return (
-                  <SupersedesSuggestionCard
-                    key={rowKey}
-                    suggestion={suggestion}
-                    isBusy={
-                      suggestionActionMutation.isPending &&
-                      pendingSuggestionKey === rowKey
-                    }
-                    onConfirm={(dId, sId) =>
-                      suggestionActionMutation.mutate({
-                        action: "confirm",
-                        decisionId: dId,
-                        supersededId: sId,
-                      })
-                    }
-                    onDismiss={(dId, sId) =>
-                      suggestionActionMutation.mutate({
-                        action: "dismiss",
-                        decisionId: dId,
-                        supersededId: sId,
-                      })
-                    }
-                  />
-                );
-              })}
-            </div>
-          )}
-        </div>
-      ) : (
-        <>
 
-      {/* Filters */}
-      <div className="flex flex-wrap items-end gap-3">
-        <div className="space-y-1">
-          <label className="text-xs text-muted-foreground">Agent</label>
-          <Select value={agentFilter || ALL_AGENTS} onValueChange={selectAgent}>
-            <SelectTrigger className="w-44">
-              <SelectValue placeholder="All agents" />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value={ALL_AGENTS}>All agents</SelectItem>
-              {agentsData?.map((a) => (
-                <SelectItem key={a.agent_id} value={a.agent_id}>
-                  {a.agent_id}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        </div>
-        <div className="space-y-1">
-          <label className="text-xs text-muted-foreground">Status</label>
-          <Select value={statusFilter || "all"} onValueChange={setStatus}>
-            <SelectTrigger className="w-40">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="open">Open</SelectItem>
-              <SelectItem value="resolved">Resolved</SelectItem>
-              <SelectItem value="false_positive">False Positive</SelectItem>
-              <SelectItem value="all">All statuses</SelectItem>
-            </SelectContent>
-          </Select>
-        </div>
-        {(agentFilter || statusFilter !== "open") && (
-          <Button
-            variant="ghost"
-            size="sm"
-            className="self-end"
-            onClick={() => setSearchParams({})}
-          >
-            Clear
-          </Button>
+            {isPending ? (
+              <div className="space-y-4">
+                {Array.from({ length: 3 }).map((_, i) => (
+                  <Skeleton key={i} className="h-32 w-full" />
+                ))}
+              </div>
+            ) : isError ? (
+              <div role="alert" className="flex flex-col items-center py-14 text-center">
+                <div className="relative mb-4">
+                  <div className="absolute inset-0 rounded-full blur-xl bg-destructive/10" />
+                  <AlertTriangle className="relative h-10 w-10 text-destructive/60" />
+                </div>
+                <p className="text-sm font-medium text-foreground">
+                  Failed to load conflicts
+                </p>
+                <p className="text-xs text-muted-foreground mt-1 max-w-md">
+                  {error instanceof Error
+                    ? error.message
+                    : "An unexpected error occurred while fetching conflicts."}
+                </p>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="mt-4"
+                  onClick={() => refetch()}
+                >
+                  <RefreshCw className="h-3.5 w-3.5 mr-1.5" />
+                  Retry
+                </Button>
+              </div>
+            ) : !groups?.length && (page > 1 || hasNext) ? (
+              <div className="space-y-3 py-14 text-center text-sm">
+                <p>No conflicts remain on this page.</p>
+                <div className="flex flex-wrap justify-center gap-2">
+                  {page > 1 && <Button variant="outline" onClick={() => goToPage(1)}>Back to first page</Button>}
+                  {hasNext && <Button variant="outline" onClick={() => goToPage(page + 1)}>Next page</Button>}
+                </div>
+              </div>
+            ) : !groups?.length ? (
+              <div className="flex flex-col items-center py-14 text-center">
+                <div className="relative mb-4">
+                  <div className={`absolute inset-0 rounded-full blur-xl ${hasFilters ? "bg-primary/8" : "bg-emerald-500/10"}`} />
+                  <AlertTriangle className={`relative h-10 w-10 ${hasFilters ? "text-primary/25" : "text-emerald-500/30"}`} />
+                </div>
+                <p className="text-sm font-medium text-muted-foreground">
+                  {hasFilters
+                    ? "No conflicts match the current filters"
+                    : "No open conflicts"}
+                </p>
+                <p className="text-xs text-muted-foreground mt-1">
+                  {hasFilters
+                    ? "Try adjusting your filters."
+                    : "No detected conflicts are waiting for review."}
+                </p>
+              </div>
+            ) : (
+              <>
+                <div className="space-y-3">
+                  {groups.map((group) => (
+                    <div key={group.id} className="animate-list-item">
+                      <ConflictGroupCard
+                        group={group}
+                        onAdjudicate={openAdjudicateDialog}
+                        onReconcile={openReconcileDialog}
+                      />
+                    </div>
+                  ))}
+                </div>
+
+                {data && (page > 1 || hasNext) && (
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-sm text-muted-foreground">
+                      {data.total == null ? `Page ${page}` : (
+                        <>Showing {(page - 1) * PAGE_SIZE + 1}&ndash;{(page - 1) * PAGE_SIZE + groups.length} of {data.total.toLocaleString()}</>
+                      )}
+                    </p>
+                    <div className="flex gap-2">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={page <= 1}
+                        onClick={() => goToPage(page - 1)}
+                      >
+                        <ChevronLeft className="h-4 w-4" />
+                        Prev
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={!hasNext}
+                        onClick={() => goToPage(page + 1)}
+                      >
+                        Next
+                        <ChevronRight className="h-4 w-4" />
+                      </Button>
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
+          </>
         )}
       </div>
-
-      {isPending ? (
-        <div className="space-y-4">
-          {Array.from({ length: 3 }).map((_, i) => (
-            <Skeleton key={i} className="h-32 w-full" />
-          ))}
-        </div>
-      ) : isError ? (
-        <div role="alert" className="flex flex-col items-center py-14 text-center">
-          <div className="relative mb-4">
-            <div className="absolute inset-0 rounded-full blur-xl bg-destructive/10" />
-            <AlertTriangle className="relative h-10 w-10 text-destructive/60" />
-          </div>
-          <p className="text-sm font-medium text-foreground">
-            Failed to load conflicts
-          </p>
-          <p className="text-xs text-muted-foreground mt-1 max-w-md">
-            {error instanceof Error
-              ? error.message
-              : "An unexpected error occurred while fetching conflicts."}
-          </p>
-          <Button
-            variant="outline"
-            size="sm"
-            className="mt-4"
-            onClick={() => refetch()}
-          >
-            <RefreshCw className="h-3.5 w-3.5 mr-1.5" />
-            Retry
-          </Button>
-        </div>
-      ) : !groups?.length ? (
-        <div className="flex flex-col items-center py-14 text-center">
-          <div className="relative mb-4">
-            <div className={`absolute inset-0 rounded-full blur-xl ${agentFilter || statusFilter !== "open" ? "bg-primary/8" : "bg-emerald-500/10"}`} />
-            <AlertTriangle className={`relative h-10 w-10 ${agentFilter || statusFilter !== "open" ? "text-primary/25" : "text-emerald-500/30"}`} />
-          </div>
-          <p className="text-sm font-medium text-muted-foreground">
-            {agentFilter || statusFilter !== "open"
-              ? "No conflicts match the current filters"
-              : "No open conflicts"}
-          </p>
-          <p className="text-xs text-muted-foreground/50 mt-1">
-            {agentFilter || statusFilter !== "open"
-              ? "Try adjusting your filters."
-              : "No detected conflicts are waiting for review."}
-          </p>
-        </div>
-      ) : (
-        <>
-          <div className="space-y-3">
-            {groups.map((group) => (
-              <div key={group.id} className="animate-list-item">
-                <ConflictGroupCard
-                  group={group}
-                  onAdjudicate={openAdjudicateDialog}
-                  onReconcile={openReconcileDialog}
-                />
-              </div>
-            ))}
-          </div>
-
-          {data && data.total > PAGE_SIZE && (
-            <div className="flex items-center justify-between">
-              <p className="text-sm text-muted-foreground">
-                Showing {(page - 1) * PAGE_SIZE + 1}&ndash;
-                {Math.min(page * PAGE_SIZE, data.total)} of{" "}
-                {data.total.toLocaleString()}
-              </p>
-              <div className="flex gap-2">
-                <Button
-                  variant="outline"
-                  size="sm"
-                  disabled={page <= 1}
-                  onClick={() => goToPage(page - 1)}
-                >
-                  <ChevronLeft className="h-4 w-4" />
-                  Prev
-                </Button>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  disabled={page >= totalPages}
-                  onClick={() => goToPage(page + 1)}
-                >
-                  Next
-                  <ChevronRight className="h-4 w-4" />
-                </Button>
-              </div>
-            </div>
-          )}
-        </>
-      )}
-        </>
-      )}
 
       {/* Adjudication dialog */}
       <Dialog
         open={adjudicateTarget !== null}
-        onOpenChange={(open) => !open && setAdjudicateTarget(null)}
+        onOpenChange={(open) => !open && !adjudicateMutation.isPending && setAdjudicateTarget(null)}
       >
-        <DialogContent>
+        <DialogContent className="[overflow-wrap:anywhere]">
           <DialogHeader>
             <DialogTitle>Adjudicate Conflict</DialogTitle>
             <DialogDescription>
@@ -1302,7 +721,7 @@ export default function Conflicts() {
               on <strong>{adjudicateTarget?.decision_type}</strong>.
             </DialogDescription>
           </DialogHeader>
-          <div className="space-y-4 py-2">
+          <fieldset disabled={adjudicateMutation.isPending} className="min-w-0 space-y-4 py-2">
             {/* Disputed question */}
             {adjudicateTarget?.disputed_question && (
               <div className="rounded-md border bg-amber-500/5 border-amber-500/20 p-3 flex items-start gap-2">
@@ -1320,38 +739,30 @@ export default function Conflicts() {
                 <Skeleton className="h-3 w-full" />
               </div>
             )}
-            {/* Reasoning context */}
-            {adjudicateTarget &&
-              (adjudicateTarget.reasoning_a || adjudicateTarget.reasoning_b) && (
-                <div className="rounded-md border p-3 space-y-2">
-                  <span className="text-xs font-medium text-muted-foreground">Reasoning context</span>
-                  {adjudicateTarget.reasoning_a && (
-                    <div>
-                      <Badge variant="outline" className="font-mono text-[10px] mb-1">
-                        {adjudicateTarget.agent_a}
-                      </Badge>
-                      <p className="text-xs text-muted-foreground italic leading-snug border-l-2 border-muted pl-2">
-                        {truncate(adjudicateTarget.reasoning_a, 300)}
-                      </p>
+            {adjudicateTarget && (adjudicateTarget.reasoning_a || adjudicateTarget.reasoning_b
+              || adjudicateTarget.claim_text_a || adjudicateTarget.claim_text_b) && (
+              <details className="space-y-2 rounded-md border p-3 text-sm">
+                <summary className="cursor-pointer font-medium">Claims and reasoning</summary>
+                {(["a", "b"] as const).map(side => {
+                  const claim = adjudicateTarget[`claim_text_${side}`];
+                  const reasoning = adjudicateTarget[`reasoning_${side}`];
+                  if (!claim && !reasoning) return null;
+                  return (
+                    <div key={side} className="space-y-1 border-t pt-2">
+                      <p className="text-xs font-semibold">Side {side.toUpperCase()} · {adjudicateTarget[`agent_${side}`]}</p>
+                      {claim && <blockquote className="whitespace-pre-wrap border-l-2 border-primary/50 pl-2">{claim}</blockquote>}
+                      {reasoning && <p className="whitespace-pre-wrap text-muted-foreground">{reasoning}</p>}
                     </div>
-                  )}
-                  {adjudicateTarget.reasoning_b && (
-                    <div>
-                      <Badge variant="outline" className="font-mono text-[10px] mb-1">
-                        {adjudicateTarget.agent_b}
-                      </Badge>
-                      <p className="text-xs text-muted-foreground italic leading-snug border-l-2 border-muted pl-2">
-                        {truncate(adjudicateTarget.reasoning_b, 300)}
-                      </p>
-                    </div>
-                  )}
-                </div>
-              )}
+                  );
+                })}
+              </details>
+            )}
 
-            <div className="space-y-2">
-              <label className="text-sm font-medium">Action</label>
-              <div className="flex gap-2">
+            <fieldset className="min-w-0 space-y-2">
+              <legend className="text-sm font-medium">Action</legend>
+              <div className="flex flex-wrap gap-2">
                 <Button
+                  aria-pressed={adjudicateStatus === "resolved"}
                   variant={
                     adjudicateStatus === "resolved" ? "default" : "outline"
                   }
@@ -1362,6 +773,7 @@ export default function Conflicts() {
                   Resolve
                 </Button>
                 <Button
+                  aria-pressed={adjudicateStatus === "false_positive"}
                   variant={
                     adjudicateStatus === "false_positive" ? "default" : "outline"
                   }
@@ -1375,7 +787,7 @@ export default function Conflicts() {
                   False Positive
                 </Button>
               </div>
-            </div>
+            </fieldset>
             {adjudicateStatus === "resolved" && adjudicateTarget && (
               <ConflictWinner
                 conflict={adjudicateTarget}
@@ -1384,7 +796,7 @@ export default function Conflicts() {
                 onChange={setAdjudicateWinner}
               />
             )}
-            <ReviewImpact review={review} />
+            {!alreadyClosed && <ReviewImpact review={review} />}
             {adjudicateStatus === "false_positive" && (
               <div className="space-y-2">
                 <label
@@ -1419,20 +831,26 @@ export default function Conflicts() {
                 onChange={(e) => setAdjudicateNote(e.target.value)}
               />
             </div>
-            {adjudicateError && (
+            {alreadyClosed && (
+              <p role="alert" className="text-sm text-destructive">
+                This conflict has already been reviewed. Close the dialog to return to the queue.
+              </p>
+            )}
+            {!alreadyClosed && adjudicateError && (
               <p role="alert" className="text-sm text-destructive">{adjudicateError}</p>
             )}
-          </div>
+          </fieldset>
           <DialogFooter>
             <Button
               variant="outline"
+              disabled={adjudicateMutation.isPending}
               onClick={() => setAdjudicateTarget(null)}
             >
-              Cancel
+              {alreadyClosed ? "Close" : "Cancel"}
             </Button>
             <Button
               onClick={handleAdjudicate}
-              disabled={adjudicateMutation.isPending || !review.ready}
+              disabled={adjudicateMutation.isPending || alreadyClosed || !review.ready}
             >
               <Check className="h-4 w-4 mr-1.5" />
               {adjudicateMutation.isPending ? "Saving\u2026" : "Save"}

@@ -1,8 +1,8 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowUpRight, Check, Layers, RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { previewResolution, type ReviewInput } from "@/lib/api";
+import { ApiError, previewResolution, type ReviewInput } from "@/lib/api";
 import type { WinnerChoice } from "./ConflictWinner";
 
 // Measure only the current review. Hidden tabs, focus loss and more than
@@ -37,46 +37,81 @@ export function useReview(id: string | undefined, winner: WinnerChoice | null, r
   const time = useActiveTime(id);
   const scope = replace ? "replace" : winner?.cascade ? winner.winning_decision_id : null;
   const enabled = Boolean(id && scope);
+  const [recovery, setRecovery] = useState<"stale" | "review">();
+  useEffect(() => setRecovery(undefined), [id, scope]);
   const query = useQuery({
     queryKey: ["resolution-preview", id, scope],
     queryFn: () => previewResolution(id!, replace ? undefined : winner!.winning_decision_id),
     enabled,
     retry: false,
+    // A background resync must not replace the preview the user reviewed.
+    staleTime: "static",
     gcTime: 0,
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
   });
-  const ready = !enabled || (Boolean(query.data?.token) && !query.isFetching && !query.isError);
-  function input(): ReviewInput {
-    return { active_ms: time.current(), ...(enabled ? { preview_token: query.data?.token } : {}) };
+  // A rejected token must never be reused after a retry or a failed refresh.
+  // Leave the surrounding draft intact while the reviewer checks the changes.
+  function handleStale(error: unknown) {
+    if (!enabled || !(error instanceof ApiError) || error.status !== 409) return false;
+    setRecovery("stale");
+    return true;
   }
-  return { enabled, query, ready, input, replace };
+  function refresh() {
+    if (recovery === "stale") setRecovery("review");
+    void query.refetch();
+  }
+  const ready = !enabled || (!recovery && Boolean(query.data?.token) && !query.isFetching && !query.isError);
+  function input(): ReviewInput {
+    return { active_ms: time.current(), ...(enabled && ready ? { preview_token: query.data?.token } : {}) };
+  }
+  return { enabled, query, ready, input, replace, recovery, handleStale, refresh, acknowledge: () => setRecovery(undefined) };
 }
 
 export function ReviewImpact({ review }: { review: ReturnType<typeof useReview> }) {
-  const { query, enabled, replace } = review;
+  const { query, enabled, replace, recovery, refresh } = review;
+  const notice = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (recovery && !query.isFetching) notice.current?.focus();
+  }, [recovery, query.isFetching]);
   if (!enabled) return null;
+  if (recovery === "stale") {
+    return (
+      <div ref={notice} tabIndex={-1} role="alert" className="space-y-2 rounded-md border border-amber-500/50 bg-amber-500/10 p-3 text-sm">
+        <p className="font-medium">The conflict or its impact changed. Nothing was saved.</p>
+        <p>Your draft is still here. Refresh to check which conflicts would close.</p>
+        <Button type="button" size="sm" variant="outline" onClick={refresh}>
+          <RefreshCw className="size-4" /> Refresh preview
+        </Button>
+      </div>
+    );
+  }
   if (query.isFetching) {
     return <p role="status" className="animate-pulse text-sm text-muted-foreground">Checking affected conflicts…</p>;
   }
   if (query.error || !query.data?.token) {
     return (
-      <div role="alert" className="flex items-center justify-between gap-3 rounded-md border border-destructive/40 p-3 text-xs">
+      <div ref={notice} tabIndex={-1} role="alert" className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-destructive/40 p-3 text-xs">
         <p>{query.error?.message ?? "Impact preview unavailable. Refresh before saving."}</p>
-        <Button size="sm" type="button" variant="outline" onClick={() => void query.refetch()}>Retry</Button>
+        <Button size="sm" type="button" variant="outline" onClick={refresh}>Retry</Button>
       </div>
     );
   }
-  const rows = query.data.related;
+  const rows = query.data.related ?? [];
   return (
-    <section aria-label="Resolution impact" className="overflow-hidden rounded-lg border border-amber-500/40 text-xs">
+    <section aria-label="Resolution impact" className="overflow-hidden rounded-lg border border-amber-500/40 text-xs [overflow-wrap:anywhere]">
+      {recovery === "review" && (
+        <div ref={notice} tabIndex={-1} role="status" className="bg-amber-500/10 px-3 pt-3 text-sm font-medium">
+          Check the updated preview before saving.
+        </div>
+      )}
       <header className="flex items-center gap-2 bg-amber-500/10 px-3 py-2">
         <Layers className="size-4 shrink-0 text-amber-600 dark:text-amber-400" />
         <strong aria-live="polite" className="flex-1">
           {rows.length === 0 ? "Only this conflict will close" :
             `This conflict and ${rows.length} more will close`}
         </strong>
-        <Button variant="ghost" type="button" size="sm" onClick={() => void query.refetch()}>
+        <Button variant="ghost" type="button" size="sm" onClick={refresh}>
           <RefreshCw className="size-3" /> Refresh
         </Button>
       </header>
@@ -96,8 +131,8 @@ export function ReviewImpact({ review }: { review: ReturnType<typeof useReview> 
               const similarity = row[`similarity_${side}`];
               return (
                 <div key={side} className={`space-y-1 rounded-md px-2.5 py-2 ${selected ? "bg-emerald-500/10" : "bg-muted/50"}`}>
-                  <div className="flex items-center gap-2">
-                    <span className="truncate font-mono">{row[`agent_${side}`]}</span>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-mono">{row[`agent_${side}`]}</span>
                     {selected && <span className="flex shrink-0 items-center gap-1 font-medium text-emerald-700 dark:text-emerald-300"><Check className="size-3" /> Proposed winner</span>}
                     {similarity != null && <span className="ml-auto tabular-nums">{(similarity * 100).toFixed(1)}%</span>}
                   </div>
@@ -108,6 +143,13 @@ export function ReviewImpact({ review }: { review: ReturnType<typeof useReview> 
           </li>
         ))}
       </ol>
+      {recovery === "review" && (
+        <div className="border-t p-3">
+          <Button type="button" size="sm" variant="outline" onClick={review.acknowledge}>
+            I reviewed the changes
+          </Button>
+        </div>
+      )}
     </section>
   );
 }

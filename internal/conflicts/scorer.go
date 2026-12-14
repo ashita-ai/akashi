@@ -11,6 +11,7 @@ import (
 	"hash/fnv"
 	"log/slog"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -546,11 +547,14 @@ func (s *Scorer) scoreForDecision(ctx context.Context, decisionID, orgID uuid.UU
 
 	// Build a set of revision chain IDs to exclude. Intentional revisions
 	// (via supersedes_id) are corrections, not conflicts.
-	revisionChain := make(map[uuid.UUID]bool)
-	if chainIDs, err := s.db.GetRevisionChainIDs(ctx, decisionID, orgID); err == nil {
-		for _, id := range chainIDs {
-			revisionChain[id] = true
-		}
+	chainIDs, err := s.db.GetRevisionChainIDs(ctx, decisionID, orgID)
+	if err != nil {
+		s.logger.Warn("conflict scorer: revision chain lookup failed", "decision_id", decisionID, "error", err)
+		return false // Let backfill retry rather than judge an intentional revision.
+	}
+	revisionChain := make(map[uuid.UUID]bool, len(chainIDs))
+	for _, id := range chainIDs {
+		revisionChain[id] = true
 	}
 
 	_, isNoop := s.validator.(NoopValidator)
@@ -567,7 +571,10 @@ func (s *Scorer) scoreForDecision(ctx context.Context, decisionID, orgID uuid.UU
 	examined := 0
 	survivors := make([]candidateToValidate, 0, len(scored))
 	for _, sc := range scored {
-		directToScorer := hasScorer && sc.topicSim >= s.decisionTopicSimFloor
+		// Embeddings can miss a flipped polarity or a changed literal.
+		// Send exact opposites to the judge without declaring a conflict.
+		directToScorer := hasScorer && (sc.topicSim >= s.decisionTopicSimFloor ||
+			d.DecisionType == sc.cand.DecisionType && explicitlyOppose(d.Outcome, sc.cand.Outcome))
 
 		// Early exit: if significance is below the early-exit floor AND this
 		// candidate does not qualify for the directToScorer bypass, skip it.
@@ -733,9 +740,9 @@ func (s *Scorer) fetchCandidatesWithStore(
 		linked, err := store.LinkedProjects(ctx, orgID, *d.Project, "conflict_scope")
 		if err != nil {
 			s.logger.Warn("conflict scorer: linked projects lookup failed", "decision_id", decisionID, "error", err)
-		} else {
-			projects = append(projects, linked...)
+			return nil, false // Let the sweep retry discovery with complete scope.
 		}
+		projects = append(projects, linked...)
 	}
 
 	qdrantResults, err := s.finder.FindSimilar(ctx, orgID, d.Embedding.Slice(), decisionID, projects, s.candidateLimit)
@@ -799,6 +806,12 @@ func (s *Scorer) fetchCandidatesWithStore(
 		}
 		cand, ok := candidateMap[r.DecisionID]
 		if !ok {
+			continue
+		}
+		// ANN payloads may still name the old project after reassignment.
+		// Recheck the current SQL row before exposing it to a judge.
+		project := derefString(cand.Project)
+		if len(projects) == 0 && project != "" || len(projects) > 0 && !slices.Contains(projects, project) {
 			continue
 		}
 		cand.Embedding = &embs[0]

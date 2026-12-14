@@ -331,7 +331,11 @@ func (h *Handlers) buildTraceAgentContext(
 			return hasProjects
 		},
 		func() []string {
-			projects, err := h.db.DistinctProjects(r.Context(), orgID)
+			granted, err := authz.LoadGrantedSet(r.Context(), h.db, claims, nil)
+			if err != nil {
+				return nil
+			}
+			projects, err := h.db.DistinctProjects(r.Context(), orgID, granted)
 			if err != nil {
 				h.logger.Warn("distinct projects lookup failed (suggestions suppressed)", "error", err)
 				return nil
@@ -941,7 +945,7 @@ func (h *Handlers) HandleDecisionTimeline(w http.ResponseWriter, r *http.Request
 	}()
 	go func() {
 		defer wg.Done()
-		projects, projErr = h.db.DistinctProjects(r.Context(), orgID)
+		projects, projErr = h.db.DistinctProjects(r.Context(), orgID, granted)
 	}()
 	wg.Wait()
 
@@ -969,30 +973,14 @@ func (h *Handlers) HandleDecisionTimeline(w http.ResponseWriter, r *http.Request
 func (h *Handlers) HandleDecisionFacets(w http.ResponseWriter, r *http.Request) {
 	orgID := OrgIDFromContext(r.Context())
 
-	var (
-		types    []string
-		projects []string
-		typeErr  error
-		projErr  error
-		wg       sync.WaitGroup
-	)
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		types, typeErr = h.db.DistinctDecisionTypes(r.Context(), orgID)
-	}()
-	go func() {
-		defer wg.Done()
-		projects, projErr = h.db.DistinctProjects(r.Context(), orgID)
-	}()
-	wg.Wait()
-
-	if typeErr != nil {
-		h.writeInternalError(w, r, "failed to list decision types", typeErr)
+	granted, err := authz.LoadGrantedSet(r.Context(), h.db, ClaimsFromContext(r.Context()), nil)
+	if err != nil {
+		h.writeInternalError(w, r, "authorization check failed", err)
 		return
 	}
-	if projErr != nil {
-		h.writeInternalError(w, r, "failed to list projects", projErr)
+	types, projects, err := h.db.DecisionFacets(r.Context(), orgID, granted)
+	if err != nil {
+		h.writeInternalError(w, r, "failed to list decision facets", err)
 		return
 	}
 

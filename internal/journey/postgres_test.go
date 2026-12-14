@@ -85,7 +85,7 @@ func TestPostgresConflictJourney(t *testing.T) {
 	require.NoError(t, db.RunMigrations(ctx, migrations.FS))
 	container, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
 		ContainerRequest: testcontainers.ContainerRequest{
-			Image: "qdrant/qdrant:v1.13.6", ExposedPorts: []string{"6334/tcp"},
+			Image: "qdrant/qdrant:v1.16.2", ExposedPorts: []string{"6334/tcp"},
 			WaitingFor: wait.ForListeningPort("6334/tcp"),
 		}, Started: true,
 	})

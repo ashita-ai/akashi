@@ -268,28 +268,20 @@ func (db *DB) ResolveProjectAlias(ctx context.Context, orgID uuid.UUID, alias st
 	return canonical, nil
 }
 
-// DistinctDecisionTypes returns all distinct decision_type values used in decisions within an org.
-func (db *DB) DistinctDecisionTypes(ctx context.Context, orgID uuid.UUID) ([]string, error) {
-	rows, err := db.pool.Query(ctx,
-		`SELECT DISTINCT decision_type FROM decisions
-		 WHERE org_id = $1 AND valid_to IS NULL
-		 ORDER BY decision_type`,
-		orgID,
-	)
+// DecisionFacets returns both dropdowns from the same read of visible decisions.
+// An empty result is encoded as two arrays so clients need no null checks.
+func (db *DB) DecisionFacets(ctx context.Context, orgID uuid.UUID, granted map[string]bool) (types, projects []string, err error) {
+	err = db.pool.QueryRow(ctx, `
+		SELECT COALESCE(array_agg(DISTINCT decision_type ORDER BY decision_type), '{}'),
+		       COALESCE(array_agg(DISTINCT project ORDER BY project) FILTER (WHERE project IS NOT NULL), '{}')
+		FROM decisions
+		WHERE org_id = $1 AND valid_to IS NULL
+		  AND ($2::text[] IS NULL OR agent_id = ANY($2))`,
+		orgID, grantedAgentIDs(granted)).Scan(&types, &projects)
 	if err != nil {
-		return nil, fmt.Errorf("storage: distinct decision types: %w", err)
+		return nil, nil, fmt.Errorf("storage: decision facets: %w", err)
 	}
-	defer rows.Close()
-
-	types := make([]string, 0)
-	for rows.Next() {
-		var t string
-		if err := rows.Scan(&t); err != nil {
-			return nil, fmt.Errorf("storage: scan distinct decision type: %w", err)
-		}
-		types = append(types, t)
-	}
-	return types, rows.Err()
+	return types, projects, nil
 }
 
 // ProjectExists checks whether a project name has been used in any active decision within the org.
@@ -327,12 +319,13 @@ func (db *DB) HasAnyProjects(ctx context.Context, orgID uuid.UUID) (bool, error)
 }
 
 // DistinctProjects returns all distinct project names used in decisions within an org.
-func (db *DB) DistinctProjects(ctx context.Context, orgID uuid.UUID) ([]string, error) {
+func (db *DB) DistinctProjects(ctx context.Context, orgID uuid.UUID, granted map[string]bool) ([]string, error) {
 	rows, err := db.pool.Query(ctx,
 		`SELECT DISTINCT project FROM decisions
 		 WHERE org_id = $1 AND project IS NOT NULL AND valid_to IS NULL
+		   AND ($2::text[] IS NULL OR agent_id = ANY($2))
 		 ORDER BY project`,
-		orgID,
+		orgID, grantedAgentIDs(granted),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("storage: distinct projects: %w", err)

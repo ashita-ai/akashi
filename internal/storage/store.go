@@ -155,7 +155,7 @@ type Store interface {
 	// DistinctProjects returns all distinct project names used in active
 	// decisions within the org. Used to surface "did you mean" suggestions
 	// when an unknown project name is rejected.
-	DistinctProjects(ctx context.Context, orgID uuid.UUID) ([]string, error)
+	DistinctProjects(ctx context.Context, orgID uuid.UUID, granted map[string]bool) ([]string, error)
 
 	// ---- Supersedes Suggestions ----
 

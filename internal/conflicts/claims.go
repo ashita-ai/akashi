@@ -14,6 +14,12 @@ import (
 // (e.g. "Ratings:", "Three findings:") lack enough semantic content for
 // meaningful embedding comparison.
 func SplitClaims(outcome string) []string {
+	return deduplicateClaims(splitClaimFragments(outcome, 20))
+}
+
+// Lite compares explicit instructions that can be shorter than a useful
+// embedding. Share the boundary rules without changing the embedding corpus.
+func splitClaimFragments(outcome string, minBytes int) []string {
 	if len(outcome) == 0 {
 		return nil
 	}
@@ -49,13 +55,12 @@ func SplitClaims(outcome string) []string {
 	var claims []string
 	for _, s := range expanded {
 		s = strings.TrimSpace(s)
-		if len(s) >= 20 && !isBoilerplate(s) {
+		if len(s) >= minBytes && !isBoilerplate(s) {
 			claims = append(claims, s)
 		}
 	}
 
-	// Deduplicate: remove claims that are substrings of other claims.
-	return deduplicateClaims(claims)
+	return claims
 }
 
 // splitSentences splits text on sentence boundaries (. ! ?) followed by

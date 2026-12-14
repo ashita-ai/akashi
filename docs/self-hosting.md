@@ -46,6 +46,12 @@ Setting `AKASHI_EMBEDDING_PROVIDER=noop` explicitly disables embeddings. The def
 
 Adding [Qdrant](https://qdrant.tech/) enables semantic vector search. You also need an embedding provider (see sections 3 and 4).
 
+For a fresh volume, set `QDRANT_IMAGE=qdrant/qdrant:v1.16.2` in `.env` to match
+the Go client and the end-to-end integration test. The complete Compose file
+keeps the existing v1.13.6 pin by default to avoid upgrading persistent volumes
+on restart. Check the upgrade path and back up existing data before changing
+the image for a populated volume.
+
 ```bash
 docker compose -f docker-compose.complete.yml up -d --wait qdrant
 ```

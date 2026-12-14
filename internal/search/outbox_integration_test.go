@@ -1091,3 +1091,30 @@ func TestOutboxWorker_FullCycleWithIndex(t *testing.T) {
 		t.Fatal("done channel should be closed after drain")
 	}
 }
+
+func TestProcessBatch_DoesNotDeleteRestoredDecision(t *testing.T) {
+	ctx := t.Context()
+	cleanOutbox(ctx, t)
+	id := createTestDecision(ctx, t, defaultOrgID, "review-undo", "architecture", make([]float32, 1024))
+	pending := insertOutboxEntry(ctx, t, id, defaultOrgID, "delete", 0)
+	w := newTestWorkerWithIndex(t)
+	w.processBatch(ctx)
+	require.False(t, outboxEntryExists(ctx, t, pending), "obsolete delete must be acknowledged without calling Qdrant")
+}
+
+func TestProcessBatch_DeletesErasedDecision(t *testing.T) {
+	ctx := t.Context()
+	cleanOutbox(ctx, t)
+	id := createTestDecision(ctx, t, defaultOrgID, "erased", "architecture", make([]float32, 1024))
+	_, err := testPool.Exec(ctx, `INSERT INTO decision_erasures (org_id,decision_id,erased_by,original_hash,erased_hash)
+		VALUES ($1,$2,'admin','original','erased')`, defaultOrgID, id)
+	require.NoError(t, err)
+	pending := insertOutboxEntry(ctx, t, id, defaultOrgID, "delete", 0)
+	w := newTestWorkerWithIndex(t)
+	w.processBatch(ctx)
+	// The test index is unreachable. A real delete is queued for retry.
+	attempts, lastErr, _ := getOutboxEntry(ctx, t, pending)
+	require.Equal(t, 1, attempts)
+	require.NotNil(t, lastErr)
+	require.Contains(t, *lastErr, "qdrant delete")
+}

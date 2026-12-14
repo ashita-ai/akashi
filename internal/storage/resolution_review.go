@@ -15,7 +15,6 @@ import (
 )
 
 var ErrReviewChanged = errors.New("conflict review is out of date")
-var ErrReviewAccess = errors.New("cannot review the entire conflict set")
 
 const CascadeThreshold = 0.80
 
@@ -79,19 +78,23 @@ func beginReview(ctx context.Context, tx pgx.Tx, org, root uuid.UUID, winner *uu
 		return nil, nil
 	}
 	p, err := loadReviewPlan(ctx, tx, org, root, winner, r, true)
-	// Two overlapping previews can have different roots. Never wait for
-	// a related row already being edited by another transaction.
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) && pgErr.Code == "55P03" {
-		return nil, ErrReviewChanged
-	}
 	if err != nil {
-		return nil, err
+		return nil, reviewLockError(err)
 	}
 	if (r.Cascade || r.Replace || r.Token != "") && p.Token != r.Token {
 		return nil, ErrReviewChanged
 	}
 	return p, nil
+}
+
+// Two overlapping batches can have different roots. A concurrent writer
+// holding any member or label should produce a conflict, not a deadlock.
+func reviewLockError(err error) error {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "55P03" {
+		return ErrReviewChanged
+	}
+	return err
 }
 
 func loadReviewPlan(ctx context.Context, tx pgx.Tx, org, root uuid.UUID, winner *uuid.UUID, r *ResolutionReview, lock bool) (*reviewPlan, error) {
@@ -103,18 +106,24 @@ func loadReviewPlan(ctx context.Context, tx pgx.Tx, org, root uuid.UUID, winner 
 	// shared locks on these rows before it can publish a new conflict.
 	q := `
 		SELECT sc.decision_a_id, sc.decision_b_id, sc.group_id, da.agent_id, db.agent_id,
-		concat_ws(':', sc.xmin, da.xmin, db.xmin, l.xmin), l.label IS NOT NULL
+		concat_ws(':', sc.xmin, da.xmin, db.xmin)
 		FROM scored_conflicts sc
 		JOIN decisions da ON da.org_id=sc.org_id AND da.id=sc.decision_a_id AND da.valid_to IS NULL
 		JOIN decisions db ON db.org_id=sc.org_id AND db.id=sc.decision_b_id AND db.valid_to IS NULL
-		LEFT JOIN conflict_labels l ON l.org_id=sc.org_id AND l.scored_conflict_id=sc.id
 		WHERE sc.org_id=$1 AND sc.id=$2 AND sc.status='open'
 		AND NOT EXISTS(SELECT 1 FROM decision_erasures e WHERE e.org_id=$1 AND e.decision_id IN(da.id,db.id))`
 	if lock {
-		q += " FOR UPDATE OF da,db,sc"
+		q += " FOR UPDATE OF da,db,sc NOWAIT"
 	}
-	err := tx.QueryRow(ctx, q, org, root).Scan(&a, &b, &group, &agentA, &agentB, &version, &p.hadLabel)
+	err := tx.QueryRow(ctx, q, org, root).Scan(&a, &b, &group, &agentA, &agentB, &version)
 	if errors.Is(err, pgx.ErrNoRows) {
+		var exists bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM scored_conflicts WHERE org_id=$1 AND id=$2)`, org, root).Scan(&exists); err != nil {
+			return nil, err
+		}
+		if !exists {
+			return nil, ErrNotFound
+		}
 		return nil, ErrReviewChanged
 	}
 	if err != nil {
@@ -201,6 +210,35 @@ func loadReviewPlan(ctx context.Context, tx pgx.Tx, org, root uuid.UUID, winner 
 		if err := rows.Err(); err != nil {
 			return nil, err
 		}
+	}
+	// Publishing a new label takes a foreign-key lock on its parent. Once
+	// the conflict rows are locked, use a fresh snapshot to include labels
+	// committed during acquisition and lock any existing labels themselves.
+	labels := `SELECT scored_conflict_id, xmin::text FROM conflict_labels
+		WHERE org_id=$1 AND scored_conflict_id=ANY($2) ORDER BY scored_conflict_id`
+	if lock {
+		labels += " FOR UPDATE NOWAIT"
+	}
+	rows, err := tx.Query(ctx, labels, org, p.ids())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id uuid.UUID
+		var labelVersion string
+		if err := rows.Scan(&id, &labelVersion); err != nil {
+			return nil, err
+		}
+		if id == root {
+			p.hadLabel = true
+		}
+		if err := enc.Encode([]any{id, labelVersion}); err != nil {
+			return nil, err
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	p.Token = fmt.Sprintf("%x", hash.Sum(nil))
 	return p, nil

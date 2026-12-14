@@ -22,7 +22,8 @@ RUN go mod download
 COPY . .
 COPY --from=ui-builder /ui/dist /src/ui/dist
 
-RUN CGO_ENABLED=0 GOOS=linux go build -tags ui -trimpath -ldflags="-s -w" -o /akashi ./cmd/akashi
+ARG VERSION=dev
+RUN CGO_ENABLED=0 GOOS=linux go build -tags ui -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /akashi ./cmd/akashi
 
 # Stage 3: Runtime
 FROM alpine:3.21

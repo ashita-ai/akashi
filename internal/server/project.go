@@ -69,16 +69,19 @@ func normalizeTraceProject(
 ) string {
 	clientProject, _ := clientCtx["project"].(string)
 
-	// Step 1: Server-inferred project takes precedence (derived from git remote).
-	if serverProject != "" && serverProject != clientProject {
-		if clientProject != "" {
-			logger.Info("project normalized from server inference",
-				"original", clientProject,
-				"canonical", serverProject,
-			)
+	// The strongest source wins even when it agrees with the submitted
+	// name. Otherwise the first trace for a new repository would only
+	// succeed if the caller sent an incorrect name with its remote.
+	canonical := serverProject
+	if canonical == "" {
+		repoURL, _ := clientCtx["repo_url"].(string)
+		canonical = repoNameFromURL(repoURL)
+	}
+	if canonical != "" {
+		if clientProject != "" && canonical != clientProject {
 			clientCtx["project_submitted"] = clientProject
 		}
-		clientCtx["project"] = serverProject
+		clientCtx["project"] = canonical
 		return ""
 	}
 
@@ -90,20 +93,6 @@ func normalizeTraceProject(
 			return "project is required: provide project in context, set repo_url, or configure MCP roots so the server can detect the project from git"
 		}
 		return ""
-	}
-
-	// Step 2: Parse repo_url from client context if available.
-	if repoURL, ok := clientCtx["repo_url"].(string); ok && repoURL != "" {
-		if canonical := repoNameFromURL(repoURL); canonical != "" && canonical != clientProject {
-			logger.Info("project normalized from repo_url",
-				"original", clientProject,
-				"canonical", canonical,
-				"repo_url", repoURL,
-			)
-			clientCtx["project_submitted"] = clientProject
-			clientCtx["project"] = canonical
-			return ""
-		}
 	}
 
 	// Step 3: Check project_links for alias mappings.

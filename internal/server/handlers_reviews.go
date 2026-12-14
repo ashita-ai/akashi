@@ -26,20 +26,24 @@ func (h *Handlers) reviewError(w http.ResponseWriter, r *http.Request, err error
 	}
 }
 
-// reviewOptions attaches the caller's grants on both preview and apply.
-// Reviewed requests require explicit cascade consent even for older SDKs.
-func (h *Handlers) reviewOptions(w http.ResponseWriter, r *http.Request, input *model.ReviewInput, cascade *bool, winner *uuid.UUID, replace bool) (*storage.ResolutionReview, bool) {
+// Another instance may have revoked grants since preview. Load them once
+// per request, bypassing the cache for both writes and history.
+func (h *Handlers) resolutionGrants(w http.ResponseWriter, r *http.Request) (map[string]bool, bool) {
+	granted, err := authz.LoadGrantedSet(r.Context(), h.db, ClaimsFromContext(r.Context()), nil)
+	if err != nil {
+		h.reviewError(w, r, err)
+		return nil, false
+	}
+	return granted, true
+}
+
+func reviewOptions(w http.ResponseWriter, r *http.Request, granted map[string]bool, input *model.ReviewInput, cascade *bool, winner *uuid.UUID, replace bool) (*storage.ResolutionReview, bool) {
 	if input == nil {
 		return nil, true
 	}
 	propagate := cascade != nil && *cascade
 	if input.ActiveMS < 0 || input.ActiveMS > 86400000 || (propagate && winner == nil) || (replace && winner != nil) {
 		writeError(w, r, http.StatusBadRequest, model.ErrCodeInvalidInput, "Invalid review duration or resolution scope.")
-		return nil, false
-	}
-	granted, err := authz.LoadGrantedSet(r.Context(), h.db, ClaimsFromContext(r.Context()), h.grantCache)
-	if err != nil {
-		h.reviewError(w, r, err)
 		return nil, false
 	}
 	return &storage.ResolutionReview{ID: uuid.New(), Token: input.PreviewToken, ActiveMS: input.ActiveMS, Cascade: propagate, Replace: replace, Granted: granted}, true
@@ -60,7 +64,11 @@ func (h *Handlers) HandlePreviewResolution(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	cascade := !req.Replace
-	review, ok := h.reviewOptions(w, r, &model.ReviewInput{}, &cascade, req.Winner, req.Replace)
+	granted, ok := h.resolutionGrants(w, r)
+	if !ok {
+		return
+	}
+	review, ok := reviewOptions(w, r, granted, &model.ReviewInput{}, &cascade, req.Winner, req.Replace)
 	if !ok {
 		return
 	}
@@ -79,9 +87,8 @@ func (h *Handlers) HandleUndoReview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	claims := ClaimsFromContext(r.Context())
-	granted, err := authz.LoadGrantedSet(r.Context(), h.db, claims, h.grantCache)
-	if err != nil {
-		h.reviewError(w, r, err)
+	granted, ok := h.resolutionGrants(w, r)
+	if !ok {
 		return
 	}
 	org := OrgIDFromContext(r.Context())
@@ -96,9 +103,8 @@ func (h *Handlers) HandleUndoReview(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handlers) HandleReviewHistory(w http.ResponseWriter, r *http.Request) {
 	claims := ClaimsFromContext(r.Context())
-	granted, err := authz.LoadGrantedSet(r.Context(), h.db, claims, h.grantCache)
-	if err != nil {
-		h.reviewError(w, r, err)
+	granted, ok := h.resolutionGrants(w, r)
+	if !ok {
 		return
 	}
 	records, err := h.db.ReviewHistory(r.Context(), OrgIDFromContext(r.Context()), claims.ActorID(), granted)

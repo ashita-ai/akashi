@@ -194,6 +194,51 @@ describe("ConflictDetail page", () => {
     expect(attempts).toBe(2);
   });
 
+  it("keeps the draft and requires review of refreshed impact after a rejected token", async () => {
+    const user = userEvent.setup();
+    const saves: Array<{ review: { preview_token: string }; resolution_note: string }> = [];
+    let previews = 0;
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/preview")) {
+        previews++;
+        if (previews === 2) return new Response(null, { status: 503 });
+        const related = previews === 1 ? [] : [{
+          conflict_id: "other", question: "Newly affected conflict",
+          decision_a_id: "a", decision_b_id: "b", winning_decision_id: "b",
+          outcome_a: "Use MongoDB", outcome_b: "Use PostgreSQL",
+        }];
+        return Response.json({ data: { token: `token-${previews}`, related } });
+      }
+      if (init?.method === "PATCH") {
+        saves.push(JSON.parse(String(init.body)));
+        if (saves.length === 1) return new Response(null, { status: 409 });
+      }
+      return Response.json({ data: makeConflictDetail() });
+    }));
+    renderDetail("c-detail-1");
+    await user.click(await screen.findByRole("button", { name: /Side A.*PostgreSQL/i }));
+    await user.click(screen.getByRole("checkbox", { name: /Also resolve/ }));
+    const note = screen.getByLabelText("Resolution note");
+    await user.type(note, "Keep the audit trail");
+    const save = screen.getByRole("button", { name: "Resolve" });
+    await user.click(save);
+    const refresh = await screen.findByRole("button", { name: "Refresh preview" });
+    expect(save).toBeDisabled();
+    expect(screen.queryByText("Only this conflict will close")).toBeNull();
+    await user.click(refresh);
+    const retry = await screen.findByRole("button", { name: "Retry" });
+    expect(save).toBeDisabled();
+    await user.click(retry);
+    expect(await screen.findByText("Newly affected conflict")).toBeInTheDocument();
+    expect(save).toBeDisabled();
+    expect(note).toHaveValue("Keep the audit trail");
+    expect(saves).toHaveLength(1);
+    await user.click(screen.getByRole("button", { name: "I reviewed the changes" }));
+    await user.click(save);
+    await waitFor(() => expect(saves.map(s => s.review.preview_token)).toEqual(["token-1", "token-3"]));
+    expect(saves[1]?.resolution_note).toBe("Keep the audit trail");
+  });
+
   it("requires an explicit choice to retire both decisions and clears the old winner", async () => {
     const user = userEvent.setup();
     const detail = makeConflictDetail();

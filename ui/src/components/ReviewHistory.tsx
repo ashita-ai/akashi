@@ -1,6 +1,6 @@
 import { refreshAfterReview } from "@/lib/reviews";
-import { useState } from "react";
-import { Link } from "react-router";
+import { useEffect, useState } from "react";
+import { Link, useLocation } from "react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowRight, CheckCircle2, Clock3, History, Undo2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -78,8 +78,14 @@ export function reviewStats(records: ReviewRecord[], now = Date.now()) {
 }
 
 export function ReviewHistory() {
+  const { hash, search } = useLocation();
   const [mode, setMode] = useState("all");
   const query = useQuery({ queryKey: ["resolution-batches"], queryFn: reviewHistory });
+  // The target of a receipt link mounts only after its history request resolves.
+  const target = query.data?.find(row => hash === `#review-${row.id}`)?.id;
+  useEffect(() => {
+    if (target) document.getElementById(`review-${target}`)?.focus();
+  }, [target]);
   if (query.isPending) return <p role="status">Loading review history…</p>;
   if (query.error) {
     return <div role="alert">Could not load review history. <Button variant="outline" size="sm" onClick={() => void query.refetch()}>Retry</Button></div>;
@@ -97,7 +103,7 @@ export function ReviewHistory() {
   const records = query.data.filter((r) => mode === "all" || mode === r.mode);
   const stats = reviewStats(records);
   return (
-    <div className="space-y-5" role="tabpanel" aria-label="My reviews">
+    <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h2 className="font-medium">{records.length} recent review{records.length === 1 ? "" : "s"}</h2>
         <select className="rounded-md border bg-background px-3 py-2 text-xs" aria-label="Review type" value={mode} onChange={(e) => setMode(e.target.value)}>
@@ -126,9 +132,9 @@ export function ReviewHistory() {
       <div className="divide-y rounded-xl border bg-card">
         {!records.length && <p className="p-5 text-sm text-muted-foreground">No reviews of this type.</p>}
         {records.map((r) => (
-          <div key={r.id} id={`review-${r.id}`} className="flex scroll-mt-4 flex-wrap items-center justify-between gap-3 px-4 py-4 target:bg-primary/5 target:ring-1 target:ring-inset target:ring-primary/40">
+          <div key={r.id} id={`review-${r.id}`} tabIndex={-1} className="flex scroll-mt-4 flex-wrap items-center justify-between gap-3 px-4 py-4 target:bg-primary/5 target:ring-1 target:ring-inset target:ring-primary/40">
             <div className="min-w-0 flex-1 space-y-1.5">
-              <Link to={`/conflicts/${r.conflict_id}`} className="block text-sm font-medium hover:underline [overflow-wrap:anywhere]">
+              <Link to={`/conflicts/${r.conflict_id}`} state={{ queue: search }} className="block text-sm font-medium hover:underline [overflow-wrap:anywhere]">
                 {r.question || `Conflict #${r.conflict_id.slice(0, 8)}`}
               </Link>
               <div className="flex flex-wrap items-center gap-2 text-sm font-medium">
@@ -150,12 +156,15 @@ export function ReviewHistory() {
 }
 
 export function ReviewReceipt({ batch }: { batch?: string }) {
+  const { search, state } = useLocation();
   if (!batch) return null;
+  const params = new URLSearchParams(search || (typeof state?.queue === "string" ? state.queue : ""));
+  params.set("tab", "reviews");
   return (
     <div role="status" className="flex flex-wrap items-center gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/5 px-4 py-3 text-sm">
       <CheckCircle2 className="size-4 text-emerald-600" />
       Review saved
-      <Link to={`/conflicts?tab=reviews#review-${batch}`} className="ml-auto inline-flex items-center gap-1 font-medium hover:underline">
+      <Link to={`/conflicts?${params}#review-${batch}`} className="ml-auto inline-flex items-center gap-1 font-medium hover:underline">
         View or undo <ArrowRight className="size-3.5" />
       </Link>
     </div>

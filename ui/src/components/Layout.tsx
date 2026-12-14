@@ -19,7 +19,7 @@ import {
   Sun,
   X,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { cn } from "@/lib/utils";
 
 function ConnectionDot({ status }: { status: SSEStatus }) {
@@ -56,6 +56,19 @@ export default function Layout() {
   const sseStatus = useSSE(token, logout);
   const { theme, toggle: toggleTheme } = useTheme();
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const menuButton = useRef<HTMLButtonElement>(null);
+  const closeButton = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (!sidebarOpen) return;
+    closeButton.current?.focus();
+    const desktop = window.matchMedia("(min-width: 1024px)");
+    const close = () => setSidebarOpen(false);
+    desktop.addEventListener("change", close);
+    return () => {
+      desktop.removeEventListener("change", close);
+      menuButton.current?.focus();
+    };
+  }, [sidebarOpen]);
 
   return (
     <div className="flex h-screen overflow-hidden">
@@ -70,9 +83,13 @@ export default function Layout() {
 
       {/* Sidebar */}
       <aside
+        id="sidebar"
+        onKeyDown={event => {
+          if (event.key === "Escape") setSidebarOpen(false);
+        }}
         className={cn(
           "fixed inset-y-0 left-0 z-50 flex w-60 flex-col border-r bg-[hsl(var(--sidebar))] transition-transform lg:static lg:translate-x-0",
-          sidebarOpen ? "translate-x-0" : "-translate-x-full",
+          sidebarOpen ? "translate-x-0" : "invisible -translate-x-full lg:visible",
         )}
       >
         {/* Brand header */}
@@ -81,6 +98,7 @@ export default function Layout() {
           <button
             className="lg:hidden text-muted-foreground hover:text-foreground transition-colors"
             onClick={() => setSidebarOpen(false)}
+            ref={closeButton}
             aria-label="Close sidebar"
           >
             <X className="h-5 w-5" />
@@ -88,7 +106,7 @@ export default function Layout() {
         </div>
 
         {/* Navigation */}
-        <nav className="flex-1 space-y-0.5 px-3 py-4" aria-label="Main navigation">
+        <nav className="flex-1 space-y-0.5 overflow-y-auto px-3 py-4" aria-label="Main navigation">
           {navItems.map(({ to, label, icon: Icon }) => (
             <NavLink
               key={to}
@@ -149,15 +167,15 @@ export default function Layout() {
       </aside>
 
       {/* Main content */}
-      <div className="flex flex-1 flex-col overflow-hidden bg-atmosphere">
+      <div inert={sidebarOpen} className="flex flex-1 flex-col overflow-hidden bg-atmosphere">
         <header className="flex h-14 items-center gap-4 border-b px-4 lg:hidden">
-          <button onClick={() => setSidebarOpen(true)} aria-label="Open sidebar">
+          <button ref={menuButton} aria-expanded={sidebarOpen} aria-controls="sidebar" onClick={() => setSidebarOpen(true)} aria-label="Open sidebar">
             <Menu className="h-5 w-5" />
           </button>
           <AkashiLogo className="h-6 w-6" />
           <span className="text-lg font-semibold tracking-tight">Akashi</span>
         </header>
-        <main className="flex-1 overflow-y-auto p-6 lg:p-8">
+        <main className="flex-1 overflow-y-auto p-4 sm:p-6 lg:p-8">
           <div className="mx-auto w-full max-w-[1600px]">
             <Outlet />
           </div>

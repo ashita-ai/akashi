@@ -149,8 +149,8 @@ const conflictSelectBase = `SELECT sc.id, sc.conflict_kind, sc.decision_a_id, sc
 		 sc.project_a, sc.project_b,
 		 da.run_id, db.run_id, da.confidence, db.confidence, da.reasoning, db.reasoning, da.valid_from, db.valid_from
 		 FROM scored_conflicts sc
-		 LEFT JOIN decisions da ON da.id = sc.decision_a_id
-		 LEFT JOIN decisions db ON db.id = sc.decision_b_id`
+		 LEFT JOIN decisions da ON da.id = sc.decision_a_id AND da.org_id = sc.org_id
+		 LEFT JOIN decisions db ON db.id = sc.decision_b_id AND db.org_id = sc.org_id`
 
 func scanConflictRows(rows pgx.Rows) ([]model.DecisionConflict, error) {
 	conflicts := make([]model.DecisionConflict, 0)
@@ -679,7 +679,8 @@ func AutoResolveSupersededConflictsTx(ctx context.Context, tx pgx.Tx, orgID, sup
 }
 
 // GetConflictResolution fetches a single resolved conflict as a ConflictResolution
-// summary. Used by the conflict detail endpoint to hydrate the reopens_resolution field.
+// summary. Authorize against the historical decisions themselves, including
+// retired ones. Older conflict rows sorted owners and IDs independently.
 func (db *DB) GetConflictResolution(ctx context.Context, id, orgID uuid.UUID) (*model.ConflictResolution, error) {
 	var r model.ConflictResolution
 	err := db.pool.QueryRow(ctx, `
@@ -689,12 +690,16 @@ func (db *DB) GetConflictResolution(ctx context.Context, id, orgID uuid.UUID) (*
 			sc.winning_decision_id,
 			CASE WHEN sc.winning_decision_id = sc.decision_a_id THEN sc.outcome_a ELSE sc.outcome_b END,
 			CASE WHEN sc.winning_decision_id = sc.decision_a_id THEN sc.outcome_b ELSE sc.outcome_a END,
-			CASE WHEN sc.winning_decision_id = sc.decision_a_id THEN sc.agent_a  ELSE sc.agent_b  END,
-			CASE WHEN sc.winning_decision_id = sc.decision_a_id THEN sc.agent_b  ELSE sc.agent_a  END,
+			winner.agent_id,
+			loser.agent_id,
 			sc.explanation,
 			sc.resolution_note,
 			sc.resolved_at
 		FROM scored_conflicts sc
+		JOIN decisions winner ON winner.org_id=sc.org_id AND winner.id=sc.winning_decision_id
+		JOIN decisions loser ON loser.org_id=sc.org_id AND loser.id=CASE
+			WHEN sc.winning_decision_id=sc.decision_a_id THEN sc.decision_b_id
+			WHEN sc.winning_decision_id=sc.decision_b_id THEN sc.decision_a_id END
 		WHERE sc.id = $1 AND sc.org_id = $2
 		  AND sc.status = 'resolved'
 		  AND sc.winning_decision_id IS NOT NULL

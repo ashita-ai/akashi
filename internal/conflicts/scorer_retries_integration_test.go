@@ -110,8 +110,8 @@ func TestScoringRetryDoesNotChargeSiblings(t *testing.T) {
 
 func TestScoringRetriesRecheckScopeAndRetirements(t *testing.T) {
 	ctx := context.Background()
-	for _, move := range []bool{true, false} {
-		t.Run(fmt.Sprintf("project-moved-%t", move), func(t *testing.T) {
+	for _, change := range []string{"project-moved", "retired", "new-revision"} {
+		t.Run(change, func(t *testing.T) {
 			source, candidate, orgID := seedDisjointResourcePair(t, ctx)
 			judge := &retryJudge{version: source.String(), calls: map[uuid.UUID]int{}}
 			scorer := NewScorer(testDB, slog.Default(), 0.1, nil, 1, 0).WithPairwiseScorer(judge)
@@ -123,10 +123,15 @@ func TestScoringRetriesRecheckScopeAndRetirements(t *testing.T) {
 				UPDATE conflict_scoring_pairs SET next_attempt_at=now()
 				WHERE org_id=$1 AND scorer_version=$2`, orgID, pair.Version)
 			require.NoError(t, err)
-			if move {
+			switch change {
+			case "project-moved":
 				_, err = testDB.UpdateDecisionProject(ctx, orgID, candidate, "unrelated", nil)
-			} else {
+			case "retired":
 				err = testDB.RetractDecision(ctx, orgID, candidate, "stale", "reviewer", nil)
+			case "new-revision":
+				_, err = testDB.Pool().Exec(ctx, `
+					INSERT INTO decision_supersedes (org_id,superseding_id,superseded_id,relationship,is_primary)
+					VALUES ($1,$2,$3,'supersedes',false)`, orgID, source, candidate)
 			}
 			require.NoError(t, err)
 			require.NoError(t, scorer.retryPair(ctx, pair))
@@ -168,4 +173,66 @@ func TestForcedRescoreInvalidatesCurrentLedgerAndDiscovery(t *testing.T) {
 	current, err := testDB.BeginScoringPair(ctx, pair, false, 0)
 	require.NoError(t, err)
 	require.NotNil(t, current, "the current scorer must be allowed to replace its previous result")
+}
+
+func TestScoringRetryOnFailedSupersessionWrite(t *testing.T) {
+	ctx := t.Context()
+	src, cand, org := seedDisjointResourcePair(t, ctx)
+	scorer := NewScorer(testDB, slog.Default(), 0.1, &scorerMockValidator{}, 1, 0)
+	pair := storage.ScoringPair{OrgID: org, SourceID: src, CandidateID: cand, Version: scorer.scoringVersion()}
+	attempt, err := testDB.BeginScoringPair(ctx, pair, false, 0)
+	require.NoError(t, err)
+	require.NotNil(t, attempt)
+	// PostgreSQL text rejects NUL bytes. Trigger a real failed suggestion
+	// insert without disrupting any other operation on the shared database.
+	result := validatedCandidate{
+		attempt:   attempt,
+		candidate: candidateToValidate{sc: candidateScore{cand: model.Decision{ID: cand, OrgID: org}}},
+		verdict:   validationVerdict{supersession: &ValidationResult{Relationship: "supersession", SupersedingSide: "A", ReplacementEvidence: "invalid\x00text"}},
+	}
+	saved, err := scorer.commitValidation(ctx, model.Decision{ID: src, OrgID: org}, nil, result)
+	require.NoError(t, err)
+	require.False(t, saved)
+	var status, reason string
+	require.NoError(t, testDB.Pool().QueryRow(ctx, `
+		SELECT status,last_error FROM conflict_scoring_pairs WHERE org_id=$1 AND scorer_version=$2
+		AND (decision_a_id=$3 OR decision_b_id=$3)`, org, pair.Version, src).Scan(&status, &reason))
+	assert.Equal(t, "retry", status)
+	assert.Equal(t, "persistence", reason)
+}
+
+func TestScoringSendsExactOppositesToJudge(t *testing.T) {
+	ctx := t.Context()
+	for _, verdict := range []string{"contradiction", "complementary"} {
+		t.Run(verdict, func(t *testing.T) {
+			org := uuid.Nil
+			project := "directive-" + uuid.NewString()
+			trace := func(outcome string, axis int) uuid.UUID {
+				t.Helper()
+				agent := "directive-" + uuid.NewString()[:8]
+				_, err := testDB.CreateAgent(ctx, model.Agent{OrgID: org, AgentID: agent, Name: agent, Role: model.RoleAgent})
+				require.NoError(t, err)
+				topic, body := makeEmbedding(axis, 1), makeEmbedding(402, 1)
+				d, err := testDB.CreateDecision(ctx, model.Decision{OrgID: org, AgentID: agent, RunID: createRun(t, agent, org).ID,
+					DecisionType: "policy", Outcome: outcome, Confidence: 0.9,
+					AgentContext: map[string]any{"client": map[string]any{"project": project}},
+					Embedding:    &topic, OutcomeEmbedding: &body})
+				require.NoError(t, err)
+				return d.ID
+			}
+			source := trace("Enable TLS for workers.", 400)
+			trace("Disable TLS for workers.", 401)
+			trace("Disable TLS for analytics.", 401)
+			validator := &scorerMockValidator{result: ValidationResult{Relationship: verdict, SharedQuestion: "Should workers use TLS?"}}
+			scorer := NewScorer(testDB, slog.Default(), 0.3, validator, 1, 0).WithCandidateFinder(storage.NewPgCandidateFinder(testDB))
+			scorer.ScoreForDecision(ctx, source, org)
+			scorer.ScoreForDecision(ctx, source, org)
+			assert.Equal(t, 1, validator.calls, "only the exact match reaches the judge and replay is deduplicated")
+			var count int
+			require.NoError(t, testDB.Pool().QueryRow(ctx, `
+				SELECT count(*) FROM scored_conflicts WHERE org_id=$1 AND (decision_a_id=$2 OR decision_b_id=$2)
+				AND status='open'`, org, source).Scan(&count))
+			assert.Equal(t, verdict == "contradiction", count == 1, "judge decides whether an open conflict exists")
+		})
+	}
 }

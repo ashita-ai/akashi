@@ -82,7 +82,9 @@ services:
       start_period: 10s
 
   qdrant:
-    image: qdrant/qdrant:v1.13.6
+    # Preserve the previous pin for existing volumes. New deployments
+    # can opt into the version exercised by the integration journey.
+    image: ${QDRANT_IMAGE:-qdrant/qdrant:v1.13.6}
     restart: unless-stopped
     # Loopback only — see the note on postgres above.
     ports:

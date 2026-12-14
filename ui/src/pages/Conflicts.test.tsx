@@ -5,7 +5,8 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router";
 import { AuthProvider } from "@/lib/auth";
 import { renderWithProviders } from "@/test/test-utils";
-import Conflicts, { ConflictGroupCard } from "./Conflicts";
+import Conflicts from "./Conflicts";
+import { ConflictGroupCard } from "@/components/ConflictGroupCard";
 import type { ConflictGroup, DecisionConflict } from "@/types/api";
 
 function makeConflict(overrides: Partial<DecisionConflict> = {}): DecisionConflict {
@@ -91,8 +92,8 @@ describe("ConflictGroupCard", () => {
     expect(within(betaOutcome.parentElement!).getByText("agent-beta")).toBeInTheDocument();
 
     // Expand resolved group card and verify left/right links & agent attribution are aligned too.
-    await user.click(screen.getByRole("button", { name: "Expand" }));
-    const links = screen.getAllByRole("link");
+    await user.click(screen.getByRole("button", { name: "Evidence" }));
+    const links = screen.getAllByRole("link", { name: /View decision/ });
     expect(links).toHaveLength(2);
     expect(links[0]).toHaveAttribute("href", "/decisions/run-alpha");
     expect(within(links[0]!).getByText("agent-alpha")).toBeInTheDocument();
@@ -100,6 +101,43 @@ describe("ConflictGroupCard", () => {
     expect(links[1]).toHaveAttribute("href", "/decisions/run-beta");
     expect(within(links[1]!).getByText("agent-beta")).toBeInTheDocument();
     expect(within(links[1]!).getByText("Use DynamoDB (from beta)")).toBeInTheDocument();
+  });
+
+  it("shows each pair once and reviews the actual pair behind the selected evidence", async () => {
+    const user = userEvent.setup();
+    const adjudicate = vi.fn();
+    const reconcile = vi.fn();
+    const first = makeConflict();
+    const second = makeConflict({
+      id: "c2", agent_a: first.agent_b, agent_b: first.agent_a, run_a: "run-other",
+      outcome_a: "New recommendation", outcome_b: first.outcome_a,
+      decision_a_id: "dec-other", decision_b_id: first.decision_a_id,
+      claim_text_a: "Nonrelational store", reasoning_a: "Variable schema", project_a: "acme/ledger",
+      disputed_question: "Where should invoices live?",
+    });
+    renderWithProviders(<ConflictGroupCard group={{
+      id: "g1", agent_a: first.agent_a, agent_b: first.agent_b,
+      decision_type: first.decision_type, conflict_kind: first.conflict_kind,
+      first_detected_at: first.detected_at, last_detected_at: second.detected_at,
+      conflict_count: 2, open_count: 2, representative: first, open_conflicts: [first, second],
+    }} onAdjudicate={adjudicate} onReconcile={reconcile} />);
+    const more = screen.getByRole("button", { name: "View 2 pairs" });
+    expect(more).toHaveAttribute("aria-expanded", "false");
+    await user.click(more);
+    expect(more).toHaveAttribute("aria-expanded", "true");
+    const decision = screen.getByRole("link", { name: /Nonrelational store/ });
+    expect(decision).toHaveAttribute("href", "/decisions/run-other");
+    expect(within(decision).getByText("agent-beta")).toBeVisible();
+    expect(within(decision).getByText("acme/ledger")).toBeVisible();
+    expect(within(decision).getByText("Variable schema")).toBeVisible();
+    expect(screen.getAllByRole("link", { name: "Details" })).toHaveLength(2);
+    const pair = within(screen.getByText(second.disputed_question!).closest("section")!);
+    expect(pair.getByRole("link", { name: "Details" })).toHaveAttribute("href", "/conflicts/c2");
+    expect(pair.getByText("Also in an earlier pair")).toBeInTheDocument();
+    await user.click(pair.getByRole("button", { name: "Adjudicate" }));
+    expect(adjudicate).toHaveBeenCalledWith(second);
+    await user.click(pair.getByRole("button", { name: "Reconcile" }));
+    expect(reconcile).toHaveBeenCalledWith(second);
   });
 
   it("shows LLM badge when scoring_method is llm_v2", () => {
@@ -163,6 +201,43 @@ describe("Conflicts page", () => {
 
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  it("keeps every filter across tabs, advances using has_more and resets the offset on changes", async () => {
+    const user = userEvent.setup();
+    const requests: URLSearchParams[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (url.includes("/v1/conflict-groups")) {
+        const params = new URL(url, "http://localhost").searchParams;
+        requests.push(params);
+        return Response.json({ data: [], has_more: !params.has("offset") });
+      }
+      if (url.includes("facets")) {
+        return Response.json({ data: { projects: ["alpha/beta", "proj"], types: ["security"] } });
+      }
+      return Response.json({ data: [] });
+    }));
+    renderWithProviders(<Conflicts />, {
+      initialEntries: ["/conflicts?status=all&agent=worker&project=alpha%2Fbeta&severity=high&decision_type=security&conflict_kind=cross_agent"],
+    });
+    await user.click(await screen.findByRole("button", { name: "Next page" }));
+    const expected = {
+      agent_id: "worker", project: "alpha/beta", decision_type: "security", severity: "high",
+      conflict_kind: "cross_agent", limit: "25",
+    };
+    await waitFor(() => expect(Object.fromEntries(requests.at(-1)!)).toEqual({ ...expected, offset: "25" }));
+    const groups = screen.getByRole("tab", { name: "Conflict Groups" });
+    groups.focus();
+    await user.keyboard("{ArrowRight}");
+    expect(screen.getByRole("tab", { name: "Supersedes Suggestions" })).toHaveFocus();
+    await user.keyboard("{Home}");
+    expect(groups).toHaveFocus();
+    expect(screen.getByRole("combobox", { name: "Severity" })).toHaveValue("high");
+    expect(await screen.findByRole("button", { name: "Back to first page" })).toBeVisible();
+    await user.selectOptions(screen.getByRole("combobox", { name: "Project" }), "proj");
+    await waitFor(() => expect(Object.fromEntries(requests.at(-1)!)).toEqual({ ...expected, project: "proj" }));
+    await user.click(screen.getByRole("button", { name: "Clear filters" }));
+    await waitFor(() => expect(Object.fromEntries(requests.at(-1)!)).toEqual({ status: "open", limit: "25" }));
   });
 
   it("shows error state with retry instead of green empty state when API fails", async () => {
@@ -257,6 +332,31 @@ describe("Conflicts page", () => {
     const groupUrl = fetchedUrls.find((u) => u.includes("/v1/conflict-groups"))!;
     expect(groupUrl).not.toContain("NaN");
     expect(groupUrl).not.toContain("offset=-");
+  });
+
+  it("blocks a duplicate submission when another reviewer has already closed the pair", async () => {
+    const user = userEvent.setup();
+    const pair = makeConflict();
+    const group: ConflictGroup = {
+      id: "g1", agent_a: pair.agent_a, agent_b: pair.agent_b, conflict_kind: pair.conflict_kind,
+      decision_type: pair.decision_type, first_detected_at: pair.detected_at, last_detected_at: pair.detected_at,
+      conflict_count: 1, open_count: 1, representative: pair, open_conflicts: [pair],
+    };
+    const writes = vi.fn();
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method === "PATCH") writes();
+      if (url.includes("conflict-groups")) return Response.json({ data: [group], total: 1 });
+      if (url.includes("/conflicts/c1")) return Response.json({ data: { ...pair, status: "resolved" } });
+      return Response.json({ data: [] });
+    }));
+    renderWithProviders(<Conflicts />);
+    await user.click(await screen.findByRole("button", { name: "Adjudicate" }));
+    const dialog = within(screen.getByRole("dialog"));
+    expect(await dialog.findByText(/already been reviewed/)).toBeVisible();
+    const save = dialog.getByRole("button", { name: "Save" });
+    expect(save).toBeDisabled();
+    await user.click(save);
+    expect(writes).not.toHaveBeenCalled();
   });
 
   it("invalidates dashboard, conflict-detail, conflicts, and conflict-groups after adjudication", async () => {

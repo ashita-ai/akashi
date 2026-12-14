@@ -187,6 +187,11 @@ export interface AgentEvent {
 export type ConflictKind = "cross_agent" | "self_contradiction";
 
 export interface DecisionConflict {
+  project_a?: string;
+  project_b?: string;
+  claim_text_a?: string;
+  claim_text_b?: string;
+  reopens_resolution_id?: string;
   resolution_batch_id?: string;
   id: string;
   conflict_kind: ConflictKind;
@@ -304,7 +309,9 @@ export interface ConflictGroup {
 
 export interface ConflictGroupsList {
   conflict_groups: ConflictGroup[];
-  total: number;
+  // Totals may be withheld when access checks filter the current page.
+  total?: number | null;
+  has_more?: boolean;
   limit: number;
   offset: number;
 }

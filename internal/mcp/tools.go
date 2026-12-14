@@ -1274,10 +1274,13 @@ func (s *Server) resolveOrValidateClientProject(ctx context.Context, orgID uuid.
 	}
 
 	var suffix string
-	if distinct, kerr := s.db.DistinctProjects(ctx, orgID); kerr == nil {
-		suffix = projectsuggest.FormatRejectionSuffix(clientProject, distinct)
-	} else {
-		s.logger.Warn("distinct projects lookup failed (suggestions suppressed)", "error", kerr)
+	granted, grantErr := authz.LoadGrantedSet(ctx, s.db, ctxutil.ClaimsFromContext(ctx), nil)
+	if grantErr == nil {
+		if distinct, kerr := s.db.DistinctProjects(ctx, orgID, granted); kerr == nil {
+			suffix = projectsuggest.FormatRejectionSuffix(clientProject, distinct)
+		} else {
+			s.logger.Warn("distinct projects lookup failed (suggestions suppressed)", "error", kerr)
+		}
 	}
 	return errorResult(fmt.Sprintf(
 		"unknown project %q: no server-side git verification available and no alias mapping exists. "+
@@ -1878,6 +1881,11 @@ func (s *Server) handleConflicts(ctx context.Context, request mcplib.CallToolReq
 		groupFilters.Project = projectFilter
 	}
 
+	granted, err := authz.LoadGrantedSet(ctx, s.db, claims, nil)
+	if err != nil {
+		return errorResult(fmt.Sprintf("authorization check failed: %v", err)), nil
+	}
+	groupFilters.Granted = granted
 	groups, err := s.db.ListConflictGroups(ctx, orgID, groupFilters, limit, 0)
 	if err != nil {
 		return errorResult(fmt.Sprintf("list conflict groups failed: %v", err)), nil
@@ -1886,10 +1894,6 @@ func (s *Server) handleConflicts(ctx context.Context, request mcplib.CallToolReq
 	// Access filtering: when authz is active (granted != nil), keep only groups
 	// with a non-nil representative whose participating agents are all accessible.
 	if len(groups) > 0 {
-		granted, err := authz.LoadGrantedSet(ctx, s.db, claims, s.grantCache)
-		if err != nil {
-			return errorResult(fmt.Sprintf("authorization check failed: %v", err)), nil
-		}
 		if granted != nil {
 			accessible := make([]model.ConflictGroup, 0, len(groups))
 			for _, g := range groups {
@@ -2241,11 +2245,11 @@ func (s *Server) handleReconcile(ctx context.Context, request mcplib.CallToolReq
 		conflictID = conflict.ID
 	}
 
-	allowed, err := s.canAccessConflict(ctx, claims, conflict)
+	granted, err := authz.LoadGrantedSet(ctx, s.db, claims, nil)
 	if err != nil {
 		return errorResult(fmt.Sprintf("authorization check failed: %v", err)), nil
 	}
-	if !allowed {
+	if granted != nil && (!granted[conflict.AgentA] || !granted[conflict.AgentB]) {
 		return errorResult("insufficient permissions: no access to agents involved in this conflict"), nil
 	}
 
@@ -2313,6 +2317,7 @@ func (s *Server) handleReconcile(ctx context.Context, request mcplib.CallToolReq
 		AuditMeta:              auditMeta,
 		BypassCompletenessGate: true,
 	}, storage.AdjudicateConflictInTraceParams{
+		Granted:       granted,
 		ConflictID:    conflictID,
 		ResolvedBy:    resolvedBy,
 		ResNote:       &note,
@@ -2321,6 +2326,9 @@ func (s *Server) handleReconcile(ctx context.Context, request mcplib.CallToolReq
 		Relationship:  "reconciles",
 	})
 	if err != nil {
+		if errors.Is(err, storage.ErrReviewAccess) {
+			return errorResult("insufficient permissions: you need access to every affected conflict"), nil
+		}
 		if errors.Is(err, storage.ErrRevisedDecisions) ||
 			(errors.Is(err, storage.ErrNotFound) && strings.Contains(err.Error(), "superseded decision")) {
 			return errorResult("cannot reconcile conflict: one or both conflicting decisions have already been superseded"), nil
@@ -2354,7 +2362,7 @@ func (s *Server) canAccessConflict(ctx context.Context, claims *auth.Claims, con
 	if conflict == nil {
 		return false, nil
 	}
-	allowed, err := authz.FilterConflicts(ctx, s.db, claims, []model.DecisionConflict{*conflict}, s.grantCache)
+	allowed, err := authz.FilterConflicts(ctx, s.db, claims, []model.DecisionConflict{*conflict}, nil)
 	if err != nil {
 		return false, err
 	}

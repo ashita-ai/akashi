@@ -100,12 +100,12 @@ func (s *Scorer) commitValidation(ctx context.Context, d model.Decision, refs []
 			failure = "cancelled"
 		}
 	case res.verdict.supersession != nil:
-		s.recordSupersedesSuggestionFromValidator(ctx, d, sc.cand, sc.topicSim, *res.verdict.supersession)
+		err = s.recordSupersedesSuggestionFromValidator(ctx, d, sc.cand, sc.topicSim, *res.verdict.supersession)
 	case res.isConflict:
 		saved, err = s.persistConflictVerdict(ctx, d, sc, res.verdict, refs, res.candidate.ticketRefsB, d.OrgID)
-		if err != nil {
-			failure = "persistence"
-		}
+	}
+	if err != nil {
+		failure = "persistence"
 	}
 	if res.attempt == nil {
 		return saved, err
@@ -173,6 +173,15 @@ func (s *Scorer) loadRetryPair(ctx context.Context, pair storage.ScoringPair) (m
 		if !slices.Contains(linked, to) {
 			return d, c, storage.ErrNotFound
 		}
+	}
+	// A new lineage edge can connect two still-live decisions during the
+	// backoff interval. Apply the same exclusion as fresh discovery.
+	chain, err := s.db.GetRevisionChainIDs(ctx, d.ID, pair.OrgID)
+	if err != nil {
+		return d, c, err
+	}
+	if slices.Contains(chain, c.ID) {
+		return d, c, storage.ErrNotFound
 	}
 	if d.Embedding == nil || c.Embedding == nil || d.OutcomeEmbedding == nil || c.OutcomeEmbedding == nil {
 		return d, c, errors.New("scoring pair missing embeddings")
