@@ -85,7 +85,8 @@ func TestOllamaDirect(t *testing.T) {
 		assert.Equal(t, false, req["think"])
 		assert.Equal(t, "test-model", req["model"])
 		assert.NotNil(t, req["format"])
-		content := `{"relationship":"unrelated","question":"","replaces":"","category":"factual","severity":"low","explanation":"Separate decisions."}`
+		// Always selecting A is a direction change on every reversed pair.
+		content := `{"relationship":"supersession","question":"","replaces":"A: replaces the previous rule","category":"factual","severity":"low","explanation":"The first replaces the second."}`
 		assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{"message": map[string]string{"content": content}}))
 	}))
 	defer srv.Close()
@@ -110,6 +111,11 @@ func TestOllamaDirect(t *testing.T) {
 	require.NoError(t, json.Unmarshal(body, &report))
 	require.Len(t, report.Runs, 2)
 	assert.Equal(t, len(conflicts.DefaultEvalDataset()), report.Comparable)
+	assert.Equal(t, report.Comparable, report.ComparableSupersessions)
+	assert.Equal(t, report.Comparable, report.ChangedDirections)
+	assert.Zero(t, report.ChangedClass)
+	require.NotEmpty(t, report.Runs[0].Results)
+	assert.Equal(t, "A", report.Runs[0].Results[0].SupersedingSide)
 	assert.True(t, report.NoThink)
 	assert.True(t, report.Structured)
 	canceled, cancel := context.WithCancel(t.Context())
@@ -132,4 +138,50 @@ func TestSaveResultsDoesNotClobber(t *testing.T) {
 		values = append(values, string(b))
 	}
 	assert.ElementsMatch(t, []string{`"first"`, `"second"`}, values)
+}
+
+func TestEvaluateJudgeSupersessionOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name, forward, reverse string
+		comparable, changed    int
+	}{
+		{"original A supersedes B", "A", "B", 1, 0},
+		{"original B supersedes A", "B", "A", 1, 0},
+		{"always first", "A", "A", 1, 1},
+		{"always second", "B", "B", 1, 1},
+		{"missing side", "", "B", 0, 0},
+		{"invalid side", "A", "both", 0, 0},
+		{"timeout", "A", "timeout", 0, 0},
+		{"changed class", "A", "unrelated", 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pairs := []conflicts.EvalPair{{Input: conflicts.ValidateInput{OutcomeA: "left", OutcomeB: "right"}, ExpectedRelationship: "supersession"}}
+			judge := localJudge(func(_ context.Context, i conflicts.ValidateInput) (conflicts.ValidationResult, error) {
+				side := tc.forward
+				if i.OutcomeA == "right" {
+					side = tc.reverse
+				}
+				switch side {
+				case "timeout":
+					return conflicts.ValidationResult{}, context.DeadlineExceeded
+				case "unrelated":
+					return conflicts.ValidationResult{Relationship: "unrelated"}, nil
+				default:
+					return conflicts.ValidationResult{Relationship: "supersession", SupersedingSide: side}, nil
+				}
+			})
+			r := judgeReport{Runs: []judgeRun{
+				evaluateJudge(t.Context(), judge, pairs, false), evaluateJudge(t.Context(), judge, pairs, true),
+			}}
+			r.compare()
+			assert.Equal(t, tc.comparable, r.ComparableSupersessions)
+			assert.Equal(t, tc.changed, r.ChangedDirections)
+			assert.Zero(t, r.ChangedAlerts)
+			if tc.comparable == 1 {
+				assert.Zero(t, r.ChangedClass)
+				assert.Equal(t, tc.forward, r.Runs[0].Results[0].SupersedingSide)
+				assert.Equal(t, tc.reverse, r.Runs[1].Results[0].SupersedingSide)
+			}
+		})
+	}
 }

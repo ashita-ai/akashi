@@ -36,7 +36,7 @@ SELECT jsonb_build_object(
             'id', d.id, 'project', d.project, 'type', d.decision_type,
             'outcome', d.outcome, 'created', d.created_at,
             'bindings', COALESCE((
-                SELECT jsonb_agg(jsonb_build_array(b.parameter_key, b.value_key, b.provenance)
+                SELECT jsonb_agg(jsonb_build_array(b.parameter_key, {{binding_value_key}}, b.provenance)
                                  ORDER BY b.parameter_key)
                   FROM decision_bindings b
                  WHERE b.org_id = $1 AND b.decision_id = d.id AND NOT $3

@@ -81,7 +81,25 @@ python3 scripts/conflict_study.py prepare --lite "$LITE_DB" --org "$ORG" \
   --project core --seed lite-v1 --out "$W/lite"
 ```
 
-Lite opens one project read-only and evaluates recorded `text_claims` detections.
+Lite opens one project read-only and evaluates recorded `text_claims`,
+`binding_v1` and `binding_extracted_v1` detections. The report separates
+these as `lite`, `declared` and `extracted`. A collision that depends on any
+inferred binding counts as extracted. Recorded methods take precedence over
+a reconstruction. Earlier Lite databases without bindings still support the
+text study.
+
+For a later decision with bindings the study estimates up to 100 prior
+disagreements across decision types, skipping its revision chain. A
+`binding_window_estimate` is a potential candidate, never proof that an
+alert fired. Raw binding values stay out of the review packet. Use
+**Insufficient** when the displayed outcomes alone cannot establish the
+disagreement. Analyze these abstentions separately by channel.
+
+Both stores now preserve leading numeric signs and decimal points in
+comparisons, including on old records. Re-export older PostgreSQL snapshots
+to evaluate this change. Their original canonical keys alone cannot
+distinguish `-1` from `1` or `.5` from `5`.
+
 The study reconstructs the previous 50 active decisions of the same type after
 excluding the revision chain. Suggested links do not exclude a pair. For source
 outcomes of at most 512 UTF-8 bytes, the study estimates an additional window

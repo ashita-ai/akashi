@@ -109,3 +109,63 @@ func TestLiteBindingsBoundDecisions(t *testing.T) {
 	require.NoError(t, db.QueryRow("SELECT count(*) FROM scored_conflicts WHERE explanation LIKE '%mode%' AND explanation LIKE '%other%'").Scan(&n))
 	require.Equal(t, 100, n)
 }
+
+func TestLiteBindingNumericPrefixes(t *testing.T) {
+	db := openTestDB(t)
+	org := uuid.New()
+	scorer := NewLiteScorer(db, slog.Default())
+	// All persisted value keys for each setting are identical. Keep the
+	// original spellings when the conflict is surfaced in either direction.
+	for _, tc := range []struct {
+		a, b string
+		want bool
+	}{
+		{"-1", "1", true}, {".5", "5", true}, {"-.5", ".5", true}, {"-.5", "-5", true},
+		{"-1s", "1s", true}, {"-1", "-1", false}, {"-.5", "-.5", false},
+		{"-1 S", "-1-s", false}, {"3 DAYS", "3-days", false}, {".NET", "net", false},
+	} {
+		t.Run(tc.a+" vs "+tc.b, func(t *testing.T) {
+			a, b := uuid.New(), uuid.New()
+			param := uuid.NewString()
+			for id, val := range map[uuid.UUID]string{a: tc.a, b: tc.b} {
+				insertTestDecision(t, db, id, org, "agent", "config", "Done")
+				bindLiteSetting(t, db, org, id, param, val)
+			}
+			for _, id := range []uuid.UUID{a, b} {
+				d, err := scorer.loadDecision(t.Context(), id, org)
+				require.NoError(t, err)
+				matches, err := scorer.bindingMatches(t.Context(), org, d, nil)
+				require.NoError(t, err)
+				if !tc.want {
+					require.Empty(t, matches)
+					continue
+				}
+				require.Len(t, matches, 1)
+				require.Len(t, matches[0].collisions, 1)
+				got := matches[0].collisions[0]
+				require.ElementsMatch(t, []string{tc.a, tc.b}, []string{got.Value, got.OtherValue})
+			}
+		})
+	}
+}
+
+func TestLiteBindingOlderSignedDifference(t *testing.T) {
+	db := openTestDB(t)
+	org := uuid.New()
+	add := func(value string) uuid.UUID {
+		id := uuid.New()
+		insertTestDecision(t, db, id, org, "agent", "config", "Done")
+		bindLiteSetting(t, db, org, id, "offset", value)
+		return id
+	}
+	older := add("1")
+	_, err := db.Exec("UPDATE decisions SET valid_from='2000-01-01' WHERE id=?", older.String())
+	require.NoError(t, err)
+	for range 101 {
+		add("-1")
+	}
+	NewLiteScorer(db, slog.Default()).ScoreForDecision(t.Context(), add("-1"), org)
+	var count int
+	require.NoError(t, db.QueryRow("SELECT count(*) FROM scored_conflicts WHERE scoring_method='binding_v1' AND ? IN (decision_a_id,decision_b_id)", older.String()).Scan(&count))
+	require.Equal(t, 1, count)
+}

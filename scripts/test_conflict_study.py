@@ -145,6 +145,16 @@ class TestStudy(unittest.TestCase):
         self.assertEqual(1, test["channels"]["semantic"]["challenger"]["counts"]["tp"])
         self.assertEqual(1, result["development"]["baseline"]["calls"])
 
+    def test_mixed_collisions_follow_runtime_provenance(self):
+        left = {"cache.ttl": ("5", "declared"), "driver": ("memory", "extracted")}
+        right = {"cache.ttl": ("10", "declared"), "driver": ("redis", "declared")}
+        for a, b in ((left, right), (right, left)):
+            self.assertEqual("extracted", study.collision(a, b))
+            self.assertEqual("extracted", study.collision(dict(reversed(list(a.items()))), b))
+        # An extracted value that agrees contributes no evidence to the pair.
+        right["driver"] = ("memory", "declared")
+        self.assertEqual("declared", study.collision(left, right))
+
     def test_isolated_rule(self):
         data = self.data
         pred = predictions(data, disable="confidence_floor")
@@ -309,6 +319,132 @@ print(json.dumps({"result":"other","cost_usd":0.2}))
             self.assertEqual("older_window_estimate", result["d001"][0])
             self.assertEqual("text_filter", result["d177"][0])
             self.assertEqual("retrieval", result["d175"][0])
+
+    def test_lite_binding_channels_and_unrecorded_matches(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "lite.db"
+            org = str(uuid.UUID(int=0))
+            db = sqlite3.connect(path)
+            db.executescript("""
+                CREATE TABLE decisions(id,org_id,project,valid_from,valid_to,decision_type,outcome);
+                CREATE TABLE scored_conflicts(org_id,decision_a_id,decision_b_id,scoring_method);
+                CREATE TABLE decision_bindings(org_id,decision_id,parameter_key,value_key,provenance,value);
+            """)
+            db.executemany(
+                "INSERT INTO decisions VALUES(?,?,?,?,?,?,?)",
+                [
+                    ("a", org, "red", 1, None, "policy", "A"),
+                    ("b", org, "red", 2, None, "config", "B"),
+                    ("c", org, "red", 3, None, "review", "C"),
+                    ("d", org, "red", 4, None, "review", "D"),
+                    ("e", org, "red", 5, 6, "review", "retired"),
+                    ("f", org, "red", 6, None, "review", "[erased]"),
+                    ("g", "other", "red", 7, None, "review", "secret"),
+                    ("h", org, "green", 8, None, "review", "secret"),
+                ],
+            )
+            db.executemany(
+                "INSERT INTO decision_bindings VALUES(?,?,'private.setting',?,?,?)",
+                [
+                    (org, "a", "5", "declared", "-5"),
+                    (org, "b", "5", "declared", ".5"),
+                    (org, "c", "5", "extracted", "-.5"),
+                ]
+                + [(org, key, "secret", "declared", "secret") for key in "efgh"]
+                + [("other", "d", "secret", "declared", "secret")],
+            )
+            db.executemany(
+                "INSERT INTO scored_conflicts VALUES(?,?,?,?)",
+                [
+                    (org, "b", "a", "binding_v1"),
+                    (org, "a", "b", "binding_v1"),  # legacy opposite orientation counts once
+                    (org, "c", "a", "binding_extracted_v1"),
+                    (org, "c", "d", "text_claims"),
+                    (org, "a", "d", "unknown"),
+                    ("other", "b", "d", "binding_v1"),
+                ]
+                + [(org, "a", key, "binding_v1") for key in "efgh"],
+            )
+            db.commit()
+            db.close()
+            original = path.read_bytes()
+            source = study.lite_snapshot(path, org, "red")
+            self.assertEqual(original, path.read_bytes())
+            self.assertNotIn("secret", json.dumps(source))
+            # Equal legacy keys still disagree when the numeric prefixes differ.
+            self.assertEqual(
+                ["-5", ".5", "-.5"], [d["bindings"][0][1] for d in source["decisions"] if d["bindings"]]
+            )
+            data = study.prepare(source, "shadow", "seed", ["red"])
+            self.assertNotIn("private.setting", json.dumps(data))
+            self.assertNotIn("binding_v1", json.dumps(study.packet(data, "a")))
+            result = study.report(data, ratings(data))["lite"]
+            self.assertEqual(3, result["counts"]["tp"])
+            self.assertEqual(3, result["counts"]["fn"])
+            self.assertEqual({"retrieval": 2, "binding_window_estimate": 1}, result["first_misses"])
+            for channel in ("declared", "extracted", "lite"):
+                self.assertEqual(1, result["channels"][channel]["counts"]["tp"])
+            self.assertEqual(1, result["channels"]["extracted"]["counts"]["fn"])
+            self.assertEqual(0, result["calls"])
+
+    def test_lite_binding_window_counts_decisions_after_lineage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "lite.db"
+            org = str(uuid.UUID(int=0))
+            db = sqlite3.connect(path)
+            db.executescript("""
+                CREATE TABLE decisions(id,org_id,project,valid_from,valid_to,decision_type,outcome,supersedes_id);
+                CREATE TABLE scored_conflicts(org_id,decision_a_id,decision_b_id,scoring_method);
+                CREATE TABLE decision_bindings(org_id,decision_id,parameter_key,value_key,provenance,value);
+            """)
+            db.executemany(
+                "INSERT INTO decisions VALUES(?,?,'red',?,NULL,'config','First',NULL)",
+                [(f"d{i:03d}", org, i) for i in range(103)],
+            )
+            db.execute(
+                "INSERT INTO decisions VALUES('last',?,'red',103,NULL,'policy','Second','d102')", (org,)
+            )
+            for parameter in ("a", "b"):
+                db.execute(
+                    "INSERT INTO decision_bindings SELECT org_id,id,?,id,'declared',id FROM decisions", (parameter,)
+                )
+            db.execute("INSERT INTO scored_conflicts VALUES(?,'last','d000','binding_v1')", (org,))
+            db.commit()
+            db.close()
+            source = study.lite_snapshot(path, org, "red")
+            docs = {d["id"]: d for d in source["decisions"]}
+            rows = [
+                dict(r, id=a)
+                for _, (a, b), r in study.population(source, docs, "shadow", ["red"])
+                if b == "last"
+            ]
+            result = study.replay(rows, {}, 0)
+            self.assertEqual("alert", result["d000"][0])
+            self.assertEqual("retrieval", result["d001"][0])
+            self.assertEqual("binding_window_estimate", result["d002"][0])
+            self.assertEqual("retrieval", result["d102"][0])
+            self.assertEqual(100, sum(p[0] == "binding_window_estimate" for p in result.values()))
+
+    def test_lite_recorded_method_wins_and_frozen_text_studies_still_replay(self):
+        source = {
+            "source": "lite",
+            "org": "one",
+            "decisions": [
+                decision("a", bindings=[["x", "1", "declared"]]),
+                decision("b", bindings=[["x", "2", "declared"]]),
+                decision("c"),
+            ],
+            # First is an older text-only hit. Second has no surviving
+            # metadata, so its channel must come from the recorded method.
+            "hits": [["a", "b"], ["c", "b", "binding_extracted_v1"]],
+        }
+        data = study.prepare(source, "shadow", "seed", ["red"])
+        report = study.report(data, ratings(data))["lite"]
+        self.assertEqual(1, report["channels"]["lite"]["counts"]["tp"])
+        self.assertEqual(1, report["channels"]["extracted"]["counts"]["tp"])
+        self.assertEqual(0, report["channels"]["declared"]["counts"]["tp"])
+        legacy = {"channel": "lite", "id": "old", "retrieved": True, "rule": None, "older": True, "hit": False}
+        self.assertEqual("older_window_estimate", study.replay([legacy], {}, 0)["old"][0])
 
     def test_lite_read_only(self):
         with tempfile.TemporaryDirectory() as tmp:

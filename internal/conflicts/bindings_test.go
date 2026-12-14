@@ -127,6 +127,12 @@ func TestBuildBindingConflicts(t *testing.T) {
 			},
 		},
 		{
+			name:      "numeric prefix survives a matching legacy key",
+			bindings:  []model.Binding{mustCanonicalBinding(t, "offset", "-1")},
+			raw:       []storage.ConflictingBinding{{Parameter: "offset", OtherDecisionID: decB, OtherValue: "1", OtherAgentID: "agent-b"}},
+			wantCount: 1,
+		},
+		{
 			name:     "same canonical key with same canonical value produces no conflict",
 			bindings: []model.Binding{mustCanonicalBinding(t, "cache_backend", "Redis")},
 			raw: []storage.ConflictingBinding{

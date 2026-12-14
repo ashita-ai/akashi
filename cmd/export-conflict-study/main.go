@@ -16,10 +16,15 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+
+	"github.com/ashita-ai/akashi/internal/storage"
 )
 
 //go:embed snapshot.sql
-var snapshotSQL string
+var snapshotTemplate string
+
+// Export exactly the comparison keys the live join uses, keeping raw values private.
+var snapshotSQL = strings.Replace(snapshotTemplate, "{{binding_value_key}}", storage.BindingComparisonKeySQL, 1)
 
 type options struct {
 	org        uuid.UUID

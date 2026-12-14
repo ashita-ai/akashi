@@ -351,3 +351,32 @@ func TestCreateBindingsBatchRejectsWrongTenantAndErasure(t *testing.T) {
 	bs[0].OrgID = uuid.Nil
 	require.ErrorIs(t, testDB.CreateBindingsBatch(ctx, bs), storage.ErrNotFound)
 }
+
+func TestFindConflictingBindingsNumericPrefixes(t *testing.T) {
+	ctx := t.Context()
+	project := "binding-sign-" + uuid.NewString()
+	a := bindingDecision(t, ctx, "planner", "first", &project, []model.Binding{
+		bind("offset", "-1"), bind("scale", ".5"), bind("rate", "-.5"),
+		bind("limit", "-1 S"), bind("driver", "PostgreSQL Only"), bind("runtime", ".NET"),
+	})
+	b := bindingDecision(t, ctx, "reviewer", "second", &project, []model.Binding{
+		bind("offset", "1"), bind("scale", "5"), bind("rate", "-5"),
+		bind("limit", "-1-s"), bind("driver", "postgresql-only"), bind("runtime", "net"),
+	})
+	for _, d := range []model.Decision{a, b} {
+		stored, err := testDB.GetBindingsByDecision(ctx, d.ID, d.OrgID)
+		require.NoError(t, err)
+		for _, row := range stored {
+			if row.Parameter == "offset" {
+				require.Equal(t, "1", row.ValueKey, "the persisted key is unchanged")
+			}
+		}
+		got, err := testDB.FindConflictingBindings(ctx, d.ID, d.OrgID, stored)
+		require.NoError(t, err)
+		var keys []string
+		for _, item := range got {
+			keys = append(keys, item.Parameter)
+		}
+		require.ElementsMatch(t, []string{"offset", "scale", "rate"}, keys)
+	}
+}

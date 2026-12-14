@@ -26,7 +26,8 @@ type Binding struct {
 	// Value as the agent wrote it, e.g. "true" or "5 minutes".
 	Value string `json:"value"`
 
-	// ParameterKey and ValueKey are the canonical forms the join runs on.
+	// ParameterKey and ValueKey are the stored canonical forms.
+	// Compare values with ComparisonValueKey to preserve numeric prefixes.
 	// Populated by Canonicalize; callers do not supply them.
 	ParameterKey string `json:"parameter_key,omitempty"`
 	ValueKey     string `json:"value_key,omitempty"`
@@ -141,6 +142,18 @@ func canonicalParameterKey(s string) string {
 // separator agreement.
 func canonicalValueKey(s string) string {
 	return collapse(strings.TrimSpace(s))
+}
+
+var numericValuePrefix = regexp.MustCompile(`^(-\.?|\.)[0-9]`)
+
+// ComparisonValueKey restores the leading minus or decimal point that collapse
+// removes from values like "-1" and ".5". Use the trimmed original on read so
+// existing rows and new writes agree. Keep in sync with storage.BindingComparisonKeySQL.
+func (b Binding) ComparisonValueKey() string {
+	if prefix := numericValuePrefix.FindStringSubmatch(b.Value); prefix != nil {
+		return prefix[1] + strings.TrimLeft(b.ValueKey, "-.")
+	}
+	return b.ValueKey
 }
 
 func collapse(s string) string {

@@ -70,7 +70,7 @@ func buildBindingConflicts(
 
 		// Defense in depth: skip rows whose canonicalized value matches ours.
 		otherProbe := model.Binding{Parameter: mine.Parameter, Value: c.OtherValue}
-		if err := otherProbe.Canonicalize(); err == nil && otherProbe.ValueKey == mine.ValueKey {
+		if err := otherProbe.Canonicalize(); err == nil && otherProbe.ComparisonValueKey() == mine.ComparisonValueKey() {
 			continue
 		}
 

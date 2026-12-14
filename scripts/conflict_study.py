@@ -5,6 +5,7 @@ import json
 import math
 import os
 import random
+import re
 import sqlite3
 import subprocess
 import uuid
@@ -21,6 +22,10 @@ LITE_RECENT = 50
 LITE_OLDER = 128
 LITE_SOURCE_BYTES = 512
 LITE_EXTRA = 12
+# The separate binding lookup crosses decision types and limits decisions,
+# not parameters. See internal/conflicts/lite_bindings.go.
+LITE_BINDING_LIMIT = 100
+LITE_METHODS = {"text_claims": "lite", "binding_v1": "declared", "binding_extracted_v1": "extracted"}
 
 
 def check(ok, message):
@@ -85,6 +90,28 @@ def lite_lineage(db, org, project):
     return related
 
 
+def lite_bindings(db, org, project):
+    """Use only canonical values from active, authorized decisions. Older Lite has no bindings."""
+    groups = defaultdict(list)
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='decision_bindings'").fetchone():
+        rows = db.execute(
+            """
+            SELECT b.decision_id,b.parameter_key,b.value_key,b.provenance,substr(b.value,1,3)
+            FROM decision_bindings b
+            JOIN decisions d ON d.id=b.decision_id AND d.org_id=b.org_id
+            WHERE b.org_id=? AND d.project=? AND d.valid_to IS NULL AND d.outcome <> '[erased]'
+            ORDER BY b.decision_id,b.parameter_key""",
+            (org, project),
+        )
+        for key, parameter, value, provenance, start in rows:
+            # Match model.Binding.ComparisonValueKey. PostgreSQL projects these at export.
+            prefix = re.match(r"^(-\.?|\.)[0-9]", start)
+            if prefix:
+                value = prefix[1] + value.lstrip("-.")
+            groups[key].append((parameter, value, provenance))
+    return groups
+
+
 def lite_snapshot(path, org, project):
     """One held-out Lite project. Use recorded hits, never run the live scorer."""
     org = str(uuid.UUID(org))
@@ -102,6 +129,8 @@ def lite_snapshot(path, org, project):
         ).fetchall()
         check(len(rows) <= 2000, "select a smaller test project")
         related = lite_lineage(db, org, project)
+        bindings = lite_bindings(db, org, project)
+        prior = {}
         decisions = []
         recent = defaultdict(list)
         for key, kind, outcome, created in rows:
@@ -111,6 +140,18 @@ def lite_snapshot(path, org, project):
             if len(outcome.encode("utf-8")) <= LITE_SOURCE_BYTES:
                 limit += LITE_OLDER
             eligible = (d for d in reversed(recent[kind]) if d not in related[key])
+            # Replay each later decision against earlier active settings in
+            # reverse chronological order. This estimates eligibility only.
+            matches = []
+            if key in bindings:
+                mine = index_bindings(bindings[key])
+                for other in reversed(prior):
+                    if other in related[key] or collision(mine, prior[other]) == "semantic":
+                        continue
+                    matches.append(other)
+                    if len(matches) == LITE_BINDING_LIMIT:
+                        break
+                prior[key] = mine
             decisions.append(
                 {
                     "id": key,
@@ -119,20 +160,22 @@ def lite_snapshot(path, org, project):
                     "project": project,
                     "created": created,
                     "neighbors": list(islice(eligible, limit)),
-                    "bindings": [],
+                    "bindings": bindings.get(key, []),
+                    "binding_neighbors": matches,
                 }
             )
             recent[kind].append(key)
         hits = list(
             db.execute(
                 """
-            SELECT a.id,b.id FROM scored_conflicts c
+            SELECT a.id,b.id,c.scoring_method FROM scored_conflicts c
             JOIN decisions a ON c.decision_a_id=a.id AND c.org_id=a.org_id
             JOIN decisions b ON c.decision_b_id=b.id AND c.org_id=b.org_id
-            WHERE c.org_id=? AND a.project=? AND a.project=b.project AND c.scoring_method='text_claims'
+            WHERE c.org_id=? AND a.project=? AND a.project=b.project AND c.scoring_method IN (?,?,?)
               AND a.valid_to IS NULL AND b.valid_to IS NULL
-              AND a.outcome <> '[erased]' AND b.outcome <> '[erased]'""",
-                (org, project),
+              AND a.outcome <> '[erased]' AND b.outcome <> '[erased]'
+            ORDER BY a.id,b.id,c.scoring_method""",
+                (org, project, *LITE_METHODS),
             )
         )
         return {
@@ -145,6 +188,7 @@ def lite_snapshot(path, org, project):
                 "older_window": LITE_OLDER,
                 "older_source_bytes": LITE_SOURCE_BYTES,
                 "older_match_limit": LITE_EXTRA,
+                "binding_decision_limit": LITE_BINDING_LIMIT,
             },
         }
     finally:
@@ -156,16 +200,28 @@ def pair(a, b):
     return tuple(sorted((a, b)))
 
 
+def index_bindings(records):
+    values = {k: (v, prov) for k, v, prov in records}
+    check(len(values) == len(records), "duplicate canonical binding")
+    check(
+        all(k and v and p in ("declared", "extracted") for k, (v, p) in values.items()),
+        "invalid binding key, value or provenance",
+    )
+    return values
+
+
 def collision(left, right):
     # These are already canonicalized by the server. Re-normalizing in Python
     # would silently give the challenger a different definition of identity.
-    best = "semantic"
+    # Match bindingConflictScoringMethod. Any inferred disagreement
+    # makes the whole pair extracted, regardless of iteration order.
+    channel = "semantic"
     for key, (value, provenance) in left.items():
         if key in right and right[key][0] != value:
-            if provenance == right[key][1] == "declared":
-                return "declared"
-            best = "extracted"
-    return best
+            if provenance == "extracted" or right[key][1] == "extracted":
+                return "extracted"
+            channel = "declared"
+    return channel
 
 
 def population(data, docs, mode, holdouts):
@@ -202,29 +258,38 @@ def population(data, docs, mode, holdouts):
     for a, b, rule in data.get("rules", []):
         check(docs[a]["project"] == docs[b]["project"] and rule, "invalid suppression sample")
         rules[pair(a, b)] = rule  # latest recorded suppression per unordered pair
-    hits = {pair(*p) for p in data.get("hits", [])}
+    hits = {}
+    for a, b, *method in data.get("hits", []):
+        # Older snapshots contain only the two IDs for text hits.
+        check(not method or (len(method) == 1 and method[0] in LITE_METHODS), "invalid Lite method")
+        channel = LITE_METHODS[method[0]] if method else "lite"
+        ids = pair(a, b)
+        check(ids not in hits or hits[ids] == channel, "ambiguous Lite scoring method")
+        hits[ids] = channel
     neighbors = {key: set(d["neighbors"]) for key, d in docs.items()}
-    older = {}
+    bindings = {key: index_bindings(d["bindings"]) for key, d in docs.items()}
     if source == "lite":
         older = {key: set(d["neighbors"][LITE_RECENT:]) for key, d in docs.items()}
-    bindings = {}
-    for key, d in docs.items():
-        bindings[key] = {k: (v, prov) for k, v, prov in d["bindings"]}
-        check(len(bindings[key]) == len(d["bindings"]), "duplicate canonical binding")
-        check(
-            all(k and v and p in ("declared", "extracted") for k, (v, p) in bindings[key].items()),
-            "invalid binding key, value or provenance",
-        )
+        bound = {key: set(d.get("binding_neighbors", [])) for key, d in docs.items()}
     for project in sorted(projects):
         for a, b in combinations(sorted(projects[project]), 2):
             rule = rules.get((a, b))
             hit = (a, b) in hits
             retrieved = a in neighbors[b] or b in neighbors[a] or hit or bool(rule)
-            channel = "lite" if source == "lite" else collision(bindings[a], bindings[b])
-            stage = "suppressed" if rule else "candidate" if retrieved else "outside"
-            row = {"split": split[a], "channel": channel, "retrieved": retrieved, "rule": rule, "hit": hit}
+            channel = collision(bindings[a], bindings[b])
+            row = {"split": split[a], "rule": rule, "hit": hit}
             if source == "lite":
-                row["older"] = a in older[b] or b in older[a]
+                # Recorded methods are authoritative even outside today's windows.
+                channel = hits.get((a, b), "lite" if channel == "semantic" else channel)
+                eligible = a in bound[b] or b in bound[a]
+                retrieved = retrieved or eligible
+                row["lite_window"] = (
+                    "binding_window_estimate" if eligible
+                    else "older_window_estimate" if a in older[b] or b in older[a]
+                    else "text_filter"
+                )
+            row.update(channel=channel, retrieved=retrieved)
+            stage = "suppressed" if rule else "candidate" if retrieved else "outside"
             yield ((split[a], project, channel, stage, rule), (a, b), row)
 
 
@@ -436,10 +501,10 @@ def replay(rows, calls, budget, union=False, disable=None):
             stage = "retrieval"
         elif r["rule"] and r["rule"] != disable:
             stage = "suppression/" + r["rule"]
-        elif r["channel"] == "lite":
-            stage = "older_window_estimate" if r.get("older") else "text_filter"
-            if r["hit"]:
-                stage = "alert"
+        elif "lite_window" in r or r["channel"] == "lite":
+            # Support frozen text-only studies from before binding detection.
+            window = r.get("lite_window", "older_window_estimate" if r.get("older") else "text_filter")
+            stage = "alert" if r["hit"] else window
         elif not remaining:
             stage = "budget"
         else:
@@ -667,6 +732,10 @@ def report(study, reviews, baseline=None, alternative=None, union=False, disable
         else:
             pred = replay(rows, {}, 0)
             result["lite"] = metrics(rows, pred)
+            result["lite"]["channels"] = {
+                channel: metrics([r for r in rows if r["channel"] == channel], pred)
+                for channel in LITE_METHODS.values()
+            }
             result["lite"]["misses"] = [
                 {"id": r["id"], "stage": pred[r["id"]][0]}
                 for r in rows

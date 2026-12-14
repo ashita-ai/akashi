@@ -53,6 +53,9 @@ func TestSnapshot(t *testing.T) {
 	require.NoError(t, db.CreateBindingsBatch(ctx, []model.Binding{{
 		OrgID: uuid.Nil, DecisionID: a.ID, Parameter: "cache_TTL", ParameterKey: "cache.ttl",
 		Value: "5m", ValueKey: "5m", Provenance: "extracted",
+	}, {
+		OrgID: uuid.Nil, DecisionID: a.ID, Parameter: "offset", ParameterKey: "offset",
+		Value: "-.5 Seconds", ValueKey: "5.seconds",
 	}}))
 	id, err := db.InsertScoredConflict(ctx, model.DecisionConflict{
 		OrgID: uuid.Nil, ConflictKind: model.ConflictKindSelfContradiction,
@@ -94,7 +97,7 @@ func TestSnapshot(t *testing.T) {
 		item := d.(map[string]any)
 		neighbors += len(item["neighbors"].([]any))
 		if item["id"] == a.ID.String() {
-			assert.Equal(t, []any{[]any{"cache.ttl", "5m", "extracted"}}, item["bindings"])
+			assert.Equal(t, []any{[]any{"cache.ttl", "5m", "extracted"}, []any{"offset", "-.5.seconds", "declared"}}, item["bindings"])
 			bindings++
 		}
 	}

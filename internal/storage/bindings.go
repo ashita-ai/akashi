@@ -104,7 +104,7 @@ func (db *DB) FindConflictingBindings(
 	valueKeys := make([]string, len(bindings))
 	for i, b := range bindings {
 		paramKeys[i] = b.ParameterKey
-		valueKeys[i] = b.ValueKey
+		valueKeys[i] = b.ComparisonValueKey()
 	}
 
 	// Bound the number of prior decisions, keeping all matching parameters
@@ -117,7 +117,7 @@ func (db *DB) FindConflictingBindings(
 		     SELECT d.id, d.created_at
 		     FROM decisions src
 		     JOIN decision_bindings b ON b.org_id=src.org_id AND b.decision_id<>src.id
-		     JOIN mine ON mine.parameter_key=b.parameter_key AND mine.value_key<>b.value_key
+		     JOIN mine ON mine.parameter_key=b.parameter_key AND mine.value_key<>`+BindingComparisonKeySQL+`
 		     JOIN decisions d ON d.id=b.decision_id AND d.org_id=b.org_id
 		     WHERE src.id=$1 AND src.org_id=$2 AND src.valid_to IS NULL AND d.valid_to IS NULL
 		       AND d.project IS NOT DISTINCT FROM src.project
@@ -131,7 +131,7 @@ func (db *DB) FindConflictingBindings(
 		 FROM matched m
 		 JOIN decisions d ON d.id=m.id AND d.org_id=$2
 		 JOIN decision_bindings b ON b.decision_id=m.id AND b.org_id=$2
-		 JOIN mine ON mine.parameter_key=b.parameter_key AND mine.value_key<>b.value_key
+		 JOIN mine ON mine.parameter_key=b.parameter_key AND mine.value_key<>`+BindingComparisonKeySQL+`
 		 ORDER BY m.created_at DESC,m.id,b.parameter_key`,
 		decisionID, orgID, paramKeys, valueKeys)
 	if err != nil {

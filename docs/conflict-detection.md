@@ -342,6 +342,13 @@ command. Omit the flag for a single pass. The second command requests direct
 answers with `think: false`. The third also sends a JSON schema to constrain
 the response. The settings are independent. Both default to off.
 
+The report counts changed alerts, changed relationships and changed
+replacement directions separately. For example, returning A in both orders
+names two different successors. The denominator for changed direction is
+`comparable_supersessions`, pairs classified as supersession with a named
+side in both passes. Inspect this count alongside `changed_directions`.
+Agreement on direction alone cannot establish that either choice was right.
+
 Structured output can prevent unreadable verdicts, but it changes the model's
 choices. Check false alarms as well as misses on your own reviewed cases. The
 same evidence rules apply to both formats. A contradiction requires a shared
