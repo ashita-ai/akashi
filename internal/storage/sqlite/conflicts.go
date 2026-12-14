@@ -14,8 +14,12 @@ import (
 	"github.com/ashita-ai/akashi/internal/storage"
 )
 
+// Repair legacy agent ordering only when both decision owners confirm
+// the reversal. Never substitute agents from outside the recorded pair.
 const conflictSelectBase = `SELECT sc.id, sc.conflict_kind, sc.decision_a_id, sc.decision_b_id, sc.org_id,
-		        sc.agent_a, sc.agent_b, sc.decision_type_a, sc.decision_type_b,
+		        CASE WHEN da.agent_id = sc.agent_b AND db.agent_id = sc.agent_a THEN sc.agent_b ELSE sc.agent_a END,
+		        CASE WHEN da.agent_id = sc.agent_b AND db.agent_id = sc.agent_a THEN sc.agent_a ELSE sc.agent_b END,
+		        sc.decision_type_a, sc.decision_type_b,
 		        sc.outcome_a, sc.outcome_b,
 		        sc.topic_similarity, sc.outcome_divergence, sc.significance, sc.scoring_method,
 		        sc.explanation, sc.detected_at,
@@ -183,13 +187,16 @@ func (l *LiteDB) GetResolvedConflictsByType(ctx context.Context, orgID uuid.UUID
 		`SELECT sc.id,
 		        CASE WHEN LOWER(TRIM(sc.decision_type_a)) = LOWER(TRIM(?2)) THEN sc.decision_type_a ELSE sc.decision_type_b END,
 		        sc.winning_decision_id,
-		        CASE WHEN sc.winning_decision_id = sc.decision_a_id THEN sc.agent_a ELSE sc.agent_b END,
+		        winner.agent_id,
 		        CASE WHEN sc.winning_decision_id = sc.decision_a_id THEN sc.outcome_a ELSE sc.outcome_b END,
-		        CASE WHEN sc.winning_decision_id = sc.decision_a_id THEN sc.agent_b ELSE sc.agent_a END,
+		        loser.agent_id,
 		        CASE WHEN sc.winning_decision_id = sc.decision_a_id THEN sc.outcome_b ELSE sc.outcome_a END,
 		        sc.explanation, sc.resolution_note, sc.resolved_at
 		 FROM scored_conflicts sc
 		 JOIN decisions winner ON winner.id = sc.winning_decision_id AND winner.org_id = sc.org_id
+		 JOIN decisions loser ON loser.org_id = sc.org_id AND loser.id = CASE
+		     WHEN sc.winning_decision_id = sc.decision_a_id THEN sc.decision_b_id
+		     WHEN sc.winning_decision_id = sc.decision_b_id THEN sc.decision_a_id END
 		 WHERE sc.org_id = ?1 AND sc.status = 'resolved' AND winner.valid_to IS NULL
 		   AND LOWER(TRIM(?2)) IN (LOWER(TRIM(sc.decision_type_a)), LOWER(TRIM(sc.decision_type_b)))
 		   AND (?3 = '' OR sc.project_a = ?3 OR sc.project_b = ?3)

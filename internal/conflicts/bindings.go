@@ -101,7 +101,7 @@ func buildBindingConflicts(
 		})
 
 		first := others[otherID]
-		question, explanation := formatBindingCollisionText(d.AgentID, first.OtherAgentID, cols)
+		question, explanation := formatBindingCollisionText(d.AgentID, first.OtherAgentID, d.ID, otherID, cols)
 
 		kind := model.ConflictKindCrossAgent
 		if d.AgentID == first.OtherAgentID {

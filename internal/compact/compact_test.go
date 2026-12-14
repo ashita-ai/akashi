@@ -261,6 +261,19 @@ func TestConflictGroup(t *testing.T) {
 	decAID := uuid.New()
 	decBID := uuid.New()
 
+	t.Run("group order cannot relabel the representative decisions", func(t *testing.T) {
+		g := model.ConflictGroup{AgentA: "alpha", AgentB: "zeta", Representative: &model.DecisionConflict{
+			DecisionAID: decAID, DecisionBID: decBID, AgentA: "zeta", AgentB: "alpha", OutcomeA: "Reuse cluster", OutcomeB: "Use dedicated cache",
+		}}
+		m := compact.ConflictGroup(g)
+		assert.Equal(t, "zeta", m["agent_a"])
+		assert.Equal(t, "alpha", m["agent_b"])
+		assert.Equal(t, decAID.String(), m["decision_a_id"])
+		assert.Equal(t, decBID.String(), m["decision_b_id"])
+		assert.Equal(t, "Reuse cluster", m["outcome_a"])
+		assert.Equal(t, "Use dedicated cache", m["outcome_b"])
+	})
+
 	t.Run("includes representative conflict_id, decision IDs, disputed_question, and scoring_method", func(t *testing.T) {
 		longTopic := strings.Repeat("🔥", compact.MaxCompactReasoning+10)
 		g := model.ConflictGroup{

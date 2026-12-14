@@ -62,7 +62,7 @@ func (s *LiteScorer) ScoreForDecision(ctx context.Context, decisionID, orgID uui
 		}
 		cand := pair.decision
 		bound[cand.id] = true
-		question, reason := formatBindingCollisionText(src.agentID, cand.agentID, pair.collisions)
+		question, reason := formatBindingCollisionText(src.agentID, cand.agentID, src.id, cand.id, pair.collisions)
 		s.persist(ctx, orgID, src, cand, liteEvidence{
 			method: bindingConflictScoringMethod(pair.collisions), explanation: reason, topicLabel: question,
 		})

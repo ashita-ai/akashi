@@ -135,8 +135,11 @@ func (db *DB) ListConflicts(ctx context.Context, orgID uuid.UUID, filters Confli
 }
 
 // conflictSelectBase is the common SELECT+JOIN clause for all conflict queries.
+// Repair legacy agent ordering only when both decision owners confirm
+// the reversal. Never substitute agents from outside the recorded pair.
 const conflictSelectBase = `SELECT sc.id, sc.conflict_kind, sc.decision_a_id, sc.decision_b_id, sc.org_id,
-		 sc.agent_a, sc.agent_b,
+		 CASE WHEN da.agent_id = sc.agent_b AND db.agent_id = sc.agent_a THEN sc.agent_b ELSE sc.agent_a END,
+		 CASE WHEN da.agent_id = sc.agent_b AND db.agent_id = sc.agent_a THEN sc.agent_a ELSE sc.agent_b END,
 		 sc.decision_type_a, sc.decision_type_b, sc.outcome_a, sc.outcome_b,
 		 sc.topic_similarity, sc.outcome_divergence, sc.significance, sc.scoring_method,
 		 sc.explanation, sc.detected_at,

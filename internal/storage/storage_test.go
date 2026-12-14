@@ -6069,6 +6069,14 @@ func TestGetResolvedConflictsByType(t *testing.T) {
 		})
 	require.NoError(t, err)
 
+	// Older pairs could store the two owners in the opposite order.
+	_, err = testDB.Pool().Exec(ctx, "UPDATE scored_conflicts SET agent_a=agent_b, agent_b=agent_a WHERE org_id=$1 AND id=$2", uuid.Nil, conflictID)
+	require.NoError(t, err)
+	pair, err := testDB.GetConflict(ctx, conflictID, uuid.Nil)
+	require.NoError(t, err)
+	owners := map[uuid.UUID]string{dA.ID: agentA, dB.ID: agentB}
+	assert.Equal(t, owners[pair.DecisionAID], pair.AgentA)
+	assert.Equal(t, owners[pair.DecisionBID], pair.AgentB)
 	// Query resolved conflicts by type.
 	results, err := testDB.GetResolvedConflictsByType(ctx, uuid.Nil, decisionType, "", 10)
 	require.NoError(t, err)
@@ -6082,6 +6090,8 @@ func TestGetResolvedConflictsByType(t *testing.T) {
 			assert.Equal(t, dA.ID, r.WinningDecisionID)
 			assert.Equal(t, "approach_alpha", r.WinningOutcome)
 			assert.Equal(t, "approach_beta", r.LosingOutcome)
+			assert.Equal(t, agentA, r.WinningAgent)
+			assert.Equal(t, agentB, r.LosingAgent)
 			assert.NotZero(t, r.ResolvedAt)
 			break
 		}

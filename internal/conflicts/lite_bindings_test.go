@@ -56,6 +56,8 @@ func TestLiteBindingScope(t *testing.T) {
 	require.Equal(t, "self_contradiction", kind)
 	require.Equal(t, "factual", category)
 	require.False(t, similarity.Valid)
+	require.Contains(t, explanation, source.String()+`): "private"`)
+	require.Contains(t, explanation, target.String()+`): "shared"`)
 	for _, s := range []string{"private", "shared", "3 days", "1 day"} {
 		require.Contains(t, explanation, s)
 	}

@@ -648,6 +648,7 @@ func TestGetResolvedConflictsByType_UsesBothSidesAndActiveWinner(t *testing.T) {
 	loser := createTestDecision(t, db, uuid.Nil, "b", "memcached")
 	id := insertConflict(t, db, uuid.Nil, winner.ID, loser.ID, map[string]string{
 		"status": "resolved", "winning_decision_id": winner.ID.String(),
+		"agent_a": "b", "agent_b": "a", // legacy pair ordered independently of the decisions
 		"decision_type_a": "architecture", "decision_type_b": "Infrastructure",
 	})
 	_, err := db.RawDB().ExecContext(ctx, "UPDATE scored_conflicts SET project_b = 'one' WHERE id = ? AND org_id = ?", id.String(), uuid.Nil.String())
@@ -660,6 +661,13 @@ func TestGetResolvedConflictsByType_UsesBothSidesAndActiveWinner(t *testing.T) {
 	require.Len(t, matches, 1)
 	assert.Equal(t, "Infrastructure", matches[0].DecisionType)
 	assert.Equal(t, winner.ID, matches[0].WinningDecisionID)
+	assert.Equal(t, "a", matches[0].WinningAgent)
+	assert.Equal(t, "b", matches[0].LosingAgent)
+	pair, err := db.GetConflict(ctx, id, uuid.Nil)
+	require.NoError(t, err)
+	require.Equal(t, winner.ID, pair.DecisionAID)
+	assert.Equal(t, "a", pair.AgentA)
+	assert.Equal(t, "b", pair.AgentB)
 
 	_, _, err = db.CreateTraceTx(ctx, storage.CreateTraceParams{
 		OrgID: uuid.Nil, AgentID: "a",

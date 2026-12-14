@@ -211,6 +211,9 @@ func TestBuildBindingConflicts(t *testing.T) {
 				assert.Equal(t, model.ConflictKindSelfContradiction, c.ConflictKind)
 				assert.Equal(t, "code_review", c.DecisionTypeB)
 				assert.Equal(t, "Bump retry_limit to 10", c.OutcomeB)
+				require.NotNil(t, c.Explanation)
+				assert.Contains(t, *c.Explanation, decA.String()+`) set retry_limit to "3"`)
+				assert.Contains(t, *c.Explanation, decC.String()+`) set the same parameter to "10"`)
 				require.NotNil(t, c.Severity)
 				assert.Equal(t, "high", *c.Severity)
 			},

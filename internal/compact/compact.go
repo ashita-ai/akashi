@@ -182,6 +182,11 @@ func ConflictGroup(g model.ConflictGroup) map[string]any {
 	}
 	if g.Representative != nil {
 		r := g.Representative
+		// Group participants are sorted independently of decisions. The
+		// concise response flattens both, so use the pair's orientation.
+		if r.AgentA != "" && r.AgentB != "" {
+			m["agent_a"], m["agent_b"] = r.AgentA, r.AgentB
+		}
 		if r.ID != uuid.Nil {
 			m["conflict_id"] = r.ID.String()
 		}

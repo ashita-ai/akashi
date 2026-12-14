@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/google/uuid"
+
 	"github.com/ashita-ai/akashi/internal/model"
 )
 
@@ -39,7 +41,13 @@ func bindingConflictScoringMethod(cols []bindingCollision) string {
 	return scoringMethodBinding
 }
 
-func formatBindingCollisionText(agentA, agentB string, cols []bindingCollision) (question, explanation string) {
+func formatBindingCollisionText(agentA, agentB string, idA, idB uuid.UUID, cols []bindingCollision) (question, explanation string) {
+	// Either UUID can sort first at persistence time. If both authors
+	// and even the outcome texts match, only IDs distinguish the values.
+	if agentA == agentB {
+		agentA += " (" + idA.String() + ")"
+		agentB += " (" + idB.String() + ")"
+	}
 	if len(cols) == 1 {
 		col := cols[0]
 		question = fmt.Sprintf("the value of %s", col.Parameter)

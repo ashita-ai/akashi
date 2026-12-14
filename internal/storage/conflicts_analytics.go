@@ -87,15 +87,20 @@ func (db *DB) GetResolvedConflictsByType(ctx context.Context, orgID uuid.UUID, d
 			sc.winning_decision_id,
 			CASE WHEN sc.winning_decision_id = sc.decision_a_id THEN sc.outcome_a ELSE sc.outcome_b END AS winning_outcome,
 			CASE WHEN sc.winning_decision_id = sc.decision_a_id THEN sc.outcome_b ELSE sc.outcome_a END AS losing_outcome,
-			CASE WHEN sc.winning_decision_id = sc.decision_a_id THEN sc.agent_a  ELSE sc.agent_b  END AS winning_agent,
-			CASE WHEN sc.winning_decision_id = sc.decision_a_id THEN sc.agent_b  ELSE sc.agent_a  END AS losing_agent,
+			winner.agent_id AS winning_agent,
+			loser.agent_id AS losing_agent,
 			sc.explanation,
 			sc.resolution_note,
 			sc.resolved_at
 		FROM scored_conflicts sc
 		JOIN decisions winner ON winner.id = sc.winning_decision_id AND winner.org_id = sc.org_id
+		JOIN decisions loser ON loser.org_id = sc.org_id AND loser.id = CASE
+		    WHEN sc.winning_decision_id = sc.decision_a_id THEN sc.decision_b_id
+		    WHEN sc.winning_decision_id = sc.decision_b_id THEN sc.decision_a_id END
 		WHERE sc.org_id = $1 AND winner.valid_to IS NULL
 		  AND sc.status = 'resolved'
+		  AND NOT EXISTS (SELECT 1 FROM decision_erasures e WHERE e.org_id = sc.org_id
+		                  AND e.decision_id IN (sc.decision_a_id, sc.decision_b_id))
 		  AND LOWER(TRIM($2)) IN (LOWER(TRIM(sc.decision_type_a)), LOWER(TRIM(sc.decision_type_b)))
 		  AND ($3 = '' OR sc.project_a = $3 OR sc.project_b = $3)
 		ORDER BY sc.resolved_at DESC NULLS LAST

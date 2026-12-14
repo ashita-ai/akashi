@@ -231,9 +231,22 @@ func TestLiteBindingJourney(t *testing.T) {
 	require.Contains(t, *pair.Explanation, "redis")
 	require.Contains(t, *pair.Explanation, "memcached")
 
+	// The default response flattens group and pair fields. A consumer
+	// must be able to pick the intended ID by agent without format=full.
+	brief := call(ctx, "akashi_conflicts", map[string]any{"project": "gallery"})
+	var page struct {
+		Conflicts []model.DecisionConflict `json:"conflicts"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(brief), &page))
+	require.Len(t, page.Conflicts, 1)
+	chosen := page.Conflicts[0]
+	byAgent := map[string]uuid.UUID{chosen.AgentA: chosen.DecisionAID, chosen.AgentB: chosen.DecisionBID}
+	require.Equal(t, first, byAgent["design"])
+	require.Equal(t, second, byAgent["ops"])
+
 	note := "Keep Redis for previews to avoid a second cluster."
 	call(ctx, "akashi_resolve", map[string]any{
-		"conflict_id": pair.ID.String(), "winning_decision_id": first.String(),
+		"conflict_id": pair.ID.String(), "winning_decision_id": byAgent["design"].String(),
 		"status": "resolved", "resolution_note": note,
 	})
 	require.Empty(t, list("open", ""))
