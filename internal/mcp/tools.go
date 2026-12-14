@@ -879,7 +879,7 @@ func (s *Server) handleTrace(ctx context.Context, request mcplib.CallToolRequest
 	})
 	if err != nil {
 		if idemOwned {
-			_ = s.db.ClearInProgressIdempotency(ctx, orgID, args.agentID, "MCP:akashi_trace", args.idemKey)
+			s.clearTraceIdempotency(ctx, orgID, args.agentID, args.idemKey)
 		}
 		// Surface a structured message for completeness-gate rejections (#715)
 		// so the agent can fix the trace and retry rather than guessing at why
@@ -1292,6 +1292,8 @@ func (s *Server) resolveOrValidateClientProject(ctx context.Context, orgID uuid.
 	))
 }
 
+const traceIdempotencyEndpoint = "MCP:akashi_trace"
+
 // beginTraceIdempotency checks or reserves the optional idempotency_key.
 func (s *Server) beginTraceIdempotency(ctx context.Context, orgID uuid.UUID, args parsedTraceArgs, agentContext map[string]any) (*mcplib.CallToolResult, bool, *mcplib.CallToolResult) {
 	if args.idemKey == "" {
@@ -1317,7 +1319,7 @@ func (s *Server) beginTraceIdempotency(ctx context.Context, orgID uuid.UUID, arg
 	if hashErr != nil {
 		return nil, false, errorResult(fmt.Sprintf("failed to hash trace payload: %v", hashErr))
 	}
-	lookup, beginErr := s.db.BeginIdempotency(ctx, orgID, args.agentID, "MCP:akashi_trace", args.idemKey, payloadHash)
+	lookup, beginErr := s.db.BeginIdempotency(ctx, orgID, args.agentID, traceIdempotencyEndpoint, args.idemKey, payloadHash)
 	switch {
 	case beginErr == nil && lookup.Completed:
 		return &mcplib.CallToolResult{
@@ -1422,18 +1424,42 @@ func (s *Server) formatTraceResponse(ctx context.Context, args parsedTraceArgs, 
 	return resultData
 }
 
+// Once the transaction commits, a disconnect must not discard its replay
+// record. Match the bounded write and retry policy for HTTP mutations.
 func (s *Server) completeTraceIdempotency(ctx context.Context, orgID uuid.UUID, agentID, idemKey string, resultData []byte) {
-	if compErr := s.db.CompleteIdempotency(ctx, orgID, agentID, "MCP:akashi_trace", idemKey, 200, json.RawMessage(resultData)); compErr != nil {
-		s.logger.Error("failed to finalize MCP trace idempotency record — clearing key to unblock retries",
-			"error", compErr, "idempotency_key", idemKey, "agent_id", agentID)
-		// Clear the stuck key so retries don't get ErrIdempotencyInProgress
-		// for the duration of the abandoned TTL (#73).
-		clearCtx, clearCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		if clearErr := s.db.ClearInProgressIdempotency(clearCtx, orgID, agentID, "MCP:akashi_trace", idemKey); clearErr != nil {
-			s.logger.Error("failed to clear stuck MCP idempotency key",
-				"error", clearErr, "idempotency_key", idemKey)
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+
+	var err error
+retry:
+	for _, delay := range [...]time.Duration{0, 50 * time.Millisecond, 100 * time.Millisecond} {
+		if delay > 0 {
+			select {
+			case <-time.After(delay):
+			case <-writeCtx.Done():
+				break retry
+			}
 		}
-		clearCancel()
+		err = s.db.CompleteIdempotency(writeCtx, orgID, agentID, traceIdempotencyEndpoint, idemKey, 200, json.RawMessage(resultData))
+		if err == nil {
+			return
+		}
+	}
+
+	// Keep the existing fallback for persistent failures (#73). Completed
+	// records survive cleanup if the database wrote the response but lost the ACK.
+	s.logger.Error("failed to finalize MCP trace idempotency record — clearing key to unblock retries",
+		"error", err, "org_id", orgID, "agent_id", agentID)
+	s.clearTraceIdempotency(ctx, orgID, agentID, idemKey)
+}
+
+func (s *Server) clearTraceIdempotency(ctx context.Context, orgID uuid.UUID, agentID, idemKey string) {
+	// A canceled request can itself be the reason the trace failed.
+	clearCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := s.db.ClearInProgressIdempotency(clearCtx, orgID, agentID, traceIdempotencyEndpoint, idemKey); err != nil {
+		s.logger.Error("failed to clear stuck MCP idempotency key",
+			"error", err, "org_id", orgID, "agent_id", agentID)
 	}
 }
 
