@@ -1070,16 +1070,13 @@ func (s *Service) Check(ctx context.Context, orgID uuid.UUID, input CheckInput) 
 
 	// 4. Fetch detector-inferred supersedes suggestions for the returned
 	// decisions. Sequential after wg.Wait because the input set is the IDs
-	// from lookup #1. Non-fatal: a failure here only loses the suggestion
-	// surface for this call — the precedent lookup itself stands. See #710.
+	// from lookup #1. A failure leaves search intact but disables citation hints.
+	var suggestionsUnavailable bool
 	var suggestions []model.SupersedesSuggestion
 	if len(decisions) > 0 {
-		ids := make([]uuid.UUID, len(decisions))
-		for i, d := range decisions {
-			ids[i] = d.ID
-		}
-		got, err := s.currentSupersedesSuggestions(ctx, orgID, ids)
+		got, err := s.currentSupersedesSuggestions(ctx, orgID, decisions)
 		if err != nil {
+			suggestionsUnavailable = true
 			s.logger.Warn("check: list supersedes suggestions", "error", err)
 		} else {
 			suggestions = got
@@ -1087,12 +1084,13 @@ func (s *Service) Check(ctx context.Context, orgID uuid.UUID, input CheckInput) 
 	}
 
 	resp := model.CheckResponse{
-		HasPrecedent:          len(decisions) > 0,
-		Decisions:             decisions,
-		Conflicts:             conflicts,
-		ConflictsUnavailable:  conflictErr != nil,
-		PriorResolutions:      resolutions,
-		SupersedesSuggestions: suggestions,
+		HasPrecedent:                len(decisions) > 0,
+		Decisions:                   decisions,
+		Conflicts:                   conflicts,
+		ConflictsUnavailable:        conflictErr != nil,
+		PriorResolutions:            resolutions,
+		SupersedesSuggestions:       suggestions,
+		PrecedentSignalsUnavailable: suggestionsUnavailable,
 	}
 
 	return resp, nil
@@ -1131,8 +1129,12 @@ func (s *Service) checkQueryMatches(ctx context.Context, orgID uuid.UUID, query 
 // A stored suggestion can outlive its predecessor when another agent
 // supersedes it. Check both sides in one current-state read, even for callers
 // with unrestricted grants. Confirmation rechecks them in its transaction.
-func (s *Service) currentSupersedesSuggestions(ctx context.Context, orgID uuid.UUID, ids []uuid.UUID) ([]model.SupersedesSuggestion, error) {
-	hints, err := s.db.ListSupersedesSuggestionsForDecisions(ctx, orgID, ids)
+func (s *Service) currentSupersedesSuggestions(ctx context.Context, orgID uuid.UUID, decisions []model.Decision) ([]model.SupersedesSuggestion, error) {
+	ids := make([]uuid.UUID, len(decisions))
+	for i := range decisions {
+		ids[i] = decisions[i].ID
+	}
+	hints, err := s.db.ListSupersedesSuggestionsForCheck(ctx, orgID, ids)
 	if err != nil || len(hints) == 0 {
 		return nil, err
 	}
@@ -1146,7 +1148,11 @@ func (s *Service) currentSupersedesSuggestions(ctx context.Context, orgID uuid.U
 	if err != nil {
 		return nil, fmt.Errorf("check current decisions for supersedes suggestions: %w", err)
 	}
-	out := make([]model.SupersedesSuggestion, 0, len(hints))
+	matched := make(map[uuid.UUID]*model.Decision, len(decisions))
+	for i := range decisions {
+		matched[decisions[i].ID] = &decisions[i]
+	}
+	var out []model.SupersedesSuggestion
 	for _, hint := range hints {
 		replacement, hasReplacement := current[hint.SupersedingID]
 		predecessor, hasPredecessor := current[hint.SupersededID]
@@ -1157,6 +1163,16 @@ func (s *Service) currentSupersedesSuggestions(ctx context.Context, orgID uuid.U
 		if replacement.Outcome == storage.ErasedSentinel || predecessor.Outcome == storage.ErasedSentinel {
 			continue
 		}
+		// Mark both matched sides before grant filtering. Only outgoing
+		// suggestions may carry details into the response.
+		if d := matched[hint.SupersededID]; d != nil {
+			d.PendingReplacement = true
+		}
+		d := matched[hint.SupersedingID]
+		if d == nil {
+			continue
+		}
+		d.PendingReplacement = true
 		hint.SupersedingOutcome = replacement.Outcome
 		hint.SupersededOutcome = predecessor.Outcome
 		out = append(out, hint)

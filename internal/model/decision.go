@@ -21,6 +21,9 @@ func ComputeConsensusWeight(agreementCount, conflictCount int) *float64 {
 	return &cw
 }
 
+// ErasedSentinel replaces scrubbed text. Erasure does not set valid_to.
+const ErasedSentinel = "[erased]"
+
 // Decision is a first-class decision entity with bi-temporal modeling.
 // Created from DecisionMade events and revised via DecisionRevised events.
 type Decision struct {
@@ -101,6 +104,9 @@ type Decision struct {
 	SupersessionVelocityHours *float64     `json:"supersession_velocity_hours"`
 	PrecedentCitationCount    int          `json:"precedent_citation_count"`
 	ConflictFate              ConflictFate `json:"conflict_fate"`
+	// PendingReplacement blocks automatic citations even when the counterpart
+	// is outside the visible page. Do not expose hidden relationships.
+	PendingReplacement bool `json:"-"`
 
 	// Explicit outcome feedback (Spec 29): assessment counts from agents who
 	// observed whether this decision turned out to be correct.

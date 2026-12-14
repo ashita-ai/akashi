@@ -79,7 +79,17 @@ func (db *DB) InsertSupersedesSuggestion(ctx context.Context, s SupersedesSugges
 //
 // Returns an empty slice when supersedingIDs is empty.
 func (db *DB) ListSupersedesSuggestionsForDecisions(ctx context.Context, orgID uuid.UUID, supersedingIDs []uuid.UUID) ([]model.SupersedesSuggestion, error) {
-	if len(supersedingIDs) == 0 {
+	return db.listSupersedesSuggestions(ctx, orgID, supersedingIDs, false)
+}
+
+// ListSupersedesSuggestionsForCheck includes incoming links for citation safety.
+// The check response still presents only suggestions from matching decisions.
+func (db *DB) ListSupersedesSuggestionsForCheck(ctx context.Context, orgID uuid.UUID, ids []uuid.UUID) ([]model.SupersedesSuggestion, error) {
+	return db.listSupersedesSuggestions(ctx, orgID, ids, true)
+}
+
+func (db *DB) listSupersedesSuggestions(ctx context.Context, orgID uuid.UUID, ids []uuid.UUID, includeIncoming bool) ([]model.SupersedesSuggestion, error) {
+	if len(ids) == 0 {
 		return nil, nil
 	}
 	rows, err := db.pool.Query(ctx,
@@ -88,18 +98,18 @@ func (db *DB) ListSupersedesSuggestionsForDecisions(ctx context.Context, orgID u
 		 FROM decision_supersedes ds
 		 WHERE org_id = $1
 		   AND relationship = 'suggested'
-		   AND superseding_id = ANY($2)
+		   AND (superseding_id = ANY($2) OR ($3 AND superseded_id = ANY($2)))
 		   AND NOT EXISTS (SELECT 1 FROM decision_erasures e
 		                   WHERE e.org_id=ds.org_id AND e.decision_id IN (ds.superseding_id, ds.superseded_id))
 		 ORDER BY superseding_id, recorded_at DESC`,
-		orgID, supersedingIDs)
+		orgID, ids, includeIncoming)
 	if err != nil {
 		return nil, fmt.Errorf("storage: list supersedes suggestions: %w", err)
 	}
 	defer rows.Close()
 
 	// No capacity hint: a single superseding decision can have multiple
-	// suggested predecessors, so len(supersedingIDs) is a poor lower bound.
+	// suggested predecessors, so len(ids) is a poor lower bound.
 	var out []model.SupersedesSuggestion
 	for rows.Next() {
 		var s model.SupersedesSuggestion

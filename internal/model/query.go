@@ -163,6 +163,9 @@ type CheckResponse struct {
 	// a transient error. Callers should treat the conflicts slice as incomplete
 	// and exercise extra caution before proceeding.
 	ConflictsUnavailable bool `json:"conflicts_unavailable,omitempty"`
+	// PrecedentSignalsUnavailable suppresses citation advice when assessment
+	// or replacement checks failed. The search results are still usable.
+	PrecedentSignalsUnavailable bool `json:"-"`
 	// PriorResolutions contains recently resolved conflicts for the requested
 	// decision type. Each entry shows which approach was formally chosen
 	// (winning_outcome / winning_agent) and which was rejected

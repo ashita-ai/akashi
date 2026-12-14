@@ -2,6 +2,7 @@ package decisions_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"testing"
@@ -10,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/ashita-ai/akashi/internal/authz"
+	"github.com/ashita-ai/akashi/internal/compact"
 	"github.com/ashita-ai/akashi/internal/model"
 	"github.com/ashita-ai/akashi/internal/service/decisions"
 	"github.com/ashita-ai/akashi/internal/service/embedding"
@@ -90,11 +92,45 @@ func TestCheck_OnlySuggestsCurrentReplacements(t *testing.T) {
 	authz.FilterCheckResponse(ctx, db, org, &got, map[string]bool{"reviewer": true})
 	require.Empty(t, got.SupersedesSuggestions, "the remaining hint still requires both grants")
 	require.True(t, got.HasPrecedent)
+	require.True(t, got.Decisions[0].PendingReplacement)
+	require.NotContains(t, compact.CheckResult(got, true), "precedent_ref_hint")
+
+	// Only the older decision matched. Suppress its citation privately,
+	// without introducing a reverse suggestion or disclosing the other side.
+	olderQuery := decisions.CheckInput{Query: "Redis"}
+	prior, err := svc.Check(ctx, org, olderQuery)
+	require.NoError(t, err)
+	require.Empty(t, prior.SupersedesSuggestions)
+	require.Len(t, prior.Decisions, 1)
+	require.Equal(t, active, prior.Decisions[0].ID)
+	require.True(t, prior.Decisions[0].PendingReplacement)
+	concise := compact.CheckResult(prior, true)
+	require.NotContains(t, concise, "precedent_ref_hint")
+	for _, response := range []any{prior, concise} {
+		raw, err := json.Marshal(response)
+		require.NoError(t, err)
+		require.NotContains(t, string(raw), replacement.String())
+		require.NotContains(t, string(raw), "PostgreSQL")
+		require.NotContains(t, string(raw), "PendingReplacement")
+	}
+
+	// A link with both sides on the page still appears only once.
+	both, err := svc.Check(ctx, org, decisions.CheckInput{})
+	require.NoError(t, err)
+	require.Len(t, both.SupersedesSuggestions, 1)
+	var pending []uuid.UUID
+	for _, d := range both.Decisions {
+		if d.PendingReplacement {
+			pending = append(pending, d.ID)
+		}
+	}
+	require.ElementsMatch(t, []uuid.UUID{active, replacement}, pending)
 
 	store.lookupErr = errors.New("temporary lookup failure")
 	degraded, err := svc.Check(ctx, org, input)
 	require.NoError(t, err)
 	require.Empty(t, degraded.SupersedesSuggestions)
+	require.True(t, degraded.PrecedentSignalsUnavailable)
 	require.Len(t, degraded.Decisions, 1)
 	require.Equal(t, replacement, degraded.Decisions[0].ID)
 
@@ -105,4 +141,10 @@ func TestCheck_OnlySuggestsCurrentReplacements(t *testing.T) {
 	changed, err := svc.Check(ctx, org, input)
 	require.NoError(t, err)
 	require.Empty(t, changed.SupersedesSuggestions)
+	store.beforeLookup = nil
+	prior, err = svc.Check(ctx, org, olderQuery)
+	require.NoError(t, err)
+	require.Len(t, prior.Decisions, 1)
+	require.False(t, prior.Decisions[0].PendingReplacement, "a retired replacement cannot block a citation")
+	require.Equal(t, active.String(), compact.CheckResult(prior, true)["precedent_ref_hint"])
 }

@@ -174,6 +174,10 @@ type Store interface {
 	// recorded_at DESC. Returns nil for an empty input set.
 	ListSupersedesSuggestionsForDecisions(ctx context.Context, orgID uuid.UUID, supersedingIDs []uuid.UUID) ([]model.SupersedesSuggestion, error)
 
+	// ListSupersedesSuggestionsForCheck also includes incoming links, so a
+	// check matching only the predecessor can withhold citation advice.
+	ListSupersedesSuggestionsForCheck(ctx context.Context, orgID uuid.UUID, ids []uuid.UUID) ([]model.SupersedesSuggestion, error)
+
 	// DeleteOldSupersedesSuggestions removes 'suggested' rows older than
 	// before. Confirmed rows ('supersedes', 'reconciles') are not touched.
 	// Returns the number of rows deleted.

@@ -86,6 +86,9 @@ func Decision(d model.Decision) map[string]any {
 // Rules are evaluated in priority order; first match wins. Returns "" when no rule fires.
 // A recorded loss must remain visible even when the decision was popular.
 func GenerateContextNote(d model.Decision) string {
+	if d.Outcome == model.ErasedSentinel {
+		return ""
+	}
 	vel := d.SupersessionVelocityHours
 
 	if d.ConflictFate.Lost > 0 {
@@ -239,8 +242,11 @@ func SearchResult(r model.SearchResult) map[string]any {
 func BuildConsensusNote(c model.DecisionConflict, agreementCounts map[[16]byte]int) string {
 	aID := [16]byte(c.DecisionAID)
 	bID := [16]byte(c.DecisionBID)
-	countA := agreementCounts[aID]
-	countB := agreementCounts[bID]
+	countA, haveA := agreementCounts[aID]
+	countB, haveB := agreementCounts[bID]
+	if !haveA || !haveB {
+		return ""
+	}
 	diff := countA - countB
 	if diff < 0 {
 		diff = -diff
@@ -270,8 +276,10 @@ func describeTopMatch(resp model.CheckResponse, candidate *model.Decision) strin
 	// Semantic results are ranked by relevance, not necessarily by time.
 	d := resp.Decisions[0]
 	switch {
+	case d.Outcome == model.ErasedSentinel:
+		return "The top match was erased. Try a more specific search."
 	case d.ConflictFate.Lost > 0 && candidate != nil:
-		return fmt.Sprintf("The top match was overridden. The recorded winner was %q.", Truncate(candidate.Outcome, 100))
+		return fmt.Sprintf("The top match was overridden. The recorded winner was %q.", strings.TrimSuffix(Truncate(candidate.Outcome, 100), "."))
 	case d.ConflictFate.Lost > 0:
 		return "The top match was overridden. Review the resolved conflict before relying on it."
 	case resp.ConflictsUnavailable:
@@ -369,31 +377,34 @@ func BuildOpenConflictSummary(open int, maxSeverity string, decisions []model.De
 		if c.Status != "open" {
 			continue
 		}
-		aCount := DecisionAgreementCount(decisions, c.DecisionAID)
-		bCount := DecisionAgreementCount(decisions, c.DecisionBID)
+		aCount, haveA := DecisionAgreementCount(decisions, c.DecisionAID)
+		bCount, haveB := DecisionAgreementCount(decisions, c.DecisionBID)
+		if !haveA || !haveB {
+			continue
+		}
 		diff := aCount - bCount
 		if diff < 0 {
 			diff = -diff
 		}
 		if diff >= 2 {
 			if aCount > bCount {
-				return fmt.Sprintf("%d-to-%d in favor of \"%s\".", aCount, bCount, Truncate(c.OutcomeA, 60))
+				return base + fmt.Sprintf(" %d-to-%d in favor of \"%s\".", aCount, bCount, Truncate(c.OutcomeA, 60))
 			}
-			return fmt.Sprintf("%d-to-%d in favor of \"%s\".", bCount, aCount, Truncate(c.OutcomeB, 60))
+			return base + fmt.Sprintf(" %d-to-%d in favor of \"%s\".", bCount, aCount, Truncate(c.OutcomeB, 60))
 		}
 	}
 	return base
 }
 
 // DecisionAgreementCount looks up AgreementCount for a decision ID from a slice.
-// Returns 0 when not found (decision not in the check response, or no embedding).
-func DecisionAgreementCount(decisions []model.Decision, id uuid.UUID) int {
+// A missing result gives no evidence about corroboration.
+func DecisionAgreementCount(decisions []model.Decision, id uuid.UUID) (int, bool) {
 	for _, d := range decisions {
 		if d.ID == id {
-			return d.AgreementCount
+			return d.AgreementCount, true
 		}
 	}
-	return 0
+	return 0, false
 }
 
 // Resolution returns a minimal representation of a ConflictResolution.
@@ -493,6 +504,9 @@ func CheckResult(resp model.CheckResponse, canSuggestPrecedent bool) map[string]
 	if resp.ConflictsUnavailable {
 		summary += " ⚠ Conflict data unavailable due to a transient error — treat conflict list as incomplete."
 	}
+	if resp.PrecedentSignalsUnavailable {
+		summary += " Citation checks were incomplete. Retry before citing."
+	}
 	if len(resp.PriorResolutions) > 0 {
 		summary += fmt.Sprintf(" %d prior conflict(s) for this decision type were formally resolved. Check prior_resolutions for scope.", len(resp.PriorResolutions))
 	}
@@ -527,10 +541,13 @@ func CheckResult(resp model.CheckResponse, canSuggestPrecedent bool) map[string]
 // an unrelated lower-ranked result, infer a winner from votes, or look outside
 // the caller's already authorized results.
 func precedentCandidate(resp model.CheckResponse) *model.Decision {
-	if resp.ConflictsUnavailable || len(resp.Decisions) == 0 {
+	if resp.ConflictsUnavailable || resp.PrecedentSignalsUnavailable || len(resp.Decisions) == 0 {
 		return nil
 	}
 	d := &resp.Decisions[0]
+	if d.Outcome == model.ErasedSentinel || d.PendingReplacement {
+		return nil
+	}
 	if fate := d.ConflictFate; fate.Lost > 0 {
 		if fate.Lost != 1 || fate.OverriddenBy == uuid.Nil || needsReview(resp, *d) {
 			return nil
@@ -542,7 +559,7 @@ func precedentCandidate(resp model.CheckResponse) *model.Decision {
 			}
 		}
 	}
-	if d.ID == uuid.Nil || d.ValidTo != nil || d.SupersessionVelocityHours != nil ||
+	if d.ID == uuid.Nil || d.PendingReplacement || d.Outcome == model.ErasedSentinel || d.ValidTo != nil || d.SupersessionVelocityHours != nil ||
 		d.ConflictFate.Lost > 0 || needsReview(resp, *d) || d.PrecedentCitationCount >= 5 {
 		return nil
 	}

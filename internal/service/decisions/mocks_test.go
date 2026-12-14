@@ -511,7 +511,7 @@ func (m *mockStore) GetDecisionEmbeddings(_ context.Context, _ []uuid.UUID, _ uu
 // Supersedes-suggestion helpers default to empty / no-op so the Check path
 // doesn't panic during unit tests that don't exercise the suggestion surface.
 // Tests that care assert the wired behavior in the integration suite.
-func (m *mockStore) ListSupersedesSuggestionsForDecisions(_ context.Context, _ uuid.UUID, _ []uuid.UUID) ([]model.SupersedesSuggestion, error) {
+func (m *mockStore) ListSupersedesSuggestionsForCheck(_ context.Context, _ uuid.UUID, _ []uuid.UUID) ([]model.SupersedesSuggestion, error) {
 	return nil, nil
 }
 
@@ -2772,7 +2772,7 @@ func TestCheck_RetryFullTextAfterWeakVectors(t *testing.T) {
 
 func TestEnrichCheckUnavailableHistory(t *testing.T) {
 	id := uuid.New()
-	for _, name := range []string{"counts", "fate", "missing row", "complete"} {
+	for _, name := range []string{"counts", "fate", "missing row", "assessment", "complete"} {
 		t.Run(name, func(t *testing.T) {
 			db := &hydrateStore{signals: map[uuid.UUID]model.OutcomeSignals{id: {ConflictFate: model.ConflictFate{Lost: 1}}}}
 			db.conflictCounts = map[uuid.UUID]int{id: 1}
@@ -2783,11 +2783,14 @@ func TestEnrichCheckUnavailableHistory(t *testing.T) {
 				db.signalsErr = errors.New("fate")
 			case "missing row":
 				db.signals = nil
+			case "assessment":
+				db.assessmentsErr = errors.New("assessment")
 			}
 			svc := newTestService(db, nil, nil)
 			r := model.CheckResponse{Decisions: []model.Decision{{ID: id}}}
 			svc.EnrichCheck(t.Context(), uuid.Nil, &r)
-			assert.Equal(t, name != "complete", r.ConflictsUnavailable)
+			assert.Equal(t, name != "complete" && name != "assessment", r.ConflictsUnavailable)
+			assert.Equal(t, name == "assessment", r.PrecedentSignalsUnavailable)
 			if name == "complete" {
 				assert.Equal(t, 1, r.Decisions[0].ConflictFate.Lost)
 				assert.Equal(t, 1, r.Decisions[0].ConflictCount)

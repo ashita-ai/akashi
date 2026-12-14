@@ -483,6 +483,10 @@ func TestGenerateCheckSummaryAndHelpers(t *testing.T) {
 		}
 		summary := compact.GenerateCheckSummary(decs, conflicts)
 		assert.Contains(t, summary, `5-to-1 in favor of "use Redis".`)
+		assert.Contains(t, summary, "highest severity: high")
+		partial := compact.GenerateCheckSummary(decs[:1], conflicts)
+		assert.Contains(t, partial, "highest severity: high")
+		assert.NotContains(t, partial, "in favor of")
 
 		// Flip agreement counts to exercise side B winning.
 		decs[0].AgreementCount = 1
@@ -505,8 +509,11 @@ func TestGenerateCheckSummaryAndHelpers(t *testing.T) {
 	t.Run("DecisionAgreementCount", func(t *testing.T) {
 		id := uuid.New()
 		decs := []model.Decision{{ID: id, AgreementCount: 7}}
-		assert.Equal(t, 7, compact.DecisionAgreementCount(decs, id))
-		assert.Equal(t, 0, compact.DecisionAgreementCount(decs, uuid.New()))
+		count, found := compact.DecisionAgreementCount(decs, id)
+		assert.True(t, found)
+		assert.Equal(t, 7, count)
+		_, found = compact.DecisionAgreementCount(decs, uuid.New())
+		assert.False(t, found)
 	})
 }
 
@@ -624,6 +631,11 @@ func TestCitationRequiresSafeTopMatchOrItsExactWinner(t *testing.T) {
 	assert.Contains(t, got["summary"], "overridden")
 	assert.Contains(t, got["summary"], "15m")
 	assert.NotContains(t, got["summary"], "never superseded")
+	resp.Decisions[2].Outcome = model.ErasedSentinel
+	erased := compact.CheckResult(resp, true)
+	assert.NotContains(t, erased, "precedent_ref_hint")
+	assert.NotContains(t, erased["summary"], model.ErasedSentinel)
+	resp.Decisions[2].Outcome = "15m"
 	resp.Decisions[0].ConflictCount = 1
 	assert.NotContains(t, compact.CheckResult(resp, true), "precedent_ref_hint", "reopened dispute")
 	resp.Decisions[0].ConflictCount = 0
@@ -665,4 +677,19 @@ func TestCitationAbstainsWithoutSubstitutingUnrelatedDecisions(t *testing.T) {
 			assert.Equal(t, true, out["has_precedent"])
 		})
 	}
+}
+
+func TestNoAdviceForErasedOrIncompleteMatch(t *testing.T) {
+	d := model.Decision{ID: uuid.New(), Outcome: model.ErasedSentinel, PrecedentCitationCount: 3}
+	resp := model.CheckResponse{Decisions: []model.Decision{d}}
+	out := compact.CheckResult(resp, true)
+	assert.NotContains(t, out, "precedent_ref_hint")
+	assert.Contains(t, out["summary"], "erased")
+	assert.NotContains(t, out["summary"], "never superseded")
+	assert.Empty(t, compact.GenerateContextNote(d))
+	resp.Decisions[0].Outcome = "Visible"
+	resp.PrecedentSignalsUnavailable = true
+	out = compact.CheckResult(resp, true)
+	assert.NotContains(t, out, "precedent_ref_hint")
+	assert.Contains(t, out["summary"], "Retry before citing")
 }

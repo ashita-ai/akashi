@@ -2,6 +2,7 @@ package authz_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/google/uuid"
@@ -17,11 +18,12 @@ type checkStore struct {
 	storage.Store
 	decisions map[uuid.UUID]model.Decision
 	fetched   []uuid.UUID
+	lookupErr error
 }
 
 func (s *checkStore) GetDecisionsByIDs(_ context.Context, _ uuid.UUID, ids []uuid.UUID) (map[uuid.UUID]model.Decision, error) {
 	s.fetched = append(s.fetched, ids...)
-	return s.decisions, nil
+	return s.decisions, s.lookupErr
 }
 
 func TestFilterCheckResponseByGrants(t *testing.T) {
@@ -72,4 +74,17 @@ func TestFilterCheckResponseByGrants(t *testing.T) {
 
 	require.Len(t, resp.SupersedesSuggestions, 1)
 	assert.Equal(t, dOldAllowed, resp.SupersedesSuggestions[0].SupersededID)
+}
+
+func TestCheckOwnerLookupFailureSuppressesAdvice(t *testing.T) {
+	id := uuid.New()
+	r := model.CheckResponse{
+		Decisions:             []model.Decision{{ID: id, AgentID: "alice"}},
+		SupersedesSuggestions: []model.SupersedesSuggestion{{SupersedingID: id, SupersededID: uuid.New()}},
+	}
+	db := &checkStore{lookupErr: errors.New("unavailable")}
+	authz.FilterCheckResponse(t.Context(), db, uuid.New(), &r, map[string]bool{"alice": true})
+	assert.True(t, r.PrecedentSignalsUnavailable)
+	assert.True(t, r.HasPrecedent)
+	assert.Empty(t, r.SupersedesSuggestions)
 }

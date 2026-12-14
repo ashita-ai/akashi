@@ -401,7 +401,7 @@ type DecisionLineage struct {
 // ---------------------------------------------------------------------------
 
 // ErasedSentinel is the placeholder text that replaces PII fields during GDPR erasure.
-const ErasedSentinel = "[erased]"
+const ErasedSentinel = model.ErasedSentinel
 
 // TruncateOutcome returns the first maxLen characters of s, or s if shorter.
 // Used to derive human-readable group_topic labels from outcome text.

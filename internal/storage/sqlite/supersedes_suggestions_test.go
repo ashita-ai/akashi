@@ -128,6 +128,18 @@ func TestListSupersedesSuggestionsForDecisions_FiltersByOrgAndIDs(t *testing.T) 
 	require.NoError(t, err)
 	require.Len(t, out, 2)
 
+	// Check also needs incoming links. Both endpoints in the input still
+	// produce just one copy of a given link.
+	incoming, err := db.ListSupersedesSuggestionsForCheck(ctx, orgID, []uuid.UUID{a.ID})
+	require.NoError(t, err)
+	require.Equal(t, out, incoming)
+	both, err := db.ListSupersedesSuggestionsForCheck(ctx, orgID, []uuid.UUID{a.ID, b.ID})
+	require.NoError(t, err)
+	require.Equal(t, out, both)
+	otherOrg, err := db.ListSupersedesSuggestionsForCheck(ctx, uuid.New(), []uuid.UUID{a.ID, b.ID})
+	require.NoError(t, err)
+	require.Empty(t, otherOrg)
+
 	// Unknown ID returns no results without error.
 	out, err = db.ListSupersedesSuggestionsForDecisions(ctx, orgID, []uuid.UUID{uuid.New()})
 	require.NoError(t, err)

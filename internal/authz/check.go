@@ -64,6 +64,8 @@ func FilterCheckResponse(ctx context.Context, db storage.Store, orgID uuid.UUID,
 				for id, d := range extra {
 					allowedDecisionIDs[id] = granted[d.AgentID]
 				}
+			} else {
+				resp.PrecedentSignalsUnavailable = true
 			}
 		}
 		filteredSuggestions := make([]model.SupersedesSuggestion, 0, len(resp.SupersedesSuggestions))
