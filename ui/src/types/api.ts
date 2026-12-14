@@ -187,6 +187,7 @@ export interface AgentEvent {
 export type ConflictKind = "cross_agent" | "self_contradiction";
 
 export interface DecisionConflict {
+  resolution_batch_id?: string;
   id: string;
   conflict_kind: ConflictKind;
   decision_a_id: string;
@@ -228,6 +229,13 @@ export interface Recommendation {
 // ConflictDetail extends DecisionConflict with lazily-computed fields.
 export interface ConflictDetail extends DecisionConflict {
   recommendation?: Recommendation;
+  reopens_resolution?: {
+    id: string;
+    winning_agent: string;
+    winning_outcome: string;
+    resolution_note?: string;
+    resolved_at: string;
+  };
 }
 
 // Search

@@ -112,13 +112,13 @@ test.describe("Conflicts page", () => {
 
     await page.goto("/conflicts");
 
-    await expect(page.getByText("Conflicts")).toBeVisible();
-    await expect(page.getByText("coder")).toBeVisible();
-    await expect(page.getByText("reviewer")).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Conflicts" })).toBeVisible();
+    await expect(page.getByText("coder", { exact: true })).toHaveCount(2);
+    await expect(page.getByText("reviewer", { exact: true })).toHaveCount(2);
     await expect(
       page.getByText("Agents disagree on the database choice"),
     ).toBeVisible();
-    await expect(page.getByText("High")).toBeVisible();
+    await expect(page.getByText("High", { exact: true })).toBeVisible();
   });
 
   test("shows empty state when no conflicts", async ({ page }) => {
@@ -153,11 +153,11 @@ test.describe("Conflicts page", () => {
     await page.goto("/conflicts");
 
     await expect(
-      page.getByText("No conflicts detected. Agents are in agreement."),
+      page.getByText("No open conflicts", { exact: true }),
     ).toBeVisible();
   });
 
-  test("opens adjudication dialog", async ({ page }) => {
+  test("resolves only the selected conflict by default", async ({ page }) => {
     await page.goto("/login");
     await setupAuth(page);
 
@@ -186,14 +186,90 @@ test.describe("Conflicts page", () => {
     );
     await page.route("**/v1/subscribe*", (route) => route.abort());
 
+    await page.route("**/v1/conflicts/c-001", (route) =>
+      route.fulfill({ json: { data: sampleConflictGroup.representative } }),
+    );
     await page.goto("/conflicts");
+    await page.getByRole("button", { name: "Adjudicate" }).click();
 
-    // Click the Adjudicate button on the conflict group card.
-    await page.getByRole("button", { name: /adjudicate/i }).first().click();
-
-    // Dialog should open.
-    await expect(page.getByText("Adjudicate Conflict")).toBeVisible();
-    await expect(page.getByRole("button", { name: /acknowledge/i })).toBeVisible();
-    await expect(page.getByRole("button", { name: /resolve/i })).toBeVisible();
+    const dialog = page.getByRole("dialog", { name: "Adjudicate Conflict" });
+    await dialog.getByRole("button", { name: /Side A.*PostgreSQL/ }).click();
+    await expect(dialog.getByRole("checkbox", { name: /Also resolve/ })).not.toBeChecked();
+    const saved = page.waitForRequest((request) =>
+      request.method() === "PATCH" && request.url().endsWith("/v1/conflicts/c-001"),
+    );
+    await dialog.getByRole("button", { name: "Save" }).click();
+    expect((await saved).postDataJSON()).toMatchObject({
+      status: "resolved",
+      winning_decision_id: "d-001",
+      cascade: false,
+    });
+    await expect(dialog).toBeHidden();
+  });
+  test("previews a cascade and undoes the unchanged members", async ({ page }) => {
+    await page.goto("/login");
+    await setupAuth(page);
+    await page.route("**/v1/agents*", (route) => route.fulfill({ json: { data: [] } }));
+    await page.route("**/v1/subscribe*", (route) => route.abort());
+    await page.route("**/v1/conflict-groups*", (route) =>
+      route.fulfill({ json: { data: [sampleConflictGroup], total: 1, limit: 25, offset: 0 } }));
+    const record = {
+      id: "batch-1", conflict_id: "c-001", mode: "cascade", active_ms: 80000,
+      question: "Where should invoices live?", resolution_ms: 690000,
+      reviewed_at: "2025-06-20T12:00:00Z", count: 2, confirmed: true, changed: 0,
+    };
+    await page.route("**/v1/conflicts/c-001", (route) => route.fulfill({
+      json: { data: { ...sampleConflictGroup.representative, resolution_batch_id: record.id } },
+    }));
+    await page.route("**/v1/conflicts/c-001/preview", (route) =>
+      route.fulfill({ json: { data: {
+        token: "preview-1",
+        related: [{
+          conflict_id: "c-002", decision_a_id: "d3", decision_b_id: "d4",
+          agent_a: "coder", agent_b: "reviewer", similarity_a: 0.91, similarity_b: 0.58,
+          outcome_a: "Store invoices in PostgreSQL", outcome_b: "Store invoices in MongoDB",
+          winning_decision_id: "d3", question: "Where should invoices live?",
+        }],
+      } } }));
+    let undone = false;
+    await page.route("**/v1/resolution-batches", (route) =>
+      route.fulfill({ json: { data: [{ ...record, undone_at: undone ? new Date().toISOString() : undefined }] } }));
+    await page.route("**/v1/resolution-batches/batch-1/undo", (route) => {
+      undone = true;
+      return route.fulfill({ json: { data: { reopened: 2, skipped: 0 } } });
+    });
+    await page.goto("/conflicts");
+    await page.getByRole("button", { name: "Adjudicate" }).click();
+    const dialog = page.getByRole("dialog");
+    await dialog.getByRole("button", { name: /Side A.*PostgreSQL/ }).click();
+    await dialog.getByRole("checkbox", { name: /Also resolve/ }).check();
+    await expect(dialog.getByText("Proposed winner")).toBeVisible();
+    await expect(dialog.getByText("91.0%")).toBeVisible();
+    await expect(dialog.getByText("Where should invoices live?")).toBeVisible();
+    await page.setViewportSize({ width: 375, height: 810 });
+    const save = dialog.getByRole("button", { name: "Save" });
+    const evidence = dialog.getByText("Store invoices in MongoDB");
+    await evidence.evaluate((node) => node.scrollIntoView({ block: "center" }));
+    await expect(evidence).toBeInViewport({ ratio: 1 });
+    await expect(save).toBeInViewport({ ratio: 1 });
+    const actionBar = await save.evaluate((button) => {
+      const footer = button.parentElement!.getBoundingClientRect();
+      const modal = button.closest('[role="dialog"]')!.getBoundingClientRect();
+      return { top: footer.top, bottomGap: modal.bottom - footer.bottom };
+    });
+    expect(actionBar.bottomGap).toBeLessThanOrEqual(2);
+    expect(await evidence.evaluate((node) => node.getBoundingClientRect().bottom)).toBeLessThan(actionBar.top);
+    const saved = page.waitForRequest((request) => request.method() === "PATCH");
+    await dialog.getByRole("button", { name: "Save" }).click();
+    expect((await saved).postDataJSON()).toMatchObject({
+      cascade: true, winning_decision_id: "d-001", review: { preview_token: "preview-1" },
+    });
+    await page.getByRole("link", { name: "View or undo" }).click();
+    await expect(page.getByText("2 conflicts", { exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "Undo", exact: true }).click();
+    expect(undone).toBe(false);
+    await page.getByRole("button", { name: "Confirm undo" }).click();
+    await expect(page.getByText("Reopened 2. Skipped 0.")).toBeVisible();
+    expect(undone).toBe(true);
   });
 });

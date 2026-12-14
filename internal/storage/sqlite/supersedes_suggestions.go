@@ -220,7 +220,11 @@ func (l *LiteDB) ConfirmSupersedesSuggestion(ctx context.Context, orgID, superse
 		 WHERE org_id = ?
 		   AND superseding_id = ?
 		   AND superseded_id = ?
-		   AND relationship = 'suggested'`,
+		   AND relationship = 'suggested'
+		   AND (SELECT count(*) FROM decisions d
+		        WHERE d.org_id = decision_supersedes.org_id
+		          AND d.id IN (decision_supersedes.superseding_id, decision_supersedes.superseded_id)
+		          AND d.valid_to IS NULL) = 2`,
 		uuidStr(orgID), uuidStr(supersedingID), uuidStr(supersededID),
 	)
 	if err != nil {
@@ -237,20 +241,14 @@ func (l *LiteDB) ConfirmSupersedesSuggestion(ctx context.Context, orgID, superse
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE decisions
 		 SET supersedes_id = ?
-		 WHERE id = ? AND org_id = ? AND supersedes_id IS NULL`,
+		 WHERE id = ? AND org_id = ? AND supersedes_id IS NULL AND valid_to IS NULL`,
 		uuidStr(supersededID), uuidStr(supersedingID), uuidStr(orgID),
 	); err != nil {
 		return fmt.Errorf("sqlite: set supersedes_id on confirm: %w", err)
 	}
 
-	now := timeStr(time.Now().UTC())
-	if _, err := tx.ExecContext(ctx,
-		`UPDATE decisions
-		 SET valid_to = ?
-		 WHERE id = ? AND org_id = ? AND valid_to IS NULL`,
-		now, uuidStr(supersededID), uuidStr(orgID),
-	); err != nil {
-		return fmt.Errorf("sqlite: invalidate superseded decision on confirm: %w", err)
+	if err := retireDecisionTx(ctx, tx, orgID, supersededID, supersedingID, time.Now().UTC()); err != nil {
+		return err
 	}
 
 	if err := tx.Commit(); err != nil {

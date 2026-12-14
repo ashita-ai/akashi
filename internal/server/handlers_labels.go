@@ -158,46 +158,55 @@ func (h *Handlers) HandleListConflictLabels(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, r, http.StatusOK, resp)
 }
 
-type scorerEvalResponse struct {
+type scorerMetrics struct {
 	Precision      float64 `json:"precision"`
 	TruePositives  int     `json:"true_positives"`
 	FalsePositives int     `json:"false_positives"`
 	TotalLabeled   int     `json:"total_labeled"`
-	Message        string  `json:"message,omitempty"`
+}
+
+type scorerEvalResponse struct {
+	scorerMetrics
+	ByScoringMethod map[string]scorerMetrics `json:"by_scoring_method,omitempty"`
+	Message         string                   `json:"message,omitempty"`
+}
+
+func scorerPrecision(genuine, total int) scorerMetrics {
+	metrics := scorerMetrics{TruePositives: genuine, FalsePositives: total - genuine, TotalLabeled: total}
+	if total > 0 {
+		metrics.Precision = float64(genuine) / float64(total)
+	}
+	return metrics
+}
+
+// Summing counts from a single snapshot keeps totals consistent with the
+// method breakdown even as labels change. Weight each labeled pair equally.
+func summarizeScorerLabels(counts map[string]storage.ConflictLabelCounts) scorerEvalResponse {
+	result := scorerEvalResponse{ByScoringMethod: make(map[string]scorerMetrics, len(counts))}
+	var genuine, total int
+	for method, c := range counts {
+		if c.Total == 0 {
+			continue
+		}
+		result.ByScoringMethod[method] = scorerPrecision(c.Genuine, c.Total)
+		genuine += c.Genuine
+		total += c.Total
+	}
+	result.scorerMetrics = scorerPrecision(genuine, total)
+	if total == 0 {
+		result.Message = "no labeled conflicts — label some via PUT /v1/admin/conflicts/{id}/label first"
+	}
+	return result
 }
 
 // HandleScorerEval handles POST /v1/admin/scorer-eval.
-// Computes precision from ground truth labels on existing scored conflicts.
-// Precision = genuine / (genuine + related_not_contradicting + unrelated_false_positive).
-// All labeled conflicts were detected by the scorer, so every label contributes
-// to precision: genuine = TP, everything else = FP.
+// Measures precision on adjudicated pairs using the existing conflict_labels
+// taxonomy. Blind gold labels are a separate evaluation dataset.
 func (h *Handlers) HandleScorerEval(w http.ResponseWriter, r *http.Request) {
-	orgID := OrgIDFromContext(r.Context())
-
-	counts, err := h.db.GetConflictLabelCounts(r.Context(), orgID)
+	counts, err := h.db.GetConflictLabelCountsByMethod(r.Context(), OrgIDFromContext(r.Context()))
 	if err != nil {
 		h.writeInternalError(w, r, "failed to get label counts", err)
 		return
 	}
-
-	if counts.Total == 0 {
-		writeJSON(w, r, http.StatusOK, scorerEvalResponse{
-			Message: "no labeled conflicts — label some via PUT /v1/admin/conflicts/{id}/label first",
-		})
-		return
-	}
-
-	tp := counts.Genuine
-	fp := counts.RelatedNotContradicting + counts.UnrelatedFalsePositive
-	var precision float64
-	if tp+fp > 0 {
-		precision = float64(tp) / float64(tp+fp)
-	}
-
-	writeJSON(w, r, http.StatusOK, scorerEvalResponse{
-		Precision:      precision,
-		TruePositives:  tp,
-		FalsePositives: fp,
-		TotalLabeled:   counts.Total,
-	})
+	writeJSON(w, r, http.StatusOK, summarizeScorerLabels(counts))
 }

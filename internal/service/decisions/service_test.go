@@ -1551,3 +1551,32 @@ func TestDrainAsync_ReturnsErrorOnTimeout(t *testing.T) {
 	require.Error(t, err, "DrainAsync should return error when context is already cancelled")
 	assert.ErrorIs(t, err, context.Canceled)
 }
+
+func TestCheck_PostgresFullTextMatchFindsConflict(t *testing.T) {
+	ctx := context.Background()
+	agent := "fts-" + uuid.NewString()[:8]
+	createAgent(t, agent)
+	reason := "Use cobaltquorum for coordination"
+	create := func(outcome string, reasoning *string) uuid.UUID {
+		r, err := testSvc.Trace(ctx, uuid.Nil, decisions.TraceInput{
+			AgentID:  agent,
+			Decision: model.TraceDecision{DecisionType: "architecture", Outcome: outcome, Reasoning: reasoning, Confidence: 0.8},
+		})
+		require.NoError(t, err)
+		return r.DecisionID
+	}
+	a := create("coordinate writes", &reason)
+	b := create("allow independent writes", nil)
+	conflictID, err := testDB.InsertScoredConflict(ctx, model.DecisionConflict{
+		OrgID: uuid.Nil, ConflictKind: model.ConflictKindSelfContradiction,
+		AgentA: agent, AgentB: agent, DecisionAID: a, DecisionBID: b,
+		DecisionTypeA: "architecture", DecisionTypeB: "architecture", ScoringMethod: "text",
+	})
+	require.NoError(t, err)
+	got, err := testSvc.Check(ctx, uuid.Nil, decisions.CheckInput{Query: "cobaltquorum", AgentID: agent})
+	require.NoError(t, err)
+	require.Len(t, got.Decisions, 1, "ts_rank on reasoning is below a cosine similarity cutoff")
+	assert.Equal(t, a, got.Decisions[0].ID)
+	require.Len(t, got.Conflicts, 1)
+	assert.Equal(t, conflictID, got.Conflicts[0].ID)
+}

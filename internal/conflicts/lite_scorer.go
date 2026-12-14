@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"strings"
 	"time"
 
@@ -93,16 +94,6 @@ func (s *LiteScorer) ScoreForDecision(ctx context.Context, decisionID, orgID uui
 
 		significance := topicSim * outcomeDivergence
 
-		// Check for existing conflict between this pair (either direction).
-		exists, err := s.conflictExists(ctx, decisionID, cand.id)
-		if err != nil {
-			s.logger.Warn("lite conflict scorer: check existing conflict", "error", err)
-			continue
-		}
-		if exists {
-			continue
-		}
-
 		// Determine conflict kind.
 		conflictKind := "cross_agent"
 		if src.agentID == cand.agentID {
@@ -121,8 +112,12 @@ func (s *LiteScorer) ScoreForDecision(ctx context.Context, decisionID, orgID uui
 			severity = "low"
 		}
 
-		if err := s.insertConflict(ctx, orgID, conflictKind, src, cand, topicSim, outcomeDivergence, significance, severity, explanation); err != nil {
+		inserted, err := s.insertConflict(ctx, orgID, conflictKind, src, cand, topicSim, outcomeDivergence, significance, severity, explanation)
+		if err != nil {
 			s.logger.Warn("lite conflict scorer: insert conflict", "error", err)
+			continue
+		}
+		if !inserted {
 			continue
 		}
 		s.logger.Info("lite conflict scored",
@@ -217,17 +212,6 @@ func (s *LiteScorer) loadCandidates(ctx context.Context, orgID uuid.UUID, src li
 	return out, rows.Err()
 }
 
-func (s *LiteScorer) conflictExists(ctx context.Context, a, b uuid.UUID) (bool, error) {
-	var count int
-	err := s.db.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM scored_conflicts
-		 WHERE (decision_a_id = ? AND decision_b_id = ?)
-		    OR (decision_a_id = ? AND decision_b_id = ?)`,
-		a.String(), b.String(), b.String(), a.String(),
-	).Scan(&count)
-	return count > 0, err
-}
-
 func nullableProject(project *string) sql.NullString {
 	if project == nil || *project == "" {
 		return sql.NullString{}
@@ -235,17 +219,28 @@ func nullableProject(project *string) sql.NullString {
 	return sql.NullString{String: *project, Valid: true}
 }
 
-func (s *LiteScorer) insertConflict(ctx context.Context, orgID uuid.UUID, conflictKind string, a, b liteDecision, topicSim, outcomeDivergence, significance float32, severity, explanation string) error {
+func (s *LiteScorer) insertConflict(ctx context.Context, orgID uuid.UUID, conflictKind string, a, b liteDecision, topicSim, outcomeDivergence, significance float32, severity, explanation string) (bool, error) {
+	// The unique constraint is directional. Canonicalize both sides for new
+	// writes and check both orders for databases populated by older versions.
+	if a.id.String() > b.id.String() {
+		a, b = b, a
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
 	conflictID := uuid.New()
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 
 	// Find or create conflict group.
-	groupID, err := s.findOrCreateGroup(ctx, orgID, a, b, conflictKind)
+	groupID, err := findOrCreateLiteGroup(ctx, tx, orgID, a, b, conflictKind)
 	if err != nil {
-		return fmt.Errorf("find/create group: %w", err)
+		return false, fmt.Errorf("find/create group: %w", err)
 	}
 
-	_, err = s.db.ExecContext(ctx,
+	result, err := tx.ExecContext(ctx,
 		`INSERT INTO scored_conflicts (
 			id, conflict_kind, decision_a_id, decision_b_id, org_id,
 			agent_a, agent_b, decision_type_a, decision_type_b,
@@ -253,7 +248,13 @@ func (s *LiteScorer) insertConflict(ctx context.Context, orgID uuid.UUID, confli
 			topic_similarity, outcome_divergence, significance, scoring_method,
 			explanation, detected_at, severity, status, group_id,
 			project_a, project_b
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		)
+		SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+		WHERE (SELECT COUNT(*) FROM decisions WHERE org_id = ? AND id IN (?, ?) AND valid_to IS NULL) = 2
+		  AND NOT EXISTS (
+		      SELECT 1 FROM scored_conflicts WHERE org_id = ? AND decision_a_id = ? AND decision_b_id = ?
+		  )
+		ON CONFLICT(decision_a_id, decision_b_id) DO NOTHING`,
 		conflictID.String(), conflictKind,
 		a.id.String(), b.id.String(), orgID.String(),
 		a.agentID, b.agentID,
@@ -262,11 +263,24 @@ func (s *LiteScorer) insertConflict(ctx context.Context, orgID uuid.UUID, confli
 		topicSim, outcomeDivergence, significance,
 		"text_claims", explanation, now, severity, "open",
 		groupID.String(), nullableProject(a.project), nullableProject(b.project),
+		orgID.String(), a.id.String(), b.id.String(),
+		orgID.String(), b.id.String(), a.id.String(),
 	)
-	return err
+	if err != nil {
+		return false, err
+	}
+	rows, err := result.RowsAffected()
+	if err != nil || rows == 0 {
+		// Roll back group creation or timestamp changes on a skipped pair.
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
-func (s *LiteScorer) findOrCreateGroup(ctx context.Context, orgID uuid.UUID, a, b liteDecision, conflictKind string) (uuid.UUID, error) {
+func findOrCreateLiteGroup(ctx context.Context, tx *sql.Tx, orgID uuid.UUID, a, b liteDecision, conflictKind string) (uuid.UUID, error) {
 	// Normalize agent ordering for deterministic group lookup.
 	agentA, agentB := a.agentID, b.agentID
 	if agentA > agentB {
@@ -274,7 +288,7 @@ func (s *LiteScorer) findOrCreateGroup(ctx context.Context, orgID uuid.UUID, a, 
 	}
 
 	var groupIDStr string
-	err := s.db.QueryRowContext(ctx,
+	err := tx.QueryRowContext(ctx,
 		`SELECT id FROM conflict_groups
 		 WHERE org_id = ? AND agent_a = ? AND agent_b = ? AND conflict_kind = ? AND decision_type = ?`,
 		orgID.String(), agentA, agentB, conflictKind, a.decisionType,
@@ -283,12 +297,13 @@ func (s *LiteScorer) findOrCreateGroup(ctx context.Context, orgID uuid.UUID, a, 
 	if err == nil {
 		// Update last_detected_at.
 		now := time.Now().UTC().Format(time.RFC3339Nano)
-		_, _ = s.db.ExecContext(ctx,
-			`UPDATE conflict_groups SET last_detected_at = ? WHERE id = ?`,
-			now, groupIDStr,
-		)
-		id, _ := uuid.Parse(groupIDStr)
-		return id, nil
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE conflict_groups SET last_detected_at = ? WHERE id = ? AND org_id = ?`,
+			now, groupIDStr, orgID.String(),
+		); err != nil {
+			return uuid.Nil, err
+		}
+		return uuid.Parse(groupIDStr)
 	}
 
 	if !errors.Is(err, sql.ErrNoRows) {
@@ -308,7 +323,7 @@ func (s *LiteScorer) findOrCreateGroup(ctx context.Context, orgID uuid.UUID, a, 
 		firstDetected = earliest.Format(time.RFC3339Nano)
 	}
 	topicLabel := storage.TruncateOutcome(a.outcome, 120)
-	_, err = s.db.ExecContext(ctx,
+	_, err = tx.ExecContext(ctx,
 		`INSERT INTO conflict_groups (id, org_id, agent_a, agent_b, conflict_kind, decision_type, group_topic, first_detected_at, last_detected_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		groupID.String(), orgID.String(), agentA, agentB, conflictKind, a.decisionType, topicLabel, firstDetected, now,
@@ -317,6 +332,40 @@ func (s *LiteScorer) findOrCreateGroup(ctx context.Context, orgID uuid.UUID, a, 
 		return uuid.Nil, err
 	}
 	return groupID, nil
+}
+
+// liteClaim retains word order for exact comparisons. A bag of words alone
+// makes "must" and "must not" look nearly identical.
+type liteClaim struct {
+	text, affirmative, environment string
+	words                          map[string]bool
+}
+
+func prepareLiteClaims(claims []string) ([]liteClaim, map[string]bool) {
+	out := make([]liteClaim, 0, len(claims))
+	texts := make(map[string]bool, len(claims))
+	for _, raw := range claims {
+		text := strings.TrimSuffix(strings.Join(strings.Fields(strings.ToLower(raw)), " "), ".")
+		if text == "" || texts[text] {
+			continue
+		}
+		texts[text] = true
+		c := liteClaim{text: text, words: uniqueWords(text)}
+		for _, env := range []string{"production", "staging", "development", "test"} {
+			if strings.HasSuffix(text, " in "+env) {
+				c.environment = env
+				break
+			}
+		}
+		switch {
+		case strings.HasPrefix(text, "do not "):
+			c.affirmative = strings.TrimPrefix(text, "do not ")
+		case strings.Contains(text, " must not "), strings.Contains(text, " should not "):
+			c.affirmative = strings.NewReplacer(" must not ", " must ", " should not ", " should ").Replace(text)
+		}
+		out = append(out, c)
+	}
+	return out, texts
 }
 
 // scoreClaimOverlap compares two sets of claims to estimate topic overlap and
@@ -338,14 +387,24 @@ func scoreClaimOverlap(claimsA, claimsB []string, outcomeA, outcomeB string) (to
 		return topicSim, 0, "topics too dissimilar"
 	}
 
-	// Compare claim pairs for contradictions. Two claims contradict when they
-	// share significant word overlap (same topic) but differ overall.
+	// Identical claims in different order should not be compared against
+	// each other as a Cartesian product of unrelated sentences.
+	a, textsA := prepareLiteClaims(claimsA)
+	b, textsB := prepareLiteClaims(claimsB)
+	if maps.Equal(textsA, textsB) {
+		return topicSim, 0, "same claims"
+	}
+
 	var matchingPairs, contradictions int
-	for _, ca := range claimsA {
-		caWords := uniqueWords(ca)
-		for _, cb := range claimsB {
-			cbWords := uniqueWords(cb)
-			pairOverlap := jaccardSimilarity(caWords, cbWords)
+	for _, ca := range a {
+		for _, cb := range b {
+			if ca.environment != "" && cb.environment != "" && ca.environment != cb.environment {
+				continue
+			}
+			if ca.affirmative == cb.text || cb.affirmative == ca.text {
+				return topicSim, 1, "one decision explicitly negates the same instruction"
+			}
+			pairOverlap := jaccardSimilarity(ca.words, cb.words)
 			if pairOverlap < 0.25 {
 				continue // different topics
 			}

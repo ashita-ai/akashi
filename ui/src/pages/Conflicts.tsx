@@ -1,3 +1,7 @@
+import { refreshAfterReview } from "@/lib/reviews";
+import { ReviewReceipt, ReviewHistory } from "@/components/ReviewHistory";
+import { useReview, ReviewImpact } from "@/components/ReviewImpact";
+import { ConflictWinner, type WinnerChoice } from "@/components/ConflictWinner";
 import { Link, useSearchParams } from "react-router";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import {
@@ -49,7 +53,6 @@ import {
   Eye,
   GitMerge,
   HelpCircle,
-  Lightbulb,
   RefreshCw,
   Swords,
   XCircle,
@@ -272,7 +275,7 @@ function ConflictPairRow({
           <ScoringMethodBadge method={c.scoring_method} />
         </div>
       )}
-      <div className="grid grid-cols-[1fr,auto,1fr]">
+      <div className="grid grid-cols-[1fr_auto_1fr]">
         <Side side={left} repeated={repeatedLeft} />
         <div className="flex items-center justify-center px-2 border-x bg-muted/30">
           <span className="text-[10px] font-medium text-muted-foreground">vs</span>
@@ -513,7 +516,7 @@ export function ConflictGroupCard({
                 </p>
                 {rep && alignedRep && (
                   <div className="rounded border overflow-hidden text-xs">
-                    <div className="grid grid-cols-[1fr,auto,1fr]">
+                    <div className="grid grid-cols-[1fr_auto_1fr]">
                       <Link
                         to={`/decisions/${alignedRep.runA ?? alignedRep.decisionAId}`}
                         className="p-3 block transition-colors hover:bg-muted/50 min-w-0"
@@ -719,7 +722,7 @@ function SupersedesSuggestionCard({
       </CardHeader>
       <CardContent className="pt-0">
         <div className="rounded border overflow-hidden text-xs">
-          <div className="grid grid-cols-[1fr,auto,1fr]">
+          <div className="grid grid-cols-[1fr_auto_1fr]">
             <div className="p-3 min-w-0">
               <div className="flex items-center justify-between gap-2 mb-1">
                 <span className="text-[10px] font-medium uppercase tracking-wider text-emerald-600 dark:text-emerald-400">
@@ -791,14 +794,15 @@ function SupersedesSuggestionCard({
 
 const PAGE_SIZE = 25;
 const ALL_AGENTS = "__all__";
-type ConflictsTab = "conflicts" | "supersedes";
+type ConflictsTab = "conflicts" | "supersedes" | "reviews";
 
 export default function Conflicts() {
   const queryClient = useQueryClient();
+  const [savedBatch, setSavedBatch] = useState<string>();
   const [searchParams, setSearchParams] = useSearchParams();
 
   const activeTab: ConflictsTab =
-    searchParams.get("tab") === "supersedes" ? "supersedes" : "conflicts";
+    searchParams.get("tab") === "reviews" ? "reviews" : searchParams.get("tab") === "supersedes" ? "supersedes" : "conflicts";
   const page = Math.max(1, Number.parseInt(searchParams.get("page") ?? "1", 10) || 1);
   const agentFilter = searchParams.get("agent") ?? "";
   // Default to "open" so the page loads showing actionable conflicts.
@@ -808,6 +812,7 @@ export default function Conflicts() {
   const { data: agentsData } = useQuery({
     queryKey: ["agents"],
     queryFn: listAgents,
+    enabled: activeTab === "conflicts",
     staleTime: 60_000,
   });
 
@@ -816,7 +821,7 @@ export default function Conflicts() {
   const [adjudicateStatus, setAdjudicateStatus] =
     useState<string>("resolved");
   const [adjudicateNote, setAdjudicateNote] = useState("");
-  const [adjudicateWinner, setAdjudicateWinner] = useState<string | null>(null);
+  const [adjudicateWinner, setAdjudicateWinner] = useState<WinnerChoice | null>(null);
   const [falsePositiveLabel, setFalsePositiveLabel] =
     useState<FalsePositiveLabel>("unrelated_false_positive");
   const [adjudicateError, setAdjudicateError] = useState<string | null>(null);
@@ -836,6 +841,7 @@ export default function Conflicts() {
 
   const { data, isPending, isError, error, refetch } = useQuery({
     queryKey: ["conflict-groups", page, agentFilter, statusFilter],
+    enabled: activeTab === "conflicts",
     queryFn: () =>
       listConflictGroups({
         limit: PAGE_SIZE,
@@ -855,31 +861,34 @@ export default function Conflicts() {
   } = useQuery({
     queryKey: ["supersedes-suggestions"],
     queryFn: listSupersedesSuggestions,
+    enabled: activeTab !== "reviews",
     staleTime: 30_000,
   });
 
   const groups = data?.conflict_groups;
   const totalPages = data ? Math.ceil(data.total / PAGE_SIZE) : 0;
 
+  const review = useReview(adjudicateTarget?.id, adjudicateWinner);
   const adjudicateMutation = useMutation({
     mutationFn: (params: {
       id: string;
       status: string;
       resolution_note?: string;
       winning_decision_id?: string;
+      cascade?: boolean;
       false_positive_label?: FalsePositiveLabel;
     }) =>
       patchConflict(params.id, {
+        review: review.input(),
         status: params.status,
         resolution_note: params.resolution_note,
         winning_decision_id: params.winning_decision_id,
+        cascade: params.cascade,
         false_positive_label: params.false_positive_label,
       }),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["conflict-groups"] });
-      queryClient.invalidateQueries({ queryKey: ["conflicts"] });
-      queryClient.invalidateQueries({ queryKey: ["conflict-detail"] });
-      queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+    onSuccess: (result) => {
+      setSavedBatch(result.resolution_batch_id);
+      refreshAfterReview(queryClient);
       setAdjudicateTarget(null);
       setAdjudicateNote("");
       setAdjudicateWinner(null);
@@ -910,11 +919,7 @@ export default function Conflicts() {
       setPendingSuggestionKey(`${params.decisionId}:${params.supersededId}`);
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["supersedes-suggestions"] });
-      queryClient.invalidateQueries({ queryKey: ["conflict-groups"] });
-      queryClient.invalidateQueries({ queryKey: ["conflicts"] });
-      queryClient.invalidateQueries({ queryKey: ["dashboard"] });
-      queryClient.invalidateQueries({ queryKey: ["decisions"] });
+      refreshAfterReview(queryClient, true);
     },
     onError: (err) => {
       setSuggestionError(
@@ -930,12 +935,13 @@ export default function Conflicts() {
 
   function setTab(nextTab: ConflictsTab) {
     const params: Record<string, string> = {};
-    if (nextTab === "supersedes") {
-      params.tab = "supersedes";
+    if (nextTab !== "conflicts") {
+      params.tab = nextTab;
     } else {
       if (agentFilter) params.agent = agentFilter;
       if (statusFilter !== "open") params.status = statusFilter;
     }
+    setSavedBatch(undefined);
     setSearchParams(params);
   }
 
@@ -979,14 +985,12 @@ export default function Conflicts() {
   }
 
   function handleAdjudicate() {
-    if (!adjudicateTarget) return;
+    if (!adjudicateTarget || !review.ready) return;
     adjudicateMutation.mutate({
       id: adjudicateTarget.id,
       status: adjudicateStatus,
       ...(adjudicateNote.trim() ? { resolution_note: adjudicateNote.trim() } : {}),
-      ...(adjudicateStatus === "resolved" && adjudicateWinner
-        ? { winning_decision_id: adjudicateWinner }
-        : {}),
+      ...(adjudicateStatus === "resolved" ? adjudicateWinner : null),
       ...(adjudicateStatus === "false_positive"
         ? { false_positive_label: falsePositiveLabel }
         : {}),
@@ -1011,11 +1015,12 @@ export default function Conflicts() {
       <div
         role="tablist"
         aria-label="Conflict triage views"
-        className="flex items-center gap-1 border-b"
+        className="flex flex-wrap items-center gap-1 border-b"
       >
         <button
           type="button"
           role="tab"
+          aria-label="Conflict Groups"
           aria-selected={activeTab === "conflicts"}
           onClick={() => setTab("conflicts")}
           className={`px-3 py-2 text-sm font-medium border-b-2 -mb-px transition-colors ${
@@ -1024,11 +1029,12 @@ export default function Conflicts() {
               : "border-transparent text-muted-foreground hover:text-foreground"
           }`}
         >
-          Conflict Groups
+          <span className="max-sm:sr-only">Conflict </span>Groups
         </button>
         <button
           type="button"
           role="tab"
+          aria-label="Supersedes Suggestions"
           aria-selected={activeTab === "supersedes"}
           onClick={() => setTab("supersedes")}
           className={`inline-flex items-center gap-2 px-3 py-2 text-sm font-medium border-b-2 -mb-px transition-colors ${
@@ -1037,16 +1043,26 @@ export default function Conflicts() {
               : "border-transparent text-muted-foreground hover:text-foreground"
           }`}
         >
-          Supersedes Suggestions
+          <span className="max-sm:sr-only">Supersedes </span>Suggestions
           {supersedesSuggestions.length > 0 && (
             <Badge variant="warning" className="text-[10px] px-1.5 py-0">
               {supersedesSuggestions.length}
             </Badge>
           )}
         </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "reviews"}
+          onClick={() => setTab("reviews")}
+          className="border-b-2 border-transparent px-3 py-2 -mb-px text-sm font-medium text-muted-foreground hover:text-foreground aria-selected:border-primary aria-selected:text-foreground"
+        >
+          My reviews
+        </button>
       </div>
 
-      {activeTab === "supersedes" ? (
+      {activeTab !== "reviews" && <ReviewReceipt batch={savedBatch} />}
+      {activeTab === "reviews" ? <ReviewHistory /> : activeTab === "supersedes" ? (
         <div role="tabpanel" aria-label="Supersedes Suggestions" className="space-y-4">
           {suggestionError && (
             <p role="alert" className="text-sm text-destructive">
@@ -1215,7 +1231,7 @@ export default function Conflicts() {
           <p className="text-xs text-muted-foreground/50 mt-1">
             {agentFilter || statusFilter !== "open"
               ? "Try adjusting your filters."
-              : "All agents are in agreement."}
+              : "No detected conflicts are waiting for review."}
           </p>
         </div>
       ) : (
@@ -1304,43 +1320,6 @@ export default function Conflicts() {
                 <Skeleton className="h-3 w-full" />
               </div>
             )}
-            {recommendation && (
-              <div className="rounded-md border bg-primary/5 p-3 space-y-2">
-                <div className="flex items-center gap-2">
-                  <Lightbulb className="h-4 w-4 text-primary shrink-0" />
-                  <span className="text-sm font-medium">Recommendation</span>
-                  <Badge variant="secondary" className="text-[10px] ml-auto">
-                    {(recommendation.confidence * 100).toFixed(0)}% confidence
-                  </Badge>
-                </div>
-                <p className="text-sm text-muted-foreground">
-                  Suggested winner:{" "}
-                  <Badge variant="outline" className="font-mono text-[10px]">
-                    {recommendation.suggested_winner === adjudicateTarget?.decision_a_id
-                      ? adjudicateTarget?.agent_a
-                      : adjudicateTarget?.agent_b}
-                  </Badge>
-                </p>
-                <ul className="text-xs text-muted-foreground space-y-0.5 list-disc pl-4">
-                  {recommendation.reasons.map((reason, i) => (
-                    <li key={i}>{reason}</li>
-                  ))}
-                </ul>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  className="h-6 text-[10px] mt-1"
-                  onClick={() => {
-                    setAdjudicateWinner(recommendation.suggested_winner);
-                    setAdjudicateStatus("resolved");
-                  }}
-                >
-                  <Check className="h-3 w-3 mr-1" />
-                  Accept recommendation
-                </Button>
-              </div>
-            )}
-
             {/* Reasoning context */}
             {adjudicateTarget &&
               (adjudicateTarget.reasoning_a || adjudicateTarget.reasoning_b) && (
@@ -1387,7 +1366,10 @@ export default function Conflicts() {
                     adjudicateStatus === "false_positive" ? "default" : "outline"
                   }
                   size="sm"
-                  onClick={() => setAdjudicateStatus("false_positive")}
+                  onClick={() => {
+                    setAdjudicateStatus("false_positive");
+                    setAdjudicateWinner(null);
+                  }}
                 >
                   <XCircle className="h-3.5 w-3.5 mr-1.5" />
                   False Positive
@@ -1395,58 +1377,14 @@ export default function Conflicts() {
               </div>
             </div>
             {adjudicateStatus === "resolved" && adjudicateTarget && (
-              <div className="space-y-2">
-                <label className="text-sm font-medium">
-                  Winner (optional)
-                </label>
-                <div className="grid grid-cols-2 gap-2">
-                  {(
-                    [
-                      {
-                        id: adjudicateTarget.decision_a_id,
-                        agent: adjudicateTarget.agent_a,
-                        outcome: adjudicateTarget.outcome_a,
-                      },
-                      {
-                        id: adjudicateTarget.decision_b_id,
-                        agent: adjudicateTarget.agent_b,
-                        outcome: adjudicateTarget.outcome_b,
-                      },
-                    ] as const
-                  ).map((side) => (
-                    <button
-                      key={side.id}
-                      type="button"
-                      onClick={() =>
-                        setAdjudicateWinner(
-                          adjudicateWinner === side.id ? null : side.id,
-                        )
-                      }
-                      className={`text-left rounded-md border p-3 text-xs transition-colors ${
-                        adjudicateWinner === side.id
-                          ? "border-primary bg-primary/5"
-                          : "hover:border-primary/50 hover:bg-muted/50"
-                      }`}
-                    >
-                      <div className="flex items-center justify-between mb-1.5">
-                        <Badge
-                          variant="outline"
-                          className="font-mono text-[10px]"
-                        >
-                          {side.agent}
-                        </Badge>
-                        {adjudicateWinner === side.id && (
-                          <Check className="h-3 w-3 text-primary" />
-                        )}
-                      </div>
-                      <p className="leading-snug text-muted-foreground">
-                        {truncate(side.outcome, 80)}
-                      </p>
-                    </button>
-                  ))}
-                </div>
-              </div>
+              <ConflictWinner
+                conflict={adjudicateTarget}
+                recommendation={recommendation}
+                value={adjudicateWinner}
+                onChange={setAdjudicateWinner}
+              />
             )}
+            <ReviewImpact review={review} />
             {adjudicateStatus === "false_positive" && (
               <div className="space-y-2">
                 <label
@@ -1472,8 +1410,9 @@ export default function Conflicts() {
               </div>
             )}
             <div className="space-y-2">
-              <label className="text-sm font-medium">Note (optional)</label>
+              <label htmlFor="resolution-note" className="text-sm font-medium">Note (optional)</label>
               <textarea
+                id="resolution-note"
                 className="w-full rounded-md border bg-background px-3 py-2 text-sm min-h-[80px] resize-none focus:outline-none focus:ring-2 focus:ring-ring"
                 placeholder="Describe why this conflict was adjudicated this way..."
                 value={adjudicateNote}
@@ -1481,7 +1420,7 @@ export default function Conflicts() {
               />
             </div>
             {adjudicateError && (
-              <p className="text-sm text-destructive">{adjudicateError}</p>
+              <p role="alert" className="text-sm text-destructive">{adjudicateError}</p>
             )}
           </div>
           <DialogFooter>
@@ -1493,7 +1432,7 @@ export default function Conflicts() {
             </Button>
             <Button
               onClick={handleAdjudicate}
-              disabled={adjudicateMutation.isPending}
+              disabled={adjudicateMutation.isPending || !review.ready}
             >
               <Check className="h-4 w-4 mr-1.5" />
               {adjudicateMutation.isPending ? "Saving\u2026" : "Save"}
@@ -1504,6 +1443,7 @@ export default function Conflicts() {
 
       {/* Reconcile (ADR-016 Synthesis) dialog */}
       <ReconcileConflictDialog
+        onSaved={setSavedBatch}
         conflict={reconcileTarget}
         open={reconcileTarget !== null}
         onOpenChange={(open) => !open && setReconcileTarget(null)}

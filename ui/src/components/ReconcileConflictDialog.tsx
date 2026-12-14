@@ -1,8 +1,10 @@
+import { refreshAfterReview } from "@/lib/reviews";
+import { useReview, ReviewImpact } from "@/components/ReviewImpact";
+import { ConflictWinner, type WinnerChoice } from "@/components/ConflictWinner";
 import { useEffect, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { adjudicateConflict, ApiError } from "@/lib/api";
 import type { DecisionConflict } from "@/types/api";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -13,62 +15,49 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Textarea } from "@/components/ui/textarea";
-import { Check, GitMerge, HelpCircle } from "lucide-react";
-
-function truncate(text: string, maxLen: number): string {
-  if (text.length <= maxLen) return text;
-  return text.slice(0, maxLen).trimEnd() + "\u2026";
-}
+import { GitMerge, HelpCircle } from "lucide-react";
 
 interface ReconcileConflictDialogProps {
   conflict: DecisionConflict | null;
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  onSaved?: (batch?: string) => void;
 }
 
 export function ReconcileConflictDialog({
   conflict,
   open,
   onOpenChange,
+  onSaved,
 }: ReconcileConflictDialogProps) {
   const queryClient = useQueryClient();
   const [outcome, setOutcome] = useState("");
   const [reasoning, setReasoning] = useState("");
-  const [winningDecisionId, setWinningDecisionId] = useState<string | null>(null);
+  const [winner, setWinner] = useState<WinnerChoice | null>(null);
+  const [replaceBoth, setReplaceBoth] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   useEffect(() => {
     if (open) {
       setOutcome("");
       setReasoning("");
-      setWinningDecisionId(null);
+      setWinner(null);
+      setReplaceBoth(false);
       setErrorMsg(null);
     }
   }, [open, conflict?.id]);
 
+  const review = useReview(open ? conflict?.id : undefined, winner, replaceBoth);
   const reconcileMutation = useMutation({
-    mutationFn: (params: {
-      id: string;
-      outcome: string;
-      reasoning?: string;
-      winning_decision_id?: string;
-    }) =>
-      adjudicateConflict(params.id, {
-        outcome: params.outcome,
-        ...(params.reasoning ? { reasoning: params.reasoning } : {}),
-        ...(params.winning_decision_id
-          ? { winning_decision_id: params.winning_decision_id }
-          : {}),
-      }),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["conflict-groups"] });
-      queryClient.invalidateQueries({ queryKey: ["conflicts"] });
-      queryClient.invalidateQueries({ queryKey: ["conflict-detail"] });
-      queryClient.invalidateQueries({ queryKey: ["dashboard"] });
-      queryClient.invalidateQueries({ queryKey: ["decisions"] });
+    mutationFn: ({ id, ...body }: { id: string } & Parameters<typeof adjudicateConflict>[1]) =>
+      adjudicateConflict(id, body),
+    onSuccess: (result) => {
+      onSaved?.(result.resolution_batch_id);
+      refreshAfterReview(queryClient, true);
       setOutcome("");
       setReasoning("");
-      setWinningDecisionId(null);
+      setWinner(null);
+      setReplaceBoth(false);
       setErrorMsg(null);
       onOpenChange(false);
     },
@@ -80,12 +69,15 @@ export function ReconcileConflictDialog({
   });
 
   function handleSubmit() {
-    if (!conflict || !outcome.trim()) return;
+    if (!conflict || !outcome.trim() || !review.ready) return;
     reconcileMutation.mutate({
       id: conflict.id,
+      review: review.input(),
       outcome: outcome.trim(),
       ...(reasoning.trim() ? { reasoning: reasoning.trim() } : {}),
-      ...(winningDecisionId ? { winning_decision_id: winningDecisionId } : {}),
+      ...(replaceBoth
+        ? { supersedes: [conflict.decision_a_id, conflict.decision_b_id] }
+        : winner),
     });
   }
 
@@ -155,58 +147,28 @@ export function ReconcileConflictDialog({
               />
             </div>
 
-            <div className="space-y-2">
-              <label className="text-sm font-medium">
-                Winning decision (optional)
-              </label>
-              <div className="grid grid-cols-2 gap-2">
-                {(
-                  [
-                    {
-                      id: conflict.decision_a_id,
-                      agent: conflict.agent_a,
-                      outcome: conflict.outcome_a,
-                    },
-                    {
-                      id: conflict.decision_b_id,
-                      agent: conflict.agent_b,
-                      outcome: conflict.outcome_b,
-                    },
-                  ] as const
-                ).map((side) => (
-                  <button
-                    key={side.id}
-                    type="button"
-                    onClick={() =>
-                      setWinningDecisionId(
-                        winningDecisionId === side.id ? null : side.id,
-                      )
-                    }
-                    className={`text-left rounded-md border p-3 text-xs transition-colors ${
-                      winningDecisionId === side.id
-                        ? "border-primary bg-primary/5"
-                        : "hover:border-primary/50 hover:bg-muted/50"
-                    }`}
-                  >
-                    <div className="flex items-center justify-between mb-1.5">
-                      <Badge
-                        variant="outline"
-                        className="font-mono text-[10px]"
-                      >
-                        {side.agent}
-                      </Badge>
-                      {winningDecisionId === side.id && (
-                        <Check className="h-3 w-3 text-primary" />
-                      )}
-                    </div>
-                    <p className="leading-snug text-muted-foreground">
-                      {truncate(side.outcome, 80)}
-                    </p>
-                  </button>
-                ))}
-              </div>
-            </div>
+            <label className="flex items-start gap-2 rounded-md border p-3 text-sm">
+              <input
+                type="checkbox"
+                className="mt-1"
+                checked={replaceBoth}
+                onChange={(event) => {
+                  setReplaceBoth(event.target.checked);
+                  setWinner(null);
+                }}
+              />
+              <span>
+                Replace both decisions with this synthesis
+                <span className="mt-1 block text-xs text-muted-foreground">
+                  Both originals will be retired. Other open conflicts involving either decision will also close.
+                </span>
+              </span>
+            </label>
+            {!replaceBoth && (
+              <ConflictWinner conflict={conflict} value={winner} onChange={setWinner} />
+            )}
 
+            <ReviewImpact review={review} />
             {errorMsg && (
               <p role="alert" className="text-sm text-destructive">
                 {errorMsg}
@@ -225,7 +187,7 @@ export function ReconcileConflictDialog({
           </Button>
           <Button
             onClick={handleSubmit}
-            disabled={!outcome.trim() || reconcileMutation.isPending}
+            disabled={!outcome.trim() || reconcileMutation.isPending || !review.ready}
           >
             <GitMerge className="h-4 w-4 mr-1.5" />
             {reconcileMutation.isPending ? "Reconciling\u2026" : "Reconcile"}

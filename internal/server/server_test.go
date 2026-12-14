@@ -19,6 +19,7 @@ import (
 	mcpclient "github.com/mark3labs/mcp-go/client"
 	mcptransport "github.com/mark3labs/mcp-go/client/transport"
 	mcplib "github.com/mark3labs/mcp-go/mcp"
+	"github.com/pgvector/pgvector-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/testcontainers/testcontainers-go"
@@ -3560,12 +3561,14 @@ func TestHandleRetractDecision(t *testing.T) {
 func seedConflictGroup(t *testing.T) (groupID uuid.UUID, conflictIDs [2]uuid.UUID, decisionIDs [4]uuid.UUID) {
 	t.Helper()
 	orgID := uuid.Nil
+	// A unique type keeps other tests with the same agents out of this group.
+	decisionType := "cache_" + uuid.NewString()[:8]
 
 	traceDecision := func(agentID, outcome string, confidence float32) uuid.UUID {
 		resp, tErr := authedRequest("POST", testSrv.URL+"/v1/trace", adminToken, model.TraceRequest{
 			AgentID: agentID,
 			Decision: model.TraceDecision{
-				DecisionType: "architecture",
+				DecisionType: decisionType,
 				Outcome:      outcome,
 				Confidence:   confidence,
 			},
@@ -3602,8 +3605,8 @@ func seedConflictGroup(t *testing.T) (groupID uuid.UUID, conflictIDs [2]uuid.UUI
 			DecisionBID:   decisionIDs[pair[1]],
 			AgentA:        "alpha",
 			AgentB:        "beta",
-			DecisionTypeA: "architecture",
-			DecisionTypeB: "architecture",
+			DecisionTypeA: decisionType,
+			DecisionTypeB: decisionType,
 			OutcomeA:      "alpha outcome",
 			OutcomeB:      "beta outcome",
 			Status:        "open",
@@ -3620,6 +3623,54 @@ func seedConflictGroup(t *testing.T) (groupID uuid.UUID, conflictIDs [2]uuid.UUI
 	groupID = *conflict.GroupID
 
 	return groupID, conflictIDs, decisionIDs
+}
+
+func TestConflictCascadeScope(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		method  string
+		cascade string
+		want    string
+	}{
+		{http.MethodPatch, "omit", "resolved"},
+		{http.MethodPatch, "false", "open"},
+		{http.MethodPost, "true", "resolved"},
+		{http.MethodPost, "false", "open"},
+	} {
+		t.Run(tc.method+"_"+tc.cascade, func(t *testing.T) {
+			_, ids, decisions := seedConflictGroup(t)
+			for i, decision := range decisions {
+				v := make([]float32, 1024)
+				v[i%2] = 1
+				_, err := testDB.Pool().Exec(ctx,
+					`UPDATE decisions SET outcome_embedding = $1 WHERE id = $2 AND org_id = $3 AND valid_to IS NULL`,
+					pgvector.NewVector(v), decision, uuid.Nil)
+				require.NoError(t, err)
+			}
+			url := testSrv.URL + "/v1/conflicts/" + ids[0].String()
+			payload := map[string]any{"winning_decision_id": decisions[0]}
+			if tc.method == http.MethodPost {
+				url += "/adjudicate"
+				payload["outcome"] = "Use Redis for caching"
+			} else {
+				payload["status"] = "resolved"
+			}
+			if tc.cascade != "omit" {
+				payload["cascade"] = tc.cascade == "true"
+			}
+			resp, err := authedRequest(tc.method, url, adminToken, payload)
+			require.NoError(t, err)
+			defer func() { _ = resp.Body.Close() }()
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			direct, err := testDB.GetConflict(ctx, ids[0], uuid.Nil)
+			require.NoError(t, err)
+			require.Equal(t, "resolved", direct.Status)
+			require.Equal(t, &decisions[0], direct.WinningDecisionID)
+			related, err := testDB.GetConflict(ctx, ids[1], uuid.Nil)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, related.Status)
+		})
+	}
 }
 
 func TestHandleResolveConflictGroup(t *testing.T) {

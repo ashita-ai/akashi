@@ -30,6 +30,9 @@ jobs:
           go mod tidy
           git diff --exit-code go.mod go.sum
 
+      - name: Test maintenance scripts
+        run: python3 -m unittest discover -s scripts
+
       - name: Check doc/config consistency
         run: python3 scripts/check_doc_config_consistency.py
 
@@ -51,6 +54,9 @@ jobs:
       # symbol (it did, undetected, until the conflicts/storage relocation).
       - name: Build lite (akashi-local)
         run: go build -tags lite -o /dev/null ./cmd/akashi-local
+
+      - name: Verify the Lite conflict journey
+        run: go test -race -count=1 -tags lite ./internal/journey
 
       - name: Lint
         uses: golangci/golangci-lint-action@9fae48acfc02a90574d7c304a1758ef9895495fa # v7
@@ -99,7 +105,7 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Integration tests
+      - name: Integration tests including the PostgreSQL and Qdrant conflict journey
         run: go test -race -count=1 -tags integration -coverprofile=coverage.out ./...
 
       - name: Enforce coverage threshold
@@ -139,6 +145,15 @@ jobs:
 
       - name: Build frontend
         run: cd ui && npm ci && npm run build
+
+      - name: Test frontend
+        run: cd ui && npm test
+
+      - name: Test browser workflows
+        working-directory: ui
+        run: |
+          npx playwright install --with-deps --only-shell chromium
+          npm run test:e2e
 
       - name: Build Go binary with UI embed
         run: go build -tags ui -ldflags "-X main.version=ci" -o /dev/null ./cmd/akashi
@@ -184,7 +199,13 @@ jobs:
           node-version: '22'
 
       - name: Install dependencies and run tests
-        run: cd sdk/typescript && npm ci && npm test
+        working-directory: sdk/typescript
+        run: |
+          npm ci
+          npm test
+          npm run build
+          node --test tests/dist.test.mjs
+          git diff --exit-code -- dist
 
   verify-exit-criteria:
     name: Verify Exit Criteria

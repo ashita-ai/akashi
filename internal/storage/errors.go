@@ -27,6 +27,9 @@ var ErrAlreadyRevoked = errors.New("storage: already revoked")
 // either agent_a or agent_b in the target conflict group.
 var ErrWinningAgentNotInGroup = errors.New("storage: winning agent is not a participant in this conflict group")
 
+// ErrAmbiguousWinningAgent means a group winner would select both sides.
+var ErrAmbiguousWinningAgent = errors.New("storage: both decisions belong to the same agent")
+
 // ErrWinningDecisionNotInConflict is returned when the winning_decision_id
 // does not match either decision_a_id or decision_b_id of the conflict.
 var ErrWinningDecisionNotInConflict = errors.New("storage: winning decision is not a participant in this conflict")

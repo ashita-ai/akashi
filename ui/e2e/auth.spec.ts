@@ -8,7 +8,7 @@ test.describe("Authentication flow", () => {
 
   test("login page renders sign-in form", async ({ page }) => {
     await page.goto("/login");
-    await expect(page.getByText("Sign in")).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Sign in" })).toBeVisible();
     await expect(page.getByLabel("Agent ID")).toBeVisible();
     await expect(page.getByLabel("API Key")).toBeVisible();
     await expect(page.getByRole("button", { name: /sign in/i })).toBeVisible();

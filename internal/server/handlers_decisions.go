@@ -35,11 +35,11 @@ func (h *Handlers) HandleTrace(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, model.ErrCodeInvalidInput, err.Error())
 		return
 	}
-	if req.Decision.DecisionType == "" {
+	if strings.TrimSpace(req.Decision.DecisionType) == "" {
 		writeError(w, r, http.StatusBadRequest, model.ErrCodeInvalidInput, "decision.decision_type is required")
 		return
 	}
-	if req.Decision.Outcome == "" {
+	if strings.TrimSpace(req.Decision.Outcome) == "" {
 		writeError(w, r, http.StatusBadRequest, model.ErrCodeInvalidInput, "decision.outcome is required")
 		return
 	}
@@ -401,7 +401,7 @@ func (h *Handlers) HandleGetDecision(w http.ResponseWriter, r *http.Request) {
 	wg.Add(3)
 	go func() {
 		defer wg.Done()
-		agreementCount, conflictCount, consensusErr = h.decisionSvc.ConsensusScores(r.Context(), d.ID, orgID)
+		agreementCount, conflictCount, consensusErr = h.decisionSvc.ConsensusScores(r.Context(), d, orgID)
 	}()
 	go func() {
 		defer wg.Done()
@@ -646,39 +646,7 @@ func (h *Handlers) HandleCheck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Apply RBAC filtering with the preloaded grant set across decisions,
-	// conflicts, prior resolutions, and supersedes suggestions.
-	if granted != nil {
-		var extraAgents map[uuid.UUID]string
-		if len(resp.SupersedesSuggestions) > 0 {
-			known := make(map[uuid.UUID]struct{}, len(resp.Decisions))
-			for _, d := range resp.Decisions {
-				known[d.ID] = struct{}{}
-			}
-			var missingIDs []uuid.UUID
-			seenMissing := make(map[uuid.UUID]struct{})
-			for _, sug := range resp.SupersedesSuggestions {
-				for _, id := range []uuid.UUID{sug.SupersedingID, sug.SupersededID} {
-					if _, ok := known[id]; !ok {
-						if _, dup := seenMissing[id]; !dup {
-							seenMissing[id] = struct{}{}
-							missingIDs = append(missingIDs, id)
-						}
-					}
-				}
-			}
-			if len(missingIDs) > 0 {
-				if byID, fetchErr := h.db.GetDecisionsByIDs(r.Context(), orgID, missingIDs); fetchErr == nil {
-					extraAgents = make(map[uuid.UUID]string, len(byID))
-					for id, d := range byID {
-						extraAgents[id] = d.AgentID
-					}
-				}
-			}
-		}
-		filterCheckResponseByGrants(&resp, granted, extraAgents)
-	}
-	resp.HasPrecedent = len(resp.Decisions) > 0
+	authz.FilterCheckResponse(r.Context(), h.db, orgID, &resp, granted)
 
 	// Concise format: compact the response using the same logic as the MCP layer.
 	if req.Format == "concise" {
@@ -1087,60 +1055,6 @@ func (h *Handlers) HandleGetDecisionLineage(w http.ResponseWriter, r *http.Reque
 	}
 
 	writeJSON(w, r, http.StatusOK, lineage)
-}
-
-// filterCheckResponseByGrants filters all agent-scoped slices on a CheckResponse
-// against the caller's preloaded grant set. extraDecisionAgents optionally maps
-// decision IDs not present in resp.Decisions (e.g. SupersededIDs) to their
-// owning agent_id; suggestions referencing decisions whose owner is unknown or
-// ungranted are dropped (fail-closed).
-func filterCheckResponseByGrants(resp *model.CheckResponse, granted map[string]bool, extraDecisionAgents map[uuid.UUID]string) {
-	if granted == nil {
-		return
-	}
-
-	allowedDecisionIDs := make(map[uuid.UUID]bool, len(resp.Decisions))
-	filtered := make([]model.Decision, 0, len(resp.Decisions))
-	for _, d := range resp.Decisions {
-		if granted[d.AgentID] {
-			filtered = append(filtered, d)
-			allowedDecisionIDs[d.ID] = true
-		}
-	}
-	resp.Decisions = filtered
-
-	filteredConflicts := make([]model.DecisionConflict, 0, len(resp.Conflicts))
-	for _, c := range resp.Conflicts {
-		if granted[c.AgentA] && granted[c.AgentB] {
-			filteredConflicts = append(filteredConflicts, c)
-		}
-	}
-	resp.Conflicts = filteredConflicts
-
-	if len(resp.PriorResolutions) > 0 {
-		filteredResolutions := make([]model.ConflictResolution, 0, len(resp.PriorResolutions))
-		for _, pr := range resp.PriorResolutions {
-			if granted[pr.WinningAgent] && granted[pr.LosingAgent] {
-				filteredResolutions = append(filteredResolutions, pr)
-			}
-		}
-		resp.PriorResolutions = filteredResolutions
-	}
-
-	if len(resp.SupersedesSuggestions) > 0 {
-		for id, agentID := range extraDecisionAgents {
-			if granted[agentID] {
-				allowedDecisionIDs[id] = true
-			}
-		}
-		filteredSuggestions := make([]model.SupersedesSuggestion, 0, len(resp.SupersedesSuggestions))
-		for _, sug := range resp.SupersedesSuggestions {
-			if allowedDecisionIDs[sug.SupersedingID] && allowedDecisionIDs[sug.SupersededID] {
-				filteredSuggestions = append(filteredSuggestions, sug)
-			}
-		}
-		resp.SupersedesSuggestions = filteredSuggestions
-	}
 }
 
 // filterTimelineBucketsByAccess strips decisions and agent counts belonging to

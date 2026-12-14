@@ -1,0 +1,294 @@
+"""Regression tests use synthetic projects only."""
+
+import base64
+import hashlib
+import json
+import sqlite3
+import sys
+import tempfile
+import unittest
+import uuid
+from copy import deepcopy
+from itertools import combinations, islice
+from pathlib import Path
+
+import conflict_study as study
+
+
+def decision(key, project="red", bindings=(), neighbors=()):
+    return {
+        "id": key,
+        "project": project,
+        "bindings": list(bindings),
+        "neighbors": list(neighbors),
+        "type": "architecture",
+        "outcome": f"Use engine {key}",
+        "created": "2026-09-01",
+    }
+
+
+def shadow():
+    return {
+        "org": "one",
+        "source": "postgres",
+        "thresholds": {"k": 20, "floor": 0.7},
+        "decisions": [
+            decision("a", bindings=[["cache.ttl", "10", "declared"]]),
+            decision("b", bindings=[["cache.ttl", "60", "declared"]]),
+            decision("c", bindings=[["cache.ttl", "10", "extracted"]]),
+            decision("d", neighbors=["b"]),
+            decision("e", "green"),
+            decision("f", "green", neighbors=["e"]),
+        ],
+        "rules": [["a", "d", "confidence_floor"]],
+    }
+
+
+def packet(data, slot, label="contradiction"):
+    p = study.packet(data, slot)
+    p["reviewer"] = "reviewer-" + slot
+    for r in p["rows"]:
+        r.update(label=label, rationale="Incompatible values.")
+    return p
+
+
+def ratings(data):
+    return study.consensus(data, [packet(data, "a"), packet(data, "b")])
+
+
+def predictions(data, budget=20, union=False, disable=None):
+    result = study.plan(data, budget, union, disable)
+    result.update(model="offline", prompt="p1")
+    for call in result["calls"]:
+        call.update(result="contradiction", cost_usd=0.1)
+    return result
+
+
+class TestStudy(unittest.TestCase):
+    def setUp(self):
+        self.data = study.prepare(shadow(), "shadow", "fixed", ["red"], suppression_rate=1)
+
+    def test_adr019(self):
+        docs = [decision(str(i)) for i in range(80)]
+        ids = combinations((d["id"] for d in docs), 2)
+        gold = [
+            [a, b, "contradiction" if i < 93 else "unrelated", "historical"]
+            for i, (a, b) in enumerate(islice(ids, 2772))
+        ]
+        source = {"org": "one", "source": "gold", "decisions": docs, "gold": gold}
+        data = study.prepare(source, "adr019", "fixed")
+        self.assertEqual(data, study.prepare(source, "adr019", "fixed"))
+        self.assertEqual(480, len(data["rows"]))
+        self.assertEqual(93, sum(r["probability"] == 1 for r in data["rows"]))
+        self.assertEqual(387, sum(r["probability"] == 387 / 2679 for r in data["rows"]))
+        result = study.report(data, ratings(data))["calibration"]
+        self.assertAlmostEqual(93 / 2772, result["recall"]["estimate"])
+        self.assertAlmostEqual(2679, result["population_counts"]["fn"])
+        self.assertIsNone(result["specificity"])
+        source["gold"].pop()
+        with self.assertRaisesRegex(ValueError, "ADR-019"):
+            study.prepare(source, "adr019", "fixed")
+
+    def test_independent_packets_and_third_review(self):
+        data = self.data
+        a, b = packet(data, "a"), packet(data, "b")
+        self.assertNotEqual(a["rows"], b["rows"])
+        for r in a["rows"]:
+            self.assertEqual({"id", "text", "label", "rationale"}, r.keys())
+            self.assertEqual({"type", "created", "outcome"}, r["text"][0].keys())
+        b["rows"][0]["label"] = "supersession"
+        third = study.consensus(data, [a, b])
+        self.assertEqual(1, len(third["rows"]))
+        self.assertEqual("", third["rows"][0]["label"])
+        third["rows"][0].update(label="insufficient", rationale="Need more context.")
+        third["reviewer"] = a["reviewer"].upper()
+        with self.assertRaisesRegex(ValueError, "different names"):
+            study.consensus(data, [a, b, third])
+        third["reviewer"] = "adjudicator"
+        result = study.consensus(data, [a, b, third])
+        votes = result["ratings"][b["rows"][0]["id"]]
+        self.assertEqual([r["label"] for r in votes], ["contradiction", "supersession", "insufficient"])
+        b["rows"].pop()
+        with self.assertRaisesRegex(ValueError, "missing ratings"):
+            study.consensus(data, [a, b])
+
+    def test_prevent_changed_evidence_and_leakage(self):
+        data = self.data
+        self.assertEqual(7, len(data["rows"]))  # 4 choose 2 + 2 choose 2
+        self.assertEqual(1, sum(r["split"] == "development" for r in data["rows"]))
+        with self.assertRaisesRegex(ValueError, "revision family"):
+            study.prepare(dict(shadow(), lineage=[["a", "e"]]), "shadow", "seed", ["red"], suppression_rate=1)
+        a = deepcopy(packet(data, "a"))
+        a["rows"][0]["text"][0]["outcome"] = "altered"
+        with self.assertRaisesRegex(ValueError, "altered pair"):
+            study.consensus(data, [a, packet(data, "b")])
+        data["rows"][0]["probability"] = 0.1
+        with self.assertRaisesRegex(ValueError, "study was modified"):
+            ratings(data)
+
+    def test_union_and_first_misses(self):
+        data = self.data
+        pred = predictions(data, union=True)
+        result = study.report(data, ratings(data), pred, union=True, budget=20)
+        self.assertEqual("hold_inconclusive", result["recommendation"])
+        test = result["test"]
+        self.assertEqual(
+            {"retrieval": 4, "suppression/confidence_floor": 1}, test["baseline"]["first_misses"]
+        )
+        self.assertAlmostEqual(2 / 6, test["baseline"]["funnel"]["retrieved"]["recall"]["estimate"])
+        self.assertAlmostEqual(1 / 6, test["baseline"]["funnel"]["after_suppression"]["recall"]["estimate"])
+        self.assertAlmostEqual(4 / 6, test["challenger"]["funnel"]["retrieved"]["recall"]["estimate"])
+        self.assertEqual(2, test["changes_by_baseline_outcome"]["retrieval"]["tp"])
+        self.assertAlmostEqual(0.2, test["changes_by_baseline_outcome"]["retrieval"]["cost_usd"])
+        for channel in ("declared", "extracted"):
+            self.assertEqual(1, test["channels"][channel]["challenger"]["counts"]["tp"])
+        self.assertEqual(1, test["channels"]["semantic"]["challenger"]["counts"]["tp"])
+        self.assertEqual(1, result["development"]["baseline"]["calls"])
+
+    def test_isolated_rule(self):
+        data = self.data
+        pred = predictions(data, disable="confidence_floor")
+        result = study.report(data, ratings(data), pred, disable="confidence_floor", budget=20)
+        changes = result["test"]["changes_by_baseline_outcome"]
+        self.assertEqual(1, changes["suppression/confidence_floor"]["tp"])
+        self.assertEqual(0, changes["retrieval"]["tp"])
+        with self.assertRaisesRegex(ValueError, "unknown suppression"):
+            study.plan(data, 20, disable="typo")
+
+    def test_prompt_replay_same_pairs_and_cost_cap(self):
+        data = self.data
+        pred = predictions(data, budget=1)
+        alt = deepcopy(pred)
+        alt["prompt"] = "p2"
+        for c in alt["calls"]:
+            c["result"] = "timeout"
+        result = study.report(data, ratings(data), pred, alt, budget=1)
+        self.assertEqual("hold_incomplete", result["recommendation"])
+        cmp = result["test"]
+        self.assertEqual(1, cmp["challenger"]["timeouts"])
+        self.assertEqual(0, cmp["challenger"]["completion_rate"])
+        self.assertEqual(cmp["baseline"]["calls"], cmp["challenger"]["calls"])
+        self.assertIsNone(cmp["challenger"]["precision"])
+        alt["calls"].pop()
+        with self.assertRaisesRegex(ValueError, "missing verdicts"):
+            study.report(data, ratings(data), pred, alt, budget=1)
+        with self.assertRaisesRegex(ValueError, "budget"):
+            study.report(data, ratings(data), pred, pred, budget=2)
+
+    def test_partial_suppression_coverage_and_project_intervals(self):
+        data = study.prepare(shadow(), "shadow", "seed", ["red", "green"], suppression_rate=0.25)
+        pred = predictions(data, union=True)
+        output = study.report(data, ratings(data), pred, union=True, budget=20)
+        self.assertEqual("hold_partial_suppression_observations", output["recommendation"])
+        self.assertEqual(4, output["test"]["suppression_audit"]["confidence_floor"]["estimated_misses"])
+        # Both projects include one recovered TP or the same score as baseline.
+        intervals = output["test"]["paired_project_bootstrap"]
+        self.assertEqual(2, intervals["projects"])
+        self.assertEqual(1000, intervals["recall"]["defined"])
+        self.assertEqual(0, intervals["recall"]["delta95"][0])
+        self.assertGreater(intervals["recall"]["delta95"][1], 0)
+
+    def test_budget_displacement_and_false_alarms(self):
+        rows = [
+            {
+                "id": "a",
+                "channel": "declared",
+                "retrieved": False,
+                "rule": None,
+                "label": "unrelated",
+                "probability": 0.5,
+            },
+            {
+                "id": "b",
+                "channel": "semantic",
+                "retrieved": True,
+                "rule": None,
+                "label": "contradiction",
+                "probability": 1,
+            },
+        ]
+        pred = {key: {"result": "contradiction", "cost_usd": 1} for key in ["a", "b"]}
+        a = study.replay(rows, pred, 1)
+        b = study.replay(rows, pred, 1, union=True)
+        comparison = study.compare(rows, a, b)
+        self.assertEqual(1, comparison["challenger"]["calls"])
+        self.assertEqual({"budget": 1}, comparison["challenger"]["first_misses"])
+        self.assertEqual(2, comparison["changes_by_baseline_outcome"]["retrieval"]["population_fp"])
+        self.assertEqual(-1, comparison["changes_by_baseline_outcome"]["alert"]["tp"])
+
+    def test_local_prediction_plan(self):
+        data = self.data
+        with tempfile.TemporaryDirectory() as tmp:
+            judge = Path(tmp) / "judge"
+            judge.write_text(
+                f"#!{sys.executable}\n"
+                + """
+import json, os, sys
+request=json.load(sys.stdin)
+assert set(request) == {"text","model","prompt"}
+assert "AKASHI_DB_DSN" not in os.environ
+print(json.dumps({"result":"other","cost_usd":0.2}))
+"""
+            )
+            judge.chmod(0o700)
+            template = study.plan(data, 1)
+            with self.assertRaisesRegex(ValueError, "prediction limit"):
+                study.predict(template, judge, "local", "classify", 5, 0)
+            pred = study.predict(template, judge, "local", "classify", 5, 2)
+            self.assertEqual(2, len(pred["calls"]))
+            self.assertTrue(all(c["result"] == "other" for c in pred["calls"]))
+            self.assertTrue(pred["prompt"].startswith("sha256:"))
+            judge.write_text(f"#!{sys.executable}\nprint('malformed')\n")
+            error = study.predict(study.plan(data, 1), judge, "local", "classify", 5, 2)
+            self.assertTrue(all(c["result"] == "error" for c in error["calls"]))
+            judge.write_text(f"#!{sys.executable}\nimport time;time.sleep(10)\n")
+            timeout = study.predict(study.plan(data, 1), judge, "local", "classify", 0.05, 2)
+            self.assertTrue(all(c["result"] == "timeout" for c in timeout["calls"]))
+
+    def test_offline_form_content_policy(self):
+        html = Path(__file__).with_name("conflict_review.html").read_text()
+        policy = html.split('http-equiv="Content-Security-Policy" content="')[1].split('"')[0]
+        self.assertIn("default-src 'none'", policy)
+        self.assertIn("connect-src 'none'", policy)
+        for tag in ("style", "script"):
+            block = html.split(f"<{tag}>")[1].split(f"</{tag}>")[0]
+            encoded = base64.b64encode(hashlib.sha256(block.encode()).digest()).decode()
+            self.assertIn(f"{tag}-src 'sha256-{encoded}'", policy)
+
+    def test_lite_read_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "lite.db"
+            db = sqlite3.connect(path)
+            org = str(uuid.UUID(int=0))
+            db.executescript("""
+                CREATE TABLE decisions(id,org_id,project,valid_from,valid_to,decision_type,outcome);
+                CREATE TABLE scored_conflicts(org_id,decision_a_id,decision_b_id,scoring_method);
+            """)
+            db.executemany(
+                "INSERT INTO decisions VALUES(?,?,?,1,NULL,'type',?)",
+                [
+                    ("a", org, "red", "A"),
+                    ("b", org, "red", "B"),
+                    ("c", org, "green", "secret"),
+                    ("d", "another", "red", "secret"),
+                ],
+            )
+            db.execute("INSERT INTO scored_conflicts VALUES(?,'a','b','text_claims')", (org,))
+            db.commit()
+            db.close()
+            original = path.read_bytes()
+            source = study.lite_snapshot(path, org, "red")
+            self.assertNotIn("secret", json.dumps(source))
+            data = study.prepare(source, "shadow", "seed", ["red"])
+            report = study.report(data, ratings(data))
+            self.assertEqual(1, report["lite"]["counts"]["tp"])
+            self.assertEqual(path.read_bytes(), original)
+            private = Path(tmp) / "study"
+            study.create(data, private)
+            self.assertEqual(0, (private / "a.json").stat().st_mode & 0o077)
+            with self.assertRaises(FileExistsError):
+                study.create(data, private)
+
+
+if __name__ == "__main__":
+    unittest.main()

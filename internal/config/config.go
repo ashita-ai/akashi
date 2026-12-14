@@ -731,7 +731,7 @@ func envFloat64(key string, fallback float64) (float64, error) {
 		return fallback, nil
 	}
 	f, err := strconv.ParseFloat(v, 64)
-	if err != nil {
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
 		return 0, fmt.Errorf("%s=%q is not a valid float", key, v)
 	}
 	return f, nil

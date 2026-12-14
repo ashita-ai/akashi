@@ -258,6 +258,9 @@ func New(cfg ServerConfig) *Server {
 	mux.Handle("GET /v1/conflicts/{id}", readRole(http.HandlerFunc(h.HandleGetConflict)))
 	mux.Handle("GET /v1/conflict-groups", readRole(http.HandlerFunc(h.HandleListConflictGroups)))
 	mux.Handle("PATCH /v1/conflict-groups/{id}/resolve", writeRole(http.HandlerFunc(h.HandleResolveConflictGroup)))
+	mux.Handle("POST /v1/conflicts/{id}/preview", writeRole(http.HandlerFunc(h.HandlePreviewResolution)))
+	mux.Handle("GET /v1/resolution-batches", readRole(http.HandlerFunc(h.HandleReviewHistory)))
+	mux.Handle("POST /v1/resolution-batches/{batch}/undo", writeRole(http.HandlerFunc(h.HandleUndoReview)))
 	mux.Handle("POST /v1/conflicts/{id}/adjudicate", writeRole(http.HandlerFunc(h.HandleAdjudicateConflict)))
 	mux.Handle("PATCH /v1/conflicts/{id}", writeRole(http.HandlerFunc(h.HandlePatchConflict)))
 

@@ -50,20 +50,20 @@ def run_reconcile_script(env: dict[str, str]) -> dict[str, Any]:
         check=False,
     )
 
-    payload = {}
-    for line in result.stdout.splitlines():
-        line = line.strip()
-        if line.startswith("{") and line.endswith("}"):
-            try:
-                payload = json.loads(line)
-                break
-            except json.JSONDecodeError:
-                continue
+    # The read-only command emits one pretty-printed JSON object.
+    try:
+        payload = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        payload = None
+    if not isinstance(payload, dict) or any(
+        type(payload.get(key)) is not int
+        for key in ("missing_in_qdrant", "extra_in_qdrant")
+    ):
+        payload = {}
     return {
         "returncode": result.returncode,
         "payload": payload,
-        "stdout": result.stdout.strip(),
-        "stderr": result.stderr.strip(),
+        "stderr": result.stderr.strip() or ("" if payload else "invalid reconciliation report"),
     }
 
 
@@ -185,9 +185,9 @@ def main() -> int:
 
         if qdrant_url:
             recon = run_reconcile_script(dict(os.environ))
-            payload = recon.get("payload", {})
-            missing = int(payload.get("missing_in_qdrant", 0)) if payload else None
-            extra = int(payload.get("extra_in_qdrant", 0)) if payload else None
+            payload = recon["payload"]
+            missing = payload.get("missing_in_qdrant")
+            extra = payload.get("extra_in_qdrant")
             passed = recon["returncode"] == 0 and missing == 0 and extra == 0
             checks.append(
                 {

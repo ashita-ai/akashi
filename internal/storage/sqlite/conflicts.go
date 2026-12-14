@@ -338,13 +338,15 @@ func (l *LiteDB) GetConflictCountsBatch(ctx context.Context, ids []uuid.UUID, or
 	return result, rows.Err()
 }
 
-// GetResolvedConflictsByType returns resolved conflicts with a winning decision for a type.
-func (l *LiteDB) GetResolvedConflictsByType(ctx context.Context, orgID uuid.UUID, decisionType string, limit int) ([]model.ConflictResolution, error) {
+// GetResolvedConflictsByType returns resolutions with a current winner.
+// Either side may match the requested type and optional project.
+func (l *LiteDB) GetResolvedConflictsByType(ctx context.Context, orgID uuid.UUID, decisionType, project string, limit int) ([]model.ConflictResolution, error) {
 	if limit <= 0 {
 		limit = 10
 	}
 	rows, err := l.db.QueryContext(ctx,
-		`SELECT sc.id, sc.decision_type_a,
+		`SELECT sc.id,
+		        CASE WHEN LOWER(TRIM(sc.decision_type_a)) = LOWER(TRIM(?2)) THEN sc.decision_type_a ELSE sc.decision_type_b END,
 		        sc.winning_decision_id,
 		        CASE WHEN sc.winning_decision_id = sc.decision_a_id THEN sc.agent_a ELSE sc.agent_b END,
 		        CASE WHEN sc.winning_decision_id = sc.decision_a_id THEN sc.outcome_a ELSE sc.outcome_b END,
@@ -352,12 +354,13 @@ func (l *LiteDB) GetResolvedConflictsByType(ctx context.Context, orgID uuid.UUID
 		        CASE WHEN sc.winning_decision_id = sc.decision_a_id THEN sc.outcome_b ELSE sc.outcome_a END,
 		        sc.explanation, sc.resolution_note, sc.resolved_at
 		 FROM scored_conflicts sc
-		 WHERE sc.org_id = ? AND sc.status = 'resolved'
-		   AND sc.winning_decision_id IS NOT NULL
-		   AND (sc.decision_type_a = ? OR sc.decision_type_b = ?)
+		 JOIN decisions winner ON winner.id = sc.winning_decision_id AND winner.org_id = sc.org_id
+		 WHERE sc.org_id = ?1 AND sc.status = 'resolved' AND winner.valid_to IS NULL
+		   AND LOWER(TRIM(?2)) IN (LOWER(TRIM(sc.decision_type_a)), LOWER(TRIM(sc.decision_type_b)))
+		   AND (?3 = '' OR sc.project_a = ?3 OR sc.project_b = ?3)
 		 ORDER BY sc.resolved_at DESC
-		 LIMIT ?`,
-		uuidStr(orgID), decisionType, decisionType, limit,
+		 LIMIT ?4`,
+		uuidStr(orgID), decisionType, project, limit,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: get resolved conflicts by type: %w", err)
@@ -387,9 +390,6 @@ func (l *LiteDB) GetResolvedConflictsByType(ctx context.Context, orgID uuid.UUID
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("sqlite: resolved conflicts rows: %w", err)
-	}
-	if results == nil {
-		results = []model.ConflictResolution{}
 	}
 	return results, nil
 }
@@ -608,6 +608,10 @@ func (l *LiteDB) ResolveConflictGroup(ctx context.Context, groupID, orgID uuid.U
 	if winningAgent != nil && *winningAgent != agentA && *winningAgent != agentB {
 		return 0, fmt.Errorf("sqlite: agent %q not in group (agent_a=%q, agent_b=%q): %w",
 			*winningAgent, agentA, agentB, storage.ErrWinningAgentNotInGroup)
+	}
+
+	if winningAgent != nil && agentA == agentB {
+		return 0, storage.ErrAmbiguousWinningAgent
 	}
 
 	// Bind a single UTC timestamp across the UPDATE, null-winner check, and

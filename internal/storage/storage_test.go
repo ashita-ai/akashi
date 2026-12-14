@@ -4216,7 +4216,7 @@ func TestUpdateConflictResolutionNoteWithAudit(t *testing.T) {
 // Tests: Conflict upsert no-resurrection (#759) & binding_v1 protection
 // ---------------------------------------------------------------------------
 
-func TestInsertScoredConflict_ReopenArchivesResolution(t *testing.T) {
+func TestInsertScoredConflict_PreservesResolution(t *testing.T) {
 	ctx := context.Background()
 	suffix := uuid.New().String()[:8]
 
@@ -4286,7 +4286,7 @@ func TestInsertScoredConflict_ReopenArchivesResolution(t *testing.T) {
 
 	// Step 3: Re-insert the same conflict pair (simulating scorer re-detection).
 	newSig := 0.95
-	conflictID2, err := testDB.InsertScoredConflict(ctx, model.DecisionConflict{
+	conflictID2, inserted, err := testDB.UpsertScoredConflict(ctx, model.DecisionConflict{
 		ConflictKind: model.ConflictKindCrossAgent, DecisionAID: dA.ID, DecisionBID: dB.ID,
 		OrgID: uuid.Nil, AgentA: agentA, AgentB: agentB,
 		DecisionTypeA: "reopen_test", DecisionTypeB: "reopen_test",
@@ -4295,6 +4295,7 @@ func TestInsertScoredConflict_ReopenArchivesResolution(t *testing.T) {
 		Significance: &newSig, ScoringMethod: "llm_v2",
 	})
 	require.NoError(t, err)
+	assert.False(t, inserted)
 	assert.Equal(t, conflictID, conflictID2, "skipped upsert should return the existing conflict ID")
 
 	// Step 4: Verify the conflict was NOT resurrected (#759) — resolution metadata preserved.
@@ -4311,7 +4312,7 @@ func TestInsertScoredConflict_ReopenArchivesResolution(t *testing.T) {
 	assert.Equal(t, "text", after.ScoringMethod, "resolved conflict scoring_method must not be overwritten")
 }
 
-func TestInsertScoredConflict_ReopenWithGroupIDArchivesResolution(t *testing.T) {
+func TestInsertScoredConflict_PreservesResolutionWithGroupID(t *testing.T) {
 	ctx := context.Background()
 	suffix := uuid.New().String()[:8]
 
@@ -4386,8 +4387,8 @@ func TestInsertScoredConflict_ReopenWithGroupIDArchivesResolution(t *testing.T) 
 		})
 	require.NoError(t, err)
 
-	// Re-insert with the same GroupID (triggers insertScoredConflictWithGroup path).
-	conflictID2, err := testDB.InsertScoredConflict(ctx, model.DecisionConflict{
+	// Re-insert with the same GroupID.
+	conflictID2, inserted, err := testDB.UpsertScoredConflict(ctx, model.DecisionConflict{
 		ConflictKind: model.ConflictKindCrossAgent, DecisionAID: dA.ID, DecisionBID: dB.ID,
 		OrgID: uuid.Nil, AgentA: agentA, AgentB: agentB,
 		DecisionTypeA: "reopen_grp_test", DecisionTypeB: "reopen_grp_test",
@@ -4397,6 +4398,7 @@ func TestInsertScoredConflict_ReopenWithGroupIDArchivesResolution(t *testing.T) 
 		GroupID: &groupID,
 	})
 	require.NoError(t, err)
+	assert.False(t, inserted)
 	assert.Equal(t, conflictID, conflictID2)
 
 	// Verify NOT reopened (#759).
@@ -5400,11 +5402,11 @@ func TestGetFalsePositiveRate(t *testing.T) {
 	ctx := context.Background()
 
 	// With no resolved/false_positive conflicts, rate should be 0.
-	rate, err := testDB.GetFalsePositiveRate(ctx, uuid.Nil)
+	rate, err := testDB.GetFalsePositiveRate(ctx, uuid.New())
 	require.NoError(t, err)
 	assert.Equal(t, 0.0, rate.Rate)
-	assert.GreaterOrEqual(t, rate.Resolved, 0)
-	assert.GreaterOrEqual(t, rate.FalsePositive, 0)
+	assert.Zero(t, rate.Resolved)
+	assert.Zero(t, rate.FalsePositive)
 }
 
 func TestGetGlobalFalsePositiveRate(t *testing.T) {
@@ -5991,12 +5993,13 @@ func TestGetResolvedConflictsByType(t *testing.T) {
 
 	dB, err := testDB.CreateDecision(ctx, model.Decision{
 		RunID: runB.ID, AgentID: agentB,
-		DecisionType: decisionType, Outcome: "approach_beta",
+		DecisionType: decisionType + "_other", Outcome: "approach_beta",
 		Confidence: 0.90, Metadata: map[string]any{},
 	})
 	require.NoError(t, err)
 
 	// Insert a conflict.
+	project := "scope-" + suffix
 	topicSim := 0.92
 	outcomeDiv := 0.88
 	sig := topicSim * outcomeDiv
@@ -6008,13 +6011,14 @@ func TestGetResolvedConflictsByType(t *testing.T) {
 		AgentA:            agentA,
 		AgentB:            agentB,
 		DecisionTypeA:     decisionType,
-		DecisionTypeB:     decisionType,
+		DecisionTypeB:     decisionType + "_other",
 		OutcomeA:          "approach_alpha",
 		OutcomeB:          "approach_beta",
 		TopicSimilarity:   &topicSim,
 		OutcomeDivergence: &outcomeDiv,
 		Significance:      &sig,
 		ScoringMethod:     "text",
+		ProjectB:          &project,
 	})
 	require.NoError(t, err)
 
@@ -6035,7 +6039,7 @@ func TestGetResolvedConflictsByType(t *testing.T) {
 	require.NoError(t, err)
 
 	// Query resolved conflicts by type.
-	results, err := testDB.GetResolvedConflictsByType(ctx, uuid.Nil, decisionType, 10)
+	results, err := testDB.GetResolvedConflictsByType(ctx, uuid.Nil, decisionType, "", 10)
 	require.NoError(t, err)
 	require.NotEmpty(t, results, "should find at least one resolved conflict")
 
@@ -6052,13 +6056,29 @@ func TestGetResolvedConflictsByType(t *testing.T) {
 		}
 	}
 	assert.True(t, found, "resolved conflict should appear in results")
+
+	other, err := testDB.GetResolvedConflictsByType(ctx, uuid.Nil, " "+decisionType+"_OTHER ", project, 10)
+	require.NoError(t, err)
+	require.Len(t, other, 1)
+	assert.Equal(t, decisionType+"_other", other[0].DecisionType)
+	assert.Equal(t, dA.ID, other[0].WinningDecisionID)
+
+	unrelated, err := testDB.GetResolvedConflictsByType(ctx, uuid.Nil, decisionType, "unrelated", 10)
+	require.NoError(t, err)
+	assert.Empty(t, unrelated)
+
+	_, err = testDB.Pool().Exec(ctx, `UPDATE decisions SET valid_to = now() WHERE id = $1 AND org_id = $2`, dA.ID, uuid.Nil)
+	require.NoError(t, err)
+	retired, err := testDB.GetResolvedConflictsByType(ctx, uuid.Nil, decisionType, "", 10)
+	require.NoError(t, err)
+	assert.Empty(t, retired, "retired winners must not be suggested as current precedent")
 }
 
 func TestGetResolvedConflictsByType_DefaultLimit(t *testing.T) {
 	ctx := context.Background()
 
 	// With limit 0, the function should default to 5 (not error).
-	results, err := testDB.GetResolvedConflictsByType(ctx, uuid.Nil, "nonexistent_type", 0)
+	results, err := testDB.GetResolvedConflictsByType(ctx, uuid.Nil, "nonexistent_type", "", 0)
 	require.NoError(t, err)
 	assert.Empty(t, results, "nonexistent type should return empty")
 }
@@ -6066,7 +6086,7 @@ func TestGetResolvedConflictsByType_DefaultLimit(t *testing.T) {
 func TestGetResolvedConflictsByType_NoResults(t *testing.T) {
 	ctx := context.Background()
 
-	results, err := testDB.GetResolvedConflictsByType(ctx, uuid.New(), "anything", 5)
+	results, err := testDB.GetResolvedConflictsByType(ctx, uuid.New(), "anything", "", 5)
 	require.NoError(t, err)
 	assert.Empty(t, results)
 }
@@ -6409,6 +6429,44 @@ func TestCascadeResolveByOutcome(t *testing.T) {
 	require.NotNil(t, c3.GroupID)
 	assert.Equal(t, groupID, *c3.GroupID, "all conflicts should share a group")
 
+	// A missing comparison is not evidence against a decision. Likewise
+	// a prior ruling or a parameter mismatch needs its own review.
+	held := make(map[string]uuid.UUID)
+	for _, tc := range []struct {
+		name      string
+		method    string
+		embedding *pgvector.Vector
+		reopens   *uuid.UUID
+		project   string
+	}{
+		{"missing outcome", "text", nil, nil, ""},
+		{"zero vector", "text", ptrVec(make([]float32, 1024)), nil, ""},
+		{"reopened", "text", ptrVec(loseEmb), &conflict1ID, ""},
+		{"declared binding", "binding_v1", ptrVec(loseEmb), nil, ""},
+		{"extracted binding", "binding_extracted_v1", ptrVec(loseEmb), nil, ""},
+		{"different project", "text", ptrVec(loseEmb), nil, "other"},
+	} {
+		agentContext := map[string]any{}
+		if tc.project != "" {
+			agentContext["project"] = tc.project
+		}
+		other, err := testDB.CreateDecision(ctx, model.Decision{
+			RunID: runB.ID, AgentID: agentB, DecisionType: decisionType,
+			Outcome: tc.name, Confidence: 0.75, OutcomeEmbedding: tc.embedding,
+			AgentContext: agentContext,
+		})
+		require.NoError(t, err)
+		id, err := testDB.InsertScoredConflict(ctx, model.DecisionConflict{
+			GroupID: &groupID, ConflictKind: model.ConflictKindCrossAgent, OrgID: uuid.Nil,
+			DecisionAID: dA2.ID, DecisionBID: other.ID, AgentA: agentA, AgentB: agentB,
+			DecisionTypeA: decisionType, DecisionTypeB: decisionType,
+			OutcomeA: dA2.Outcome, OutcomeB: other.Outcome,
+			ScoringMethod: tc.method, ReopensResolutionID: tc.reopens,
+		})
+		require.NoError(t, err)
+		held[tc.name] = id
+	}
+
 	// Now cascade from conflict1 with dA1 as winner (winEmb direction).
 	cascaded, err := testDB.CascadeResolveByOutcome(ctx,
 		uuid.Nil, groupID, dA1.ID, conflict1ID,
@@ -6425,6 +6483,13 @@ func TestCascadeResolveByOutcome(t *testing.T) {
 			ResourceID:   conflict1ID.String(),
 		})
 	require.NoError(t, err)
+
+	for name, id := range held {
+		got, err := testDB.GetConflict(ctx, id, uuid.Nil)
+		require.NoError(t, err)
+		assert.Equal(t, "open", got.Status, name)
+		assert.Nil(t, got.WinningDecisionID, name)
+	}
 
 	// Conflict2 should be cascade-resolved: dA2 has alignedEmb which is similar
 	// to winEmb (cosine sim ~0.998), while dB2 has loseEmb (cosine sim = -1.0).
@@ -8820,7 +8885,7 @@ func TestNewConflictsSinceByOrg_DefaultLimit(t *testing.T) {
 
 func TestGetResolvedConflictsByType_DefaultLimitBranch(t *testing.T) {
 	ctx := context.Background()
-	results, err := testDB.GetResolvedConflictsByType(ctx, uuid.Nil, "test_type", 0)
+	results, err := testDB.GetResolvedConflictsByType(ctx, uuid.Nil, "test_type", "", 0)
 	require.NoError(t, err)
 	_ = results
 }
@@ -12431,13 +12496,35 @@ func TestFindReopenedResolution_MatchFound(t *testing.T) {
 
 	assert.Equal(t, conflictID, match.ResolutionID)
 	assert.Equal(t, "use Redis", match.WinningOutcome)
-	// WinningAgent may not match the decision's original agent due to
-	// independent string normalization of agent slots in InsertScoredConflict.
-	assert.Contains(t, []string{agentA, agentB}, match.WinningAgent,
-		"winning agent should be one of the original agents")
+	assert.Equal(t, agentA, match.WinningAgent)
 	require.NotNil(t, match.ResolutionNote)
 	assert.Equal(t, "Redis wins", *match.ResolutionNote)
 	assert.Greater(t, match.OutcomeSimilarity, 0.80)
+
+	// pgvector reports NaN for cosine distance to a zero vector. PostgreSQL
+	// sorts NaN above real values, so an unguarded threshold can accept it.
+	match, err = testDB.FindReopenedResolution(ctx, uuid.Nil,
+		dC.ID, dD.ID, makeEmbeddingAtDim(10, 0), newEmbB, 0.80)
+	require.NoError(t, err)
+	assert.Nil(t, match, "zero vectors cannot establish a match")
+
+	tagged, err := testDB.CreateDecision(ctx, model.Decision{
+		RunID: runC.ID, AgentID: agentC, DecisionType: "frr_test",
+		Outcome: "use Redis in another project", Confidence: 0.9,
+		AgentContext: map[string]any{"project": "other-" + suffix},
+	})
+	require.NoError(t, err)
+	match, err = testDB.FindReopenedResolution(ctx, uuid.Nil,
+		tagged.ID, dD.ID, newEmbA, newEmbB, 0.80)
+	require.NoError(t, err)
+	assert.Nil(t, match, "a mixed project pair must not inherit a resolution")
+
+	_, err = testDB.Pool().Exec(ctx, "UPDATE decisions SET valid_to = now() WHERE id = $1 AND org_id = $2", dA.ID, uuid.Nil)
+	require.NoError(t, err)
+	match, err = testDB.FindReopenedResolution(ctx, uuid.Nil,
+		dC.ID, dD.ID, newEmbA, newEmbB, 0.80)
+	require.NoError(t, err)
+	assert.Nil(t, match, "a retired winner is no longer authoritative")
 }
 
 func TestFindReopenedResolution_NoMatch_BelowThreshold(t *testing.T) {

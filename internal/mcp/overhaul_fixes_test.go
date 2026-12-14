@@ -188,6 +188,9 @@ func (m *mcpMockStore) ListConflicts(_ context.Context, _ uuid.UUID, filters sto
 			if filters.Status != nil && c.Status != *filters.Status {
 				continue
 			}
+			if id := filters.DecisionID; id != nil && *id != c.DecisionAID && *id != c.DecisionBID {
+				continue
+			}
 			out = append(out, c)
 		}
 		return out, nil
@@ -358,6 +361,41 @@ func TestAuth_ReaderRoleDeniedOnWriteTools(t *testing.T) {
 		require.True(t, res.IsError)
 		assert.Contains(t, toolResultText(t, res), "insufficient permissions")
 	})
+}
+
+func TestResolveGroupRequiresUnambiguousOpenWinner(t *testing.T) {
+	for _, tc := range []struct {
+		name, status, agentB, want string
+		unrelated                  bool
+	}{
+		{"not a group decision", "open", "beta", "not found in this group", true},
+		{"already resolved", "resolved", "beta", "open conflict", false},
+		{"same agent on both sides", "open", "alpha", "individual conflict ID", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ms := newMCPMockStore()
+			groupID, winner := uuid.New(), uuid.New()
+			member := model.DecisionConflict{
+				ID: uuid.New(), GroupID: &groupID, Status: tc.status,
+				AgentA: "alpha", AgentB: tc.agentB, DecisionAID: winner, DecisionBID: uuid.New(),
+			}
+			ms.groupConflicts[groupID] = []model.DecisionConflict{member}
+			if tc.unrelated {
+				winner = uuid.New()
+			}
+			srv, _ := newUnitMCPServer(ms)
+			res, err := srv.handleResolve(unitClaimsCtx("admin", model.RoleAdmin), mcplib.CallToolRequest{
+				Params: mcplib.CallToolParams{Arguments: map[string]any{
+					"conflict_id": groupID.String(), "status": "resolved", "winning_decision_id": winner.String(),
+				}},
+			})
+			require.NoError(t, err)
+			require.True(t, res.IsError)
+			assert.Contains(t, toolResultText(t, res), tc.want)
+			assert.Zero(t, ms.resolveGroupCalls)
+			assert.Zero(t, ms.updateConflictCalls)
+		})
+	}
 }
 
 func TestAuth_ResolveAndReconcileEnforceConflictGrants(t *testing.T) {
@@ -969,6 +1007,35 @@ func TestTruncateRunes_UTF8Safe(t *testing.T) {
 	got := truncateRunes(s, model.MaxPrecedentReasonLen)
 	assert.True(t, utf8.ValidString(got), "truncated string must be valid UTF-8")
 	assert.Equal(t, model.MaxPrecedentReasonLen, utf8.RuneCountInString(got))
+}
+
+func TestHandleTrace_InvalidDecisionFailsBeforeRegistration(t *testing.T) {
+	for _, tc := range []struct {
+		field string
+		value any
+		want  string
+	}{
+		{"outcome", "  ", "outcome"},
+		{"bindings", `null`, "bindings"},
+		{"bindings", 42, "bindings"},
+		{"bindings", `[{"parameter":"cacheTTL","value":"5m"},{"parameter":"cache_ttl","value":"30s"}]`, "bound twice"},
+		{"evidence_snippets", strings.Repeat("z", model.MaxEvidenceContentLen+1), "content exceeds"},
+		{"alternatives", `[{"label":"` + strings.Repeat("z", model.MaxAlternativeLabelLen+1) + `"}]`, "label exceeds"},
+	} {
+		t.Run(tc.field, func(t *testing.T) {
+			store := newMCPMockStore()
+			srv, _ := newUnitMCPServer(store)
+			args := map[string]any{"agent_id": "new-agent", "decision_type": "deployment", "outcome": "cache for five minutes", "confidence": 0.8}
+			args[tc.field] = tc.value
+			res, err := srv.handleTrace(unitClaimsCtx("admin", model.RoleAdmin), mcplib.CallToolRequest{
+				Params: mcplib.CallToolParams{Arguments: args},
+			})
+			require.NoError(t, err)
+			require.True(t, res.IsError)
+			assert.Contains(t, toolResultText(t, res), tc.want)
+			assert.Empty(t, store.agents)
+		})
+	}
 }
 
 func TestHandleTrace_MalformedOptionalArgsSurfaceWarnings(t *testing.T) {

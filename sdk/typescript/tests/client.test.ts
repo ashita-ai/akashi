@@ -88,6 +88,14 @@ describe("AkashiClient", () => {
     vi.clearAllMocks();
   });
 
+  it("preserves zero precision for labeled scoring methods", async () => {
+    const metrics = { precision: 0, true_positives: 0, false_positives: 1, total_labeled: 1 };
+    const data = { ...metrics, by_scoring_method: { binding_v1: metrics } };
+    mockFetch.mockResolvedValueOnce(mockResponse(200, TOKEN_RESPONSE));
+    mockFetch.mockResolvedValueOnce(mockResponse(200, { data }));
+    expect((await client.scorerEval()).by_scoring_method?.binding_v1).toEqual(metrics);
+  });
+
   describe("authentication", () => {
     it("fetches token before first request", async () => {
       mockFetch
@@ -367,6 +375,7 @@ describe("AkashiClient", () => {
       expect(body.decision.reasoning).toBeUndefined();
       expect(body.decision.alternatives).toBeUndefined();
       expect(body.decision.evidence).toBeUndefined();
+      expect(body.decision.bindings).toBeUndefined();
       expect(body.context).toBeUndefined();
     });
 
@@ -382,6 +391,7 @@ describe("AkashiClient", () => {
         outcome: "gpt-4o",
         confidence: 0.9,
         reasoning: "best option",
+        bindings: [{ parameter: "summary.model", value: "gpt-4o" }],
         metadata: { env: "prod" },
       });
 
@@ -394,6 +404,7 @@ describe("AkashiClient", () => {
           outcome: "gpt-4o",
           confidence: 0.9,
           reasoning: "best option",
+          bindings: [{ parameter: "summary.model", value: "gpt-4o" }],
         },
         metadata: { env: "prod" },
       });
@@ -1169,6 +1180,19 @@ describe("AkashiClient", () => {
   // -----------------------------------------------------------------------
   // Conflicts
   // -----------------------------------------------------------------------
+
+  it("preserves explicit cascade opt-out for resolution and adjudication", async () => {
+    mockFetch.mockResolvedValueOnce(mockResponse(200, TOKEN_RESPONSE))
+      .mockResolvedValueOnce(mockResponse(200, { data: {} }))
+      .mockResolvedValueOnce(mockResponse(200, { data: {} }));
+
+    const winner = { winning_decision_id: "dec-a", cascade: false };
+    await client.patchConflict("conflict", { status: "resolved", ...winner });
+    await client.adjudicateConflict("conflict", { outcome: "retain A", ...winner });
+    for (const [, init] of mockFetch.mock.calls.slice(1)) {
+      expect(JSON.parse(init.body)).toMatchObject(winner);
+    }
+  });
 
   describe("listConflicts", () => {
     beforeEach(() => {

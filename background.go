@@ -2,7 +2,6 @@ package akashi
 
 import (
 	"context"
-	"encoding/json"
 	"log/slog"
 	"runtime/debug"
 	"sync"
@@ -11,8 +10,8 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/ashita-ai/akashi/internal/conflicts"
+	"github.com/ashita-ai/akashi/internal/model"
 	"github.com/ashita-ai/akashi/internal/search"
-	"github.com/ashita-ai/akashi/internal/storage"
 )
 
 // runLoop runs fn on every tick of interval until ctx is cancelled.
@@ -171,7 +170,7 @@ func (a *App) sweepConflictBackfill(ctx context.Context) {
 	n := drainConflictBackfill(ctx, a.conflictScorer, a.cfg.ConflictBackfillBatchSize,
 		conflictBackfillMaxBatches, a.logger)
 	if n > 0 {
-		a.logger.Info("conflict scoring backfill complete", "decisions_scored", n)
+		a.logger.Info("conflict scoring backfill complete", "work_items_processed", n)
 	}
 }
 
@@ -203,7 +202,7 @@ func drainConflictBackfill(ctx context.Context, s backfillScorer, batchSize, max
 		total += n
 		if err != nil {
 			logger.Warn("conflict scoring backfill failed",
-				"error", err, "decisions_scored", total)
+				"error", err, "work_items_processed", total)
 			return total
 		}
 		if n < batchSize {
@@ -211,14 +210,22 @@ func drainConflictBackfill(ctx context.Context, s backfillScorer, batchSize, max
 		}
 	}
 	logger.Warn("conflict scoring backfill hit its per-sweep batch bound — remaining decisions wait for the next sweep",
-		"max_batches", maxBatches, "batch_size", batchSize, "decisions_scored", total)
+		"max_batches", maxBatches, "batch_size", batchSize, "work_items_processed", total)
 	return total
 }
 
 const maxConcurrentConflictHooks = 8
 
+type conflictEventKey struct{}
+
+// ConflictEventID returns the stable idempotency key for an OnConflictDetected
+// callback, or uuid.Nil outside a callback. A reopening gets a new key.
+func ConflictEventID(ctx context.Context) uuid.UUID {
+	id, _ := ctx.Value(conflictEventKey{}).(uuid.UUID)
+	return id
+}
+
 func (a *App) conflictRefreshLoop(ctx context.Context) {
-	lastNotifiedAt := make(map[uuid.UUID]time.Time)
 	hookSem := make(chan struct{}, maxConcurrentConflictHooks)
 	var hookWG sync.WaitGroup
 	defer hookWG.Wait()
@@ -241,83 +248,58 @@ func (a *App) conflictRefreshLoop(ctx context.Context) {
 			return
 		}
 
-		var totalNotified int
 		for _, orgID := range orgIDs {
-			since, ok := lastNotifiedAt[orgID]
-			if !ok {
-				since = time.Now().UTC()
-				lastNotifiedAt[orgID] = since
+			if err := a.db.PruneConflictNotifications(opCtx, orgID); err != nil {
+				a.logger.Warn("conflict notification cleanup failed", "error", err, "org_id", orgID)
 			}
-
-			newConflicts, err := a.db.NewConflictsSinceByOrg(opCtx, orgID, since, 1000)
-			if err != nil {
-				a.logger.Warn("new conflicts query failed", "error", err, "org_id", orgID)
+			if len(a.decisionHooks) == 0 {
 				continue
 			}
-
-			for _, c := range newConflicts {
-				payload, err := json.Marshal(map[string]any{
-					"org_id":        c.OrgID,
-					"conflict_kind": c.ConflictKind,
-					"decision_a_id": c.DecisionAID,
-					"decision_b_id": c.DecisionBID,
-					"agent_a":       c.AgentA,
-					"agent_b":       c.AgentB,
-					"decision_type": c.DecisionType,
-				})
-				if err != nil {
-					a.logger.Warn("conflict notify marshal failed", "error", err)
-					continue
+			for range 1000 {
+				select {
+				case hookSem <- struct{}{}:
+				case <-opCtx.Done():
+					return
 				}
-				if err := a.db.Notify(opCtx, storage.ChannelConflicts, string(payload)); err != nil {
-					a.logger.Warn("conflict notify failed", "error", err)
-					// Stop advancing this org's cursor so failed conflicts are
-					// retried in detected_at order on the next tick.
+				eventID, c, err := a.db.ClaimConflictHook(opCtx, orgID)
+				if err != nil || c == nil {
+					<-hookSem
+					if err != nil {
+						a.logger.Warn("conflict hook claim failed", "error", err, "org_id", orgID)
+					}
 					break
 				}
-				if c.DetectedAt.After(lastNotifiedAt[orgID]) {
-					lastNotifiedAt[orgID] = c.DetectedAt
-				}
-				totalNotified++
-
-				// Fire OnConflictDetected hooks asynchronously with bounded concurrency.
-				if len(a.decisionHooks) > 0 {
-					select {
-					case hookSem <- struct{}{}:
-						conflict := c
-						hooks := a.decisionHooks
-						logger := a.logger
-						hookWG.Add(1)
-						go func() {
-							defer hookWG.Done()
-							defer func() { <-hookSem }()
-							defer func() {
-								if r := recover(); r != nil {
-									logger.Error("panic in OnConflictDetected hook",
-										"panic", r,
-										"stack", string(debug.Stack()),
-									)
-								}
-							}()
-							hookCtx, hookCancel := context.WithTimeout(ctx, 10*time.Second)
-							defer hookCancel()
-							for _, h := range hooks {
-								if err := h.OnConflictDetected(hookCtx, conflict); err != nil {
-									logger.Warn("event hook OnConflictDetected failed", "error", err)
-								}
-							}
-						}()
-					case <-ctx.Done():
-						return
-					}
-				}
+				hookWG.Go(func() {
+					defer func() { <-hookSem }()
+					a.deliverConflictHook(ctx, eventID, *c)
+				})
 			}
 		}
-
-		if totalNotified > 0 {
-			a.logger.Info("conflict notifications sent", "count", totalNotified)
-		}
 	})
+}
+
+// Acknowledge only after every hook succeeds. A crash between a side effect
+// and its acknowledgement retries with the same ConflictEventID.
+func (a *App) deliverConflictHook(ctx context.Context, eventID uuid.UUID, c model.DecisionConflict) {
+	defer func() {
+		if r := recover(); r != nil {
+			a.logger.Error("panic in OnConflictDetected hook", "event_id", eventID, "panic", r, "stack", string(debug.Stack()))
+		}
+	}()
+	hookCtx, cancel := context.WithTimeout(context.WithValue(ctx, conflictEventKey{}, eventID), 10*time.Second)
+	defer cancel()
+	ok := true
+	for _, hook := range a.decisionHooks {
+		if err := hook.OnConflictDetected(hookCtx, c); err != nil {
+			a.logger.Warn("event hook OnConflictDetected failed", "error", err, "event_id", eventID)
+			ok = false
+		}
+	}
+	if ok {
+		if err := a.db.CompleteConflictHook(hookCtx, c.OrgID, eventID); err != nil {
+			a.logger.Warn("conflict hook acknowledgement failed", "error", err, "event_id", eventID)
+		}
+	}
 }
 
 func (a *App) idempotencyCleanupLoop(ctx context.Context) {

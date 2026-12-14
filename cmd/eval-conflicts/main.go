@@ -3,7 +3,7 @@
 // Modes:
 //
 //	--mode=validator  (default) Runs the hardcoded eval dataset through the LLM validator.
-//	--mode=scorer     Computes scorer precision from ground truth labels.
+//	--mode=scorer     Computes scorer precision from adjudication labels.
 //	--mode=benchmark  Runs the local scoring benchmark; no server or auth needed.
 //	--mode=gold       Runs blind gold labels through the LLM validator. Talks to the
 //	                  database directly (AKASHI_DB_DSN + OPENAI_API_KEY), not the server.
@@ -30,6 +30,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -151,6 +152,10 @@ func runValidatorEval(ctx context.Context, baseURL, token string, save bool, cos
 		}
 	}
 
+	if metrics.Errors > 0 {
+		fmt.Fprintf(os.Stderr, "\nFAIL: %d of %d validator calls failed\n", metrics.Errors, metrics.TotalPairs)
+		return 1
+	}
 	if metrics.ConflictPrec < 0.80 {
 		fmt.Fprintf(os.Stderr, "\nFAIL: conflict precision %.1f%% < 80%%\n", metrics.ConflictPrec*100)
 		return 1
@@ -199,7 +204,7 @@ func printScorerEvalResult(result scorerEvalResult) {
 }
 
 func runScorerEval(ctx context.Context, baseURL, token string, save bool) int {
-	fmt.Fprintln(os.Stderr, "running scorer precision eval from ground truth labels...")
+	fmt.Fprintln(os.Stderr, "running scorer precision eval from adjudication labels...")
 
 	result, err := callScorerEval(ctx, baseURL, token)
 	if err != nil {
@@ -209,7 +214,7 @@ func runScorerEval(ctx context.Context, baseURL, token string, save bool) int {
 
 	if result.TotalLabeled == 0 {
 		fmt.Fprintln(os.Stderr, "no labeled conflicts found — label some first:")
-		fmt.Fprintln(os.Stderr, "  curl -X PUT http://localhost:8081/v1/admin/conflicts/{id}/label \\")
+		fmt.Fprintln(os.Stderr, "  curl -X PUT "+strings.TrimSuffix(baseURL, "/")+"/v1/admin/conflicts/{id}/label \\")
 		fmt.Fprintln(os.Stderr, "    -H 'Authorization: Bearer ...' \\")
 		fmt.Fprintln(os.Stderr, "    -d '{\"label\": \"genuine\"}'")
 		return 0
@@ -486,6 +491,10 @@ func callScorerEval(ctx context.Context, baseURL, token string) (scorerEvalResul
 //
 // Requires AKASHI_DB_DSN (direct database access) and OPENAI_API_KEY.
 func runGoldMode(ctx context.Context, limit, conc int, model string, timeout time.Duration, classes string, save bool, cal *conflicts.LabelCalibration) int {
+	if limit < 0 {
+		fmt.Fprintf(os.Stderr, "--gold-limit must be non-negative (got %d)\n", limit)
+		return 1
+	}
 	if conc <= 0 {
 		fmt.Fprintf(os.Stderr, "--gold-conc must be positive (got %d)\n", conc)
 		return 1
@@ -609,6 +618,9 @@ func runGoldMode(ctx context.Context, limit, conc int, model string, timeout tim
 	}
 	if reportErr != nil {
 		fmt.Fprintf(os.Stderr, "\nFAIL: %v\n", reportErr)
+		if errors.Is(reportErr, errIncompleteEval) {
+			return 1
+		}
 		return exitBaseRateUnestablished
 	}
 	return 0
@@ -635,11 +647,26 @@ func stratifyGold(pairs []conflicts.EvalPair, limit int) []conflicts.EvalPair {
 	for _, p := range pairs {
 		byRel[p.ExpectedRelationship] = append(byRel[p.ExpectedRelationship], p)
 	}
-	kept := append([]conflicts.EvalPair{}, byRel["contradiction"]...)
-	kept = append(kept, spread(byRel["supersession"], limit/4)...)
-	kept = append(kept, spread(byRel["unrelated"], limit/20)...)
-	if rest := limit - len(kept); rest > 0 {
-		kept = append(kept, spread(byRel["complementary"], rest)...)
+	// Reserve a row per represented class when possible. Within the cap,
+	// preserve the usual quotas and prioritize contradiction recall. Reuse
+	// any spare slots when a class is smaller than its quota.
+	classes := []string{"contradiction", "complementary", "supersession", "unrelated"}
+	quota := make(map[string]int, len(classes))
+	remaining := limit
+	allocate := func(rel string, target int) {
+		n := min(remaining, max(0, min(target, len(byRel[rel]))-quota[rel]))
+		quota[rel] += n
+		remaining -= n
+	}
+	for _, rel := range classes {
+		allocate(rel, 1)
+	}
+	allocate("supersession", limit/4)
+	allocate("unrelated", limit/20)
+	kept := make([]conflicts.EvalPair, 0, limit)
+	for _, rel := range classes {
+		allocate(rel, limit)
+		kept = append(kept, spread(byRel[rel], quota[rel])...)
 	}
 	return kept
 }
@@ -653,10 +680,11 @@ func spread(ps []conflicts.EvalPair, n int) []conflicts.EvalPair {
 	if len(ps) <= n {
 		return ps
 	}
-	step := len(ps) / n
-	out := make([]conflicts.EvalPair, 0, n)
-	for i := 0; i < len(ps) && len(out) < n; i += step {
-		out = append(out, ps[i])
+	// Sample the midpoint of each equal-width interval. Rounding the
+	// stride first would sample only the oldest half when len(ps) ≈ 2n-1.
+	out := make([]conflicts.EvalPair, n)
+	for i := range n {
+		out[i] = ps[(2*i+1)*len(ps)/(2*n)]
 	}
 	return out
 }
@@ -700,8 +728,10 @@ func parseGoldClasses(arg string) (map[string]bool, error) {
 	return want, nil
 }
 
-// reportGold prints the gold-set report and returns a non-nil error when a
-// requested label-noise correction was inadmissible.
+var errIncompleteEval = errors.New("incomplete evaluation")
+
+// reportGold prints the gold-set report and fails on missing validator
+// responses or an inadmissible label-noise correction.
 //
 // The error is returned rather than printed and swallowed so the caller can
 // fail the run. It is produced mid-report and returned at the end, never early:
@@ -710,9 +740,10 @@ func parseGoldClasses(arg string) (map[string]bool, error) {
 func reportGold(results []conflicts.EvalResult, model string, corpusSizes map[string]int, cal *conflicts.LabelCalibration) error {
 	m := conflicts.ComputeMetrics(results)
 	fmt.Printf("\n=== gold-set eval (model=%s, n=%d, errors=%d) ===\n", model, m.TotalPairs, m.Errors)
+	if m.Errors == m.TotalPairs {
+		return fmt.Errorf("%w: no successful validator calls", errIncompleteEval)
+	}
 	fmt.Printf("relationship accuracy  : %.1f%%\n", m.RelationshipAcc*100)
-	fmt.Printf("contradiction precision: %.1f%%  recall: %.1f%%  F1: %.3f  (stratified sample)\n",
-		m.ConflictPrec*100, m.ConflictRecall*100, m.ConflictF1)
 
 	conf := map[string]map[string]int{}
 	for _, r := range results {
@@ -723,6 +754,11 @@ func reportGold(results []conflicts.EvalResult, model string, corpusSizes map[st
 			conf[r.ExpectedRelationship] = map[string]int{}
 		}
 		conf[r.ExpectedRelationship][r.ActualRelationship]++
+	}
+
+	if len(conf[conflicts.GoldContradiction]) > 0 {
+		fmt.Printf("contradiction precision: %.1f%%  recall: %.1f%%  F1: %.3f  (stratified sample)\n",
+			m.ConflictPrec*100, m.ConflictRecall*100, m.ConflictF1)
 	}
 
 	// Sample precision flatters the judge because contradictions are
@@ -747,23 +783,30 @@ func reportGold(results []conflicts.EvalResult, model string, corpusSizes map[st
 		unestablished = "  [BASE RATE UNESTABLISHED - see label-noise correction below]"
 	}
 
-	if proj.Flagged > 0 {
-		if proj.Measurable {
-			fmt.Printf("corpus-projected queue : %.0f pairs, precision %.1f%% (base rate %.1f%%, lift %.1fx)%s\n",
-				proj.Flagged, proj.Precision*100, proj.BaseRate*100, proj.Lift, unestablished)
-			// The queue is small enough that the point estimate alone has
-			// misled once already: a 47-pair sample put gpt-5 at 65.2%
-			// precision before a 300-pair run corrected it to 41.5%.
-			fmt.Printf("                         95%% CI %.1f%%-%.1f%% (queue-size sampling only; the per-class flag rates are estimates too)\n",
-				proj.PrecisionLo*100, proj.PrecisionHi*100)
-		} else if proj.SampleEvaluated > 0 {
-			// Measuring one negative class in isolation (the point of
-			// --gold-classes) leaves nothing to be precise about. Report the
-			// false-positive rate, which is what such a run actually measures,
-			// instead of printing "precision 0.0%" as if the judge failed.
-			fmt.Printf("no contradiction-class pairs evaluated — this run measures the false-positive rate: %.2f%% (%.0f of %.0f)\n",
-				proj.SampleFalseFlagRate*100, proj.SampleFalseFlags, proj.SampleEvaluated)
+	// A filtered or incomplete sample cannot support a projection if it
+	// would implicitly give any missing class a zero false-flag rate.
+	var missing []string
+	for class, size := range corpusSizes {
+		if size > 0 && len(conf[class]) == 0 {
+			missing = append(missing, class)
 		}
+	}
+	sort.Strings(missing)
+	switch {
+	case m.Errors > 0:
+		fmt.Printf("corpus-projected queue : unavailable (%d failed calls)%s\n", m.Errors, unestablished)
+	case len(conf[conflicts.GoldContradiction]) == 0 && proj.SampleEvaluated > 0:
+		fmt.Printf("no contradiction-class pairs evaluated — this run measures the false-positive rate: %.2f%% (%.0f of %.0f)\n",
+			proj.SampleFalseFlagRate*100, proj.SampleFalseFlags, proj.SampleEvaluated)
+	case len(missing) > 0:
+		fmt.Printf("corpus-projected queue : unavailable (missing classes: %s)%s\n", strings.Join(missing, ", "), unestablished)
+	case proj.Measurable:
+		fmt.Printf("corpus-projected queue : %.0f pairs, precision %.1f%% (base rate %.1f%%, lift %.1fx)%s\n",
+			proj.Flagged, proj.Precision*100, proj.BaseRate*100, proj.Lift, unestablished)
+		fmt.Printf("                         95%% CI %.1f%%-%.1f%% (queue-size sampling only; the per-class flag rates are estimates too)\n",
+			proj.PrecisionLo*100, proj.PrecisionHi*100)
+	default:
+		fmt.Printf("corpus-projected queue : no flags, precision unavailable%s\n", unestablished)
 	}
 	if cal != nil {
 		if correctable {
@@ -804,6 +847,9 @@ func reportGold(results []conflicts.EvalResult, model string, corpusSizes map[st
 	}
 	printScoringMethodBreakdown(results)
 
+	if m.Errors > 0 {
+		return fmt.Errorf("%w: %d of %d validator calls failed", errIncompleteEval, m.Errors, m.TotalPairs)
+	}
 	if correctionErr != nil {
 		return fmt.Errorf("label-noise correction is inadmissible, so the base rate is not established: %w", correctionErr)
 	}

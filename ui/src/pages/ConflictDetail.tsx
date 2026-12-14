@@ -1,3 +1,7 @@
+import { refreshAfterReview } from "@/lib/reviews";
+import { ReviewReceipt } from "@/components/ReviewHistory";
+import { useReview, ReviewImpact } from "@/components/ReviewImpact";
+import { ConflictWinner, type WinnerChoice } from "@/components/ConflictWinner";
 import { useParams, Link } from "react-router";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { getConflictDetail, patchConflict, ApiError } from "@/lib/api";
@@ -14,17 +18,11 @@ import {
   CheckCircle2,
   GitMerge,
   HelpCircle,
-  Lightbulb,
   Swords,
   XCircle,
 } from "lucide-react";
 import { FALSE_POSITIVE_LABEL_OPTIONS, ScoringMethodBadge } from "./Conflicts";
 import { useState } from "react";
-
-function truncate(text: string, maxLen: number): string {
-  if (text.length <= maxLen) return text;
-  return text.slice(0, maxLen).trimEnd() + "\u2026";
-}
 
 const severityColors: Record<string, string> = {
   critical: "text-red-400",
@@ -79,7 +77,7 @@ function DecisionSide({
         </div>
       </CardHeader>
       <CardContent className="space-y-3">
-        <p className="text-sm leading-relaxed">{outcome}</p>
+        <p className="text-sm leading-relaxed [overflow-wrap:anywhere]">{outcome}</p>
         {reasoning && (
           <div className="border-l-2 border-muted pl-3">
             <p className="text-xs text-muted-foreground leading-snug">{reasoning}</p>
@@ -100,32 +98,37 @@ function DecisionSide({
 
 export default function ConflictDetail() {
   const { conflictId } = useParams<{ conflictId: string }>();
+  return <ConflictReview key={conflictId} conflictId={conflictId!} />;
+}
+
+function ConflictReview({ conflictId }: { conflictId: string }) {
   const queryClient = useQueryClient();
+  const [savedBatch, setSavedBatch] = useState<string>();
   const [resolveNote, setResolveNote] = useState("");
-  const [resolveWinner, setResolveWinner] = useState<string | null>(null);
+  const [resolveWinner, setResolveWinner] = useState<WinnerChoice | null>(null);
   const [falsePositiveLabel, setFalsePositiveLabel] =
     useState<FalsePositiveLabel>("unrelated_false_positive");
   const [reconcileOpen, setReconcileOpen] = useState(false);
   const [resolveError, setResolveError] = useState<string | null>(null);
 
-  const { data: conflict, isPending, error } = useQuery({
+  const { data: conflict, isPending, error, refetch } = useQuery({
     queryKey: ["conflict-detail", conflictId],
-    queryFn: () => getConflictDetail(conflictId!),
+    queryFn: () => getConflictDetail(conflictId),
     enabled: !!conflictId,
   });
 
+  const review = useReview(conflict?.status === "open" && !reconcileOpen ? conflict.id : undefined, resolveWinner);
   const resolveMutation = useMutation({
     mutationFn: (params: {
       status: string;
       resolution_note?: string;
       winning_decision_id?: string;
+      cascade?: boolean;
       false_positive_label?: FalsePositiveLabel;
-    }) => patchConflict(conflictId!, params),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["conflict-detail", conflictId] });
-      queryClient.invalidateQueries({ queryKey: ["conflict-groups"] });
-      queryClient.invalidateQueries({ queryKey: ["conflicts"] });
-      queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+    }) => patchConflict(conflictId, { ...params, review: params.status === "resolved" ? review.input() : { active_ms: review.input().active_ms } }),
+    onSuccess: (result) => {
+      setSavedBatch(result.resolution_batch_id);
+      refreshAfterReview(queryClient);
       setResolveNote("");
       setResolveWinner(null);
       setFalsePositiveLabel("unrelated_false_positive");
@@ -150,6 +153,7 @@ export default function ConflictDetail() {
   }
 
   if (error || !conflict) {
+    const missing = error instanceof ApiError && error.status === 404;
     return (
       <div className="space-y-4 animate-page">
         <Link to="/conflicts" className="inline-flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground">
@@ -157,7 +161,14 @@ export default function ConflictDetail() {
         </Link>
         <div className="text-center py-14">
           <XCircle className="h-10 w-10 text-destructive/30 mx-auto mb-3" />
-          <p className="text-sm text-muted-foreground">Conflict not found</p>
+          <p role="alert" className="text-sm text-muted-foreground">
+            {missing ? "Conflict not found" : "Could not load this conflict."}
+          </p>
+          {!missing && (
+            <Button className="mt-3" variant="outline" onClick={() => void refetch()}>
+              Retry
+            </Button>
+          )}
         </div>
       </div>
     );
@@ -203,6 +214,26 @@ export default function ConflictDetail() {
         </div>
       </div>
 
+      {conflict.reopens_resolution && (
+        <section aria-label="Previous resolution" className="space-y-2 rounded-xl border border-amber-500/40 bg-amber-500/5 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-sm font-semibold">This disagreement has come up again</h2>
+            <Link to={`/conflicts/${conflict.reopens_resolution.id}`} className="text-xs text-primary hover:underline">
+              Review the earlier decision
+            </Link>
+          </div>
+          <p className="text-xs text-muted-foreground">
+            {conflict.reopens_resolution.winning_agent} prevailed on {formatDate(conflict.reopens_resolution.resolved_at)}
+          </p>
+          <p className="text-sm [overflow-wrap:anywhere]">{conflict.reopens_resolution.winning_outcome}</p>
+          {conflict.reopens_resolution.resolution_note && (
+            <blockquote className="border-l-2 border-amber-500/50 pl-3 text-sm text-muted-foreground [overflow-wrap:anywhere]">
+              {conflict.reopens_resolution.resolution_note}
+            </blockquote>
+          )}
+        </section>
+      )}
+
       {/* Disputed question & Explanation */}
       {(conflict.disputed_question || conflict.explanation) && (
         <Card>
@@ -226,7 +257,7 @@ export default function ConflictDetail() {
       )}
 
       {/* Side-by-side decisions */}
-      <div className="grid grid-cols-1 md:grid-cols-[1fr,auto,1fr] gap-4 items-start">
+      <div className="grid grid-cols-1 md:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] gap-4 items-start">
         <DecisionSide
           label="Side A"
           agent={conflict.agent_a}
@@ -252,53 +283,7 @@ export default function ConflictDetail() {
         />
       </div>
 
-      {/* Recommendation */}
-      {rec && (
-        <Card>
-          <CardHeader className="pb-2">
-            <CardTitle className="text-sm flex items-center gap-1.5">
-              <Lightbulb className="h-4 w-4 text-yellow-500" />
-              Recommendation
-              <Badge variant="secondary" className="text-[10px] ml-1">
-                {(rec.confidence * 100).toFixed(0)}% confidence
-              </Badge>
-            </CardTitle>
-          </CardHeader>
-          <CardContent className="space-y-2">
-            <p className="text-sm">
-              Suggested winner: <strong>{rec.suggested_winner === conflict.decision_a_id ? conflict.agent_a : conflict.agent_b}</strong>
-            </p>
-            {rec.reasons.length > 0 && (
-              <ul className="text-xs text-muted-foreground space-y-1">
-                {rec.reasons.map((reason, i) => (
-                  <li key={i} className="flex gap-1.5 items-start">
-                    <span className="text-muted-foreground/50 shrink-0">•</span>
-                    {reason}
-                  </li>
-                ))}
-              </ul>
-            )}
-            {isOpen && (
-              <Button
-                variant="outline"
-                size="sm"
-                className="mt-2"
-                onClick={() => {
-                  setResolveWinner(rec.suggested_winner);
-                  resolveMutation.mutate({
-                    status: "resolved",
-                    winning_decision_id: rec.suggested_winner,
-                    resolution_note: "Accepted system recommendation",
-                  });
-                }}
-              >
-                <CheckCircle2 className="h-3 w-3 mr-1" />
-                Accept recommendation
-              </Button>
-            )}
-          </CardContent>
-        </Card>
-      )}
+      <ReviewReceipt batch={isOpen ? undefined : savedBatch} />
 
       {/* Resolution info (for resolved/false_positive conflicts) */}
       {!isOpen && (
@@ -330,27 +315,13 @@ export default function ConflictDetail() {
             <CardTitle className="text-sm">Resolve this conflict</CardTitle>
           </CardHeader>
           <CardContent className="space-y-4">
-            <div>
-              <label className="text-xs text-muted-foreground mb-1 block">Winner (optional)</label>
-              <div className="grid grid-cols-2 gap-2">
-                <Button
-                  variant={resolveWinner === conflict.decision_a_id ? "default" : "outline"}
-                  size="sm"
-                  className="text-xs justify-start"
-                  onClick={() => setResolveWinner(resolveWinner === conflict.decision_a_id ? null : conflict.decision_a_id)}
-                >
-                  {conflict.agent_a}: {truncate(conflict.outcome_a, 60)}
-                </Button>
-                <Button
-                  variant={resolveWinner === conflict.decision_b_id ? "default" : "outline"}
-                  size="sm"
-                  className="text-xs justify-start"
-                  onClick={() => setResolveWinner(resolveWinner === conflict.decision_b_id ? null : conflict.decision_b_id)}
-                >
-                  {conflict.agent_b}: {truncate(conflict.outcome_b, 60)}
-                </Button>
-              </div>
-            </div>
+            <ConflictWinner
+              conflict={conflict}
+              recommendation={rec}
+              value={resolveWinner}
+              onChange={setResolveWinner}
+            />
+            <ReviewImpact review={review} />
             <div>
               <label
                 htmlFor="detail-fp-label"
@@ -374,8 +345,9 @@ export default function ConflictDetail() {
               </select>
             </div>
             <div>
-              <label className="text-xs text-muted-foreground mb-1 block">Resolution note</label>
+              <label htmlFor="detail-note" className="text-xs text-muted-foreground mb-1 block">Resolution note</label>
               <Textarea
+                id="detail-note"
                 value={resolveNote}
                 onChange={(e) => setResolveNote(e.target.value)}
                 placeholder="Why are you resolving this conflict?"
@@ -384,7 +356,7 @@ export default function ConflictDetail() {
               />
             </div>
             {resolveError && (
-              <p className="text-xs text-destructive">{resolveError}</p>
+              <p role="alert" className="text-xs text-destructive">{resolveError}</p>
             )}
             <div className="flex flex-wrap gap-2">
               <Button
@@ -393,10 +365,10 @@ export default function ConflictDetail() {
                   resolveMutation.mutate({
                     status: "resolved",
                     ...(resolveNote.trim() ? { resolution_note: resolveNote.trim() } : {}),
-                    ...(resolveWinner ? { winning_decision_id: resolveWinner } : {}),
+                    ...resolveWinner,
                   })
                 }
-                disabled={resolveMutation.isPending}
+                disabled={resolveMutation.isPending || !review.ready}
               >
                 <CheckCircle2 className="h-3 w-3 mr-1" />
                 Resolve
@@ -431,6 +403,7 @@ export default function ConflictDetail() {
       )}
 
       <ReconcileConflictDialog
+        onSaved={setSavedBatch}
         conflict={conflict}
         open={reconcileOpen}
         onOpenChange={setReconcileOpen}

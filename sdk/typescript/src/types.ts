@@ -229,6 +229,7 @@ export interface TraceRequest {
   reasoning?: string;
   alternatives?: TraceAlternative[];
   evidence?: TraceEvidence[];
+  bindings?: TraceBinding[];
   precedentRef?: string;
   precedentReason?: string;
   supersedesId?: string;
@@ -237,6 +238,12 @@ export interface TraceRequest {
   context?: Record<string, unknown>;
   /** Optional idempotency key for safe retries. Auto-generated if omitted. */
   idempotencyKey?: string;
+}
+
+/** A declared parameter value for exact conflict detection. */
+export interface TraceBinding {
+  parameter: string;
+  value: string;
 }
 
 export interface TraceAlternative {
@@ -523,6 +530,8 @@ export interface AdjudicateConflictRequest {
   decision_type?: string;
   winning_decision_id?: string;
   supersedes?: string[];
+  /** Set false to apply the winner only to this conflict. */
+  cascade?: boolean;
 }
 
 export interface ConflictStatusUpdate {
@@ -530,6 +539,8 @@ export interface ConflictStatusUpdate {
   resolution_note?: string;
   winning_decision_id?: string;
   false_positive_label?: string;
+  /** Set false to apply the winner only to this conflict. */
+  cascade?: boolean;
 }
 
 export interface ConflictResolutionNoteUpdate {
@@ -935,10 +946,14 @@ export interface ListConflictLabelsResponse {
   counts: ConflictLabelCounts;
 }
 
-export interface ScorerEvalResponse {
+export interface ScorerMetrics {
   precision: number;
   true_positives: number;
   false_positives: number;
   total_labeled: number;
+}
+
+export interface ScorerEvalResponse extends ScorerMetrics {
+  by_scoring_method?: Record<string, ScorerMetrics>;
   message?: string;
 }

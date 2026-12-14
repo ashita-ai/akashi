@@ -92,7 +92,7 @@ pgbouncer:
     limits:
       memory: 128Mi
 
-# -- Qdrant (vector search, optional — pgvector fallback if disabled)
+# -- Qdrant (vector search, optional — text search fallback if disabled)
 qdrant:
   enabled: false
   # External Qdrant Cloud URL (e.g., https://xyz.cloud.qdrant.io:6333)

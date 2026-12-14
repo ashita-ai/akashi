@@ -89,13 +89,7 @@ func (db *DB) FindOrCreateTopicGroup(
 		).Scan(&id)
 
 		if err == nil {
-			// Found a matching group — update its timestamp.
-			if _, err := tx.Exec(ctx,
-				`UPDATE conflict_groups SET last_detected_at = now() WHERE id = $1 AND org_id = $2`,
-				id, orgID,
-			); err != nil {
-				return fmt.Errorf("storage: update topic group timestamp: %w", err)
-			}
+			// UpsertScoredConflict advances the clock only for a new pair.
 			if err := tx.Commit(ctx); err != nil {
 				return fmt.Errorf("storage: commit topic group tx: %w", err)
 			}
@@ -593,15 +587,18 @@ func (db *DB) ResolveConflictGroup(
 			*winningAgent, agentA, agentB, ErrWinningAgentNotInGroup)
 	}
 
+	if winningAgent != nil && agentA == agentB {
+		return 0, ErrAmbiguousWinningAgent
+	}
+
 	// Build the UPDATE with RETURNING id so we know exactly which rows were
 	// changed. This feeds the false-positive labeling below and avoids
 	// the fragile pattern of re-querying by status + resolved_by.
 	//
 	// When winning_agent is set, derive winning_decision_id per-row by
 	// JOINing the decisions table to check actual agent ownership. We cannot
-	// rely on agent_a corresponding to decision_a_id because
-	// InsertScoredConflict canonicalizes decisions by UUID bytes and agents
-	// by string sort independently — breaking positional correspondence.
+	// rely on agent_a corresponding to decision_a_id because older rows
+	// sorted decision UUIDs and agent names independently.
 	// The JOIN also filters by valid_to IS NULL to avoid resolving conflicts
 	// whose referenced decisions have been superseded.
 	var updatedIDs []uuid.UUID
@@ -722,15 +719,47 @@ func (db *DB) ResolveConflictGroup(
 	return affected, nil
 }
 
-// CascadeResolveByOutcome auto-resolves open conflicts in the same conflict
-// group when their outcome embeddings align with the winning decision's outcome.
-// For each candidate conflict, cosine similarity is computed between the
-// winning decision's outcome_embedding and each side's outcome_embedding.
-// If one side exceeds the threshold (typically 0.80), that conflict is resolved
-// with the aligned side as winner.
-//
-// The triggering conflict (triggerID) is excluded from the cascade.
-// Returns the number of conflicts auto-resolved.
+// Preview and execution must always agree on eligibility and similarity.
+const cascadeCandidatesSQL = `WITH winning AS (
+			SELECT outcome_embedding, project
+			FROM decisions
+			WHERE id = $1 AND org_id = $2 AND valid_to IS NULL
+			  AND vector_norm(outcome_embedding) > 0
+		),
+		compared AS (
+			SELECT
+				sc.id,
+				sc.decision_a_id,
+				sc.decision_b_id, sc.reopens_resolution_id, sc.scoring_method, sc.severity,
+				1.0 - (da.outcome_embedding <=> w.outcome_embedding) AS sim_a,
+				1.0 - (db.outcome_embedding <=> w.outcome_embedding) AS sim_b
+			FROM scored_conflicts sc
+			JOIN decisions da ON da.id = sc.decision_a_id AND da.org_id = $2 AND da.valid_to IS NULL
+			JOIN decisions db ON db.id = sc.decision_b_id AND db.org_id = $2 AND db.valid_to IS NULL
+			CROSS JOIN winning w
+			WHERE sc.group_id = $3
+			  AND sc.org_id = $2
+			  AND sc.id != $4
+			  AND sc.status = 'open'
+			  AND da.project IS NOT DISTINCT FROM w.project
+			  AND db.project IS NOT DISTINCT FROM w.project
+			  AND vector_norm(da.outcome_embedding) > 0
+			  AND vector_norm(db.outcome_embedding) > 0
+			  AND (sc.severity IS DISTINCT FROM 'high' OR da.confidence <= 0.8 OR db.confidence <= 0.8)
+		),
+		candidates AS (
+			SELECT c.* FROM compared c
+			WHERE c.reopens_resolution_id IS NULL
+		  AND c.severity IS DISTINCT FROM 'critical'
+		  AND c.scoring_method NOT IN ('binding_v1', 'binding_extracted_v1')
+		  AND (c.sim_a >= $5 OR c.sim_b >= $5)
+		  AND ABS(c.sim_a - c.sim_b) >= 0.10
+		)
+		`
+
+// CascadeResolveByOutcome propagates a winner only to open conflicts in
+// the same group and project with two comparable outcomes and a clear margin.
+// Reopened rulings and binding mismatches require independent review.
 func (db *DB) CascadeResolveByOutcome(
 	ctx context.Context,
 	orgID, groupID, winningDecisionID, triggerID uuid.UUID,
@@ -744,58 +773,23 @@ func (db *DB) CascadeResolveByOutcome(
 			triggerID, winningDecisionID, threshold,
 		)
 
-		// Use pgvector's cosine distance operator (<=>). Cosine similarity = 1 - distance.
-		// For each open conflict in the group, compare both sides' outcome_embeddings
-		// against the winner. If exactly one side exceeds the threshold, resolve with
-		// that side as winner. If both exceed, pick the more aligned side.
-		//
-		// All decision JOINs filter valid_to IS NULL to ensure we only compare
-		// current (non-revised) decision embeddings. A revised decision's embedding
-		// may no longer represent the agent's actual position.
-		tag, err := tx.Exec(ctx, `
-		WITH winning AS (
-			SELECT outcome_embedding
-			FROM decisions
-			WHERE id = $1 AND org_id = $2 AND valid_to IS NULL
-		),
-		candidates AS (
-			SELECT
-				sc.id,
-				sc.decision_a_id,
-				sc.decision_b_id,
-				CASE
-					WHEN da.outcome_embedding IS NOT NULL AND w.outcome_embedding IS NOT NULL
-					THEN 1.0 - (da.outcome_embedding <=> w.outcome_embedding)
-					ELSE 0.0
-				END AS sim_a,
-				CASE
-					WHEN db.outcome_embedding IS NOT NULL AND w.outcome_embedding IS NOT NULL
-					THEN 1.0 - (db.outcome_embedding <=> w.outcome_embedding)
-					ELSE 0.0
-				END AS sim_b
-			FROM scored_conflicts sc
-			JOIN decisions da ON da.id = sc.decision_a_id AND da.org_id = $2 AND da.valid_to IS NULL
-			JOIN decisions db ON db.id = sc.decision_b_id AND db.org_id = $2 AND db.valid_to IS NULL
-			CROSS JOIN winning w
-			WHERE sc.group_id = $3
-			  AND sc.org_id = $2
-			  AND sc.id != $4
-			  AND sc.status = 'open'
-		)
-		UPDATE scored_conflicts sc
+		// Cosine similarity is undefined for zero vectors. PostgreSQL sorts
+		// NaN above every number, so a simple threshold would let it win.
+		tag, err := tx.Exec(ctx, cascadeCandidatesSQL+`UPDATE scored_conflicts sc
 		SET status = 'resolved',
 		    resolved_by = 'cascade',
 		    resolved_at = now(),
-		    resolution_note = $5,
+		    resolution_note = $6,
 		    winning_decision_id = CASE
 		        WHEN c.sim_a >= c.sim_b THEN c.decision_a_id
 		        ELSE c.decision_b_id
 		    END
 		FROM candidates c
 		WHERE sc.id = c.id
-		  AND (c.sim_a >= $6 OR c.sim_b >= $6)
-		  AND ABS(c.sim_a - c.sim_b) >= 0.10`,
-			winningDecisionID, orgID, groupID, triggerID, note, threshold,
+		  AND sc.org_id = $2 AND sc.group_id = $3 AND sc.status = 'open'
+		  AND sc.reopens_resolution_id IS NULL AND sc.severity IS NOT DISTINCT FROM c.severity
+		  AND sc.scoring_method = c.scoring_method`,
+			winningDecisionID, orgID, groupID, triggerID, threshold, note,
 		)
 		if err != nil {
 			return fmt.Errorf("storage: cascade resolve by outcome: %w", err)
@@ -855,8 +849,8 @@ type PriorResolutionMatch struct {
 
 // FindReopenedResolution checks whether a new conflict pair contradicts the
 // winning side of a prior resolved conflict. It searches for resolved conflicts
-// in the same org with a winning_decision_id whose outcome_embedding is similar
-// to one side of the new pair (above threshold), while the other side diverges.
+// in the same org and project where both sides match the new pair and
+// the prior winning decision is still active.
 //
 // This detects the pattern: "Resolution R said approach A wins over approach B.
 // Now a new decision re-introduces approach B (or something very like it),
@@ -879,16 +873,18 @@ func (db *DB) FindReopenedResolution(
 	// orientations: (winner~A AND loser~B) or (winner~B AND loser~A). The best
 	// pair must have both similarities above the threshold.
 	row := db.pool.QueryRow(ctx, `
-		WITH target_projects AS (
-			SELECT DISTINCT project
+		WITH target AS (
+			SELECT project
 			FROM decisions
-			WHERE id IN ($4, $5) AND org_id = $1 AND project IS NOT NULL
+			WHERE id IN ($4, $5) AND org_id = $1 AND valid_to IS NULL
+			GROUP BY project
+			HAVING count(*) = 2
 		),
 		prior AS (
 			SELECT
 				sc.id,
 				CASE WHEN sc.winning_decision_id = sc.decision_a_id THEN sc.outcome_a ELSE sc.outcome_b END AS winning_outcome,
-				CASE WHEN sc.winning_decision_id = sc.decision_a_id THEN sc.agent_a  ELSE sc.agent_b  END AS winning_agent,
+				wd.agent_id AS winning_agent,
 				sc.explanation,
 				sc.resolution_note,
 				1.0 - (wd.outcome_embedding <=> $2::vector) AS win_sim_a,
@@ -905,14 +901,16 @@ func (db *DB) FindReopenedResolution(
 			  AND sc.status = 'resolved'
 			  AND sc.winning_decision_id IS NOT NULL
 			  AND sc.resolved_at >= now() - interval '90 days'
-			  AND wd.outcome_embedding IS NOT NULL
-			  AND ld.outcome_embedding IS NOT NULL
+			  AND wd.valid_to IS NULL
+			  AND vector_norm($2::vector) > 0 AND vector_norm($3::vector) > 0
+			  AND vector_norm(wd.outcome_embedding) > 0
+			  AND vector_norm(ld.outcome_embedding) > 0
 			  AND sc.decision_a_id != $4 AND sc.decision_b_id != $4
 			  AND sc.decision_a_id != $5 AND sc.decision_b_id != $5
-			  AND (
-				  NOT EXISTS (SELECT 1 FROM target_projects)
-				  OR sc.project_a IN (SELECT project FROM target_projects)
-				  OR sc.project_b IN (SELECT project FROM target_projects)
+			  AND EXISTS (
+				  SELECT 1 FROM target t
+				  WHERE wd.project IS NOT DISTINCT FROM t.project
+				    AND ld.project IS NOT DISTINCT FROM t.project
 			  )
 			ORDER BY sc.resolved_at DESC
 			LIMIT 200

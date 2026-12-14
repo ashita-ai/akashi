@@ -391,11 +391,6 @@ func New(opts ...Option) (*App, error) {
 		} else {
 			logger.Info("cleared all conflicts for rescore", "deleted", cleared)
 		}
-		if reset, err := db.ResetConflictScoredAt(context.Background()); err != nil {
-			logger.Warn("failed to reset conflict scored_at for rescore", "error", err)
-		} else if reset > 0 {
-			logger.Info("reset conflict scored marks for rescore", "reset", reset)
-		}
 	} else if cfg.ForceConflictRescore {
 		logger.Warn("AKASHI_FORCE_CONFLICT_RESCORE=true but no LLM validator configured — skipping rescore")
 	}

@@ -368,9 +368,11 @@ func TestValidateCandidatesParallel_ConcurrentBoundedAndDeterministicOrder(t *te
 		assert.Equal(t, wantName, res.candidate.sc.cand.Outcome, "result %d must preserve original ranked order", i)
 		switch i {
 		case 2:
+			require.Error(t, res.err)
 			assert.False(t, res.isConflict, "transient validator error must skip only that pair")
 			assert.Nil(t, res.verdict.supersession)
 		case 4:
+			require.NoError(t, res.err)
 			assert.False(t, res.isConflict)
 			require.NotNil(t, res.verdict.supersession, "supersession verdict must be returned for sequential persistence")
 			assert.Equal(t, "supersession", res.verdict.supersession.Relationship)

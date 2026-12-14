@@ -489,7 +489,24 @@ func (db *DB) CountUnscoredDecisions(ctx context.Context) (int64, error) {
 // scoring. Scoping per-org would require iterating ListOrganizationIDs and
 // yield the same result since the condition is server-wide (HasLLMValidator).
 func (db *DB) ResetConflictScoredAt(ctx context.Context) (int64, error) {
-	tag, err := db.pool.Exec(ctx,
+	return resetConflictScoredAt(ctx, db.pool)
+}
+
+// ResetConflictScoringTx invalidates discovery and the active judge's pair
+// history together with the caller's removal of open conflicts. Otherwise a
+// successful validation could suppress its own replacement after a rescore.
+// SECURITY: Intentionally global, only used by the forced startup rescore.
+func ResetConflictScoringTx(ctx context.Context, tx pgx.Tx, version string) (decisions, pairs int64, err error) {
+	tag, err := tx.Exec(ctx, `DELETE FROM conflict_scoring_pairs WHERE scorer_version = $1`, version)
+	if err != nil {
+		return 0, 0, fmt.Errorf("storage: clear pair ledger for rescore: %w", err)
+	}
+	decisions, err = resetConflictScoredAt(ctx, tx)
+	return decisions, tag.RowsAffected(), err
+}
+
+func resetConflictScoredAt(ctx context.Context, exec pgxExecer) (int64, error) {
+	tag, err := exec.Exec(ctx,
 		`UPDATE decisions SET conflict_scored_at = NULL WHERE conflict_scored_at IS NOT NULL`)
 	if err != nil {
 		return 0, fmt.Errorf("storage: reset conflict scored_at: %w", err)

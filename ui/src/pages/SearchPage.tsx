@@ -14,7 +14,7 @@ export default function SearchPage() {
   const [query, setQuery] = useState("");
   const [submittedQuery, setSubmittedQuery] = useState("");
 
-  const { data, isPending, isFetched } = useQuery({
+  const { data, isPending, isFetching, isError, isSuccess, refetch } = useQuery({
     queryKey: ["search", submittedQuery],
     queryFn: () => searchDecisions(submittedQuery, true),
     enabled: submittedQuery.length > 0,
@@ -22,8 +22,12 @@ export default function SearchPage() {
 
   function handleSubmit(e: FormEvent) {
     e.preventDefault();
-    if (query.trim()) {
-      setSubmittedQuery(query.trim());
+    const next = query.trim();
+    if (!next) return;
+    if (next === submittedQuery) {
+      void refetch();
+    } else {
+      setSubmittedQuery(next);
     }
   }
 
@@ -40,6 +44,7 @@ export default function SearchPage() {
           <Input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
+            aria-label="Search decisions"
             placeholder="Search decisions"
             className="pl-10 dark:focus-visible:shadow-glow-sm"
             autoFocus
@@ -64,7 +69,16 @@ export default function SearchPage() {
         </div>
       )}
 
-      {isFetched && !data?.results?.length && submittedQuery && (
+      {isError && (
+        <div role="alert" className="flex flex-wrap items-center justify-center gap-3 py-8 text-sm">
+          <p>Search failed for &quot;{submittedQuery}&quot;. {data?.results?.length ? "Showing previous results." : ""}</p>
+          <Button variant="outline" disabled={isFetching} onClick={() => void refetch()}>
+            Retry
+          </Button>
+        </div>
+      )}
+
+      {isSuccess && !data.results?.length && submittedQuery && (
         <p className="text-sm text-muted-foreground py-8 text-center">
           No results found for &quot;{submittedQuery}&quot;.
         </p>

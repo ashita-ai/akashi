@@ -2,7 +2,11 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
@@ -26,14 +30,15 @@ func akashiCorpus() map[string]int {
 	}
 }
 
-// goldResults is a minimal stratified sample: both a contradiction row and a
-// negative row, so ProjectCorpusPrecision has something to project.
+// goldResults includes at least one row per class for a complete projection.
 func goldResults() []conflicts.EvalResult {
 	return []conflicts.EvalResult{
 		{ExpectedRelationship: conflicts.GoldContradiction, ActualRelationship: conflicts.GoldContradiction},
 		{ExpectedRelationship: conflicts.GoldContradiction, ActualRelationship: "complementary"},
 		{ExpectedRelationship: conflicts.GoldRelated, ActualRelationship: "complementary"},
 		{ExpectedRelationship: conflicts.GoldRelated, ActualRelationship: conflicts.GoldContradiction},
+		{ExpectedRelationship: "unrelated", ActualRelationship: "unrelated"},
+		{ExpectedRelationship: "supersession", ActualRelationship: "supersession"},
 	}
 }
 
@@ -107,7 +112,7 @@ func TestReportGold_InadmissibleCorrectionMarksTheQueueLineItself(t *testing.T) 
 			break
 		}
 	}
-	require.NotEmpty(t, queueLine, "the projection headline must still print")
+	require.Contains(t, queueLine, "pairs, precision", "the projection headline must still print")
 	assert.Contains(t, queueLine, "BASE RATE UNESTABLISHED",
 		"the headline carries the precision figure, so it must carry the disqualification too")
 
@@ -279,4 +284,94 @@ func TestPrintScorerEvalResult_SeparatesBindingChannels(t *testing.T) {
 	assert.Contains(t, out, "100.0% (2 TP, 0 FP, 2 labeled)")
 	assert.Contains(t, out, "binding_extracted_v1")
 	assert.Contains(t, out, "50.0% (1 TP, 1 FP, 2 labeled)")
+}
+
+func TestStratifyGold_RespectsBudgetAndCoversClasses(t *testing.T) {
+	var corpus []conflicts.EvalPair
+	for _, rel := range []string{"contradiction", "supersession", "complementary", "unrelated"} {
+		for i := range 100 {
+			corpus = append(corpus, conflicts.EvalPair{ExpectedRelationship: rel, Label: fmt.Sprintf("%s-%d", rel, i)})
+		}
+	}
+	for _, limit := range []int{0, 1, 2, 3, 4, 10, 100, 200, 399, 400, 500} {
+		t.Run(fmt.Sprintf("limit=%d", limit), func(t *testing.T) {
+			sample := stratifyGold(corpus, limit)
+			want := len(corpus)
+			if limit > 0 {
+				want = min(want, limit)
+			}
+			require.Len(t, sample, want)
+			counts := make(map[string]int)
+			seen := make(map[string]bool)
+			for _, pair := range sample {
+				require.False(t, seen[pair.Label], "duplicate pair %s", pair.Label)
+				seen[pair.Label] = true
+				counts[pair.ExpectedRelationship]++
+			}
+			assert.Len(t, counts, min(want, 4))
+			assert.Positive(t, counts["contradiction"])
+			if limit == 200 {
+				assert.Equal(t, map[string]int{
+					"contradiction": 100, "complementary": 40, "supersession": 50, "unrelated": 10,
+				}, counts)
+			}
+		})
+	}
+	// A single available stratum can fill the entire requested sample.
+	assert.Len(t, stratifyGold(corpus[100:200], 75), 75)
+}
+
+func TestSpread_CoversWholeTimeRange(t *testing.T) {
+	pairs := make([]conflicts.EvalPair, 9)
+	for i := range pairs {
+		pairs[i].Label = fmt.Sprint(i)
+	}
+	sample := spread(pairs, 5)
+	require.Len(t, sample, 5)
+	for i, p := range sample {
+		assert.Equal(t, fmt.Sprint(2*i), p.Label)
+	}
+	assert.Equal(t, "4", spread(pairs, 1)[0].Label)
+}
+
+func TestReportGold_IncompleteRun(t *testing.T) {
+	results := append(goldResults(), conflicts.EvalResult{ExpectedRelationship: "unrelated", Error: "timeout"})
+	for _, sample := range [][]conflicts.EvalResult{results, results[len(results)-1:]} {
+		var err error
+		out := captureStdout(t, func() {
+			err = reportGold(sample, "judge", akashiCorpus(), nil)
+		})
+		require.ErrorIs(t, err, errIncompleteEval)
+		assert.Contains(t, out, "errors=1")
+		assert.NotContains(t, out, "pairs, precision")
+	}
+}
+
+func TestReportGold_MissingStrataAndZeroFalseFlags(t *testing.T) {
+	var err error
+	out := captureStdout(t, func() {
+		err = reportGold(goldResults()[:1], "judge", akashiCorpus(), nil)
+	})
+	require.NoError(t, err)
+	assert.Contains(t, out, "missing classes")
+	assert.NotContains(t, out, "pairs, precision")
+
+	out = captureStdout(t, func() {
+		err = reportGold(goldResults()[2:3], "judge", akashiCorpus(), nil)
+	})
+	require.NoError(t, err)
+	assert.Contains(t, out, "false-positive rate: 0.00% (0 of 1)")
+	assert.NotContains(t, out, "contradiction precision:")
+}
+
+func TestRunValidatorEval_RejectsIncompleteMetrics(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{
+			"data": validatorEvalResponse{Metrics: conflicts.EvalMetrics{
+				TotalPairs: 4, Errors: 3, ConflictPrec: 1, ConflictRecall: 1,
+			}},
+		}))
+	}))
+	defer srv.Close()
+	assert.Equal(t, 1, runValidatorEval(t.Context(), srv.URL, "test", false, 0, 0))
 }

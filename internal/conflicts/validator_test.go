@@ -1475,6 +1475,42 @@ func TestScoreForDecision_LLMError(t *testing.T) {
 			t.Fatal("LLM error should NOT produce a conflict (fail-safe rejects)")
 		}
 	}
+
+	// The failed pair owns its retry. Completing discovery must not leave
+	// the decision at the head of the queue or re-run successful siblings.
+	require.NoError(t, testDB.MarkDecisionConflictScored(ctx, dA.ID, orgID))
+	var discovered bool
+	require.NoError(t, testDB.Pool().QueryRow(ctx,
+		`SELECT conflict_scored_at IS NOT NULL FROM decisions WHERE id=$1 AND org_id=$2 AND valid_to IS NULL`,
+		dB.ID, orgID).Scan(&discovered))
+	require.True(t, discovered)
+
+	var delayed bool
+	require.NoError(t, testDB.Pool().QueryRow(ctx, `
+		SELECT status='retry' AND attempts=1 AND next_attempt_at > now()
+		FROM conflict_scoring_pairs WHERE org_id=$1 AND decision_a_id=LEAST($2::uuid,$3::uuid)
+		AND decision_b_id=GREATEST($2::uuid,$3::uuid) AND scorer_version=$4`,
+		orgID, dA.ID, dB.ID, scorer.scoringVersion()).Scan(&delayed))
+	require.True(t, delayed)
+
+	// Simulate passage of the first delay and an application restart. The
+	// historical pair can be recovered without asking ANN to rediscover it.
+	_, err = testDB.Pool().Exec(ctx, `
+		UPDATE conflict_scoring_pairs SET next_attempt_at=now() WHERE org_id=$1
+		AND decision_a_id=LEAST($2::uuid,$3::uuid) AND decision_b_id=GREATEST($2::uuid,$3::uuid)
+		AND scorer_version=$4`, orgID, dA.ID, dB.ID, scorer.scoringVersion())
+	require.NoError(t, err)
+	recovered := &mockValidator{result: ValidationResult{Relationship: "contradiction", SharedQuestion: "Which RPC protocol?"}}
+	restarted := NewScorer(testDB, logger, 0.1, recovered, 1, 0).WithBackfillWindow(time.Nanosecond)
+	_, err = restarted.BackfillScoring(ctx, 10000)
+	require.NoError(t, err)
+	require.Positive(t, recovered.callCount)
+	var count int
+	require.NoError(t, testDB.Pool().QueryRow(ctx,
+		`SELECT count(*) FROM scored_conflicts WHERE org_id = $1 AND status = 'open'
+		 AND decision_a_id = LEAST($2::uuid, $3::uuid) AND decision_b_id = GREATEST($2::uuid, $3::uuid)`,
+		orgID, dA.ID, dB.ID).Scan(&count))
+	assert.Equal(t, 1, count, "retry must recover the missed conflict")
 }
 
 // TestScoreForDecision_DirectToLLM verifies that cross-agent pairs with high

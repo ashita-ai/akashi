@@ -211,13 +211,13 @@ describe("Conflicts page", () => {
     expect(screen.getByText("Failed to load conflicts")).toBeInTheDocument();
     expect(screen.getByText("Database unavailable")).toBeInTheDocument();
     expect(
-      screen.queryByText("All agents are in agreement."),
+      screen.queryByText("No detected conflicts are waiting for review."),
     ).not.toBeInTheDocument();
 
     // Clicking Retry refetches and recovers.
     await user.click(screen.getByRole("button", { name: /Retry/i }));
     await waitFor(() => {
-      expect(screen.getByText("All agents are in agreement.")).toBeInTheDocument();
+      expect(screen.getByText("No detected conflicts are waiting for review.")).toBeInTheDocument();
     });
   });
 
@@ -401,19 +401,18 @@ describe("Conflicts page", () => {
 
     renderWithProviders(<Conflicts />);
 
-    await waitFor(() => {
-      expect(screen.getByRole("button", { name: /Adjudicate/i })).toBeInTheDocument();
-    });
-    await user.click(screen.getByRole("button", { name: /Adjudicate/i }));
-    await user.click(screen.getByRole("button", { name: /False Positive/i }));
+    await user.click(await screen.findByRole("button", { name: /Adjudicate/i }));
+    const dialog = within(await screen.findByRole("dialog"));
+    await user.click(dialog.getByRole("button", { name: /False Positive/i }));
 
-    const labelSelect = screen.getByLabelText("False positive reason");
+    const labelSelect = dialog.getByLabelText("False positive reason");
     expect(labelSelect).toHaveValue("unrelated_false_positive");
     await user.selectOptions(labelSelect, "related_not_contradicting");
-    await user.click(screen.getByRole("button", { name: /Save/i }));
+    await user.click(dialog.getByRole("button", { name: /Save/i }));
 
     await waitFor(() => {
       expect(patchBody).toEqual({
+        review: { active_ms: expect.any(Number) },
         status: "false_positive",
         false_positive_label: "related_not_contradicting",
       });
@@ -492,20 +491,17 @@ describe("Conflicts page", () => {
     });
     await user.click(screen.getByRole("button", { name: /^Reconcile$/i }));
 
-    await user.type(
-      screen.getByLabelText(/Synthesis outcome/i),
-      "Standardize on PostgreSQL 18 with pgvector",
-    );
-    await user.type(
-      screen.getByLabelText(/Reasoning/i),
-      "Unifies relational and vector queries in one store",
-    );
+    await user.click(screen.getByLabelText(/Synthesis outcome/i));
+    await user.paste("Standardize on PostgreSQL 18 with pgvector");
+    await user.click(screen.getByLabelText(/Reasoning/i));
+    await user.paste("Unifies relational and vector queries in one store");
 
     const reconcileBtns = screen.getAllByRole("button", { name: /^Reconcile$/i });
     await user.click(reconcileBtns[reconcileBtns.length - 1]!);
 
     await waitFor(() => {
       expect(adjudicateBody).toEqual({
+        review: { active_ms: expect.any(Number) },
         outcome: "Standardize on PostgreSQL 18 with pgvector",
         reasoning: "Unifies relational and vector queries in one store",
       });

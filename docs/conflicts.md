@@ -19,17 +19,17 @@ When a decision is recorded via `POST /v1/trace`, Akashi asynchronously:
    divergence, confidence, and temporal decay.
 3. **Validates via LLM** (optional) — classifies the relationship as contradiction,
    supersession, complementary, refinement, or unrelated.
-4. **Persists conflicts** — only contradictions and supersessions are stored.
-5. **Notifies** — fires a `LISTEN/NOTIFY` event on the `akashi_conflicts` channel.
+4. **Persists conflicts** — the built-in judge routes supersessions to suggestions for review. Contradictions enter the conflict queue.
+5. **Notifies** — sends a `LISTEN/NOTIFY` event on `akashi_conflicts` when a pair first opens. Repeated scoring preserves its original detection time.
 
 Everything below this line describes the full pipeline. **Local-lite mode
 (`cmd/akashi-local`) runs a different, much simpler detector** — `LiteScorer` in
-`internal/conflicts/lite_scorer.go`. It compares decisions within the same org and
-`decision_type`, extracts claims from their outcomes, and measures text overlap; no embeddings,
-no vector store, and no LLM are involved. It catches obvious contradictions between agents
-writing about the same topic and will miss anything that needs semantic similarity. Treat the
-scoring, validation, and cross-encoder sections below as describing the server, not the lite
-binary.
+`internal/conflicts/lite_scorer.go`. It compares decisions within the same organization,
+project and decision type using text overlap. It recognizes some explicit negations
+such as “do not” and “must not”, ignores reordered copies of the same claims and
+distinguishes explicit environment suffixes such as “in staging” and “in production”.
+It can miss paraphrases. The following semantic scoring sections apply to the full server.
+
 
 ## Significance scoring
 
@@ -167,13 +167,20 @@ detection. The scorer walks both forward and backward through the revision chain
 
 ## Conflict lifecycle
 
-| Status | Meaning | Transitions to |
-|--------|---------|----------------|
-| `open` | Detected, awaiting action | `resolved`, `false_positive` |
-| `resolved` | Resolved with declared winner | Terminal |
-| `false_positive` | Dismissed as not a real conflict | Terminal |
+| Status | Meaning |
+|--------|---------|
+| `open` | Detected and awaiting review |
+| `resolved` | Closed, optionally with a winning decision |
+| `false_positive` | Dismissed because the two decisions can coexist |
+
+A new pair can reopen a prior disagreement while preserving the original review.
+Matching requires a still-active winner and similar outcomes on **both** sides
+within the same project. Untagged decisions match only untagged history.
 
 ## Resolution methods
+
+The web app uses [reviewed resolutions](reviewed-resolutions.md). Preview related
+closures before saving and use **My reviews** to undo eligible changes.
 
 ### Simple status update
 
@@ -185,9 +192,23 @@ PATCH /v1/conflicts/{id}
 {
   "status": "resolved",
   "resolution_note": "Team agreed on approach A",
-  "winning_decision_id": "uuid-of-winning-decision"
+  "winning_decision_id": "uuid-of-winning-decision",
+  "cascade": false
 }
 ```
+
+A winner must belong to this pair. Omit it when neither side won.
+On both resolution endpoints, send `"cascade": false` to limit winner selection to
+this conflict. The UI does this by default. A request with `review` requires
+explicit `cascade: true` and a matching preview token to propagate a winner.
+Clients that omit both `review` and `cascade` still request a best-effort
+cascade when they specify a winner.
+
+On PostgreSQL, a cascade compares active decisions in the same group and project.
+Both outcomes need nonzero embeddings. The closer match must reach 0.80 cosine
+similarity and lead by at least 0.10. Reopened conflicts, binding collisions,
+critical conflicts and high-severity conflicts with both confidences above 0.8
+stay open for review. SQLite skips cascades.
 
 ### Adjudication trace
 
@@ -199,12 +220,16 @@ POST /v1/conflicts/{id}/adjudicate
 {
   "outcome": "Chose microservices based on team capacity",
   "reasoning": "Monolith would require rewrite of auth layer",
-  "winning_decision_id": "uuid-of-winning-decision"
+  "winning_decision_id": "uuid-of-winning-decision",
+  "cascade": false
 }
 ```
 
 This atomically creates a new decision (the adjudication trace) and resolves the conflict.
-The adjudication itself becomes part of the audit trail.
+The UI calls this action **Reconcile**. By default, both originals remain active.
+Selecting the replacement option includes both original decision IDs in `supersedes`.
+Retiring decisions can close other open conflicts involving them, even with
+`cascade` disabled.
 
 ### Batch group resolution
 
@@ -224,7 +249,8 @@ PATCH /v1/conflict-groups/{id}/resolve
 ```
 
 When `winning_agent` is provided, the winning decision for each conflict is automatically
-derived from the agent columns.
+derived from the agent columns. For a same-agent disagreement, choose the
+winning decision on the individual conflict or close the group without a winner.
 
 ### Auto-resolve on revision
 
@@ -248,8 +274,9 @@ Recommendations are computed on-demand (not stored) and only returned when the c
 signal exceeds 0.10. Each recommendation includes human-readable reasons sorted by
 contribution magnitude.
 
-The UI surfaces recommendations in the adjudicate dialog with a one-click "Accept
-recommendation" button.
+The adjudication dialog explains the suggestion and shows both outcomes.
+Reviewers select a winner and save separately. Switching sides resets cascade consent.
+The win-rate signal excludes self-conflicts, policy resolutions and cascade picks.
 
 ## Analytics
 
@@ -272,6 +299,14 @@ Returns aggregated conflict metrics over a time window:
 | `agent_id` | string | — | Filter by agent |
 | `decision_type` | string | — | Filter by type |
 | `conflict_kind` | `cross_agent`, `self_contradiction` | — | Filter by kind |
+
+### Measuring detector quality
+
+`POST /v1/admin/scorer-eval` returns precision on labeled conflicts overall and
+in `by_scoring_method`. Check `total_labeled` before interpreting a zero. An absent
+method has no labels. These labels describe reviewed alerts and cannot measure
+missed contradictions. See the [evaluation guide](conflict-detection.md) and
+[quality plan](quality-plan.md) for sampling and validation.
 
 ## Observability
 
@@ -301,7 +336,7 @@ When OpenTelemetry is configured, the conflict pipeline emits these metrics:
 | Metric | Description |
 |--------|-------------|
 | `akashi.conflicts.open_total` | Current open conflicts |
-| `akashi.conflicts.backfill_remaining` | Decisions with embeddings not yet conflict-scored |
+| `akashi.conflicts.backfill_remaining` | Embedded decisions awaiting discovery. Monitor pending and exhausted pair retries separately. |
 
 ### Alerting recommendations
 
@@ -309,6 +344,15 @@ When OpenTelemetry is configured, the conflict pipeline emits these metrics:
 - **`akashi.conflicts.llm_calls{result=error}` sustained**: LLM service degraded. Check Ollama/OpenAI connectivity.
 - **`akashi.conflicts.scoring_duration_ms` p99 > 5000**: Scoring is slow. Consider enabling early exit or cross-encoder.
 - **`akashi.conflicts.backfill_remaining` not decreasing**: Backfill stalled. Check embedding provider health.
+
+### Validation failures
+
+A failed validation schedules the affected pair for another sweep. The
+database remembers completed siblings, including negative verdicts. Each
+pair and scorer version gets five attempts, with minimum delays of one,
+two, four and eight minutes. Check `akashi.conflicts.llm_calls` for timeouts
+and errors. Even when `akashi.conflicts.backfill_remaining` reaches zero,
+[pair retries may still need attention](scoring-retries.md).
 
 ## Configuration reference
 
@@ -321,19 +365,19 @@ When OpenTelemetry is configured, the conflict pipeline emits these metrics:
 | `AKASHI_CONFLICT_BACKFILL_WORKERS` | `4` | Parallel workers for batch scoring |
 | `AKASHI_CONFLICT_LLM_MODEL` | _(empty)_ | Ollama model for validation (e.g., `qwen3.5:9b`) |
 | `AKASHI_CONFLICT_OPENAI_MODEL` | `gpt-4o-mini` | OpenAI judge when `_LLM_MODEL` is unset. **The highest-leverage knob in the pipeline** — see [conflict-detection.md §2](conflict-detection.md) |
-| `AKASHI_CONFLICT_LLM_TIMEOUT` | `15s` | Per-call deadline. Raise to 120s+ for reasoning models; a timeout is fail-safe and presents as a silent drop in detections |
+| `AKASHI_CONFLICT_LLM_TIMEOUT` | `15s` | OpenAI validation deadline per call. For reasoning models start with 120s and measure timeouts. A timed-out pair enters the [retry queue](scoring-retries.md) with five total attempts per scorer version. |
 | `AKASHI_CONFLICT_LLM_THREADS` | `floor(NumCPU/3)` | CPU threads for Ollama |
 | `AKASHI_CONFLICT_OUTCOME_SIM_FLOOR` | `0.85` | Outcome-embedding similarity above which a pair is suppressed as complementary |
 | `AKASHI_CONFLICT_NLI_URL` | _(empty)_ | NLI sidecar for stance-aware pre-filtering |
 | `AKASHI_CONFLICT_SUPPRESSION_SAMPLE_RATE` | `0.0` | Fraction of structurally-suppressed pairs recorded for blind labelling |
-| `AKASHI_CONFLICT_BACKFILL_WINDOW` | `0` (unbounded) | How far back a rescore reaches. Bound this before a forced rescore |
+| `AKASHI_CONFLICT_BACKFILL_WINDOW` | `0` (unbounded) | How far back discovery reaches after a rescore. Existing pair retries run outside this window. |
 | `AKASHI_CONFLICT_CLAIM_TOPIC_SIM_FLOOR` | `0.60` | Min cosine similarity for claim pairs |
 | `AKASHI_CONFLICT_CLAIM_DIV_FLOOR` | `0.15` | Min outcome divergence for claim pairs |
 | `AKASHI_CONFLICT_DECISION_TOPIC_SIM_FLOOR` | `0.70` | Min decision similarity to activate claim scoring |
 | `AKASHI_CONFLICT_CROSS_ENCODER_URL` | _(empty)_ | Cross-encoder reranking endpoint |
 | `AKASHI_CONFLICT_CROSS_ENCODER_THRESHOLD` | `0.50` | Min cross-encoder score for LLM validation |
 | `AKASHI_CLAIM_EXTRACTION_LLM` | `false` | Use LLM for structured claim extraction |
-| `AKASHI_FORCE_CONFLICT_RESCORE` | `false` | Clear and re-score all conflicts at startup |
+| `AKASHI_FORCE_CONFLICT_RESCORE` | `false` | On startup with an LLM validator, clear eligible open conflicts, reset discovery and clear the active version’s pair ledger across all organizations in one transaction. Reviewed resolutions, false positives and protected labels survive. Disable after one restart to avoid repeat charges. |
 
 ## Admin tools
 

@@ -132,7 +132,8 @@ func (db *DB) GetOrgsWithAutoResolution(ctx context.Context) ([]OrgAutoResolveCo
 
 // AutoResolvableConflicts returns open conflicts that have been
 // open longer than afterDays and whose severity is eligible for auto-resolution.
-// Conflicts with NULL severity (unscored or binding_v1) are excluded.
+// Apply the protected-tier exclusions before LIMIT so old, ineligible
+// conflicts cannot permanently occupy all 100 slots.
 func (db *DB) AutoResolvableConflicts(ctx context.Context, orgID uuid.UUID, maxSeverity string, neverSeverities []string, afterDays int) ([]model.DecisionConflict, error) {
 	maxRank := model.SeverityRank(maxSeverity)
 	if neverSeverities == nil {
@@ -142,6 +143,10 @@ func (db *DB) AutoResolvableConflicts(ctx context.Context, orgID uuid.UUID, maxS
 	query := conflictSelectBase + `
 		WHERE sc.org_id = $1
 		  AND sc.status = 'open'
+		  AND sc.reopens_resolution_id IS NULL
+		  AND da.org_id = $1 AND da.valid_to IS NULL
+		  AND db.org_id = $1 AND db.valid_to IS NULL
+		  AND NOT (sc.severity IN ('high', 'critical') AND da.confidence > 0.8 AND db.confidence > 0.8)
 		  AND sc.detected_at < now() - ($2 * interval '1 day')
 		  AND sc.severity IS NOT NULL
 		  AND CASE sc.severity
@@ -164,4 +169,41 @@ func (db *DB) AutoResolvableConflicts(ctx context.Context, orgID uuid.UUID, maxS
 	defer rows.Close()
 
 	return scanConflictRows(rows)
+}
+
+// AutoResolveConflictWithAudit applies a policy decision only while the
+// reviewed row is still open and its eligibility has not changed. The caller
+// can spend several queries computing a winner after loading the batch.
+// Automated outcomes never contribute a ground-truth label.
+func (db *DB) AutoResolveConflictWithAudit(ctx context.Context, orgID uuid.UUID, candidate model.DecisionConflict, note string, winner *uuid.UUID, audit MutationAuditEntry) (bool, error) {
+	if winner != nil && *winner != candidate.DecisionAID && *winner != candidate.DecisionBID {
+		return false, ErrWinningDecisionNotInConflict
+	}
+	var changed bool
+	err := db.WithTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `
+			UPDATE scored_conflicts
+			SET status = 'resolved', resolved_by = 'system:auto_resolve', resolved_at = now(),
+			    resolution_note = $3, winning_decision_id = $4
+			WHERE id = $1 AND org_id = $2 AND status = 'open'
+			  AND severity = $5 AND scoring_method = $6 AND reopens_resolution_id IS NULL
+			  AND decision_a_id = $7 AND decision_b_id = $8`,
+			candidate.ID, orgID, note, winner, candidate.Severity, candidate.ScoringMethod,
+			candidate.DecisionAID, candidate.DecisionBID)
+		if err != nil {
+			return fmt.Errorf("storage: auto-resolve conflict: %w", err)
+		}
+		changed = tag.RowsAffected() == 1
+		if !changed {
+			return nil
+		}
+		audit.BeforeData = map[string]any{"status": "open"}
+		after := map[string]any{"status": "resolved", "resolved_by": "system:auto_resolve"}
+		if winner != nil {
+			after["winning_decision_id"] = winner.String()
+		}
+		audit.AfterData = after
+		return InsertMutationAuditTx(ctx, tx, audit)
+	})
+	return changed && err == nil, err
 }

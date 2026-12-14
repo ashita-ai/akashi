@@ -2840,8 +2840,11 @@ func TestHandleCheck_WithPriorResolutions(t *testing.T) {
 		})
 	require.NoError(t, err)
 
-	// Now call handleCheck with this decision_type. The PriorResolutions
-	// branch (lines 473-475, 478-480) should fire.
+	_, err = testDB.InsertSupersedesSuggestion(ctx, storage.SupersedesSuggestionInsert{
+		OrgID: uuid.Nil, SupersedingID: decAID, SupersededID: decBID, SuggestedBy: "test",
+	})
+	require.NoError(t, err)
+
 	result, err := testServer.handleCheck(ctx, mcplib.CallToolRequest{
 		Params: mcplib.CallToolParams{
 			Name: "akashi_check",
@@ -2867,6 +2870,33 @@ func TestHandleCheck_WithPriorResolutions(t *testing.T) {
 	// Verify the summary mentions prior resolutions.
 	summary, _ := checkResp["summary"].(string)
 	assert.Contains(t, summary, "prior conflict")
+	assert.NotEmpty(t, checkResp["supersedes_suggestions"])
+
+	// A caller who can see only one side must not see the other agent's
+	// decisions via the resolution, suggestion, or generated summary.
+	caller, err := testDB.GetAgentByAgentID(ctx, uuid.Nil, agentA)
+	require.NoError(t, err)
+	claims := &auth.Claims{AgentID: agentA, OrgID: uuid.Nil, Role: model.RoleAgent}
+	claims.Subject = caller.ID.String()
+	restricted := ctxutil.WithClaims(ctx, claims)
+	for _, format := range []string{"concise", "full"} {
+		result, err := testServer.handleCheck(restricted, mcplib.CallToolRequest{Params: mcplib.CallToolParams{
+			Name: "akashi_check", Arguments: map[string]any{"decision_type": decType, "project": "*", "format": format},
+		}})
+		require.NoError(t, err)
+		require.False(t, result.IsError, parseToolText(t, result))
+		var filtered map[string]any
+		require.NoError(t, json.Unmarshal([]byte(parseToolText(t, result)), &filtered))
+		assert.Len(t, filtered["decisions"], 1)
+		assert.Empty(t, filtered["prior_resolutions"])
+		assert.Empty(t, filtered["supersedes_suggestions"])
+		assert.NotContains(t, parseToolText(t, result), decBIDStr)
+		if format == "concise" {
+			assert.NotContains(t, filtered["summary"], "prior conflict")
+			assert.NotContains(t, filtered["summary"], "supersedes_id suggestion")
+		}
+	}
+
 }
 
 // ---------- handleResolve tests ----------
@@ -3835,6 +3865,13 @@ func TestHandleResolve_GroupID_ResolvedWithWinner(t *testing.T) {
 	assert.Equal(t, groupID.String(), resp.GroupID)
 	assert.Equal(t, "resolved", resp.NewStatus)
 	assert.Equal(t, 2, resp.ResolvedCount)
+
+	var auditedWinner string
+	require.NoError(t, testDB.Pool().QueryRow(ctx,
+		`SELECT metadata->>'winning_decision_id' FROM mutation_audit_log
+         WHERE org_id = $1 AND resource_id = $2 AND operation = 'conflict_group_resolved'`,
+		uuid.Nil, groupID.String()).Scan(&auditedWinner))
+	assert.Equal(t, decAID1, auditedWinner)
 
 	// Verify both conflicts resolved with agentA's decision as winner.
 	// InsertScoredConflict canonicalizes pair ordering by UUID bytes, so we

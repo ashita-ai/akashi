@@ -35,6 +35,7 @@ const resp = await client.trace({
   outcome: "chose gpt-4o for summarization",
   confidence: 0.85,
   reasoning: "Best quality-to-cost ratio",
+  bindings: [{ parameter: "summary.model", value: "gpt-4o" }],
   alternatives: [
     { label: "gpt-4o" },
     { label: "claude-3-haiku" },
@@ -42,6 +43,11 @@ const resp = await client.trace({
 });
 console.log(`Recorded decision ${resp.decision_id}`);
 ```
+
+In Node.js, `trace` uses the repository name from the working directory’s Git
+`origin` when available. Set `context: { project: "catalog" }` to choose an explicit
+project. The SDK sends the name alone and caches the lookup until the working
+directory changes. Pass the matching `project` option to `check` to scope its results.
 
 ## API
 
@@ -149,7 +155,7 @@ All types are exported from the main entry point:
 ```typescript
 import type {
   Decision, Alternative, Evidence, DecisionConflict,
-  TraceRequest, TraceAlternative, TraceEvidence,
+  TraceRequest, TraceAlternative, TraceBinding, TraceEvidence,
   TraceResponse, CheckResponse, QueryResponse,
   SearchResult, SearchResponse, QueryFilters,
   Traceable, AkashiConfig,

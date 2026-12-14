@@ -103,6 +103,6 @@ test.describe("Decisions list", () => {
 
     await page.goto("/decisions");
 
-    await expect(page.getByText("No decisions found.")).toBeVisible();
+    await expect(page.getByText("No decisions found")).toBeVisible();
   });
 });

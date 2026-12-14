@@ -59,6 +59,7 @@ type CreateTraceParams struct {
 // AdjudicateConflictInTraceParams holds data needed for the conflict adjudication
 // that should be committed atomically with the trace.
 type AdjudicateConflictInTraceParams struct {
+	Review            *ResolutionReview
 	ConflictID        uuid.UUID
 	ResolvedBy        string
 	ResNote           *string
@@ -511,4 +512,15 @@ type SupersedesSuggestionInsert struct {
 	SuggestedBy   string
 	Confidence    *float32
 	Reason        string
+}
+
+// ResolutionReview is populated by the server for reviewed writes only.
+// Grants and batch identity are never accepted from the request body.
+type ResolutionReview struct {
+	ID       uuid.UUID
+	ActiveMS int
+	Token    string
+	Cascade  bool
+	Replace  bool
+	Granted  map[string]bool
 }

@@ -604,7 +604,7 @@ func TestConflictMethods_Empty(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 0, counts[uuid.Nil]) // key doesn't exist
 
-	resolved, err := db.GetResolvedConflictsByType(ctx, orgID, "code_review", 10)
+	resolved, err := db.GetResolvedConflictsByType(ctx, orgID, "code_review", "", 10)
 	require.NoError(t, err)
 	assert.Empty(t, resolved)
 }
@@ -1700,7 +1700,7 @@ func TestGetResolvedConflictsByType_WithData(t *testing.T) {
 		"agent_b":             "res-agent",
 	})
 
-	resolved, err := db.GetResolvedConflictsByType(ctx, orgID, "code_review", 10)
+	resolved, err := db.GetResolvedConflictsByType(ctx, orgID, "code_review", "", 10)
 	require.NoError(t, err)
 	require.Len(t, resolved, 1)
 	assert.Equal(t, "code_review", resolved[0].DecisionType)
@@ -1712,7 +1712,7 @@ func TestGetResolvedConflictsByType_WithData(t *testing.T) {
 	assert.False(t, resolved[0].ResolvedAt.IsZero())
 
 	t.Run("default limit for zero", func(t *testing.T) {
-		resolved, err := db.GetResolvedConflictsByType(ctx, orgID, "code_review", 0)
+		resolved, err := db.GetResolvedConflictsByType(ctx, orgID, "code_review", "", 0)
 		require.NoError(t, err)
 		assert.Len(t, resolved, 1)
 	})
@@ -5246,7 +5246,7 @@ func TestGetResolvedConflictsByType_EmptyOrg(t *testing.T) {
 	require.NoError(t, db.EnsureDefaultOrg(ctx))
 	orgID := uuid.Nil
 
-	results, err := db.GetResolvedConflictsByType(ctx, orgID, "test", 10)
+	results, err := db.GetResolvedConflictsByType(ctx, orgID, "test", "", 10)
 	require.NoError(t, err)
 	assert.Empty(t, results)
 }
@@ -6392,7 +6392,7 @@ func TestGetResolvedConflictsByType_DefaultLimit(t *testing.T) {
 	orgID := uuid.Nil
 
 	// limit <= 0 should default to 10
-	results, err := db.GetResolvedConflictsByType(ctx, orgID, "architecture", 0)
+	results, err := db.GetResolvedConflictsByType(ctx, orgID, "architecture", "", 0)
 	require.NoError(t, err)
 	assert.Empty(t, results)
 }

@@ -2,6 +2,7 @@ package akashi
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -34,6 +35,16 @@ func (a *decisionHookAdapter) OnConflictDetected(ctx context.Context, c model.De
 // externalScorerAdapter wraps an akashi.ConflictScorer to satisfy conflicts.PairwiseScorer.
 type externalScorerAdapter struct {
 	scorer ConflictScorer
+}
+
+// ScorerVersion allows external scorers to invalidate previous validations
+// when changing the model or prompt without changing their Go type.
+func (a *externalScorerAdapter) ScorerVersion() string {
+	version := ""
+	if v, ok := a.scorer.(interface{ ScorerVersion() string }); ok {
+		version = v.ScorerVersion()
+	}
+	return fmt.Sprintf("%T:%s", a.scorer, version)
 }
 
 func (a *externalScorerAdapter) ScorePair(ctx context.Context, da, db model.Decision) (float32, string, error) {

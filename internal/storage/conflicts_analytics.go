@@ -73,16 +73,16 @@ func (db *DB) GetConflictStatusCounts(ctx context.Context, orgID uuid.UUID, from
 }
 
 // GetResolvedConflictsByType returns recently resolved conflicts with a declared
-// winner for the given decision type. Used by akashi_check to surface prior
-// resolutions so agents avoid resurrecting the losing approach.
-func (db *DB) GetResolvedConflictsByType(ctx context.Context, orgID uuid.UUID, decisionType string, limit int) ([]model.ConflictResolution, error) {
+// winner that is still current. Either side may match the requested type
+// and optional project, just as for open conflicts in akashi_check.
+func (db *DB) GetResolvedConflictsByType(ctx context.Context, orgID uuid.UUID, decisionType, project string, limit int) ([]model.ConflictResolution, error) {
 	if limit <= 0 {
 		limit = 5
 	}
 	rows, err := db.pool.Query(ctx, `
 		SELECT
 			sc.id,
-			sc.decision_type_a,
+			CASE WHEN LOWER(TRIM(sc.decision_type_a)) = LOWER(TRIM($2)) THEN sc.decision_type_a ELSE sc.decision_type_b END,
 			sc.winning_decision_id,
 			CASE WHEN sc.winning_decision_id = sc.decision_a_id THEN sc.outcome_a ELSE sc.outcome_b END AS winning_outcome,
 			CASE WHEN sc.winning_decision_id = sc.decision_a_id THEN sc.outcome_b ELSE sc.outcome_a END AS losing_outcome,
@@ -92,13 +92,14 @@ func (db *DB) GetResolvedConflictsByType(ctx context.Context, orgID uuid.UUID, d
 			sc.resolution_note,
 			sc.resolved_at
 		FROM scored_conflicts sc
-		WHERE sc.org_id = $1
+		JOIN decisions winner ON winner.id = sc.winning_decision_id AND winner.org_id = sc.org_id
+		WHERE sc.org_id = $1 AND winner.valid_to IS NULL
 		  AND sc.status = 'resolved'
-		  AND sc.winning_decision_id IS NOT NULL
-		  AND sc.decision_type_a = $2
+		  AND LOWER(TRIM($2)) IN (LOWER(TRIM(sc.decision_type_a)), LOWER(TRIM(sc.decision_type_b)))
+		  AND ($3 = '' OR sc.project_a = $3 OR sc.project_b = $3)
 		ORDER BY sc.resolved_at DESC NULLS LAST
-		LIMIT $3`,
-		orgID, decisionType, limit,
+		LIMIT $4`,
+		orgID, decisionType, project, limit,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("storage: get resolved conflicts by type: %w", err)
@@ -131,7 +132,8 @@ type AgentWinRate struct {
 }
 
 // GetAgentWinRates returns resolution win rates for the given agents within a
-// decision type. Only counts resolved conflicts with a declared winner.
+// decision type. Self-contradictions are automatic wins for the sole agent.
+// Exclude them and automated picks to prevent recommendations reinforcing themselves.
 // Results are keyed by agent ID; agents with no history are absent from the map.
 func (db *DB) GetAgentWinRates(ctx context.Context, orgID uuid.UUID, agentIDs []string, decisionType string) (map[string]AgentWinRate, error) {
 	if len(agentIDs) == 0 {
@@ -143,7 +145,7 @@ func (db *DB) GetAgentWinRates(ctx context.Context, orgID uuid.UUID, agentIDs []
 			SELECT
 				unnest(ARRAY[
 					CASE WHEN agent_a = ANY($2) THEN agent_a END,
-					CASE WHEN agent_b = ANY($2) AND agent_b <> agent_a THEN agent_b END
+					CASE WHEN agent_b = ANY($2) THEN agent_b END
 				]) AS agent_id,
 				winning_decision_id,
 				decision_a_id, decision_b_id,
@@ -152,6 +154,9 @@ func (db *DB) GetAgentWinRates(ctx context.Context, orgID uuid.UUID, agentIDs []
 			WHERE org_id = $1
 			  AND status = 'resolved'
 			  AND winning_decision_id IS NOT NULL
+			  AND agent_a <> agent_b
+			  AND resolved_by IS DISTINCT FROM 'cascade'
+			  AND resolved_by IS DISTINCT FROM 'system:auto_resolve'
 			  AND (decision_type_a = $3 OR decision_type_b = $3)
 			  AND (agent_a = ANY($2) OR agent_b = ANY($2))
 		)

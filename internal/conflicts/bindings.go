@@ -4,7 +4,6 @@ package conflicts
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -44,13 +43,12 @@ func bindingConflictScoringMethod(cols []bindingCollision) string {
 
 // bindingStore is the minimal storage surface needed by scoreBindings,
 // extracted as an interface so binding collision aggregation, persistence,
-// grouping, notification, and pair-skipping can be unit-tested without Postgres.
+// grouping, and pair-skipping can be unit-tested without Postgres.
 type bindingStore interface {
 	GetBindingsByDecision(ctx context.Context, decisionID, orgID uuid.UUID) ([]model.Binding, error)
 	FindConflictingBindings(ctx context.Context, decisionID, orgID uuid.UUID, bindings []model.Binding) ([]storage.ConflictingBinding, error)
 	FindOrCreateTopicGroup(ctx context.Context, orgID uuid.UUID, agentA, agentB string, conflictKind model.ConflictKind, decisionType string, topicEmbedding pgvector.Vector, topicLabel string, earliestPossibleAt *time.Time) (uuid.UUID, error)
-	InsertScoredConflict(ctx context.Context, c model.DecisionConflict) (uuid.UUID, error)
-	Notify(ctx context.Context, channel, payload string) error
+	UpsertScoredConflict(ctx context.Context, c model.DecisionConflict) (uuid.UUID, bool, error)
 }
 
 type bindingCollision struct {
@@ -209,32 +207,34 @@ func formatBindingCollisionText(agentA string, cols []bindingCollision) (questio
 // scoreBindings finds decisions that bind one or more of this decision's
 // parameters to a different value, records one aggregated conflict per colliding
 // decision pair, and returns the set of colliding OtherDecisionIDs so the
-// Qdrant/LLM loop can skip them.
-func (s *Scorer) scoreBindings(ctx context.Context, d model.Decision, orgID uuid.UUID) map[uuid.UUID]struct{} {
+// Qdrant/LLM loop can skip them. The second result is false if any lookup
+// or write failed and scoring needs another attempt.
+func (s *Scorer) scoreBindings(ctx context.Context, d model.Decision, orgID uuid.UUID) (map[uuid.UUID]struct{}, bool) {
 	return s.scoreBindingsWithStore(ctx, s.db, d, orgID)
 }
 
-func (s *Scorer) scoreBindingsWithStore(ctx context.Context, store bindingStore, d model.Decision, orgID uuid.UUID) map[uuid.UUID]struct{} {
+func (s *Scorer) scoreBindingsWithStore(ctx context.Context, store bindingStore, d model.Decision, orgID uuid.UUID) (map[uuid.UUID]struct{}, bool) {
 	bindings, err := store.GetBindingsByDecision(ctx, d.ID, orgID)
 	if err != nil {
 		s.logger.Warn("conflict scorer: load bindings failed", "error", err, "decision", d.ID)
-		return nil
+		return nil, false
 	}
 	if len(bindings) == 0 {
-		return nil
+		return nil, true
 	}
 
 	raw, err := store.FindConflictingBindings(ctx, d.ID, orgID, bindings)
 	if err != nil {
 		s.logger.Warn("conflict scorer: binding conflict query failed", "error", err, "decision", d.ID)
-		return nil
+		return nil, false
 	}
 
 	built := buildBindingConflicts(d, orgID, bindings, raw)
 	if len(built) == 0 {
-		return nil
+		return nil, true
 	}
 
+	complete := true
 	collided := make(map[uuid.UUID]struct{}, len(built))
 	for _, conflict := range built {
 		if d.Embedding != nil {
@@ -252,26 +252,19 @@ func (s *Scorer) scoreBindingsWithStore(ctx context.Context, store bindingStore,
 			}
 		}
 
-		conflictID, err := store.InsertScoredConflict(ctx, conflict)
+		collided[conflict.DecisionBID] = struct{}{}
+		_, inserted, err := store.UpsertScoredConflict(ctx, conflict)
 		if err != nil {
 			s.logger.Warn("conflict scorer: insert binding conflict failed",
 				"error", err, "decision_a", d.ID, "decision_b", conflict.DecisionBID)
+			complete = false
 			continue
 		}
-		collided[conflict.DecisionBID] = struct{}{}
+		if !inserted {
+			continue
+		}
 		if s.metrics.bindingConflicts != nil {
 			s.metrics.bindingConflicts.Add(ctx, 1)
-		}
-		if payloadBytes, err := json.Marshal(map[string]string{
-			"source":      "binding",
-			"org_id":      orgID.String(),
-			"conflict_id": conflictID.String(),
-			"agent_a":     conflict.AgentA,
-			"agent_b":     conflict.AgentB,
-		}); err == nil {
-			if err := store.Notify(ctx, storage.ChannelConflicts, string(payloadBytes)); err != nil {
-				s.logger.Debug("conflict scorer: binding notify failed", "error", err)
-			}
 		}
 		s.logger.Info("conflict scorer: binding conflict",
 			"scoring_method", conflict.ScoringMethod,
@@ -279,7 +272,7 @@ func (s *Scorer) scoreBindingsWithStore(ctx context.Context, store bindingStore,
 			"severity", derefString(conflict.Severity),
 			"decision_a", d.ID, "decision_b", conflict.DecisionBID)
 	}
-	return collided
+	return collided, complete
 }
 
 // canonicalOf maps a stored parameter string back to the canonical key used in

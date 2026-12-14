@@ -12,11 +12,13 @@ Everything numeric here was measured on the akashi production corpus: 4,389 deci
 (4,127 with a project set), 44 projects, 70 agents, 2026-02-14 to 2026-08-10. Where a
 number is a projection rather than a direct count, it says so.
 
-**The one-paragraph summary.** Contradictions are rare — 3.35% of scored pairs. At that
-base rate, precision is governed almost entirely by the judge's false-positive rate on the
-majority class, not by its recall and not by any threshold you can tune. The shipped
-default (`gpt-4o-mini`) runs at roughly 8% queue precision. A stronger judge gets you to
-~41%. Nothing else measured on this corpus moved the number.
+**How to read the results.** The historical labels marked 3.35% of scored
+pairs as contradictions. The true prevalence remains uncertain. At 50.5% recall
+and a 2.00% majority-class false-positive rate, assumed prevalence of 0.50% to
+3.35% gives modeled queue precision of **11.3% to 46.7%**. This range describes
+scenarios. It does not estimate a confidence interval or current production quality.
+See [ADR-019](../adrs/ADR-019-label-noise-floor-and-prefilter-routing.md) for the
+calibration design and [the quality plan](quality-plan.md) for rollout criteria.
 
 ---
 
@@ -162,7 +164,7 @@ Auto-resolution policy lives in `internal/conflicts/autoresolve.go` (`ClassifyTi
 **Judge capability dominates precision.** This is the finding, and it is not close.
 Measured on the blind gold set and projected onto the full corpus:
 
-| Judge | Corpus-projected precision | Recall | Projected queue size |
+| Judge | Projected precision at 3.35% prevalence | Recall | Projected queue size |
 |---|---|---|---|
 | `gpt-4o-mini` (shipped default) | 8.1% | 63% | 726 pairs |
 | `gpt-4o` | 26.9% | 33% | 115 pairs |
@@ -177,7 +179,7 @@ screen is cheap insurance rather than a recall cliff.
 `gpt-5`'s majority-class false-positive rate, measured on 300 pairs, is **2.00%** (6/300,
 95% CI 0.74%–4.30%). Weighted FPR across all non-contradiction classes is 2.44%;
 specificity 97.56%. An earlier 47-pair sample suggested 0% FPR and 65.2% precision — that
-was small-sample noise and was corrected by the 300-pair run. **Quote 41.5%.**
+was small-sample noise and was corrected by the 300-pair run. Report the class weights and prevalence assumption with any projection.
 
 ### Do not rank judges by F1
 
@@ -195,11 +197,12 @@ AKASHI_CONFLICT_LLM_TIMEOUT=120s       # default: 15s  <-- RAISE THIS FOR REASON
 
 **Timeout warning — read this before switching to a reasoning model.** The default
 `AKASHI_CONFLICT_LLM_TIMEOUT` is 15s. A `gpt-5` run at 15s failed **159 of 200 calls**. A
-validation error is fail-safe: the candidate is skipped, not flagged. So a timeout that is
-too low does not error, does not alert, and does not appear in the conflict queue — it
-presents as a **silent drop in detections**, which looks exactly like "the new model is
-more precise". If you change the judge model and detections fall, check
-`akashi.conflicts.llm_calls{result="timeout"}` before you conclude anything about quality.
+failed pair stays eligible for up to four more attempts under the same scorer
+version. Those retries run independently of the discovery window and reuse
+completed sibling results. Check `akashi.conflicts.llm_calls{result="timeout"}`
+and the [pending and exhausted pair ledger](scoring-retries.md) before
+interpreting a smaller queue. The `akashi.conflicts.backfill_remaining` gauge
+can reach zero while validation failures remain.
 
 Related knobs: `AKASHI_CONFLICT_LLM_MODEL` (Ollama text model), `AKASHI_CONFLICT_LLM_THREADS`
 (default `floor(NumCPU/3)`), `AKASHI_CONFLICT_PROFILE` (`balanced` | `high_precision` |
@@ -268,6 +271,11 @@ go run ./cmd/eval-conflicts --mode=gold \
 
 Gold mode talks to Postgres directly (`AKASHI_DB_DSN`, `AKASHI_ORG_ID`, `OPENAI_API_KEY`),
 not to a running server.
+
+A positive `--gold-limit` caps sampled pairs across classes. Incomplete validator
+runs return exit code 1 after reporting the partial results. A label-noise correction
+that cannot establish a base rate returns 2. A class-restricted run can be useful
+for diagnosis, but a corpus projection requires coverage of the relevant classes.
 
 ### 3.2 What `conflict_gold_labels` is, and why the hand-written eval set was useless
 
@@ -373,7 +381,7 @@ Three things this does **not** mean:
   prevalence this low, so the base rate is not established.
 - It is not a bug in the run, and it is not fixed by supplying different constants. Only a better
   reference labeller moves `Sp`.
-- It does not invalidate the operating point. gpt-5 at 41.5% is still the default.
+- The historical 41.5% projection assumes 3.35% prevalence and a weighted false-positive rate of 2.44%.
 
 **What to do with it.** Report precision as a band over prevalence rather than a point. At the gpt-5
 operating point (s = 0.505, f = 2.00%):
@@ -383,8 +391,9 @@ operating point (s = 0.505, f = 2.00%):
 | 3.35% | 46.7% | 1.14 : 1 |
 | 2.00% | 34.0% | 1.94 : 1 |
 | 1.00% | 20.3% | 3.92 : 1 |
+| 0.50% | 11.3% | 7.88 : 1 |
 
-The 46.7% top row and the 41.5% default above are the same operating point at the same 3.35%
+The 46.7% top row and the 41.5% projection above are the same operating point at the same 3.35%
 prevalence, differing only in the false-positive rate: this table uses the majority-class f = 2.00%
 measured on 300 pairs, while 41.5% comes from ADR-017's class-weighted f = 2.44% across all
 non-contradiction classes.

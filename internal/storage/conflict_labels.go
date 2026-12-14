@@ -77,10 +77,10 @@ func (db *DB) ListConflictLabels(ctx context.Context, orgID uuid.UUID) ([]Confli
 
 // ConflictLabelCounts holds label distribution for precision/recall computation.
 type ConflictLabelCounts struct {
-	Genuine                 int
-	RelatedNotContradicting int
-	UnrelatedFalsePositive  int
-	Total                   int
+	Genuine                 int `json:"genuine"`
+	RelatedNotContradicting int `json:"related_not_contradicting"`
+	UnrelatedFalsePositive  int `json:"unrelated_false_positive"`
+	Total                   int `json:"total"`
 }
 
 // GetConflictLabelCounts returns the label distribution for an org.
@@ -97,6 +97,35 @@ func (db *DB) GetConflictLabelCounts(ctx context.Context, orgID uuid.UUID) (Conf
 		return c, fmt.Errorf("storage: conflict label counts: %w", err)
 	}
 	return c, nil
+}
+
+// GetConflictLabelCountsByMethod groups adjudication labels by the current
+// detector on each scored pair. Historical labels remain in the evaluation
+// even when the decisions have since been superseded.
+func (db *DB) GetConflictLabelCountsByMethod(ctx context.Context, orgID uuid.UUID) (map[string]ConflictLabelCounts, error) {
+	rows, err := db.pool.Query(ctx, `
+        SELECT sc.scoring_method, count(*),
+               count(*) FILTER (WHERE cl.label = 'genuine'),
+               count(*) FILTER (WHERE cl.label = 'related_not_contradicting'),
+               count(*) FILTER (WHERE cl.label = 'unrelated_false_positive')
+        FROM conflict_labels cl
+        JOIN scored_conflicts sc ON sc.org_id = cl.org_id AND sc.id = cl.scored_conflict_id
+        WHERE cl.org_id = $1
+        GROUP BY sc.scoring_method`, orgID)
+	if err != nil {
+		return nil, fmt.Errorf("storage: conflict label counts by method: %w", err)
+	}
+	defer rows.Close()
+	counts := make(map[string]ConflictLabelCounts)
+	for rows.Next() {
+		var method string
+		var c ConflictLabelCounts
+		if err := rows.Scan(&method, &c.Total, &c.Genuine, &c.RelatedNotContradicting, &c.UnrelatedFalsePositive); err != nil {
+			return nil, fmt.Errorf("storage: scan conflict label counts by method: %w", err)
+		}
+		counts[method] = c
+	}
+	return counts, rows.Err()
 }
 
 // DeleteConflictLabel removes a label. Used for re-labeling workflows.

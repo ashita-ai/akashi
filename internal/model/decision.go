@@ -184,6 +184,7 @@ func ValidConflictKind(k string) bool {
 
 // DecisionConflict represents a detected conflict between two decisions.
 type DecisionConflict struct {
+	ResolutionBatchID *uuid.UUID   `json:"resolution_batch_id,omitempty"`
 	ID                uuid.UUID    `json:"id"`
 	ConflictKind      ConflictKind `json:"conflict_kind"` // cross_agent or self_contradiction
 	DecisionAID       uuid.UUID    `json:"decision_a_id"`
@@ -313,11 +314,15 @@ type ConflictDetail struct {
 
 // ConflictStatusUpdate is the request body for PATCH /v1/conflicts/{id}.
 type ConflictStatusUpdate struct {
-	Status         string  `json:"status"` // resolved, false_positive
-	ResolutionNote *string `json:"resolution_note,omitempty"`
+	Review         *ReviewInput `json:"review,omitempty"`
+	Status         string       `json:"status"` // resolved, false_positive
+	ResolutionNote *string      `json:"resolution_note,omitempty"`
 	// WinningDecisionID identifies which side prevailed. Only valid when status is
 	// "resolved"; must be decision_a_id or decision_b_id of the conflict.
 	WinningDecisionID *uuid.UUID `json:"winning_decision_id,omitempty"`
+	// Cascade allows similar conflicts in the group to inherit a winner.
+	// Omission preserves the original API behavior.
+	Cascade *bool `json:"cascade,omitempty"`
 	// FalsePositiveLabel classifies why this conflict is a false positive.
 	// "unrelated_false_positive" or "related_not_contradicting"; defaults to "unrelated_false_positive".
 	FalsePositiveLabel *string `json:"false_positive_label,omitempty"`
@@ -427,4 +432,10 @@ type DecisionErasure struct {
 	ErasedHash   string    `json:"erased_hash"`
 	Reason       string    `json:"reason"`
 	ErasedAt     time.Time `json:"erased_at"`
+}
+
+// ReviewInput opts into a version-checked, reversible review.
+type ReviewInput struct {
+	ActiveMS     int    `json:"active_ms"`
+	PreviewToken string `json:"preview_token,omitempty"`
 }

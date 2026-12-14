@@ -993,7 +993,9 @@ func (s *Service) Check(ctx context.Context, orgID uuid.UUID, input CheckInput) 
 				return
 			}
 			for _, sr := range results {
-				if sr.SimilarityScore >= 0.3 {
+				// Full-text ranks can be near zero even for literal matches.
+				// Keep the cutoff on semantic and loose substring results.
+				if sr.FullTextMatch || sr.SimilarityScore >= 0.3 {
 					decisions = append(decisions, sr.Decision)
 				}
 			}
@@ -1047,7 +1049,7 @@ func (s *Service) Check(ctx context.Context, orgID uuid.UUID, input CheckInput) 
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			res, err := s.db.GetResolvedConflictsByType(ctx, orgID, input.DecisionType, input.Limit)
+			res, err := s.db.GetResolvedConflictsByType(ctx, orgID, input.DecisionType, input.Project, input.Limit)
 			if err != nil {
 				s.logger.Warn("check: get resolved conflicts by type", "decision_type", input.DecisionType, "error", err)
 				return
@@ -1217,7 +1219,12 @@ func (s *Service) Search(ctx context.Context, orgID uuid.UUID, query string, sem
 				case err != nil:
 					s.logger.Warn("search: qdrant query failed, falling back to text", "error", err)
 				case len(results) > 0:
-					return s.hydrateAndReScore(ctx, orgID, results, limit)
+					hydrated, err := s.hydrateAndReScore(ctx, orgID, results, limit)
+					if err != nil || len(hydrated) > 0 {
+						return hydrated, err
+					}
+					// An asynchronous index can return only superseded decisions.
+					s.logger.Debug("search: no active vector matches, falling back to text")
 				default:
 					s.logger.Debug("search: qdrant returned no results, falling back to text")
 				}
@@ -1245,6 +1252,10 @@ func (s *Service) hydrateAndReScore(ctx context.Context, orgID uuid.UUID, result
 	decisions, err := s.db.GetDecisionsByIDs(ctx, orgID, ids)
 	if err != nil {
 		return nil, fmt.Errorf("search: hydrate decisions: %w", err)
+	}
+
+	if len(decisions) == 0 {
+		return []model.SearchResult{}, nil
 	}
 
 	// Enrich with outcome signals (3 batched SQL queries, no N+1).

@@ -199,7 +199,9 @@ func insertDecisionSupersedesRowsTx(ctx context.Context, tx *sql.Tx, orgID, supe
 	return nil
 }
 
-func invalidateSupersededDecisionInTraceTx(ctx context.Context, tx *sql.Tx, orgID uuid.UUID, agentID string, supersededID, newDecisionID uuid.UUID, validTo time.Time) error {
+// retireDecisionTx closes the decision and its open conflicts in the same
+// transaction. A revision does not pick a winner or supply a training label.
+func retireDecisionTx(ctx context.Context, tx *sql.Tx, orgID, supersededID, newDecisionID uuid.UUID, validTo time.Time) error {
 	if validTo.IsZero() {
 		validTo = time.Now().UTC()
 	}
@@ -210,8 +212,30 @@ func invalidateSupersededDecisionInTraceTx(ctx context.Context, tx *sql.Tx, orgI
 	if err != nil {
 		return fmt.Errorf("sqlite: close superseded decision: %w", err)
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("sqlite: count superseded decisions: %w", err)
+	}
+	if n == 0 {
 		return fmt.Errorf("sqlite: superseded decision %s not found (or already superseded): %w", supersededID, storage.ErrNotFound)
+	}
+	note := fmt.Sprintf("Auto-resolved: decision %s superseded by revision %s", supersededID, newDecisionID)
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE scored_conflicts
+		 SET status = 'resolved', resolved_by = 'system:revision', resolved_at = ?,
+		     resolution_note = ?, resolution_decision_id = ?
+		 WHERE org_id = ? AND status = 'open' AND (decision_a_id = ? OR decision_b_id = ?)`,
+		timeStr(time.Now().UTC()), note, uuidStr(newDecisionID),
+		uuidStr(orgID), uuidStr(supersededID), uuidStr(supersededID),
+	); err != nil {
+		return fmt.Errorf("sqlite: close superseded conflicts: %w", err)
+	}
+	return nil
+}
+
+func invalidateSupersededDecisionInTraceTx(ctx context.Context, tx *sql.Tx, orgID uuid.UUID, agentID string, supersededID, newDecisionID uuid.UUID, validTo time.Time) error {
+	if err := retireDecisionTx(ctx, tx, orgID, supersededID, newDecisionID, validTo); err != nil {
+		return err
 	}
 	if err := insertAuditTx(ctx, tx, storage.MutationAuditEntry{
 		OrgID:        orgID,
@@ -443,18 +467,20 @@ func createTraceInTx(ctx context.Context, tx *sql.Tx, p storage.CreateTraceParam
 		if err := insertDecisionSupersedesRowsTx(ctx, tx, p.OrgID, d.ID, []uuid.UUID{*d.SupersedesID}, d.SupersedesID, "supersedes"); err != nil {
 			return model.AgentRun{}, model.Decision{}, err
 		}
-		_, err = tx.ExecContext(ctx,
-			`UPDATE decisions SET valid_to = ? WHERE id = ? AND org_id = ? AND valid_to IS NULL`,
-			timeStr(d.ValidFrom), uuidStr(*d.SupersedesID), uuidStr(d.OrgID),
-		)
-		if err != nil {
-			return model.AgentRun{}, model.Decision{}, fmt.Errorf("sqlite: close superseded decision: %w", err)
+		if err := invalidateSupersededDecisionInTraceTx(ctx, tx, p.OrgID, p.AgentID, *d.SupersedesID, d.ID, d.ValidFrom); err != nil {
+			return model.AgentRun{}, model.Decision{}, err
 		}
 	}
 
 	// 6. Insert audit if provided.
 	if p.AuditEntry != nil {
-		if err := insertAuditTx(ctx, tx, *p.AuditEntry); err != nil {
+		audit := *p.AuditEntry
+		audit.ResourceID = d.ID.String()
+		audit.AfterData = map[string]any{
+			"run_id": run.ID, "decision_id": d.ID,
+			"event_count": len(p.Alternatives) + len(p.Evidence) + 1,
+		}
+		if err := insertAuditTx(ctx, tx, audit); err != nil {
 			return model.AgentRun{}, model.Decision{}, err
 		}
 	}
@@ -770,6 +796,7 @@ func (l *LiteDB) SearchDecisionsByText(ctx context.Context, orgID uuid.UUID, que
 		results = append(results, model.SearchResult{
 			Decision:        d,
 			SimilarityScore: relevance,
+			FullTextMatch:   true,
 		})
 	}
 	if err := rows.Err(); err != nil {

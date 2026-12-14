@@ -373,7 +373,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/ErrorResponse"
+                $ref: "#/components/schemas/APIError"
 
   /v1/agents/{agent_id}/stats:
     get:
@@ -538,7 +538,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/ErrorResponse"
+                $ref: "#/components/schemas/APIError"
 
   /v1/runs/{run_id}/complete:
     post:
@@ -1662,10 +1662,115 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/APIResponse_DecisionConflict"
+        "409":
+          description: Reviewed conflict or impact has changed. Refresh the preview and confirm again.
         "400":
           $ref: "#/components/responses/BadRequest"
         "404":
           $ref: "#/components/responses/NotFound"
+
+  /v1/conflicts/{id}/preview:
+    post:
+      operationId: previewResolution
+      tags: [Query]
+      summary: Preview additional conflicts affected by a reviewed write
+      description: |
+        Requires agent access to every affected pair. Choose a winner to preview
+        a cascade, or replace_both to preview a reconciliation. No writes.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                winning_decision_id: { type: string, format: uuid }
+                replace_both: { type: boolean }
+              oneOf:
+                - required: [winning_decision_id]
+                - required: [replace_both]
+                  properties:
+                    replace_both: { enum: [true] }
+      responses:
+        "200":
+          description: Version token and affected pairs excluding the requested conflict.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    required: [token, related]
+                    properties:
+                      token: { type: string }
+                      related:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/ReviewImpact"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          description: Cannot access every affected decision.
+        "409":
+          description: Conflict is no longer open or a decision is no longer active.
+
+  /v1/resolution-batches:
+    get:
+      operationId: listMyReviews
+      tags: [Query]
+      summary: Return the caller's latest 100 accessible reviews
+      responses:
+        "200":
+          description: Recent reviews in reverse chronological order.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ReviewRecord"
+
+  /v1/resolution-batches/{batch}/undo:
+    post:
+      operationId: undoReview
+      tags: [Query]
+      summary: Reopen unchanged members of your own batch
+      description: |
+        Requires agent access. Changed members are skipped. Reversing a
+        synthesis requires the complete unchanged batch and no later dependencies.
+      parameters:
+        - name: batch
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Number of conflicts reopened and skipped.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    required: [reopened, skipped]
+                    properties:
+                      reopened: { type: integer }
+                      skipped: { type: integer }
+        "403":
+          description: Access to a member was revoked.
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: Already undone, no unchanged members or a dependent synthesis.
 
   /v1/conflicts/{id}/adjudicate:
     post:
@@ -1699,6 +1804,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/APIResponse_DecisionConflict"
+        "409":
+          description: Reviewed conflict or impact has changed. Refresh the preview and confirm again.
         "400":
           $ref: "#/components/responses/BadRequest"
         "404":
@@ -2064,9 +2171,12 @@ paths:
     post:
       operationId: scorerEval
       tags: [Admin]
-      summary: Compute scorer precision from ground truth labels
+      summary: Compute scorer precision from adjudication labels
       description: |
-        Computes precision from ground truth labels on existing scored conflicts.
+        Reports precision overall and by current scoring method for labeled pairs.
+        Uses adjudication labels from conflict_labels. Blind gold labels are evaluated separately.
+        With no labels, total_labeled is zero, message explains the absence of data,
+        and by_scoring_method is omitted. A measured zero has a positive total_labeled.
         Precision = genuine / (genuine + related_not_contradicting + unrelated_false_positive).
         Requires `admin` role or higher.
       responses:
@@ -2418,7 +2528,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/ErrorResponse"
+                $ref: "#/components/schemas/APIError"
 
   # ── Usage ────────────────────────────────────────────────────────
   /v1/usage:
@@ -2902,6 +3012,13 @@ paths:
         new decisions, run completions, and other events within the
         authenticated agent's organization. Long-lived connection.
         Requires `reader` role or higher.
+        Conflict events include an event_id UUID. Resume with Last-Event-ID.
+        An expired or unknown cursor emits akashi_resync. Refresh cached data
+        and continue consuming the stream from its new checkpoint.
+      parameters:
+        - name: Last-Event-ID
+          in: header
+          schema: { type: string, format: uuid }
       responses:
         "200":
           description: SSE stream opened.
@@ -3250,6 +3367,20 @@ components:
         total:
           type: integer
 
+    ScorerMetrics:
+      type: object
+      required: [precision, true_positives, false_positives, total_labeled]
+      properties:
+        precision:
+          type: number
+          format: double
+        true_positives:
+          type: integer
+        false_positives:
+          type: integer
+        total_labeled:
+          type: integer
+
     ScorerEvalResponse:
       type: object
       required: [precision, true_positives, false_positives, total_labeled]
@@ -3263,6 +3394,11 @@ components:
           type: integer
         total_labeled:
           type: integer
+        by_scoring_method:
+          type: object
+          description: Metrics keyed by scoring method for methods with at least one label.
+          additionalProperties:
+            $ref: "#/components/schemas/ScorerMetrics"
         message:
           type: string
 
@@ -3300,6 +3436,9 @@ components:
             - NOT_FOUND
             - CONFLICT
             - COMPLETENESS_BELOW_THRESHOLD
+            - RATE_LIMITED
+            - NOT_IMPLEMENTED
+            - SERVICE_UNAVAILABLE
             - INTERNAL_ERROR
         message:
           type: string
@@ -4122,6 +4261,10 @@ components:
         - detected_at
         - status
       properties:
+        resolution_batch_id:
+          type: string
+          format: uuid
+          description: Receipt returned by a successful reviewed write.
         id:
           type: string
           format: uuid
@@ -4281,6 +4424,24 @@ components:
           properties:
             recommendation:
               $ref: "#/components/schemas/Recommendation"
+            reopens_resolution:
+              $ref: "#/components/schemas/PriorConflictResolution"
+
+    PriorConflictResolution:
+      type: object
+      description: Earlier resolution contradicted by this conflict, when both agents remain visible.
+      required: [id, decision_type, winning_decision_id, winning_agent, winning_outcome, losing_agent, losing_outcome, resolved_at]
+      properties:
+        id: { type: string, format: uuid }
+        decision_type: { type: string }
+        winning_decision_id: { type: string, format: uuid }
+        winning_agent: { type: string }
+        winning_outcome: { type: string }
+        losing_agent: { type: string }
+        losing_outcome: { type: string }
+        explanation: { type: string }
+        resolution_note: { type: string }
+        resolved_at: { type: string, format: date-time }
 
     Recommendation:
       type: object
@@ -4309,10 +4470,58 @@ components:
           maximum: 1
           description: Confidence in the recommendation (0.0–1.0).
 
+    ReviewInput:
+      type: object
+      description: |
+        Opt in to a reversible write for an open conflict. Existing independent
+        annotations are preserved. A cascade or replacement requires a matching
+        preview_token. Omitted cascade is disabled in reviewed writes.
+      properties:
+        active_ms:
+          type: integer
+          minimum: 0
+          maximum: 86400000
+        preview_token:
+          type: string
+    ReviewImpact:
+      type: object
+      required: [conflict_id, decision_a_id, decision_b_id, agent_a, agent_b, outcome_a, outcome_b]
+      properties:
+        conflict_id: { type: string, format: uuid }
+        decision_a_id: { type: string, format: uuid }
+        decision_b_id: { type: string, format: uuid }
+        agent_a: { type: string }
+        agent_b: { type: string }
+        outcome_a: { type: string }
+        outcome_b: { type: string }
+        question: { type: string }
+        winning_decision_id: { type: string, format: uuid }
+        similarity_a: { type: number }
+        similarity_b: { type: number }
+    ReviewRecord:
+      type: object
+      required: [id, conflict_id, mode, question, active_ms, resolution_ms, reviewed_at, count, changed, reopened, confirmed, synthesis]
+      properties:
+        id: { type: string, format: uuid }
+        conflict_id: { type: string, format: uuid }
+        mode: { type: string, enum: [single, cascade, replace, synthesis, dismiss] }
+        question: { type: string }
+        active_ms: { type: integer }
+        resolution_ms: { type: integer, format: int64 }
+        reviewed_at: { type: string, format: date-time }
+        undone_at: { type: string, format: date-time }
+        count: { type: integer }
+        changed: { type: integer }
+        reopened: { type: boolean }
+        confirmed: { type: boolean }
+        synthesis: { type: boolean }
+
     ConflictStatusUpdate:
       type: object
       required: [status]
       properties:
+        review:
+          $ref: "#/components/schemas/ReviewInput"
         status:
           type: string
           enum: [resolved, false_positive]
@@ -4324,6 +4533,14 @@ components:
             when status is false_positive.
         resolution_note:
           type: string
+        cascade:
+          type: boolean
+          default: true
+          description: |
+            For reviewed writes the default is false and true requires a preview token.
+            When a winner is declared, allow similar open conflicts in the same
+            group and project to inherit the result. Set false to skip similarity
+            matching. Explicit supersession still retires the selected decisions.
         winning_decision_id:
           type: string
           format: uuid
@@ -4386,6 +4603,8 @@ components:
       type: object
       required: [outcome]
       properties:
+        review:
+          $ref: "#/components/schemas/ReviewInput"
         outcome:
           type: string
           description: The adjudication outcome — what was decided to adjudicate the conflict.
@@ -4395,6 +4614,14 @@ components:
         decision_type:
           type: string
           description: Decision type for the adjudication trace. Defaults to "conflict_resolution", or "reconciliation" when multiple supersedes entries are supplied.
+        cascade:
+          type: boolean
+          default: true
+          description: |
+            For reviewed writes the default is false and true requires a preview token.
+            When a winner is declared, allow similar open conflicts in the same
+            group and project to inherit the result. Set false to skip similarity
+            matching. Explicit supersession still retires the selected decisions.
         winning_decision_id:
           type: string
           format: uuid

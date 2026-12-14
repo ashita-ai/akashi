@@ -214,13 +214,16 @@ cd ui
 npm ci
 npm test
 
-# End-to-end tests (requires a running Akashi server)
-npx playwright install   # first time only
+# Browser tests
+npx playwright install --only-shell chromium   # first time only
+npm run build
 npm run test:e2e
 ```
 
 Vitest runs component-level tests against the React SPA. Playwright tests exercise the
-full browser workflow against a live server. When adding new UI features, add at least a
+production bundle with mock API responses and the standalone review form.
+Playwright starts Vite preview locally. Set `PLAYWRIGHT_BASE_URL` to supply an
+existing test server. When adding new UI features, add at least a
 Vitest unit test for any non-trivial logic.
 
 ## Running fuzz tests

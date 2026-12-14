@@ -57,6 +57,10 @@ type SearchResult struct {
 	Decision        Decision `json:"decision"`
 	SimilarityScore float32  `json:"similarity_score"`
 	QdrantRank      int      `json:"qdrant_rank,omitempty"` // 1-based position in Qdrant's ANN results; 0 for text-fallback results.
+
+	// FullTextMatch marks results satisfying a database full-text predicate.
+	// ts_rank and BM25 are relative ranks with no semantic similarity floor.
+	FullTextMatch bool `json:"-"`
 }
 
 // TimelineBucket represents a single time period in the decision timeline summary.

@@ -173,11 +173,20 @@ func (db *DB) ListPendingSupersedesSuggestions(ctx context.Context, orgID uuid.U
 //   - soft-invalidates the superseded decision if still active (valid_to IS NULL),
 //   - queues a search_outbox delete and auto-resolves open conflicts on it.
 //
-// Returns ErrNotFound if no matching pending suggestion exists in orgID.
+// Returns ErrNotFound if no matching pending suggestion exists in orgID or
+// either decision is no longer current.
 func (db *DB) ConfirmSupersedesSuggestion(ctx context.Context, orgID, supersedingID, supersededID uuid.UUID) error {
 	return db.WithTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		// A suggestion may go stale between listing and confirmation. Lock both
+		// current decisions in a consistent order before promoting the link so
+		// a concurrent retraction cannot leave us retiring the only live side.
 		tag, err := tx.Exec(ctx,
-			`UPDATE decision_supersedes
+			`WITH current_pair AS (
+			     SELECT id FROM decisions
+			     WHERE org_id = $1 AND id IN ($2, $3) AND valid_to IS NULL
+			     ORDER BY id FOR UPDATE
+			 )
+			 UPDATE decision_supersedes
 			 SET relationship = 'supersedes',
 			     is_primary = FALSE,
 			     suggested_by = NULL,
@@ -186,7 +195,8 @@ func (db *DB) ConfirmSupersedesSuggestion(ctx context.Context, orgID, supersedin
 			 WHERE org_id = $1
 			   AND superseding_id = $2
 			   AND superseded_id = $3
-			   AND relationship = 'suggested'`,
+			   AND relationship = 'suggested'
+			   AND (SELECT count(*) FROM current_pair) = 2`,
 			orgID, supersedingID, supersededID,
 		)
 		if err != nil {
@@ -199,7 +209,7 @@ func (db *DB) ConfirmSupersedesSuggestion(ctx context.Context, orgID, supersedin
 		if _, err := tx.Exec(ctx,
 			`UPDATE decisions
 			 SET supersedes_id = $1
-			 WHERE id = $2 AND org_id = $3 AND supersedes_id IS NULL`,
+			 WHERE id = $2 AND org_id = $3 AND supersedes_id IS NULL AND valid_to IS NULL`,
 			supersededID, supersedingID, orgID,
 		); err != nil {
 			return fmt.Errorf("storage: set supersedes_id on confirm: %w", err)

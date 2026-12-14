@@ -59,8 +59,9 @@ func TestInsertScoredConflict_PersistsDisputedQuestion(t *testing.T) {
 		DisputedQuestion:  &question,
 	}
 
-	id, err := testDB.InsertScoredConflict(ctx, conflict)
+	id, inserted, err := testDB.UpsertScoredConflict(ctx, conflict)
 	require.NoError(t, err)
+	require.True(t, inserted)
 	require.NotEqual(t, uuid.Nil, id)
 
 	got := findConflictByID(t, ctx, id)
@@ -72,10 +73,17 @@ func TestInsertScoredConflict_PersistsDisputedQuestion(t *testing.T) {
 	// justification that no longer matches the stored verdict.
 	revised := "whether index creation belongs in startup or in a migration"
 	conflict.DisputedQuestion = &revised
-	_, err = testDB.InsertScoredConflict(ctx, conflict)
-	require.NoError(t, err)
+	firstDetected := got.DetectedAt
+	for _, group := range []*uuid.UUID{nil, got.GroupID} {
+		conflict.GroupID = group
+		replayID, inserted, err := testDB.UpsertScoredConflict(ctx, conflict)
+		require.NoError(t, err)
+		assert.False(t, inserted)
+		assert.Equal(t, id, replayID)
+	}
 
 	got = findConflictByID(t, ctx, id)
+	assert.Equal(t, firstDetected, got.DetectedAt, "re-scoring must not reset the review window")
 	require.NotNil(t, got.DisputedQuestion)
 	assert.Equal(t, revised, *got.DisputedQuestion, "re-score must update the disputed question")
 }

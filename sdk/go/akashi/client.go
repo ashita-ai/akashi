@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -529,10 +530,12 @@ type traceDecision struct {
 	Reasoning    *string            `json:"reasoning,omitempty"`
 	Alternatives []TraceAlternative `json:"alternatives,omitempty"`
 	Evidence     []TraceEvidence    `json:"evidence,omitempty"`
+	Bindings     []TraceBinding     `json:"bindings,omitempty"`
 }
 
 func buildTraceBody(agentID string, req TraceRequest) traceBody {
-	ctx := req.Context
+	// Project inference must not mutate a context reused by other traces.
+	ctx := maps.Clone(req.Context)
 	// Auto-detect project from git remote when not explicitly set.
 	// This prevents workspace/directory names from leaking as project names.
 	if ctx == nil || ctx["project"] == nil || ctx["project"] == "" {
@@ -554,6 +557,7 @@ func buildTraceBody(agentID string, req TraceRequest) traceBody {
 			Reasoning:    req.Reasoning,
 			Alternatives: req.Alternatives,
 			Evidence:     req.Evidence,
+			Bindings:     req.Bindings,
 		},
 		PrecedentRef:    req.PrecedentRef,
 		PrecedentReason: req.PrecedentReason,

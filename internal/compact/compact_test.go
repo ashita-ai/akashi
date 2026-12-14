@@ -528,6 +528,7 @@ func TestResolutionAndActionNeeded(t *testing.T) {
 func TestCheckResult(t *testing.T) {
 	idOverCited := uuid.New()
 	idHint := uuid.New()
+	recordedAt := time.Now().UTC()
 	resp := model.CheckResponse{
 		HasPrecedent:         true,
 		ConflictsUnavailable: true,
@@ -538,6 +539,10 @@ func TestCheckResult(t *testing.T) {
 		Conflicts: []model.DecisionConflict{
 			{ID: uuid.New(), DecisionAID: idOverCited, DecisionBID: idHint, Status: "open", Severity: strPtr("low")},
 		},
+		SupersedesSuggestions: []model.SupersedesSuggestion{{
+			SupersedingID: idHint, SupersededID: idOverCited,
+			SuggestedBy: "judge", Reason: "replacement", RecordedAt: recordedAt,
+		}},
 		PriorResolutions: []model.ConflictResolution{
 			{DecisionType: "arch", WinningDecisionID: idHint, WinningAgent: "b", WinningOutcome: "new"},
 		},
@@ -554,6 +559,12 @@ func TestCheckResult(t *testing.T) {
 	require.True(t, ok)
 	assert.Contains(t, summary, "Conflict data unavailable")
 	assert.Contains(t, summary, "1 prior conflict(s) for this decision type were formally resolved")
+
+	assert.Contains(t, summary, "1 supersedes_id suggestion")
+	assert.Equal(t, []map[string]any{{
+		"superseding_id": idHint.String(), "superseded_id": idOverCited.String(),
+		"suggested_by": "judge", "reason": "replacement", "recorded_at": recordedAt,
+	}}, out["supersedes_suggestions"])
 
 	// canSuggestPrecedent=false omits precedent_ref_hint.
 	outNoHint := compact.CheckResult(resp, false)

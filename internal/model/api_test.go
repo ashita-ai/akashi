@@ -30,6 +30,25 @@ func TestValidateTraceDecision_HappyPath(t *testing.T) {
 	assert.NoError(t, model.ValidateTraceDecision(d))
 }
 
+func TestValidateTraceDecision_Bindings(t *testing.T) {
+	valid := model.TraceBinding{Parameter: "cacheTTL", Value: "5m"}
+	for _, tc := range []struct {
+		name     string
+		bindings []model.TraceBinding
+		want     string
+	}{
+		{"missing value", []model.TraceBinding{{Parameter: "cacheTTL"}}, "value is required"},
+		{"duplicate key", []model.TraceBinding{valid, {Parameter: "cache_ttl", Value: "1h"}}, "bound twice"},
+		{"over limit", make([]model.TraceBinding, model.MaxBindingsPerDecision+1), "bindings count"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := model.ValidateTraceDecision(model.TraceDecision{Bindings: tc.bindings})
+			require.ErrorContains(t, err, tc.want)
+		})
+	}
+	require.NoError(t, model.ValidateTraceDecision(model.TraceDecision{Bindings: []model.TraceBinding{valid}}))
+}
+
 func TestValidateTraceDecision_DecisionTypeAtExactMax(t *testing.T) {
 	d := model.TraceDecision{
 		DecisionType: strings.Repeat("x", model.MaxDecisionTypeLen),

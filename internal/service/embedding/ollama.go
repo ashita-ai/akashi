@@ -111,6 +111,9 @@ func (p *OllamaProvider) Embed(ctx context.Context, text string) (pgvector.Vecto
 		return pgvector.Vector{}, fmt.Errorf("ollama: empty embedding returned")
 	}
 
+	if len(result.Embeddings) != 1 {
+		return pgvector.Vector{}, fmt.Errorf("ollama: expected 1 embedding, got %d", len(result.Embeddings))
+	}
 	return pgvector.NewVector(result.Embeddings[0]), nil
 }
 

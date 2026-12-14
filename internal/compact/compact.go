@@ -434,6 +434,23 @@ func CheckResult(resp model.CheckResponse, canSuggestPrecedent bool) map[string]
 		compactResolutions[i] = Resolution(r)
 	}
 
+	compactSuggestions := make([]map[string]any, len(resp.SupersedesSuggestions))
+	for i, sug := range resp.SupersedesSuggestions {
+		entry := map[string]any{
+			"superseding_id": sug.SupersedingID.String(),
+			"superseded_id":  sug.SupersededID.String(),
+			"suggested_by":   sug.SuggestedBy,
+			"recorded_at":    sug.RecordedAt,
+		}
+		if sug.Confidence != nil {
+			entry["confidence"] = *sug.Confidence
+		}
+		if sug.Reason != "" {
+			entry["reason"] = sug.Reason
+		}
+		compactSuggestions[i] = entry
+	}
+
 	summary := GenerateCheckSummary(resp.Decisions, resp.Conflicts)
 	if resp.ConflictsUnavailable {
 		summary += " ⚠ Conflict data unavailable due to a transient error — treat conflict list as incomplete."
@@ -442,14 +459,19 @@ func CheckResult(resp model.CheckResponse, canSuggestPrecedent bool) map[string]
 		summary += fmt.Sprintf(" %d prior conflict(s) for this decision type were formally resolved; winning approach(es) listed in prior_resolutions.", len(resp.PriorResolutions))
 	}
 
+	if len(resp.SupersedesSuggestions) > 0 {
+		summary += fmt.Sprintf(" %d supersedes_id suggestion(s) — re-trace with supersedes_id set to confirm, or ignore to dismiss.", len(resp.SupersedesSuggestions))
+	}
+
 	result := map[string]any{
-		"has_precedent":     resp.HasPrecedent,
-		"summary":           summary,
-		"action_needed":     ActionNeeded(resp.Conflicts) || resp.ConflictsUnavailable,
-		"relevant_count":    len(resp.Decisions),
-		"decisions":         compactDecs,
-		"conflicts":         compactConfs,
-		"prior_resolutions": compactResolutions,
+		"supersedes_suggestions": compactSuggestions,
+		"has_precedent":          resp.HasPrecedent,
+		"summary":                summary,
+		"action_needed":          ActionNeeded(resp.Conflicts) || resp.ConflictsUnavailable,
+		"relevant_count":         len(resp.Decisions),
+		"decisions":              compactDecs,
+		"conflicts":              compactConfs,
+		"prior_resolutions":      compactResolutions,
 	}
 
 	if resp.ConflictsUnavailable {

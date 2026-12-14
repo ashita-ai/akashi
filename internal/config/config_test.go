@@ -4,6 +4,8 @@ import (
 	"math"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestEnvIntValid(t *testing.T) {
@@ -804,6 +806,17 @@ func TestLoad_InvalidDurationEnvVar(t *testing.T) {
 	}
 	if !contains(err.Error(), "AKASHI_READ_TIMEOUT") {
 		t.Fatalf("error should mention the variable, got: %s", err.Error())
+	}
+}
+
+func TestLoadUnvalidated_RejectsNonFiniteConflictThreshold(t *testing.T) {
+	const key = "AKASHI_CONFLICT_SUPPRESSION_SAMPLE_RATE"
+	for _, value := range []string{"NaN", "+Inf", "-Inf"} {
+		t.Run(value, func(t *testing.T) {
+			t.Setenv(key, value)
+			_, err := LoadUnvalidated()
+			require.ErrorContains(t, err, key)
+		})
 	}
 }
 

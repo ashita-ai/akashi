@@ -577,3 +577,60 @@ func TestQueryDecisions_OffsetPastTotalReturnsTrueTotal(t *testing.T) {
 	assert.Empty(t, rows)
 	assert.Equal(t, 0, total)
 }
+
+func TestResolveConflictGroup_RejectsAmbiguousWinningAgent(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	require.NoError(t, db.EnsureDefaultOrg(ctx))
+	org := uuid.Nil
+	groupID := uuid.New()
+	_, err := db.RawDB().ExecContext(ctx,
+		`INSERT INTO conflict_groups (id, org_id, agent_a, agent_b, conflict_kind, decision_type)
+		 VALUES (?, ?, 'author', 'author', 'self_contradiction', 'test-type')`,
+		groupID.String(), org.String())
+	require.NoError(t, err)
+	a := createTestDecision(t, db, org, "author", "A")
+	b := createTestDecision(t, db, org, "author", "B")
+	id := insertConflict(t, db, org, a.ID, b.ID, map[string]string{
+		"group_id": groupID.String(), "agent_a": "author", "agent_b": "author", "kind": "self_contradiction",
+	})
+	affected, err := db.ResolveConflictGroup(ctx, groupID, org, "resolved", "admin", nil, strPtr("author"), strPtr("genuine"), storage.MutationAuditEntry{})
+	require.ErrorIs(t, err, storage.ErrAmbiguousWinningAgent)
+	assert.Zero(t, affected)
+	got, err := db.GetConflict(ctx, id, org)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	assert.Equal(t, "open", got.Status)
+	assert.Nil(t, got.WinningDecisionID)
+}
+
+func TestGetResolvedConflictsByType_UsesBothSidesAndActiveWinner(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	require.NoError(t, db.EnsureDefaultOrg(ctx))
+	winner := createTestDecision(t, db, uuid.Nil, "a", "redis")
+	loser := createTestDecision(t, db, uuid.Nil, "b", "memcached")
+	id := insertConflict(t, db, uuid.Nil, winner.ID, loser.ID, map[string]string{
+		"status": "resolved", "winning_decision_id": winner.ID.String(),
+		"decision_type_a": "architecture", "decision_type_b": "Infrastructure",
+	})
+	_, err := db.RawDB().ExecContext(ctx, "UPDATE scored_conflicts SET project_b = 'one' WHERE id = ? AND org_id = ?", id.String(), uuid.Nil.String())
+	require.NoError(t, err)
+	unrelated, err := db.GetResolvedConflictsByType(ctx, uuid.Nil, "architecture", "two", 10)
+	require.NoError(t, err)
+	assert.Empty(t, unrelated)
+	matches, err := db.GetResolvedConflictsByType(ctx, uuid.Nil, " infrastructure ", "one", 10)
+	require.NoError(t, err)
+	require.Len(t, matches, 1)
+	assert.Equal(t, "Infrastructure", matches[0].DecisionType)
+	assert.Equal(t, winner.ID, matches[0].WinningDecisionID)
+
+	_, _, err = db.CreateTraceTx(ctx, storage.CreateTraceParams{
+		OrgID: uuid.Nil, AgentID: "a",
+		Decision: model.Decision{DecisionType: "architecture", Outcome: "valkey", Confidence: 0.8, SupersedesID: &winner.ID},
+	})
+	require.NoError(t, err)
+	matches, err = db.GetResolvedConflictsByType(ctx, uuid.Nil, "architecture", "", 10)
+	require.NoError(t, err)
+	assert.Empty(t, matches, "retired winners should no longer be recommended")
+}

@@ -1,5 +1,9 @@
 import { defineConfig, devices } from "@playwright/test";
 
+// By default, exercise the production bundle on a private loopback port.
+// PLAYWRIGHT_BASE_URL lets a developer supply a running server instead.
+const previewURL = "http://127.0.0.1:42179";
+
 export default defineConfig({
   testDir: "./e2e",
   fullyParallel: true,
@@ -8,7 +12,7 @@ export default defineConfig({
   workers: process.env.CI ? 1 : undefined,
   reporter: process.env.CI ? "github" : "list",
   use: {
-    baseURL: process.env.PLAYWRIGHT_BASE_URL ?? "http://localhost:5173",
+    baseURL: process.env.PLAYWRIGHT_BASE_URL ?? previewURL,
     trace: "on-first-retry",
     screenshot: "only-on-failure",
   },
@@ -18,11 +22,8 @@ export default defineConfig({
       use: { ...devices["Desktop Chrome"] },
     },
   ],
-  // The Vite dev server is expected to be started externally (or by CI).
-  // To start it automatically for local dev, uncomment:
-  // webServer: {
-  //   command: "npm run dev",
-  //   url: "http://localhost:5173",
-  //   reuseExistingServer: !process.env.CI,
-  // },
+  webServer: process.env.PLAYWRIGHT_BASE_URL ? undefined : {
+    command: "npm run preview -- --host 127.0.0.1 --port 42179 --strictPort",
+    url: previewURL,
+  },
 });

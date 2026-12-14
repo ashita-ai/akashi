@@ -20,7 +20,7 @@ import (
 type autoResolveStore interface {
 	GetOrgsWithAutoResolution(ctx context.Context) ([]storage.OrgAutoResolveConfig, error)
 	AutoResolvableConflicts(ctx context.Context, orgID uuid.UUID, maxSeverity string, neverSeverities []string, afterDays int) ([]model.DecisionConflict, error)
-	UpdateConflictStatusWithAudit(ctx context.Context, id, orgID uuid.UUID, status, resolvedBy string, resolutionNote *string, winningDecisionID *uuid.UUID, resolutionLabel *string, audit storage.MutationAuditEntry) (string, error)
+	AutoResolveConflictWithAudit(ctx context.Context, orgID uuid.UUID, candidate model.DecisionConflict, note string, winner *uuid.UUID, audit storage.MutationAuditEntry) (bool, error)
 	GetAgentWinRates(ctx context.Context, orgID uuid.UUID, agentIDs []string, decisionType string) (map[string]storage.AgentWinRate, error)
 	GetRevisionDepth(ctx context.Context, id, orgID uuid.UUID) (int, error)
 }
@@ -102,18 +102,14 @@ func (s *Service) processOrg(ctx context.Context, org storage.OrgAutoResolveConf
 			},
 		}
 
-		// Auto-resolution is a policy/timeout decision, not a deliberate
-		// adjudication, so it must not write a ground-truth label (nil). These
-		// conflicts had their review window expire without human review and may
-		// include false positives; labeling them "genuine" would let the
-		// system's own resolutions inflate the scorer precision metric. The
-		// auto-resolution remains fully recorded in scored_conflicts and the
-		// mutation audit log.
-		_, err := s.db.UpdateConflictStatusWithAudit(ctx, c.ID, org.OrgID,
-			"resolved", "system:auto_resolve", &note, winner, nil, audit)
+		changed, err := s.db.AutoResolveConflictWithAudit(ctx, org.OrgID, c, note, winner, audit)
 		if err != nil {
 			s.logger.Warn("autoresolve: resolve failed",
 				"conflict_id", c.ID, "org_id", org.OrgID, "error", err)
+			continue
+		}
+		if !changed {
+			skipped++
 			continue
 		}
 		resolved++

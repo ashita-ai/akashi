@@ -52,6 +52,7 @@ func main() {
         Outcome:      "chose gpt-4o for summarization",
         Confidence:   0.85,
         Reasoning:    &reasoning,
+        Bindings:     []akashi.TraceBinding{{Parameter: "summary.model", Value: "gpt-4o"}},
         Alternatives: []akashi.TraceAlternative{
             {Label: "gpt-4o"},
             {Label: "claude-3-haiku"},

@@ -308,31 +308,58 @@ func (h *Handlers) HandleSubscribe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	ctx := r.Context()
+	orgID := OrgIDFromContext(ctx)
+	allow := h.sseEventFilter(ctx, ClaimsFromContext(ctx))
+	replay := conflictReplay{db: h.broker.db, orgID: orgID, allow: allow}
+	checkpoint, err := replay.start(ctx, r.Header.Get("Last-Event-ID"))
+	if err != nil {
+		h.writeInternalError(w, r, "failed to initialize conflict stream", err)
+		return
+	}
+
+	// Register before catch-up. An event racing registration is in either
+	// the journal or both paths. The replay position removes the overlap.
+	ch := h.broker.SubscribeWithFilter(orgID, allow)
+	defer h.broker.Unsubscribe(ch)
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	w.WriteHeader(http.StatusOK)
-	flusher.Flush()
-
-	// Disable the server's WriteTimeout for this long-lived connection.
-	// Without this, idle SSE connections are killed after WriteTimeout (default 30s).
 	rc := http.NewResponseController(w)
 	_ = rc.SetWriteDeadline(time.Time{})
 
-	orgID := OrgIDFromContext(r.Context())
-	claims := ClaimsFromContext(r.Context())
-	ch := h.broker.SubscribeWithFilter(orgID, h.sseEventFilter(r.Context(), claims))
-	defer h.broker.Unsubscribe(ch)
+	if len(checkpoint) > 0 {
+		if _, err := w.Write(checkpoint); err != nil { //nolint:gosec // G705: SSE checkpoint contains a server-generated UUID and static text.
+			return
+		}
+	}
+	drain := func() bool {
+		if err := replay.drain(ctx, w); err != nil {
+			if ctx.Err() == nil {
+				h.logger.Warn("conflict replay failed", "org_id", orgID, "error", err)
+			}
+			return false
+		}
+		flusher.Flush()
+		return true
+	}
+	if !drain() {
+		return
+	}
 
 	keepalive := time.NewTicker(15 * time.Second)
 	defer keepalive.Stop()
 
-	ctx := r.Context()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-keepalive.C:
+			if !drain() {
+				return
+			}
 			if _, err := w.Write([]byte(":keepalive\n\n")); err != nil {
 				return
 			}
@@ -340,6 +367,12 @@ func (h *Handlers) HandleSubscribe(w http.ResponseWriter, r *http.Request) {
 		case event, ok := <-ch:
 			if !ok {
 				return
+			}
+			if h.broker.db != nil && parseSSEEvent(event).Channel == storage.ChannelConflicts {
+				if !drain() {
+					return
+				}
+				continue
 			}
 			if _, err := w.Write(event); err != nil {
 				return

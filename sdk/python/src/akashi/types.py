@@ -232,6 +232,13 @@ class SubscriptionEvent(BaseModel):
 # --- Request types ---
 
 
+class TraceBinding(BaseModel):
+    """A declared parameter value for exact conflict detection."""
+
+    parameter: str
+    value: str
+
+
 class TraceRequest(BaseModel):
     """Request body for recording a decision."""
 
@@ -241,6 +248,7 @@ class TraceRequest(BaseModel):
     reasoning: str | None = None
     alternatives: list[TraceAlternative] = Field(default_factory=list)
     evidence: list[TraceEvidence] = Field(default_factory=list)
+    bindings: list[TraceBinding] = Field(default_factory=list)
     precedent_ref: UUID | None = None
     precedent_reason: str | None = None
     supersedes_id: UUID | None = None
@@ -283,6 +291,8 @@ class TraceEvidence(BaseModel):
 
 class TimeRange(BaseModel):
     """Time range for query filters."""
+
+    model_config = {"populate_by_name": True}
 
     from_: datetime | None = Field(default=None, alias="from")
     to: datetime | None = None
@@ -579,6 +589,7 @@ class ConflictStatusUpdate(BaseModel):
     resolution_note: str | None = None
     winning_decision_id: UUID | None = None
     false_positive_label: str | None = None
+    cascade: bool | None = None  # False applies the winner only to this conflict.
 
 
 class ConflictResolutionNoteUpdate(BaseModel):
@@ -591,6 +602,7 @@ class AdjudicateConflictRequest(BaseModel):
     decision_type: str | None = None
     winning_decision_id: UUID | None = None
     supersedes: list[UUID] = Field(default_factory=list)
+    cascade: bool | None = None  # False applies the winner only to this conflict.
 
 
 class ResolveConflictGroupRequest(BaseModel):
@@ -998,9 +1010,13 @@ class ListConflictLabelsResponse(BaseModel):
     counts: ConflictLabelCounts = Field(default_factory=ConflictLabelCounts)
 
 
-class ScorerEvalResponse(BaseModel):
+class ScorerMetrics(BaseModel):
     precision: float = 0.0
     true_positives: int = 0
     false_positives: int = 0
     total_labeled: int = 0
+
+
+class ScorerEvalResponse(ScorerMetrics):
+    by_scoring_method: dict[str, ScorerMetrics] = Field(default_factory=dict)
     message: str = ""

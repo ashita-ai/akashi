@@ -79,8 +79,8 @@ async function throwOnError(res: Response): Promise<void> {
   }
   throw new ApiError(
     res.status,
-    apiError?.error.code ?? "UNKNOWN",
-    apiError?.error.message ?? `Request failed with status ${res.status}`,
+    apiError?.error?.code ?? "UNKNOWN",
+    apiError?.error?.message ?? `Request failed with status ${res.status}`,
   );
 }
 
@@ -383,9 +383,11 @@ export async function getConflictDetail(id: string): Promise<ConflictDetail> {
 export async function patchConflict(
   id: string,
   body: {
+    review?: ReviewInput;
     status: string;
     resolution_note?: string;
     winning_decision_id?: string;
+    cascade?: boolean;
     false_positive_label?: FalsePositiveLabel;
   },
 ): Promise<DecisionConflict> {
@@ -418,10 +420,12 @@ export async function resolveConflictGroup(
 export async function adjudicateConflict(
   id: string,
   body: {
+    review?: ReviewInput;
     outcome: string;
     reasoning?: string;
     decision_type?: string;
     winning_decision_id?: string;
+    cascade?: boolean;
     supersedes?: string[];
   },
 ): Promise<DecisionConflict> {
@@ -549,3 +553,58 @@ export { ApiError };
 // setTokenProvider kept for compatibility but is no longer used — token is
 // read directly from localStorage in request().
 export function setTokenProvider(_provider: () => string | null): void {}
+
+export interface ReviewInput {
+  active_ms: number;
+  preview_token?: string;
+}
+
+export interface ResolutionPreview {
+  token: string;
+  related: Array<{
+    conflict_id: string;
+    decision_a_id: string;
+    decision_b_id: string;
+    agent_a: string;
+    agent_b: string;
+    outcome_a: string;
+    outcome_b: string;
+    question?: string;
+    winning_decision_id?: string;
+    similarity_a?: number;
+    similarity_b?: number;
+  }>;
+}
+
+export interface ReviewRecord {
+  question: string;
+  resolution_ms: number;
+  id: string;
+  mode: "single" | "cascade" | "replace" | "synthesis" | "dismiss";
+  conflict_id: string;
+  active_ms: number;
+  reviewed_at: string;
+  undone_at?: string;
+  count: number;
+  changed: number;
+  reopened: boolean;
+  confirmed: boolean;
+  synthesis: boolean;
+}
+
+export function previewResolution(id: string, winner?: string) {
+  return request<ResolutionPreview>(`/v1/conflicts/${id}/preview`, {
+    method: "POST",
+    body: JSON.stringify(winner ? { winning_decision_id: winner } : { replace_both: true }),
+  });
+}
+
+export function reviewHistory() {
+  return request<ReviewRecord[]>("/v1/resolution-batches");
+}
+
+export function undoReview(batch: string) {
+  return request<{ reopened: number; skipped: number }>(`/v1/resolution-batches/${batch}/undo`, {
+    method: "POST",
+  });
+}

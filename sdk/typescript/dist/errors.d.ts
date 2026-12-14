@@ -7,6 +7,10 @@ export declare class AkashiError extends Error {
 export declare class AuthenticationError extends AkashiError {
     constructor(message?: string);
 }
+/** Raised when the JWT token has expired and could not be refreshed. */
+export declare class TokenExpiredError extends AuthenticationError {
+    constructor(message?: string);
+}
 /** Raised when the agent lacks permission (403). */
 export declare class AuthorizationError extends AkashiError {
     constructor(message?: string);

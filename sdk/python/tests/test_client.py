@@ -10,6 +10,7 @@ import httpx
 import pytest
 import respx
 
+from akashi import AdjudicateConflictRequest, ConflictStatusUpdate, ScorerMetrics, TimeRange, TraceBinding
 from akashi.client import AkashiClient, AkashiSyncClient, _handle_response, _USER_AGENT
 from akashi.exceptions import (
     AuthenticationError,
@@ -210,6 +211,7 @@ class TestTrace:
             assert data["agent_id"] == "test-agent"
             assert data["decision"]["decision_type"] == "model_selection"
             assert data["decision"]["outcome"] == "chose GPT-4"
+            assert data["decision"]["bindings"] == [{"parameter": "summary.model", "value": "gpt-4"}]
             return httpx.Response(
                 201,
                 json={
@@ -230,6 +232,7 @@ class TestTrace:
                     outcome="chose GPT-4",
                     confidence=0.9,
                     reasoning="high confidence from prior data",
+                    bindings=[TraceBinding(parameter="summary.model", value="gpt-4")],
                 )
             )
 
@@ -432,6 +435,34 @@ class TestQuery:
 
         assert isinstance(resp, QueryResponse)
         assert resp.total == 0
+
+    @respx.mock
+    def test_query_serializes_run_and_time_filters(self) -> None:
+        _mock_auth(respx)
+        current = respx.post(f"{BASE_URL}/v1/query").respond(200, json={"data": []})
+        historical = respx.post(f"{BASE_URL}/v1/query/temporal").respond(200, json={"data": {"decisions": []}})
+        start = datetime(2025, 1, 1, tzinfo=timezone.utc)
+        filters = QueryFilters(run_id=uuid.UUID(RUN_ID), time_range=TimeRange(from_=start))
+        with _make_client() as client:
+            client.query(filters)
+            client.temporal_query(as_of=start, filters=filters)
+        for route in (current, historical):
+            assert json.loads(route.calls[0].request.content)["filters"] == {
+                "run_id": RUN_ID,
+                "time_range": {"from": "2025-01-01T00:00:00Z"},
+            }
+
+
+@respx.mock
+def test_scorer_eval_preserves_zero_precision() -> None:
+    _mock_auth(respx)
+    metrics = {"precision": 0, "true_positives": 0, "false_positives": 1, "total_labeled": 1}
+    respx.post(f"{BASE_URL}/v1/admin/scorer-eval").respond(
+        200, json={"data": {**metrics, "by_scoring_method": {"binding_v1": metrics}}}
+    )
+    with _make_client() as client:
+        result = client.scorer_eval()
+    assert result.by_scoring_method == {"binding_v1": ScorerMetrics(**metrics)}
 
 
 class TestSearch:
@@ -694,6 +725,38 @@ class TestDeleteGrant:
 
         with _make_client() as client:
             client.delete_grant(grant_id)
+
+
+class TestConflictResolution:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("use_async", [True, False])
+    @respx.mock
+    async def test_sends_winner_supersedes_and_cascade(self, use_async: bool) -> None:
+        _mock_auth(respx)
+        conflict = _conflict_json()
+        conflict_id = uuid.UUID(conflict["id"])
+        winner = uuid.UUID(conflict["decision_a_id"])
+        loser = uuid.UUID(conflict["decision_b_id"])
+        endpoint = f"{BASE_URL}/v1/conflicts/{conflict_id}"
+        patch = respx.patch(endpoint).respond(200, json={"data": conflict})
+        adjudicate = respx.post(endpoint + "/adjudicate").respond(200, json={"data": conflict})
+        update = ConflictStatusUpdate(status="resolved", winning_decision_id=winner, cascade=False)
+        request = AdjudicateConflictRequest(
+            outcome="Retain A", winning_decision_id=winner, supersedes=[loser], cascade=False
+        )
+        if use_async:
+            async with _make_async_client() as client:
+                await client.patch_conflict(conflict_id, update)
+                await client.adjudicate_conflict(conflict_id, request)
+        else:
+            with _make_client() as sync_client:
+                sync_client.patch_conflict(conflict_id, update)
+                sync_client.adjudicate_conflict(conflict_id, request)
+        for route in [patch, adjudicate]:
+            body = json.loads(route.calls.last.request.content)
+            assert body["winning_decision_id"] == str(winner)
+            assert body["cascade"] is False
+        assert json.loads(adjudicate.calls.last.request.content)["supersedes"] == [str(loser)]
 
 
 class TestListConflicts:

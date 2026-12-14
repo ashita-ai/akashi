@@ -114,6 +114,7 @@ claude mcp add --transport http --scope user akashi http://localhost:8080/mcp \
 | [Configuration](docs/configuration.md) | Every environment variable |
 | [Conflict Detection](docs/conflicts.md) | Scoring, LLM validation, resolution |
 | [Detector Internals](docs/conflict-detection.md) | Operating point, judge models, evaluation, rejected alternatives |
+| [Conflict Quality Plan](docs/quality-plan.md) | How to measure missed conflicts, reviewer effort and resolution quality |
 | [Quality Scoring](docs/quality-scoring.md) | Completeness scores and anti-gaming |
 | [GDPR Erasure](docs/erasure.md) | Tombstone erasure for right-to-be-forgotten |
 | [IDE Hooks](docs/hooks.md) | Claude Code and Cursor integration |

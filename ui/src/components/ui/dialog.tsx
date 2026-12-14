@@ -38,7 +38,7 @@ const DialogContent = forwardRef<
       )}
       {...props}
     >
-      <div className="overflow-y-auto flex-1 min-h-0 p-6 gap-4 flex flex-col">
+      <div className="overflow-y-auto flex-1 min-h-0 px-6 pt-6 scroll-pb-28 gap-4 flex flex-col [&>*]:shrink-0">
         {children}
       </div>
       <DialogPrimitive.Close className="absolute right-4 top-4 rounded-sm opacity-70 ring-offset-background transition-opacity hover:opacity-100 focus:outline-none focus:ring-2 focus:ring-ring focus:ring-offset-2 disabled:pointer-events-none data-[state=open]:bg-accent data-[state=open]:text-muted-foreground">
@@ -66,7 +66,7 @@ function DialogFooter({ className, ...props }: HTMLAttributes<HTMLDivElement>) {
   return (
     <div
       className={cn(
-        "flex flex-col-reverse sm:flex-row sm:justify-end sm:space-x-2 sticky bottom-0 bg-background pt-4 -mx-6 -mb-6 px-6 pb-6 border-t border-border",
+        "flex flex-wrap justify-end gap-2 sticky bottom-0 bg-background -mx-6 px-6 py-4 border-t border-border",
         className,
       )}
       {...props}

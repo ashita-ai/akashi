@@ -48,8 +48,8 @@ services:
       QDRANT_API_KEY: ${QDRANT_API_KEY:-}
       QDRANT_COLLECTION: ${QDRANT_COLLECTION:-akashi_decisions}
 
-      # Optional — embeddings. Without a provider, semantic search and conflict
-      # detection are disabled (text search still works).
+      # Embeddings enable semantic search and similarity-based conflict detection.
+      # Text search and explicit parameter bindings work without an embedding provider.
       AKASHI_EMBEDDING_PROVIDER: ${AKASHI_EMBEDDING_PROVIDER:-auto}
       AKASHI_EMBEDDING_DIMENSIONS: ${AKASHI_EMBEDDING_DIMENSIONS:-1024}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
@@ -57,18 +57,12 @@ services:
       OLLAMA_URL: ${OLLAMA_URL:-}
       OLLAMA_MODEL: ${OLLAMA_MODEL:-mxbai-embed-large}
 
-      # Optional — LLM conflict validation. The judge is the only component that
-      # discriminates (scorer features are label-noise: significance AUC 0.500).
-      # Corpus-projected precision by judge, per ADR-017: gpt-4o-mini 8.1%,
-      # gpt-4o 26.9%, gpt-4.1 28.7%, gpt-5 41.5%. Leaving the default in place
-      # means a 726-pair review queue on a corpus of this size.
+      # Optional conflict validation. An Ollama model takes precedence over OpenAI.
       AKASHI_CONFLICT_LLM_MODEL: ${AKASHI_CONFLICT_LLM_MODEL:-}
       AKASHI_CONFLICT_OPENAI_MODEL: ${AKASHI_CONFLICT_OPENAI_MODEL:-gpt-4o-mini}
       # Optional stage-1 screening model for ADR-017's two-stage cascade (empty = disabled).
       AKASHI_CONFLICT_SCREEN_MODEL: ${AKASHI_CONFLICT_SCREEN_MODEL:-}
-      # Reasoning models need far more than the 15s default: a gpt-5 run at 15s
-      # failed 159 of 200 calls, and validation timeout is fail-safe — it presents
-      # as a silent drop in detections, not an error. Change both together.
+      # Increase this timeout when using slower OpenAI reasoning models.
       AKASHI_CONFLICT_LLM_TIMEOUT: ${AKASHI_CONFLICT_LLM_TIMEOUT:-15s}
       # Max allowed |valid_from_a - valid_from_b| for pre-LLM conflict candidate pairs
       # per ADR-017 Decision 5 (0 = disabled; e.g. 72h).
