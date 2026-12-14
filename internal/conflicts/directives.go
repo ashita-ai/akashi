@@ -10,24 +10,34 @@ import (
 // can reverse the instruction without materially changing the embedding.
 // Its subject includes qualifiers, so "enable A" cannot oppose "disable B".
 type directive struct {
-	subject  string
-	action   string
-	negative bool
-	setting  *setting
+	subject   string
+	action    string
+	negative  bool
+	recurring bool
+	setting   *setting
 }
 
 type setting struct {
 	key, dimension string
-	// Inclusive endpoints. A missing endpoint is unbounded.
+	literal        string // set only for identifier assignments such as DB_DRIVER=postgres
+	// A missing endpoint is unbounded.
 	minimum, maximum *big.Rat
+	exclusive        bool // true only for a strict one-sided bound
 }
 
 // Only explicit assignments or one-sided constraints are comparable. Do not
 // infer a setting from arbitrary numbers in a decision or its rationale.
-var scalarSetting = regexp.MustCompile(`^(at least |at most )?([0-9]{1,16}(?:\.[0-9]{1,6})?) ?(%|ms|s|m|h|milliseconds?|seconds?|minutes?|hours?|days?)?( per [a-z][a-z-]*)?( minimum| maximum)?$`)
+var symbolicBound = regexp.MustCompile(`^([a-z_][a-z0-9_.-]*) *(<=|>=|<|>) *(.+)$`)
+var namedAssignment = regexp.MustCompile(`^([a-z_][a-z0-9_.-]*) *= *([a-z_][a-z0-9_.-]*)$`)
+var scalarSetting = regexp.MustCompile(`^(at least |at most |more than |less than )?([0-9]{1,16}(?:\.[0-9]{1,6})?) ?(%|ms|s|m|h|milliseconds?|seconds?|minutes?|hours?|days?|weeks?)?( per [a-z][a-z-]*(?: [a-z][a-z-]*){0,2}?)?( minimum| maximum)?$`)
 
 func parseSetting(text string) *setting {
 	body := strings.TrimPrefix(strings.TrimPrefix(text, "set "), "configure ")
+	// Restrict symbolic bounds to identifiers. A condition such as
+	// "if queue > 5, ..." is not an assignment to the queue.
+	if m := symbolicBound.FindStringSubmatch(body); m != nil {
+		return numericSetting(m[1], m[3], m[2])
+	}
 	var key, value string
 	for _, sep := range []string{"=", " must be ", " should be ", " is ", " to ", " for "} {
 		if sep == " to " && body == text {
@@ -45,16 +55,29 @@ func parseSetting(text string) *setting {
 		return nil
 	}
 	key = strings.TrimPrefix(key, "the ")
+	if strings.HasPrefix(key, "keep ") {
+		key = "retain " + strings.TrimPrefix(key, "keep ")
+	}
 	switch value {
 	case "on", "true", "enabled":
 		one := big.NewRat(1, 1)
-		return &setting{key, "boolean", one, one}
+		return &setting{key: key, dimension: "boolean", minimum: one, maximum: one}
 	case "off", "false", "disabled":
 		zero := big.NewRat(0, 1)
-		return &setting{key, "boolean", zero, zero}
+		return &setting{key: key, dimension: "boolean", minimum: zero, maximum: zero}
 	}
+	// Only '=' between two identifiers can select a named value.
+	// "the service is running" is a report, not a configuration choice.
+	if m := namedAssignment.FindStringSubmatch(body); m != nil {
+		return &setting{key: m[1], dimension: "name", literal: m[2]}
+	}
+	return numericSetting(key, value, "")
+}
+
+func numericSetting(key, value, op string) *setting {
 	match := scalarSetting.FindStringSubmatch(value)
-	if match == nil || (match[1] != "" && match[5] != "") {
+	if match == nil || (match[1] != "" && match[5] != "") ||
+		(op != "" && (match[1] != "" || match[5] != "")) {
 		return nil
 	}
 	number, unit := match[2], match[3]
@@ -68,11 +91,15 @@ func parseSetting(text string) *setting {
 		n.Mul(n, big.NewRat(millis, 1))
 		unit = "duration"
 	}
-	result := &setting{key + match[4], unit, n, n}
+	result := &setting{key: key + match[4], dimension: unit, minimum: n, maximum: n}
 	switch {
-	case match[1] == "at least " || match[5] == " minimum":
+	case op == ">" || match[1] == "more than ":
+		result.maximum, result.exclusive = nil, true
+	case op == "<" || match[1] == "less than ":
+		result.minimum, result.exclusive = nil, true
+	case op == ">=" || match[1] == "at least " || match[5] == " minimum":
 		result.maximum = nil
-	case match[1] == "at most " || match[5] == " maximum":
+	case op == "<=" || match[1] == "at most " || match[5] == " maximum":
 		result.minimum = nil
 	}
 	return result
@@ -88,6 +115,8 @@ func durationMillis(unit string) int64 {
 		return 60 * 1000
 	case "h", "hour", "hours":
 		return 60 * 60 * 1000
+	case "week", "weeks":
+		return 7 * 24 * 60 * 60 * 1000
 	case "day", "days":
 		return 24 * 60 * 60 * 1000
 	default:
@@ -99,8 +128,18 @@ func disjointSettings(x, y *setting) bool {
 	if x.key != y.key || x.dimension != y.dimension {
 		return false
 	}
-	return x.maximum != nil && y.minimum != nil && x.maximum.Cmp(y.minimum) < 0 ||
-		y.maximum != nil && x.minimum != nil && y.maximum.Cmp(x.minimum) < 0
+	if x.dimension == "name" {
+		return x.literal != y.literal
+	}
+	// Touching intervals overlap only if both admit the shared endpoint.
+	before := func(a, b *setting) bool {
+		if a.maximum == nil || b.minimum == nil {
+			return false
+		}
+		cmp := a.maximum.Cmp(b.minimum)
+		return cmp < 0 || cmp == 0 && (a.exclusive || b.exclusive)
+	}
+	return before(x, y) || before(y, x)
 }
 
 func normalizeInstruction(raw string) string {
@@ -120,12 +159,18 @@ func parseDirective(text string) directive {
 		d.negative = true
 	}
 	for _, modal := range []string{"must", "should"} {
+		if before, after, ok := strings.Cut(head, " "+modal+" always "); ok && !strings.HasPrefix(after, "not ") {
+			d.subject = before + " " + modal + " " + after
+		}
 		for _, negation := range []string{" not ", " never ", "n't ", "n’t "} {
 			if before, after, ok := strings.Cut(head, " "+modal+negation); ok && !strings.HasPrefix(after, "only ") {
 				d.subject = before + " " + modal + " " + after
 				d.negative = true
 			}
 		}
+	}
+	if d.negative || strings.HasPrefix(head, "always ") {
+		d.subject, d.recurring = recurringSubject(d.subject)
 	}
 	if !d.negative {
 		d.setting = parseSetting(d.subject)
@@ -135,14 +180,38 @@ func parseDirective(text string) directive {
 	case "enable", "disable":
 		d.action = "enable"
 		d.negative = d.negative != (verb == "disable")
-	case "allow", "deny", "permit", "forbid":
+	case "allow", "deny", "permit", "forbid", "prohibit", "disallow":
 		d.action = "allow"
-		d.negative = d.negative != (verb == "deny" || verb == "forbid")
+		d.negative = d.negative != (verb != "allow" && verb != "permit")
 	}
 	if d.action != "" {
 		d.subject = object
 	}
 	return d
+}
+
+// Normalize frequency only for an explicit rule about a lifecycle event.
+// "Never do X on every build" does not oppose an occasional/manual X.
+// Keep any qualifier that could limit where or when the rule applies.
+var recurringEvent = regexp.MustCompile(` (on|at|after|before) (?:every |each )?(startup|shutdown|boot|restart|build|deploy|deployment|login|logout|commit|merge|release|save|launch|request)\b`)
+var expansion = regexp.MustCompile(`^ \(not (?:just|only) (?:at|on|before|after|during) [a-z -]+\)(?: to (?:avoid|ensure|prevent|keep|reduce|improve|backfill|support) [a-z -]+)?$`)
+var limitingClause = regexp.MustCompile(`\b(if|unless|except|when|while|only|during|before|after|in|for|from|until|without)\b`)
+
+func recurringSubject(subject string) (string, bool) {
+	loc := recurringEvent.FindStringSubmatchIndex(subject)
+	if loc == nil {
+		return subject, false
+	}
+	tail := subject[loc[1]:]
+	if tail != "" {
+		// A parenthetical that explicitly broadens the rule is not a
+		// condition. Do not drop arbitrary parentheticals or recipients.
+		_, purpose, _ := strings.Cut(tail, ")")
+		if !expansion.MatchString(tail) || limitingClause.MatchString(purpose) {
+			return subject, true
+		}
+	}
+	return subject[:loc[0]] + " " + subject[loc[2]:loc[3]] + " " + subject[loc[4]:loc[5]], true
 }
 
 // compareDirectives distinguishes a definite contradiction, an agreement
@@ -158,7 +227,7 @@ func compareDirectives(a, b directive) (opposed, known bool) {
 		return a.negative != b.negative, true
 	}
 	// Both are explicit toggles or access rules with different targets.
-	return false, a.action != ""
+	return false, a.action != "" || a.recurring || b.recurring
 }
 
 // explicitlyOppose is deliberately limited to whole instructions. A partial
@@ -215,10 +284,11 @@ func prohibitionKey(text string) string {
 func instructionEnvironment(text string) string {
 	words := strings.Fields(text)
 	for i, word := range words {
-		if i > 0 && words[i-1] != "in" && words[i-1] != "for" && words[i-1] != "on" {
+		label := i+1 < len(words) && strings.TrimRight(words[i+1], ",:") == "environment"
+		if !label && i > 0 && words[i-1] != "in" && words[i-1] != "for" && words[i-1] != "on" && words[i-1] != "to" {
 			continue
 		}
-		if i == 0 && !strings.HasSuffix(word, ":") {
+		if !label && i == 0 && !strings.HasSuffix(word, ":") {
 			continue
 		}
 		switch strings.TrimRight(word, ",:") {
@@ -228,6 +298,8 @@ func instructionEnvironment(text string) string {
 			return "staging"
 		case "dev", "development":
 			return "development"
+		case "demo", "preview":
+			return strings.TrimRight(word, ",:")
 		case "test", "testing":
 			return "test"
 		}

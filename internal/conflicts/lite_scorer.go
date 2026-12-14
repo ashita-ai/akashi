@@ -290,12 +290,14 @@ func meetsLiteThreshold(topicSim, outcomeDivergence float32) bool {
 }
 
 type liteClaim struct {
+	schedule                       string
 	text, environment, prohibition string
 	directive                      directive
 	words                          map[string]bool
 }
 
 type liteOutcome struct {
+	review       *liteReview
 	claims       []liteClaim
 	texts, words map[string]bool
 }
@@ -312,10 +314,17 @@ func prepareLiteOutcome(claims []string, outcome string) liteOutcome {
 		if text == "" || out.texts[text] {
 			continue
 		}
+		if len(out.claims) == 0 {
+			out.review = parseLiteReview(text)
+		}
 		out.texts[text] = true
 		claim := liteClaim{text: text, directive: parseDirective(text), environment: instructionEnvironment(text)}
-		if len(raw) >= 20 {
+		// Shared vocabulary alone is especially misleading for questions
+		// and independently conditioned instructions. Keep exact checks.
+		if len(raw) >= 20 && !strings.HasSuffix(text, "?") &&
+			!strings.HasPrefix(text, "if ") && !strings.HasPrefix(text, "when ") && !strings.HasPrefix(text, "unless ") {
 			claim.words = uniqueWords(text)
+			claim.schedule = weeklySchedule(claim.words)
 			claim.prohibition = prohibitionKey(text)
 		}
 		out.claims = append(out.claims, claim)
@@ -334,14 +343,21 @@ func scoreLiteOutcomes(a, b liteOutcome) (topicSim, outcomeDivergence float32, e
 	if len(a.claims) == 0 || len(b.claims) == 0 {
 		return 0, 0, ""
 	}
+	// Shared findings are agreement, even if they were reordered.
+	if !a.texts[b.claims[0].text] && !b.texts[a.claims[0].text] {
+		if reason := compareLiteReviews(a.review, b.review); reason != "" {
+			return 1, 1, reason
+		}
+	}
 	topicSim = jaccardSimilarity(a.words, b.words)
 
 	// Index exact comparisons by subject so many short commands do not
 	// introduce a quadratic scan. Only substantial claims need fuzzy matching.
-	bySubject := make(map[string][]liteClaim)
-	bySetting := make(map[string][]liteClaim)
-	var longer []liteClaim
-	for _, cb := range b.claims {
+	bySubject := make(map[string][]*liteClaim)
+	bySetting := make(map[string][]*liteClaim)
+	var longer []*liteClaim
+	for i := range b.claims {
+		cb := &b.claims[i]
 		// Cancel identical claims before pairing any additional details.
 		if a.texts[cb.text] {
 			continue
@@ -355,6 +371,12 @@ func scoreLiteOutcomes(a, b liteOutcome) (topicSim, outcomeDivergence float32, e
 		if cb.words != nil {
 			longer = append(longer, cb)
 		}
+	}
+	useOverlap := topicSim >= 0.15 && (a.review == nil || b.review == nil)
+	var index liteOverlapIndex
+	const directPairLimit = 4096
+	if useOverlap && len(a.claims)*len(longer) > directPairLimit {
+		index = newLiteOverlapIndex(longer)
 	}
 	var matchingPairs, contradictions int
 	for _, ca := range a.claims {
@@ -373,27 +395,10 @@ func scoreLiteOutcomes(a, b liteOutcome) (topicSim, outcomeDivergence float32, e
 				return 1, 1, "opposite instructions for the same subject"
 			}
 		}
-		if ca.words == nil || topicSim < 0.15 {
-			continue
-		}
-		for _, cb := range longer {
-			if !sameEnvironment(ca.environment, cb.environment) {
-				continue
-			}
-			if ca.prohibition != "" && ca.prohibition == cb.prohibition {
-				continue
-			}
-			if _, known := compareDirectives(ca.directive, cb.directive); known {
-				continue
-			}
-			pairOverlap := jaccardSimilarity(ca.words, cb.words)
-			if pairOverlap < 0.25 {
-				continue
-			}
-			matchingPairs++
-			if pairOverlap < 0.7 {
-				contradictions++
-			}
+		if useOverlap && ca.words != nil {
+			matched, divergent := index.compare(&ca, longer)
+			matchingPairs += matched
+			contradictions += divergent
 		}
 	}
 	if topicSim < 0.15 {
@@ -405,6 +410,55 @@ func scoreLiteOutcomes(a, b liteOutcome) (topicSim, outcomeDivergence float32, e
 	outcomeDivergence = float32(contradictions) / float32(matchingPairs)
 	explanation = fmt.Sprintf("%d/%d claim pairs diverge (topic overlap %.2f)", contradictions, matchingPairs, topicSim)
 	return topicSim, outcomeDivergence, explanation
+}
+
+func (index liteOverlapIndex) compare(ca *liteClaim, longer []*liteClaim) (matchingPairs, contradictions int) {
+	counts := index.intersections(ca.words)
+	for i, cb := range longer {
+		if counts != nil && counts[i] == 0 {
+			continue
+		}
+		if !sameEnvironment(ca.environment, cb.environment) ||
+			ca.schedule != "" && cb.schedule != "" && ca.schedule != cb.schedule {
+			continue
+		}
+		if ca.prohibition != "" && ca.prohibition == cb.prohibition {
+			continue
+		}
+		if _, known := compareDirectives(ca.directive, cb.directive); known {
+			continue
+		}
+		var pairOverlap float32
+		if counts != nil {
+			pairOverlap = jaccardRatio(counts[i], len(ca.words), len(cb.words))
+		} else {
+			pairOverlap = jaccardSimilarity(ca.words, cb.words)
+		}
+		if pairOverlap < 0.25 {
+			continue
+		}
+		matchingPairs++
+		if pairOverlap < 0.7 {
+			contradictions++
+		}
+	}
+	return matchingPairs, contradictions
+}
+
+// Weekdays and weekends describe disjoint schedules. Avoid inferring a
+// restriction from negative or combined descriptions.
+func weeklySchedule(words map[string]bool) string {
+	if words["except"] || words["not"] || words["never"] || words["excluding"] {
+		return ""
+	}
+	weekday, weekend := words["weekday"] || words["weekdays"], words["weekend"] || words["weekends"]
+	if weekday == weekend {
+		return ""
+	}
+	if weekday {
+		return "weekdays"
+	}
+	return "weekends"
 }
 
 // uniqueWords extracts lowercased unique words of 3+ characters from text.
@@ -431,11 +485,42 @@ func jaccardSimilarity(a, b map[string]bool) float32 {
 			intersection++
 		}
 	}
-	union := len(a) + len(b) - intersection
-	if union == 0 {
-		return 0
+	return jaccardRatio(intersection, len(a), len(b))
+}
+
+func jaccardRatio(intersection, a, b int) float32 {
+	return float32(intersection) / float32(a+b-intersection)
+}
+
+// Large lists repeatedly look up the same words across thousands of claim
+// pairs. Index one side and reuse a row of intersection counts. The zero
+// value keeps short decisions on the direct path without allocating.
+type liteOverlapIndex struct {
+	positions map[string][]int
+	counts    []int
+}
+
+func newLiteOverlapIndex(claims []*liteClaim) liteOverlapIndex {
+	positions := make(map[string][]int)
+	for i, claim := range claims {
+		for word := range claim.words {
+			positions[word] = append(positions[word], i)
+		}
 	}
-	return float32(intersection) / float32(union)
+	return liteOverlapIndex{positions: positions, counts: make([]int, len(claims))}
+}
+
+func (idx liteOverlapIndex) intersections(words map[string]bool) []int {
+	if idx.counts == nil {
+		return nil
+	}
+	clear(idx.counts)
+	for word := range words {
+		for _, i := range idx.positions[word] {
+			idx.counts[i]++
+		}
+	}
+	return idx.counts
 }
 
 // queryRevisionChainIDs returns all decision IDs in the same supersedes chain

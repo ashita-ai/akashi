@@ -5,6 +5,10 @@ import "testing"
 // A decision can arrive before or after its counterpart. Both the normal
 // scorer and the strict older-candidate check must agree in either order.
 func FuzzLiteConflictOrder(f *testing.F) {
+	f.Add("limit < 1h", "limit >= 60 minutes")
+	f.Add("Always publish results on commit.", "Do not publish results on every commit.")
+	f.Add("Reviewed billing: no issues found.", "Reviewed billing: found 1 bug.")
+	f.Add("DB_ENGINE=postgres", "DB_ENGINE=mysql")
 	f.Add("Enable TLS.", "Disable TLS.")
 	f.Add("Don't log access tokens.", "Never log access tokens.")
 	f.Add("Set API timeout to 1.5 seconds.", "Set API timeout to 1500 milliseconds.")
