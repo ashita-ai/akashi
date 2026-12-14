@@ -160,6 +160,9 @@ func TestNewConflictValidator(t *testing.T) {
 }
 
 func TestNew_ValidatesOptionOverrides(t *testing.T) {
+	// New loads .env into the process. Never pick up the developer's
+	// credentials or leak local settings into subsequent profile tests.
+	t.Chdir(t.TempDir())
 	_, err := New(WithPort(-1), WithLogger(discardLogger()))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "AKASHI_PORT")

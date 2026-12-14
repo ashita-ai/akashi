@@ -2690,15 +2690,30 @@ func TestFindEmbeddedDecisionIDs(t *testing.T) {
 
 func TestFindEmbeddedDecisionIDs_DefaultLimit(t *testing.T) {
 	ctx := context.Background()
-
-	// Passing 0 or negative limit should default to 1000 and not error.
-	refs, err := testDB.FindEmbeddedDecisionIDs(ctx, 0)
+	run, err := testDB.CreateRun(ctx, model.CreateRunRequest{AgentID: "embedded-limit-" + uuid.NewString()})
 	require.NoError(t, err)
-	assert.NotNil(t, refs) // May be empty or populated from other tests; either is fine.
-
-	refs, err = testDB.FindEmbeddedDecisionIDs(ctx, -1)
+	t.Cleanup(func() {
+		_, err := testDB.Pool().Exec(ctx, `DELETE FROM decisions WHERE org_id = $1 AND run_id = $2`, run.OrgID, run.ID)
+		assert.NoError(t, err)
+		_, err = testDB.Pool().Exec(ctx, `DELETE FROM agent_runs WHERE org_id = $1 AND id = $2`, run.OrgID, run.ID)
+		assert.NoError(t, err)
+	})
+	// Make the limit observable even when this test is the first to run.
+	_, err = testDB.Pool().Exec(ctx, `
+		INSERT INTO decisions (org_id, run_id, agent_id, decision_type, outcome, confidence, embedding, outcome_embedding)
+		SELECT $1, $2, $3, 'embed_limit', 'candidate ' || n, 0.7, $4, $4
+		FROM generate_series(1, 1001) AS n`,
+		run.OrgID, run.ID, run.AgentID, pgvector.NewVector(make([]float32, 1024)))
 	require.NoError(t, err)
-	assert.NotNil(t, refs)
+	for _, limit := range []int{0, -1, 1001} {
+		refs, err := testDB.FindEmbeddedDecisionIDs(ctx, limit)
+		require.NoError(t, err)
+		want := 1000
+		if limit > 0 {
+			want = limit
+		}
+		require.Len(t, refs, want, "limit %d", limit)
+	}
 }
 
 // ---------------------------------------------------------------------------
