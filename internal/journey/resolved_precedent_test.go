@@ -57,9 +57,10 @@ func TestLiteResolvedPrecedent(t *testing.T) {
 	}
 
 	type checkResult struct {
-		Decisions []model.Decision `json:"decisions"`
-		Hint      *uuid.UUID       `json:"precedent_ref_hint"`
-		Summary   string           `json:"summary"`
+		Decisions    []model.Decision `json:"decisions"`
+		Hint         *uuid.UUID       `json:"precedent_ref_hint"`
+		Summary      string           `json:"summary"`
+		ActionNeeded bool             `json:"action_needed"`
 	}
 	check := func(query string, limit int) checkResult {
 		t.Helper()
@@ -87,10 +88,13 @@ func TestLiteResolvedPrecedent(t *testing.T) {
 	require.Len(t, both.Decisions, 2)
 	assert.ElementsMatch(t, []uuid.UUID{winner, loser}, []uuid.UUID{both.Decisions[0].ID, both.Decisions[1].ID})
 	assert.Equal(t, &winner, both.Hint)
+	assert.False(t, both.ActionNeeded)
 
 	only := check("60m", 1)
 	require.Len(t, only.Decisions, 1)
 	assert.Equal(t, loser, only.Decisions[0].ID)
 	assert.Nil(t, only.Hint, "the only search result lost the review")
+	assert.True(t, only.ActionNeeded)
 	assert.Contains(t, strings.ToLower(only.Summary), "overridden")
+	assert.Contains(t, only.Summary, "Do not apply or cite it")
 }

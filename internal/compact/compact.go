@@ -281,7 +281,7 @@ func describeTopMatch(resp model.CheckResponse, candidate *model.Decision) strin
 	case d.ConflictFate.Lost > 0 && candidate != nil:
 		return fmt.Sprintf("The top match was overridden. The recorded winner was %q.", strings.TrimSuffix(Truncate(candidate.Outcome, 100), "."))
 	case d.ConflictFate.Lost > 0:
-		return "The top match was overridden. Review the resolved conflict before relying on it."
+		return "The top match was overridden. Do not apply or cite it. Defer the choice until you verify the winner in the resolved conflict."
 	case resp.ConflictsUnavailable:
 		return "Check the conflict history again before citing a decision."
 	case needsReview(resp, d):
@@ -515,11 +515,14 @@ func CheckResult(resp model.CheckResponse, canSuggestPrecedent bool) map[string]
 		summary += fmt.Sprintf(" %d supersedes_id suggestion(s) pending review. Both decisions remain active. Confirm only if the proposed replacement covers the entire earlier decision.", len(resp.SupersedesSuggestions))
 	}
 
+	// A rejected match is useful history. Without an eligible winner,
+	// the agent still needs to verify the current rule before acting.
+	verifyWinner := len(resp.Decisions) > 0 && resp.Decisions[0].ConflictFate.Lost > 0 && candidate == nil
 	result := map[string]any{
 		"supersedes_suggestions": compactSuggestions,
 		"has_precedent":          resp.HasPrecedent,
 		"summary":                summary,
-		"action_needed":          ActionNeeded(resp.Conflicts) || resp.ConflictsUnavailable,
+		"action_needed":          ActionNeeded(resp.Conflicts) || resp.ConflictsUnavailable || verifyWinner,
 		"relevant_count":         len(resp.Decisions),
 		"decisions":              compactDecs,
 		"conflicts":              compactConfs,

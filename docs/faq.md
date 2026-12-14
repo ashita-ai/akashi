@@ -86,7 +86,7 @@ Suppose a reviewer chose a 15-minute cache lifetime over a newer 60-minute
 proposal. Both records remain searchable. While the conflict is open,
 neither gets a hint. After review, if both match and the winner is eligible,
 the hint points to the 15-minute rule. A search matching only the rejected
-proposal flags the override and leaves the hint out. Check
+proposal sets `action_needed`, flags the override and leaves the hint out. Check
 `akashi_conflicts(status="resolved")` for the representative pair's
 `winning_decision_id` and `resolution_note`. Verify that the pair covers
 your decision before citing it.
