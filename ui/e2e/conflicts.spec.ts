@@ -497,6 +497,23 @@ test.describe("Conflicts page", () => {
     });
     expect(actionBar.bottomGap).toBeLessThanOrEqual(2);
     expect(await evidence.evaluate((node) => node.getBoundingClientRect().bottom)).toBeLessThan(actionBar.top);
+
+    // Focus immediately after rotating. Any transition of the dialog's
+    // height would scroll against the old layout and hide the note again.
+    const note = dialog.getByRole("textbox", { name: "Note (optional)" });
+    await page.setViewportSize({ width: 667, height: 375 });
+    await note.evaluate((node) => {
+      node.focus();
+      node.scrollIntoView({ block: "center", behavior: "instant" });
+    });
+    await dialog.evaluate(async (node) => {
+      await Promise.allSettled(node.getAnimations().map(animation => animation.finished));
+    });
+    await expect(note).toBeInViewport({ ratio: 1 });
+    const noteBottom = await note.evaluate(node => node.getBoundingClientRect().bottom);
+    expect(noteBottom).toBeLessThan(await save.evaluate(node => node.parentElement!.getBoundingClientRect().top));
+    await page.setViewportSize({ width: 375, height: 810 });
+
     const saved = page.waitForRequest((request) => request.method() === "PATCH");
     await dialog.getByRole("button", { name: "Save" }).click();
     expect((await saved).postDataJSON()).toMatchObject({
