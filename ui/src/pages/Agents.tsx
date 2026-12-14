@@ -27,8 +27,6 @@ import {
   DialogContent,
   DialogDescription,
   DialogFooter,
-  DialogHeader,
-  DialogTitle,
   DialogTrigger,
 } from "@/components/ui/dialog";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -189,14 +187,11 @@ export default function Agents() {
               Create Agent
             </Button>
           </DialogTrigger>
-          <DialogContent>
+          <DialogContent heading="Create Agent">
             <form onSubmit={handleCreate}>
-              <DialogHeader>
-                <DialogTitle>Create Agent</DialogTitle>
-                <DialogDescription>
-                  Register a new agent with API key credentials.
-                </DialogDescription>
-              </DialogHeader>
+              <DialogDescription>
+                Register a new agent with API key credentials.
+              </DialogDescription>
               <div className="space-y-4 py-4">
                 <div className="space-y-2">
                   <Label htmlFor="agent_id">Agent ID</Label>
@@ -368,16 +363,13 @@ export default function Agents() {
                           <Trash2 className="h-4 w-4 text-muted-foreground" />
                         </Button>
                       </DialogTrigger>
-                      <DialogContent>
-                        <DialogHeader>
-                          <DialogTitle>Delete Agent</DialogTitle>
-                          <DialogDescription>
-                            This will permanently delete agent{" "}
-                            <strong>{agent.agent_id}</strong> and all
-                            associated runs, events, and decisions. This
-                            action cannot be undone.
-                          </DialogDescription>
-                        </DialogHeader>
+                      <DialogContent heading="Delete Agent">
+                        <DialogDescription>
+                          This will permanently delete agent{" "}
+                          <strong>{agent.agent_id}</strong> and all
+                          associated runs, events, and decisions. This
+                          action cannot be undone.
+                        </DialogDescription>
                         <DialogFooter>
                           <Button
                             variant="outline"

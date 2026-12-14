@@ -34,8 +34,6 @@ import {
   DialogContent,
   DialogDescription,
   DialogFooter,
-  DialogHeader,
-  DialogTitle,
 } from "@/components/ui/dialog";
 import { ConflictGroupCard, severityConfig } from "@/components/ConflictGroupCard";
 import { formatDate, truncate } from "@/lib/utils";
@@ -722,15 +720,16 @@ export default function Conflicts() {
         open={adjudicateTarget !== null}
         onOpenChange={adjudicateDialog.onOpenChange}
       >
-        <DialogContent {...adjudicateDialog.focusProps} className="[overflow-wrap:anywhere]">
-          <DialogHeader>
-            <DialogTitle>Adjudicate Conflict</DialogTitle>
-            <DialogDescription>
-              Update the status of this conflict between{" "}
-              {adjudicateTarget && <ConflictAgents conflict={adjudicateTarget} />}{" "}
-              on <strong>{adjudicateTarget?.decision_type}</strong>.
-            </DialogDescription>
-          </DialogHeader>
+        <DialogContent
+          {...adjudicateDialog.focusProps}
+          className="[overflow-wrap:anywhere]"
+          heading="Adjudicate Conflict"
+        >
+          <DialogDescription>
+            Update the status of this conflict between{" "}
+            {adjudicateTarget && <ConflictAgents conflict={adjudicateTarget} />}{" "}
+            on <strong>{adjudicateTarget?.decision_type}</strong>.
+          </DialogDescription>
           <fieldset disabled={adjudicateMutation.isPending} className="min-w-0 space-y-4 py-2">
             {/* Disputed question */}
             {adjudicateTarget?.disputed_question && (

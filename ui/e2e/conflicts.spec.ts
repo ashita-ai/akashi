@@ -230,6 +230,7 @@ test.describe("Conflicts page", () => {
     await refresh.click();
     const acknowledge = modal.getByRole("button", { name: "I reviewed the changes" });
     await expect(acknowledge).toBeVisible();
+    await expect(modal.getByRole("heading", { name: "Reconcile Conflict" })).toBeInViewport({ ratio: 1 });
     await expect(submit).toBeDisabled();
     await expect(outcome).toHaveValue("Archive invoices in PostgreSQL.");
     await acknowledge.click();
@@ -481,6 +482,13 @@ test.describe("Conflicts page", () => {
     const evidence = dialog.getByText("Store invoices in MongoDB");
     await evidence.evaluate((node) => node.scrollIntoView({ block: "center" }));
     await expect(evidence).toBeInViewport({ ratio: 1 });
+    const heading = dialog.getByRole("heading", { name: "Adjudicate Conflict" });
+    await expect(heading).toBeInViewport({ ratio: 1 });
+    const close = dialog.getByRole("button", { name: "Close", exact: true });
+    await expect(close).toBeInViewport({ ratio: 1 });
+    const headerBottom = await heading.evaluate((node) => node.getBoundingClientRect().bottom);
+    expect(await close.evaluate((node) => node.getBoundingClientRect().bottom)).toBeLessThanOrEqual(headerBottom);
+    expect(await evidence.evaluate((node) => node.getBoundingClientRect().top)).toBeGreaterThan(headerBottom);
     await expect(save).toBeInViewport({ ratio: 1 });
     const actionBar = await save.evaluate((button) => {
       const footer = button.parentElement!.getBoundingClientRect();

@@ -13,8 +13,6 @@ import {
   DialogContent,
   DialogDescription,
   DialogFooter,
-  DialogHeader,
-  DialogTitle,
 } from "@/components/ui/dialog";
 import { Textarea } from "@/components/ui/textarea";
 import { GitMerge, HelpCircle } from "lucide-react";
@@ -95,18 +93,21 @@ export function ReconcileConflictDialog({
 
   return (
     <Dialog open={open && conflict !== null} onOpenChange={dialog.onOpenChange}>
-      <DialogContent {...dialog.focusProps} className="[overflow-wrap:anywhere]">
-        <DialogHeader>
-          <DialogTitle className="flex items-center gap-2">
-            <GitMerge className="h-4 w-4 text-primary" />
+      <DialogContent
+        {...dialog.focusProps}
+        className="[overflow-wrap:anywhere]"
+        heading={
+          <>
+            <GitMerge className="size-4 shrink-0 text-primary" aria-hidden />
             Reconcile Conflict
-          </DialogTitle>
-          <DialogDescription>
-            Record a synthesis decision that resolves the conflict between{" "}
-            {conflict && <ConflictAgents conflict={conflict} />}{" "}
-            on <strong>{conflict?.decision_type}</strong>.
-          </DialogDescription>
-        </DialogHeader>
+          </>
+        }
+      >
+        <DialogDescription>
+          Record a synthesis decision that resolves the conflict between{" "}
+          {conflict && <ConflictAgents conflict={conflict} />}{" "}
+          on <strong>{conflict?.decision_type}</strong>.
+        </DialogDescription>
 
         {conflict && (
           <fieldset disabled={reconcileMutation.isPending} className="min-w-0 space-y-4 py-2">
