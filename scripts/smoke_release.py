@@ -31,7 +31,7 @@ def check_conflict(conflict, ids, method):
     check(conflict["status"] == "open" and conflict["scoring_method"] == method, "wrong conflict verdict")
 
 
-async def lite_session(binary, home, version, previous=None):
+async def lite_session(binary, home, version, *, traces=(), previous=None):
     env = {"HOME": home, "AKASHI_DB_PATH": str(Path(home) / "local.db"), "PATH": os.defpath}
     process = await asyncio.create_subprocess_exec(
         binary,
@@ -81,39 +81,35 @@ async def lite_session(binary, home, version, previous=None):
         names = {t["name"] for t in (await rpc(2, "tools/list", {}))["tools"]}
         check({"akashi_trace", "akashi_conflicts", "akashi_resolve"} <= names, "missing MCP tools")
 
-        if previous is None:
-            ids = []
-            for i, action in enumerate(("Enable", "Disable"), start=3):
-                trace = await tool(
-                    i,
-                    "akashi_trace",
-                    agent_id=f"smoke-{i}",
-                    decision_type="policy",
-                    outcome=f"{action} TLS for all workers.",
-                    confidence=0.95,
-                    repo_url=REPO,
-                )
-                ids.append(str(uuid.UUID(trace["decision_id"])))
-            return ids
+        # The previous process must have drained its scoring queue on EOF.
+        if previous is not None:
+            method, ids, note = previous
+            groups = await tool(3, "akashi_conflicts", status="open", format="full", project="*")
+            check(groups["total"] == 1, f"expected one {method} group after restart")
+            group = groups["conflicts"][0]
+            check(group["open_count"] == 1, "expected one open Lite conflict")
+            conflict = group["representative"]
+            check_conflict(conflict, ids, method)
+            if method == "binding_v1":
+                for value in ("redis", "memcached"):
+                    check(value in conflict["explanation"], "missing binding evidence")
+            receipt = await tool(
+                4,
+                "akashi_resolve",
+                conflict_id=conflict["id"],
+                status="resolved",
+                winning_decision_id=ids[0],
+                resolution_note=note,
+            )
+            check(receipt["new_status"] == "resolved", "Lite resolution failed")
+            remaining = await tool(5, "akashi_conflicts", status="open", project="*")
+            check(remaining["total"] == 0, "resolved Lite conflict still open")
 
-        # The first process must drain scoring on EOF and persist the result.
-        groups = await tool(3, "akashi_conflicts", status="open", format="full", project="*")
-        check(groups["total"] == 1, "expected one persisted Lite conflict group after restart")
-        group = groups["conflicts"][0]
-        check(group["open_count"] == 1, "expected one open Lite conflict")
-        conflict = group["representative"]
-        check_conflict(conflict, previous, "text_claims")
-        receipt = await tool(
-            4,
-            "akashi_resolve",
-            conflict_id=conflict["id"],
-            status="resolved",
-            winning_decision_id=previous[0],
-            resolution_note="Keep worker TLS enabled.",
-        )
-        check(receipt["new_status"] == "resolved", "Lite resolution failed")
-        remaining = await tool(5, "akashi_conflicts", status="open", project="*")
-        check(remaining["total"] == 0, "resolved Lite conflict still open")
+        written = []
+        for i, item in enumerate(traces, start=6):
+            trace = await tool(i, "akashi_trace", confidence=0.95, repo_url=REPO, **item)
+            written.append(str(uuid.UUID(trace["decision_id"])))
+        return written
     finally:
         process.stdin.close()
         try:
@@ -127,8 +123,30 @@ async def lite_session(binary, home, version, previous=None):
 
 async def smoke_lite(binary, version):
     with tempfile.TemporaryDirectory(prefix="akashi-smoke-") as home:
-        ids = await lite_session(binary, home, version)
-        await lite_session(binary, home, version, ids)
+        # Split the declarations across processes. Their unrelated text
+        # and distinct types cannot independently trigger a text alert.
+        tls = [
+            dict(agent_id=f"smoke-{i}", decision_type="policy", outcome=f"{action} TLS for all workers.")
+            for i, action in enumerate(("Enable", "Disable"))
+        ]
+        first = dict(
+            agent_id="smoke-cache",
+            decision_type="architecture",
+            outcome="Reuse our existing cluster.",
+            bindings=json.dumps([{"parameter": "imageCache.backend", "value": "redis"}]),
+        )
+        second = dict(
+            agent_id="smoke-ops",
+            decision_type="deployment",
+            outcome="Connect to the managed endpoint.",
+            bindings=json.dumps([{"parameter": "image_cache_backend", "value": "memcached"}]),
+        )
+        args = (binary, home, version)
+        a, b, original = await lite_session(*args, traces=[*tls, first])
+        (other,) = await lite_session(
+            *args, previous=("text_claims", [a, b], "Keep worker TLS enabled."), traces=[second]
+        )
+        await lite_session(*args, previous=("binding_v1", [original, other], "Keep the current cache."))
 
 
 def docker(*args, env=None, timeout=45):

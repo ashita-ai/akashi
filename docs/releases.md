@@ -43,7 +43,9 @@ See [self-hosting](self-hosting.md) and the [chart guide](../charts/akashi/READM
 
 Each Linux runner boots its own server image against disposable TimescaleDB,
 checks migrations, login, UI assets and a conflict review, and exercises the
-archived Lite executable across a restart. The Linux server comes from that
+archived Lite executable across two restarts. Lite must resolve both opposing
+text instructions and a [settings conflict](conflicts.md#settings-in-lite)
+from declarations made in separate processes. The Linux server comes from that
 image. macOS binaries are cross-compiled. All eight binaries must pass
 `govulncheck`. The source audit also blocks on findings in test code. The Go integration
 suite requires 75% statement coverage outside command packages.
