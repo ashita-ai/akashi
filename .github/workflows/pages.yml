@@ -26,7 +26,8 @@ jobs:
       - name: Exercise the exact site being published
         working-directory: ui
         run: |
-          npm ci
+          npm ci --no-audit
+          npm audit --audit-level=high
           npm run build
           npx playwright install --with-deps --only-shell chromium
           npm run test:e2e -- site.spec.ts

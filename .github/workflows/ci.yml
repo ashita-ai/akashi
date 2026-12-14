@@ -204,7 +204,11 @@ jobs:
           node-version: '22'
 
       - name: Build frontend
-        run: cd ui && npm ci && npm run build
+        working-directory: ui
+        run: |
+          npm ci --no-audit
+          npm audit --audit-level=high
+          npm run build
 
       - name: Test frontend
         run: cd ui && npm test
@@ -279,7 +283,8 @@ jobs:
       - name: Install dependencies and run tests
         working-directory: sdk/typescript
         run: |
-          npm ci
+          npm ci --no-audit
+          npm audit --audit-level=high
           npm run typecheck
           npm test
           npm run build

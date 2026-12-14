@@ -43,7 +43,9 @@ archived Lite executable across a restart. The Linux server comes from that
 image. macOS binaries are cross-compiled. All eight binaries must pass
 `govulncheck`. The source audit also blocks on findings in test code. The Go integration
 suite requires 75% statement coverage outside command packages.
-The chart checks render manifests without connecting to a cluster.
+Dashboard and TypeScript SDK builds also block on high or critical
+npm findings, including development tools. The chart checks render
+manifests without connecting to a cluster.
 
 ## Publish a stable version
 
