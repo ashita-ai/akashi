@@ -119,3 +119,15 @@ func TestTaskMatchesDiscountSharedTemplate(t *testing.T) {
 	assert.Equal(t, []model.Decision{candidates[5].Decision}, query("Friday invoice cache eviction"))
 	assert.Equal(t, []model.Decision{candidates[1].Decision, candidates[5].Decision}, query("invoice cache eviction"))
 }
+
+func TestTaskMatchesRetainSharedTopic(t *testing.T) {
+	// Every entry mentions the project-wide topic. The two qualifiers
+	// still pick out the single relevant decision in the candidate set.
+	var candidates []model.SearchResult
+	for _, topic := range []string{"customer session", "customer warehouse", "checkout invoice", "checkout session", "delivery transfer", "delivery session"} {
+		d := model.Decision{ID: uuid.New(), Outcome: "Enable " + topic + " audit during recovery."}
+		candidates = append(candidates, model.SearchResult{Decision: d, FullTextMatch: true})
+	}
+	terms := taskTerms("How should we configure customer session audit when planning a failover?")
+	assert.Equal(t, []model.Decision{candidates[0].Decision}, taskMatches(candidates, terms, 2))
+}

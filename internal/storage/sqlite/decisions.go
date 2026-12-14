@@ -859,7 +859,9 @@ func (l *LiteDB) queryDecisionMatches(ctx context.Context, orgID uuid.UUID, quer
 		filterArgs = append(filterArgs, "*"+boundary+term+boundary+"*")
 	}
 
-	// FTS5 search with BM25 ranking.
+	// Keep FTS5 as the outer loop. When a project or owner has an
+	// index, SQLite can otherwise run MATCH once per decision. Fetch the
+	// matching rowids first and enforce every scope predicate before LIMIT.
 	q := fmt.Sprintf( //nolint:gosec // G201
 		`SELECT d.id, d.run_id, d.agent_id, d.org_id, d.decision_type, d.outcome,
 		        d.confidence, d.reasoning, d.metadata, d.completeness_score,
@@ -868,11 +870,11 @@ func (l *LiteDB) queryDecisionMatches(ctx context.Context, orgID uuid.UUID, quer
 		        d.session_id, d.agent_context, d.api_key_id, d.tool, d.model, d.project,
 		        -rank AS relevance
 		 FROM decisions_fts f
-		 JOIN decisions d ON d.rowid = f.rowid
+		 CROSS JOIN decisions d ON d.rowid = f.rowid
 		 WHERE decisions_fts MATCH ?
 		   AND d.org_id = ? AND d.valid_to IS NULL
 		   %s
-		 ORDER BY relevance DESC
+		 ORDER BY relevance DESC, d.valid_from DESC, d.id
 		 LIMIT ?`,
 		filterWhere,
 	)

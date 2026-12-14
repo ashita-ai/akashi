@@ -42,7 +42,8 @@ func words(text string) []string {
 }
 
 // Require three distinct terms from the outcome or rationale. In a larger
-// candidate set, discard boilerplate shared by every result. An incidental
+// candidate set, discount repeated boilerplate. A single common term
+// may name the topic itself, so it still counts. An incidental
 // match must not outweigh the actual subject of the request.
 func taskMatches(results []model.SearchResult, terms []string, limit int) []model.Decision {
 	type hit struct {
@@ -69,13 +70,17 @@ func taskMatches(results []model.SearchResult, terms []string, limit int) []mode
 		}
 		hits = append(hits, hit{r.Decision, overlap})
 	}
-	minimum := 3
+	common := 0
 	if len(hits) >= 5 {
 		for _, count := range frequencies {
 			if count == len(hits) {
-				minimum++
+				common++
 			}
 		}
+	}
+	minimum := 3
+	if common >= 2 {
+		minimum += common
 	}
 	// Preserve full-text rank on ties. A second weaker decision adds
 	// context and can misdirect an agent that needs a single clear lead.
