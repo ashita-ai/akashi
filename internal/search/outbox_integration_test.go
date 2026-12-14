@@ -17,9 +17,8 @@ import (
 	pgxvector "github.com/pgvector/pgvector-go/pgx"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/testcontainers/testcontainers-go"
-	"github.com/testcontainers/testcontainers-go/wait"
 
+	"github.com/ashita-ai/akashi/internal/testutil/containers"
 	"github.com/ashita-ai/akashi/migrations"
 )
 
@@ -30,88 +29,46 @@ var testPool *pgxpool.Pool
 var testLogger *slog.Logger
 
 func TestMain(m *testing.M) {
+	os.Exit(runOutboxTests(m))
+}
+
+func runOutboxTests(m *testing.M) int {
 	ctx := context.Background()
-
-	req := testcontainers.ContainerRequest{
-		Image:        "timescale/timescaledb:latest-pg18",
-		ExposedPorts: []string{"5432/tcp"},
-		Env: map[string]string{
-			"POSTGRES_USER":     "akashi",
-			"POSTGRES_PASSWORD": "akashi",
-			"POSTGRES_DB":       "akashi",
-		},
-		WaitingFor: wait.ForLog("database system is ready to accept connections").
-			WithOccurrence(2).
-			WithStartupTimeout(60 * time.Second),
-	}
-
-	container, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		ContainerRequest: req,
-		Started:          true,
-	})
+	container, dsn, err := containers.TimescaleDB(ctx)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "failed to start container: %v\n", err)
-		os.Exit(1)
+		fmt.Fprintln(os.Stderr, err)
+		return 1
 	}
-
-	host, err := container.Host(ctx)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "failed to get container host: %v\n", err)
-		os.Exit(1)
-	}
-
-	port, err := container.MappedPort(ctx, "5432")
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "failed to get container port: %v\n", err)
-		os.Exit(1)
-	}
-
-	dsn := fmt.Sprintf("postgres://akashi:akashi@%s:%s/akashi?sslmode=disable", host, port.Port())
-
-	// Bootstrap extensions before pool creation so pgvector types register.
-	bootstrapConn, err := pgx.Connect(ctx, dsn)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "failed to bootstrap connection: %v\n", err)
-		os.Exit(1)
-	}
-	for _, ext := range []string{"vector", "timescaledb"} {
-		if _, err := bootstrapConn.Exec(ctx, "CREATE EXTENSION IF NOT EXISTS "+ext); err != nil {
-			fmt.Fprintf(os.Stderr, "failed to create %s extension: %v\n", ext, err)
-			os.Exit(1)
-		}
-	}
-	_ = bootstrapConn.Close(ctx)
+	defer func() { _ = container.Terminate(ctx) }()
 
 	poolCfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "failed to parse pool config: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
 	poolCfg.AfterConnect = pgxvector.RegisterTypes
 
 	testPool, err = pgxpool.NewWithConfig(ctx, poolCfg)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "failed to create pool: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
 
+	defer testPool.Close()
+
 	// Run migrations using the embedded migration FS.
-	if err := runMigrations(ctx, testPool, dsn); err != nil {
+	if err := runMigrations(ctx, dsn); err != nil {
 		fmt.Fprintf(os.Stderr, "failed to run migrations: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
 
 	testLogger = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
 
-	code := m.Run()
-
-	testPool.Close()
-	_ = container.Terminate(ctx)
-	os.Exit(code)
+	return m.Run()
 }
 
 // runMigrations applies all SQL migration files from the embedded FS.
-func runMigrations(ctx context.Context, pool *pgxpool.Pool, dsn string) error {
+func runMigrations(ctx context.Context, dsn string) error {
 	conn, err := pgx.Connect(ctx, dsn)
 	if err != nil {
 		return fmt.Errorf("connect for migrations: %w", err)

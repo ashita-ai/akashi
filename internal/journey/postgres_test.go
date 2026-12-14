@@ -30,6 +30,7 @@ import (
 	"github.com/ashita-ai/akashi/internal/service/trace"
 	"github.com/ashita-ai/akashi/internal/storage"
 	"github.com/ashita-ai/akashi/internal/testutil"
+	"github.com/ashita-ai/akashi/internal/testutil/containers"
 	"github.com/ashita-ai/akashi/migrations"
 )
 
@@ -83,11 +84,9 @@ func TestPostgresConflictJourney(t *testing.T) {
 	require.NoError(t, err)
 	defer db.Close(ctx)
 	require.NoError(t, db.RunMigrations(ctx, migrations.FS))
-	container, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		ContainerRequest: testcontainers.ContainerRequest{
-			Image: "qdrant/qdrant:v1.16.2", ExposedPorts: []string{"6334/tcp"},
-			WaitingFor: wait.ForListeningPort("6334/tcp"),
-		}, Started: true,
+	container, err := containers.Start(ctx, testcontainers.ContainerRequest{
+		Image: "qdrant/qdrant:v1.16.2", ExposedPorts: []string{"6334/tcp"},
+		WaitingFor: wait.ForListeningPort("6334/tcp"),
 	})
 	require.NoError(t, err)
 	defer func() { require.NoError(t, container.Terminate(ctx)) }()
