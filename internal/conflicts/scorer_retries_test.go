@@ -45,4 +45,11 @@ func TestOllamaJudgeSettingsVersionAndBudget(t *testing.T) {
 	opts.DisableThinking = true
 	fast := NewOllamaJudge(opts)
 	assert.NotEqual(t, providerVersion(long), providerVersion(fast))
+	opts.Structured = true
+	directJSON := NewOllamaJudge(opts)
+	opts.DisableThinking = false
+	normalJSON := NewOllamaJudge(opts)
+	assert.NotEqual(t, providerVersion(fast), providerVersion(directJSON))
+	assert.NotEqual(t, providerVersion(long), providerVersion(normalJSON))
+	assert.NotEqual(t, providerVersion(directJSON), providerVersion(normalJSON))
 }

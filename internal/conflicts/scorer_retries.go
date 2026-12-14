@@ -18,6 +18,8 @@ import (
 // or configuration (e.g. a new verdict parser). Never fingerprint API keys.
 var scoringPromptHash = sha256.Sum256([]byte(formatPrompt(ValidateInput{})))
 
+var ollamaSchemaHash = sha256.Sum256([]byte(ollamaVerdictInstruction + ollamaVerdictSchema))
+
 func providerVersion(provider any) string {
 	switch v := provider.(type) {
 	case *CascadingValidator:
@@ -25,10 +27,14 @@ func providerVersion(provider any) string {
 	case *OpenAIValidator:
 		return "openai:" + v.model
 	case *OllamaValidator:
-		if v.think != nil {
-			return fmt.Sprintf("ollama(think=%t):%s", *v.think, v.model)
+		name := "ollama"
+		if v.structured {
+			name = fmt.Sprintf("ollama(schema=%x)", ollamaSchemaHash)
 		}
-		return "ollama:" + v.model
+		if v.think != nil {
+			name += fmt.Sprintf("(think=%t)", *v.think)
+		}
+		return name + ":" + v.model
 	case interface{ ScorerVersion() string }:
 		return fmt.Sprintf("%T:%s", v, v.ScorerVersion())
 	default:

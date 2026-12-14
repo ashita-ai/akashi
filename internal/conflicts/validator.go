@@ -493,7 +493,23 @@ func ParseValidatorResponse(response string) (ValidationResult, error) {
 		severity = ""
 	}
 
-	question = normalizeSharedQuestion(question)
+	return verdictFields{
+		relationship: relationship, explanation: explanation, category: category, severity: severity,
+		question: question, replaces: replaces, legacyVerdict: legacyVerdict,
+	}.result(), nil
+}
+
+type verdictFields struct {
+	relationship, explanation string
+	category, severity        string
+	question, replaces        string
+	legacyVerdict             bool
+}
+
+// Apply the same evidence requirements to text and schema-guided verdicts.
+func (v verdictFields) result() ValidationResult {
+	relationship, explanation := v.relationship, v.explanation
+	question := normalizeSharedQuestion(v.question)
 
 	// Parser-enforced contradiction contract. The prompt requires a
 	// CONTRADICTION verdict to name the single question the two decisions
@@ -505,7 +521,7 @@ func ParseValidatorResponse(response string) (ValidationResult, error) {
 	// Downgrade target is complementary, not unrelated: these pairs cleared
 	// embedding similarity, so they are topically related by construction.
 	var downgradedBy string
-	if relationship == "contradiction" && question == "" && !legacyVerdict {
+	if relationship == "contradiction" && question == "" && !v.legacyVerdict {
 		relationship = "complementary"
 		downgradedBy = "question"
 		if explanation != "" {
@@ -517,7 +533,7 @@ func ParseValidatorResponse(response string) (ValidationResult, error) {
 		question = ""
 	}
 
-	replacesSide, replacesEvidence := parseReplacesLine(replaces)
+	replacesSide, replacesEvidence := parseReplacesLine(v.replaces)
 
 	// Parser-enforced supersession contract, symmetric to the contradiction
 	// contract above. A SUPERSESSION verdict must name which side retired the
@@ -553,13 +569,13 @@ func ParseValidatorResponse(response string) (ValidationResult, error) {
 	return ValidationResult{
 		Relationship:        relationship,
 		Explanation:         explanation,
-		Category:            category,
-		Severity:            severity,
+		Category:            v.category,
+		Severity:            v.severity,
 		SharedQuestion:      question,
 		SupersedingSide:     replacesSide,
 		ReplacementEvidence: replacesEvidence,
 		DowngradedBy:        downgradedBy,
-	}, nil
+	}
 }
 
 // placeholderQuestions are the values models emit to mean "no question here".
@@ -882,6 +898,7 @@ const ollamaPerCallTimeout = 90 * time.Second
 // Reuses the existing OLLAMA_URL configuration. The model should be a text
 // generation model (e.g., qwen3.5:9b), not an embedding model.
 type OllamaValidator struct {
+	structured bool
 	timeout    time.Duration
 	think      *bool
 	baseURL    string
@@ -905,6 +922,7 @@ type OllamaJudgeOptions struct {
 	NumThreads      int
 	Timeout         time.Duration
 	DisableThinking bool
+	Structured      bool
 }
 
 func NewOllamaJudge(opts OllamaJudgeOptions) *OllamaValidator {
@@ -920,7 +938,7 @@ func NewOllamaJudge(opts OllamaJudgeOptions) *OllamaValidator {
 	}
 	return &OllamaValidator{
 		baseURL: opts.URL, model: opts.Model, numThreads: opts.NumThreads,
-		timeout: opts.Timeout, think: think,
+		timeout: opts.Timeout, think: think, structured: opts.Structured,
 		// The context owns the request deadline. Keep the transport alive
 		// long enough to preserve context deadline classification.
 		httpClient: &http.Client{Timeout: opts.Timeout + 5*time.Second},
@@ -970,6 +988,7 @@ func (v *OllamaValidator) Warmup(ctx context.Context) error {
 }
 
 type ollamaChatRequest struct {
+	Format    json.RawMessage     `json:"format,omitempty"`
 	Think     *bool               `json:"think,omitempty"`
 	Model     string              `json:"model"`
 	Messages  []ollamaChatMessage `json:"messages"`
@@ -998,9 +1017,15 @@ func (v *OllamaValidator) Validate(ctx context.Context, input ValidateInput) (Va
 	defer cancel()
 
 	prompt := formatPrompt(input)
+	var format json.RawMessage
+	if v.structured {
+		format = json.RawMessage(ollamaVerdictSchema)
+		prompt += ollamaVerdictInstruction
+	}
 
 	body, err := json.Marshal(ollamaChatRequest{
-		Model: v.model,
+		Format: format,
+		Model:  v.model,
 		Messages: []ollamaChatMessage{
 			{Role: "user", Content: prompt},
 		},
@@ -1035,6 +1060,9 @@ func (v *OllamaValidator) Validate(ctx context.Context, input ValidateInput) (Va
 		return ValidationResult{}, fmt.Errorf("ollama validator: decode response: %w", err)
 	}
 
+	if v.structured {
+		return parseOllamaVerdict(result.Message.Content)
+	}
 	return ParseValidatorResponse(result.Message.Content)
 }
 

@@ -15,6 +15,7 @@ import (
 // Keep the judge run independent of the HTTP server's request lifetime. Only
 // the built-in fixtures go to the provider. Reports omit URLs and raw errors.
 type judgeReport struct {
+	Structured    bool       `json:"structured"`
 	Model         string     `json:"model"`
 	Timeout       string     `json:"timeout"`
 	NoThink       bool       `json:"no_think"`
@@ -43,10 +44,13 @@ func runOllama(ctx context.Context, checkOrder, save bool, costRatio, prevalence
 	}
 	judge := conflicts.NewOllamaJudge(conflicts.OllamaJudgeOptions{
 		URL: cfg.OllamaURL, Model: cfg.ConflictLLMModel, NumThreads: cfg.ConflictLLMThreads,
-		Timeout: cfg.ConflictOllamaTimeout, DisableThinking: cfg.ConflictOllamaNoThink,
+		Timeout: cfg.ConflictOllamaTimeout, DisableThinking: cfg.ConflictOllamaNoThink, Structured: cfg.ConflictOllamaStructured,
 	})
 	pairs := conflicts.DefaultEvalDataset()
-	report := judgeReport{Model: cfg.ConflictLLMModel, Timeout: cfg.ConflictOllamaTimeout.String(), NoThink: cfg.ConflictOllamaNoThink}
+	report := judgeReport{
+		Model: cfg.ConflictLLMModel, Timeout: cfg.ConflictOllamaTimeout.String(),
+		NoThink: cfg.ConflictOllamaNoThink, Structured: cfg.ConflictOllamaStructured,
+	}
 	failed := false
 	for _, reverse := range []bool{false, true} {
 		if reverse && !checkOrder {

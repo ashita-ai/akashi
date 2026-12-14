@@ -159,10 +159,10 @@ func resolveEmbeddingModelProfile(cfg config.Config, embedder embedding.Provider
 
 func newConflictValidator(cfg config.Config, logger *slog.Logger) conflicts.Validator {
 	if cfg.ConflictLLMModel != "" {
-		logger.Info("conflict validator: ollama", "model", cfg.ConflictLLMModel, "num_threads", cfg.ConflictLLMThreads, "timeout", cfg.ConflictOllamaTimeout, "no_think", cfg.ConflictOllamaNoThink)
+		logger.Info("conflict validator: ollama", "model", cfg.ConflictLLMModel, "num_threads", cfg.ConflictLLMThreads, "timeout", cfg.ConflictOllamaTimeout, "no_think", cfg.ConflictOllamaNoThink, "structured", cfg.ConflictOllamaStructured)
 		return conflicts.NewOllamaJudge(conflicts.OllamaJudgeOptions{
 			URL: cfg.OllamaURL, Model: cfg.ConflictLLMModel, NumThreads: cfg.ConflictLLMThreads,
-			Timeout: cfg.ConflictOllamaTimeout, DisableThinking: cfg.ConflictOllamaNoThink,
+			Timeout: cfg.ConflictOllamaTimeout, DisableThinking: cfg.ConflictOllamaNoThink, Structured: cfg.ConflictOllamaStructured,
 		})
 	}
 	if cfg.OpenAIAPIKey != "" {

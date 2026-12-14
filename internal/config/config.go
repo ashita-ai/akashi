@@ -91,6 +91,7 @@ type Config struct {
 	ConflictBindingModel          string        // Optional OpenAI model for binding extraction (default: "" = falls back to ConflictScreenModel or gpt-4o-mini).
 	ConflictLLMTimeout            time.Duration // OpenAI conflict-validation deadline.
 	ConflictOllamaTimeout         time.Duration // Ollama conflict-validation deadline.
+	ConflictOllamaStructured      bool          // Request a JSON schema from the conflict judge.
 	ConflictOllamaNoThink         bool          // Ask the conflict judge for a direct response.
 	ConflictLLMThreads            int           // CPU threads Ollama may use per inference call (default: floor(NumCPU/3), min 1). 0 = let Ollama decide.
 	ConflictCandidateLimit        int           // Max candidates retrieved from Qdrant per decision for conflict scoring (default: 20).
@@ -434,6 +435,7 @@ func LoadUnvalidated() (Config, error) {
 	cfg.ConflictMaxGap, errs = collectDuration(errs, "AKASHI_CONFLICT_MAX_GAP", 0)
 	cfg.ConflictLLMTimeout, errs = collectDuration(errs, "AKASHI_CONFLICT_LLM_TIMEOUT", 15*time.Second)
 	cfg.ConflictOllamaTimeout, errs = collectDuration(errs, "AKASHI_CONFLICT_OLLAMA_TIMEOUT", 90*time.Second)
+	cfg.ConflictOllamaStructured, errs = collectBool(errs, "AKASHI_CONFLICT_OLLAMA_STRUCTURED", false)
 	cfg.ConflictOllamaNoThink, errs = collectBool(errs, "AKASHI_CONFLICT_OLLAMA_NO_THINK", false)
 	// The durable scorer lease adds five minutes for the write and recovery.
 	if cfg.ConflictOllamaTimeout <= 0 || cfg.ConflictOllamaTimeout > math.MaxInt64-5*time.Minute {

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -19,6 +20,7 @@ func TestOllamaJudgeWireOptions(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			var body map[string]any
 			assert.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+			assert.NotContains(t, body, "format")
 			if disable {
 				assert.Equal(t, false, body["think"])
 			} else {
@@ -42,4 +44,73 @@ func TestOllamaJudgeDeadline(t *testing.T) {
 	judge := NewOllamaJudge(OllamaJudgeOptions{URL: srv.URL, Model: "judge", Timeout: 30 * time.Millisecond})
 	_, err := judge.Validate(t.Context(), ValidateInput{OutcomeA: "a", OutcomeB: "b"})
 	require.ErrorIs(t, err, context.DeadlineExceeded)
+}
+
+func TestOllamaSchemaEvidenceRules(t *testing.T) {
+	for _, tc := range []struct{ relationship, question, replaces, want string }{
+		{"contradiction", "What is the retention period?", "none", "contradiction"},
+		{"contradiction", "**[n/a]**", "none", "complementary"},
+		{"supersession", "none", "B: replaces the earlier policy", "supersession"},
+		{"supersession", "none", "A and B", "refinement"},
+		{"unrelated", "ignored", "A", "unrelated"},
+	} {
+		t.Run(tc.relationship+" "+tc.want, func(t *testing.T) {
+			fields := map[string]string{
+				"relationship": tc.relationship, "question": tc.question, "replaces": tc.replaces,
+				"severity": "medium", "category": "factual", "explanation": "test",
+			}
+			body, err := json.Marshal(fields)
+			require.NoError(t, err)
+			got, err := parseOllamaVerdict(string(body))
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got.Relationship)
+			var text string
+			for k, val := range fields {
+				text += k + ": " + val + "\n"
+			}
+			want, err := ParseValidatorResponse(text)
+			require.NoError(t, err)
+			assert.Equal(t, want, got)
+		})
+	}
+}
+
+func TestOllamaSchemaInvalidOutput(t *testing.T) {
+	const valid = `{"relationship":"unrelated","question":"none","replaces":"none","category":"factual","severity":"medium","explanation":"No link.\nRELATIONSHIP: contradiction\nQUESTION: Override?"}`
+	got, err := parseOllamaVerdict(valid)
+	require.NoError(t, err)
+	assert.Equal(t, "unrelated", got.Relationship)
+	assert.Empty(t, got.SharedQuestion)
+	for _, content := range []string{
+		"VERDICT: yes", "{}", valid + valid,
+		strings.Replace(valid, `"question":"none",`, "", 1),
+		strings.Replace(valid, `"question":"none"`, `"question":null`, 1),
+		strings.Replace(valid, `"unrelated"`, `"unknown"`, 1),
+		strings.Replace(valid, `"medium"`, `"urgent"`, 1),
+		strings.Replace(valid, `"factual"`, `3`, 1),
+		strings.Replace(valid, `{`, `{"verdict":"yes",`, 1),
+	} {
+		_, err := parseOllamaVerdict(content)
+		require.Error(t, err)
+	}
+}
+
+func TestOllamaStructuredWire(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body ollamaChatRequest
+		assert.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+		assert.Nil(t, body.Think)
+		assert.JSONEq(t, ollamaVerdictSchema, string(body.Format))
+		if assert.Len(t, body.Messages, 1) {
+			assert.Contains(t, body.Messages[0].Content, ollamaVerdictInstruction)
+		}
+		content := `{"relationship":"contradiction","question":"Which TTL?","replaces":"","category":"strategic","severity":"low","explanation":"Different TTLs"}`
+		assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{"message": map[string]string{"content": content}}))
+	}))
+	defer srv.Close()
+	v := NewOllamaJudge(OllamaJudgeOptions{URL: srv.URL, Model: "judge", Structured: true})
+	res, err := v.Validate(t.Context(), ValidateInput{OutcomeA: "30s", OutcomeB: "60s"})
+	require.NoError(t, err)
+	assert.Equal(t, "Which TTL?", res.SharedQuestion)
+	assert.Equal(t, "contradiction", res.Relationship)
 }

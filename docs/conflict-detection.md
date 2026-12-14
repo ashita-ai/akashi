@@ -278,14 +278,25 @@ credentials are needed. Use a model already available to that Ollama server.
 export OLLAMA_URL=http://localhost:11434
 export AKASHI_CONFLICT_LLM_MODEL=qwen3.5:9b
 export AKASHI_CONFLICT_OLLAMA_TIMEOUT=90s
+export AKASHI_CONFLICT_OLLAMA_STRUCTURED=false
 AKASHI_CONFLICT_OLLAMA_NO_THINK=false go run ./cmd/eval-conflicts --mode=ollama --check-order --save
 AKASHI_CONFLICT_OLLAMA_NO_THINK=true go run ./cmd/eval-conflicts --mode=ollama --check-order --save
+AKASHI_CONFLICT_OLLAMA_STRUCTURED=true AKASHI_CONFLICT_OLLAMA_NO_THINK=true go run ./cmd/eval-conflicts --mode=ollama --check-order --save
 ```
 
 Each command with `--check-order` makes two passes, swapping the decisions
 and their context in the second pass. At 122 pairs that means 244 calls per
 command. Omit the flag for a single pass. The second command requests direct
-answers with `think: false`. Confirm that your model accepts this option.
+answers with `think: false`. The third also sends a JSON schema to constrain
+the response. The settings are independent. Both default to off.
+
+Structured output can prevent unreadable verdicts, but it changes the model's
+choices. Check false alarms as well as misses on your own reviewed cases. The
+same evidence rules apply to both formats. A contradiction requires a shared
+question, and a supersession requires the replacing side. A server that ignores
+the schema and returns plain text produces a failed call. The judge does not
+silently retry with a different prompt. A change to the format creates a new
+scorer version, so results cached in text mode cannot mask the effect.
 
 As in Lite mode, only contradictions count as positive for the open queue.
 The server's validator benchmark also counts supersessions as actionable.
