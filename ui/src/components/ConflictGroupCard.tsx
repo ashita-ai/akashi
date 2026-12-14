@@ -141,7 +141,7 @@ function PairEvidence({ pair, side, expanded, repeated }: {
   );
   const style = "min-w-0 space-y-2 rounded-md bg-muted/50 p-3";
   return expanded && run ? (
-    <Link to={`/decisions/${run}`} state={{ queue: search, decision: pair[`decision_${side}_id`] }} className={`group hover:bg-muted ${style}`}>{content}</Link>
+    <Link id={`queue-evidence-${pair.id}-${side}`} to={`/decisions/${run}`} state={{ queue: search, decision: pair[`decision_${side}_id`] }} className={`group hover:bg-muted ${style}`}>{content}</Link>
   ) : <div className={style}>{content}</div>;
 }
 
@@ -185,7 +185,7 @@ function ConflictPair({ pair, expanded, repeated, onAdjudicate, onReconcile }: P
       </div>
       {expanded && pair.resolution_note && <p className="whitespace-pre-wrap text-sm">{pair.resolution_note}</p>}
       <div className="flex flex-wrap items-center gap-2">
-        <Link to={`/conflicts/${pair.id}`} state={{ queue: search }} aria-describedby={label}
+        <Link id={`queue-details-${pair.id}`} to={`/conflicts/${pair.id}`} state={{ queue: search }} aria-describedby={label}
           className="inline-flex min-h-9 items-center text-sm font-medium text-primary hover:underline">
           Details
         </Link>
@@ -202,8 +202,12 @@ function ConflictPair({ pair, expanded, repeated, onAdjudicate, onReconcile }: P
   );
 }
 
-export function ConflictGroupCard({ group, ...actions }: PairActions & { group: ConflictGroup }) {
-  const [expanded, setExpanded] = useState(false);
+export function ConflictGroupCard({ group, initiallyExpanded = false, onInspect, ...actions }: PairActions & {
+  group: ConflictGroup;
+  initiallyExpanded?: boolean;
+  onInspect?: (linkId: string, expanded: boolean) => void;
+}) {
+  const [expanded, setExpanded] = useState(initiallyExpanded);
   const evidenceId = useId();
   const groupLabel = useId();
   const [first, second] = displaySides(group);
@@ -214,7 +218,12 @@ export function ConflictGroupCard({ group, ...actions }: PairActions & { group: 
   const traces = new Set(open.flatMap(pair => [pair.run_a, pair.run_b]).filter(Boolean));
   const seen = new Set([rep?.decision_a_id, rep?.decision_b_id]);
   return (
-    <Card className="divide-y [overflow-wrap:anywhere]">
+    <Card className="divide-y [overflow-wrap:anywhere]" onClickCapture={event => {
+      // Modified clicks open another tab and must not move this queue.
+      if (event.button || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+      const link = (event.target as Element).closest<HTMLAnchorElement>("a[id]");
+      if (link) onInspect?.(link.id, expanded);
+    }}>
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-1 sm:px-5">
         <h2 id={groupLabel} className="flex flex-wrap items-center gap-2 text-sm font-semibold">
           <span>{group[`agent_${first}`]}</span>
@@ -227,7 +236,7 @@ export function ConflictGroupCard({ group, ...actions }: PairActions & { group: 
           {group.open_count > 0 && <span className="font-medium text-foreground">{group.open_count} open</span>}
           {rep && (
             <Button variant="ghost" size="sm" className="px-1.5 text-foreground max-sm:h-10"
-              aria-expanded={expanded} aria-controls={evidenceId} aria-describedby={groupLabel} onClick={() => setExpanded(!expanded)}>
+              id={`queue-group-${group.id}`} aria-expanded={expanded} aria-controls={evidenceId} aria-describedby={groupLabel} onClick={() => setExpanded(!expanded)}>
               {expanded ? "Collapse" : others.length ? `View ${others.length + 1} pairs` : "Evidence"}
               {expanded ? <ChevronUp className="size-4" /> : <ChevronDown className="size-4" />}
             </Button>

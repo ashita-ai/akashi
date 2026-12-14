@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { useLocation, useParams, Link } from "react-router";
 import { useQuery } from "@tanstack/react-query";
 import { getRun, getDecision } from "@/lib/api";
@@ -545,9 +545,13 @@ export default function DecisionDetail() {
   });
 
   const selected = (run?.decisions?.length ?? 0) > 1 ? state?.decision : undefined;
+  const back = useRef<HTMLAnchorElement>(null);
   useEffect(() => {
-    if (selected) document.getElementById(`decision-${selected}`)?.focus();
-  }, [selected]);
+    if (isPending) return;
+    const decision = selected && document.getElementById(`decision-${selected}`);
+    if (decision) decision.focus();
+    else if (typeof state?.queue === "string" && document.activeElement === document.body) back.current?.focus();
+  }, [isPending, selected, state?.queue]);
 
   if (isPending) {
     return (
@@ -561,7 +565,7 @@ export default function DecisionDetail() {
   if (error || !run) {
     return (
       <div className="space-y-4">
-        <Link to={origin.to} state={{ queue: state?.queue }} className="flex items-center gap-2 text-sm text-muted-foreground hover:text-foreground">
+        <Link ref={back} to={origin.to} state={{ queue: state?.queue }} className="inline-flex min-h-10 items-center gap-2 text-sm text-muted-foreground hover:text-foreground">
           <ArrowLeft className="h-4 w-4" />
           Back to {origin.label.toLowerCase()}
         </Link>
@@ -577,7 +581,7 @@ export default function DecisionDetail() {
   return (
     <div className="space-y-5 sm:space-y-8 animate-page [overflow-wrap:anywhere]">
       <div className="page-header flex flex-wrap items-center gap-3">
-        <Link to={origin.to} state={{ queue: state?.queue }} className="flex items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground transition-colors">
+        <Link ref={back} to={origin.to} state={{ queue: state?.queue }} className="inline-flex min-h-10 items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground transition-colors">
           <ArrowLeft className="h-3.5 w-3.5" />
           {origin.label}
         </Link>

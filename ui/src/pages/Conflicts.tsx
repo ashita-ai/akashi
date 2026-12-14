@@ -5,7 +5,8 @@ import { displaySides, FALSE_POSITIVE_LABEL_OPTIONS, refreshAfterReview } from "
 import { ReviewReceipt, ReviewHistory } from "@/components/ReviewHistory";
 import { useReview, ReviewImpact } from "@/components/ReviewImpact";
 import { ConflictAgents, ConflictWinner, type WinnerChoice } from "@/components/ConflictWinner";
-import { Link, useSearchParams } from "react-router";
+import { Link, useLocation, useOutletContext, useSearchParams } from "react-router";
+import type { QueuePosition } from "@/components/Layout";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   listConflictGroups,
@@ -51,7 +52,7 @@ import {
   RefreshCw,
   XCircle,
 } from "lucide-react";
-import { useState } from "react";
+import { useLayoutEffect, useState, type RefObject } from "react";
 
 // ── Supersedes suggestion card ───────────────────────────────────────────────
 
@@ -237,6 +238,9 @@ export default function Conflicts() {
   const queryClient = useQueryClient();
   const [savedBatch, setSavedBatch] = useState<string>();
   const [searchParams, setSearchParams] = useSearchParams();
+  const { search } = useLocation();
+  const queuePosition = useOutletContext<{ queuePosition: RefObject<QueuePosition | null> } | null>()?.queuePosition;
+  const [returnTo] = useState(() => queuePosition?.current);
 
   const activeTab = tabs.find(tab => tab.id === searchParams.get("tab"))?.id ?? "conflicts";
   const pageParam = Number(searchParams.get("page"));
@@ -299,7 +303,7 @@ export default function Conflicts() {
   // A live update may close a conflict while its dialog is still open.
   const alreadyClosed = conflictDetail?.status === "resolved" || conflictDetail?.status === "false_positive";
 
-  const { data, isPending, isError, error, refetch } = useQuery({
+  const { data, isPending, isFetching, isError, error, refetch } = useQuery({
     queryKey: ["conflict-groups", page, filters],
     enabled: activeTab === "conflicts",
     queryFn: () =>
@@ -324,6 +328,27 @@ export default function Conflicts() {
   });
 
   const groups = data?.conflict_groups;
+
+  // Wait for any invalidated queue to refresh. A saved review may have
+  // removed the pair or even the group while we were away.
+  useLayoutEffect(() => {
+    if (!returnTo || queuePosition?.current !== returnTo) return;
+    if (search !== returnTo.search) {
+      queuePosition.current = null;
+      return;
+    }
+    if (isPending || isFetching) return;
+    queuePosition.current = null;
+    if (document.activeElement !== document.body) return;
+    const nearby = groups?.[Math.min(returnTo.groupIndex, groups.length - 1)];
+    const target = document.getElementById(returnTo.linkId)
+      ?? document.getElementById(`queue-group-${returnTo.groupId}`)
+      ?? (nearby && document.getElementById(`queue-group-${nearby.id}`))
+      ?? document.getElementById("queue-start");
+    target?.focus();
+    target?.scrollIntoView?.({ block: "center" });
+  }, [queuePosition, returnTo, search, isPending, isFetching, groups]);
+
   const hasNext = data?.has_more ?? (data?.total != null && page * PAGE_SIZE < data.total);
 
   const review = useReview(adjudicateTarget?.id, adjudicateWinner);
@@ -642,10 +667,14 @@ export default function Conflicts() {
             ) : (
               <>
                 <div className="space-y-3">
-                  {groups.map((group) => (
-                    <div key={group.id} className="animate-list-item">
+                  {groups.map((group, groupIndex) => (
+                    <div key={group.id} className={returnTo?.search === search ? undefined : "animate-list-item"}>
                       <ConflictGroupCard
                         group={group}
+                        initiallyExpanded={returnTo?.search === search && returnTo.groupId === group.id && returnTo.expanded}
+                        onInspect={(linkId, expanded) => {
+                          if (queuePosition) queuePosition.current = { search, groupId: group.id, groupIndex, linkId, expanded };
+                        }}
                         onAdjudicate={openAdjudicateDialog}
                         onReconcile={openReconcileDialog}
                       />

@@ -239,6 +239,92 @@ test.describe("Conflicts page", () => {
     expect(saved[1]?.outcome).toBe("Archive invoices in PostgreSQL.");
   });
 
+  test("returns keyboard focus to the expanded pair on a narrow filtered queue", async ({ page }) => {
+    await page.setViewportSize({ width: 320, height: 668 });
+    await page.goto("/login");
+    await setupAuth(page);
+
+    const pairs = [1, 2, 3].map(i => ({
+      ...sampleConflictGroup.representative, id: `pair-${i}`,
+      decision_a_id: `d-a-${i}`, decision_b_id: `d-b-${i}`,
+      run_a: `r-a-${i}`, run_b: `r-b-${i}`,
+      disputed_question: `Retention for account ${i}?`,
+    }));
+    const earlier = [1, 2, 3, 4, 5].map(i => {
+      const pair = { ...sampleConflictGroup.representative, id: `other-${i}` };
+      return { ...sampleConflictGroup, id: `group-${i}`, representative: pair, open_conflicts: [pair] };
+    });
+    const group = { ...sampleConflictGroup, representative: pairs[0], open_count: 3, conflict_count: 3, open_conflicts: pairs };
+    let resolved = false;
+    let release!: () => void;
+    const loading = new Promise<void>(resolve => { release = resolve; });
+    await page.route("**/v1/**", async route => {
+      const path = new URL(route.request().url()).pathname;
+      if (path.endsWith("/subscribe")) return route.abort();
+      if (path.endsWith("/facets")) {
+        return route.fulfill({ json: { data: { projects: ["ledgers"], types: [] } } });
+      }
+      if (path.endsWith("/conflict-groups")) {
+        const data = resolved ? earlier : [...earlier, group];
+        return route.fulfill({ json: { data, total: data.length, has_more: false } });
+      }
+      if (path.endsWith("/runs/r-a-3")) {
+        return route.fulfill({ json: { data: {
+          run: { id: "r-a-3", agent_id: "coder", status: "completed", started_at: pairs[2].decided_at_a },
+          decisions: [{ id: "d-a-3", run_id: "r-a-3", agent_id: "coder", decision_type: "architecture",
+            outcome: pairs[2].outcome_a, confidence: 0.9, created_at: pairs[2].decided_at_a }],
+        } } });
+      }
+      if (path.endsWith("/conflicts/pair-3")) {
+        await loading;
+        if (route.request().method() === "PATCH") resolved = true;
+        return route.fulfill({ json: { data: { ...pairs[2], status: resolved ? "resolved" : "open" } } });
+      }
+      return route.fulfill({ json: { data: [] } });
+    });
+
+    await page.goto("/conflicts?severity=high&project=ledgers");
+    await page.getByRole("button", { name: "View 3 pairs" }).press("Enter");
+    const details = page.locator('a[href="/conflicts/pair-3"]');
+    const back = page.getByRole("link", { name: "Back to conflicts" });
+    await details.press("Enter");
+    try {
+      await expect(back).toBeFocused();
+      await expect(page.getByText("Loading conflict details…")).toBeAttached();
+    } finally {
+      release();
+    }
+    await expect(page.getByRole("heading", { name: "Conflict details" })).toBeVisible();
+    await expect(back).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(details).toBeFocused();
+    await expect(details).toBeInViewport();
+    await expect(page.getByRole("combobox", { name: "Project" })).toHaveValue("ledgers");
+
+    await page.keyboard.press("Enter");
+    await expect(back).toBeFocused();
+    await page.goBack();
+    await expect(details).toBeFocused();
+    await expect(details).toBeInViewport();
+
+    const evidence = page.locator('a[href="/decisions/r-a-3"]');
+    await evidence.press("Enter");
+    await expect(page.getByRole("main").getByRole("link", { name: "Conflicts", exact: true })).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(evidence).toBeFocused();
+    await expect(evidence).toBeInViewport();
+
+    // If the group disappears during review, avoid a stale link or a destructive action.
+    await details.press("Enter");
+    await page.getByRole("button", { name: "Resolve", exact: true }).press("Enter");
+    await expect(page.getByText("Resolved", { exact: true })).toBeVisible();
+    await back.press("Enter");
+    const closestGroup = page.getByRole("button", { name: "Evidence" }).last();
+    await expect(closestGroup).toBeFocused();
+    await expect(closestGroup).toBeInViewport();
+    await expect(details).toHaveCount(0);
+  });
+
   test("keeps unsaved reviews across Escape and backdrop taps until explicitly discarded", async ({ page }) => {
     await page.setViewportSize({ width: 320, height: 640 });
     await page.goto("/login");

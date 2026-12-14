@@ -23,7 +23,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { ScoringMethodBadge, SeverityBadge } from "@/components/ConflictGroupCard";
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 
 const statusConfig: Record<string, { label: string; variant: "default" | "secondary" | "destructive" | "success" | "warning" | "outline" }> = {
   open: { label: "Open", variant: "warning" },
@@ -141,9 +141,21 @@ function ConflictReview({ conflictId }: { conflictId: string }) {
     },
   });
 
+  const back = useRef<HTMLAnchorElement>(null);
+  useLayoutEffect(() => {
+    if (document.activeElement === document.body) back.current?.focus();
+  }, []);
+  const backLink = (
+    <Link ref={back} to={queue} className="inline-flex min-h-10 items-center gap-1 text-sm text-muted-foreground hover:text-foreground">
+      <ArrowLeft className="h-4 w-4" /> Back to conflicts
+    </Link>
+  );
+
   if (isPending) {
     return (
       <div className="space-y-6 animate-page [overflow-wrap:anywhere]">
+        <div>{backLink}</div>
+        <p className="sr-only" role="status">Loading conflict details…</p>
         <Skeleton className="h-8 w-64" />
         <Skeleton className="h-48 w-full" />
         <div className="grid grid-cols-2 gap-4">
@@ -158,9 +170,7 @@ function ConflictReview({ conflictId }: { conflictId: string }) {
     const missing = error instanceof ApiError && error.status === 404;
     return (
       <div className="space-y-4 animate-page">
-        <Link to={queue} className="inline-flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground">
-          <ArrowLeft className="h-4 w-4" /> Back to conflicts
-        </Link>
+        <div>{backLink}</div>
         <div className="text-center py-14">
           <XCircle className="h-10 w-10 text-destructive/30 mx-auto mb-3" />
           <p role="alert" className="text-sm text-muted-foreground">
@@ -185,9 +195,7 @@ function ConflictReview({ conflictId }: { conflictId: string }) {
     <div className="space-y-6 animate-page [overflow-wrap:anywhere]">
       {/* Header */}
       <div>
-        <Link to={queue} className="inline-flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground mb-3">
-          <ArrowLeft className="h-4 w-4" /> Back to conflicts
-        </Link>
+        {backLink}
         <h1 className="mb-3 text-2xl font-semibold">Conflict details</h1>
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="space-y-1">

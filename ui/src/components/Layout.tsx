@@ -1,4 +1,4 @@
-import { NavLink, Outlet } from "react-router";
+import { NavLink, Outlet, useLocation } from "react-router";
 import { useAuth } from "@/lib/auth";
 import { useSSE, type SSEStatus } from "@/lib/sse";
 import { useTheme } from "@/lib/theme";
@@ -51,7 +51,24 @@ const navItems = [
   { to: "/grants", label: "Grants", icon: Shield },
 ];
 
+// This bookmark lives only as long as this authenticated layout. Both
+// browser Back and in-app links can return via a run or a conflict detail.
+export interface QueuePosition {
+  search: string;
+  groupId: string;
+  groupIndex: number;
+  linkId: string;
+  expanded: boolean;
+}
+
 export default function Layout() {
+  const queuePosition = useRef<QueuePosition | null>(null);
+  const { pathname, state } = useLocation();
+  useEffect(() => {
+    if (pathname !== "/conflicts" && typeof state?.queue !== "string") {
+      queuePosition.current = null;
+    }
+  }, [pathname, state]);
   const { agentId, token, logout } = useAuth();
   const sseStatus = useSSE(token, logout);
   const { theme, toggle: toggleTheme } = useTheme();
@@ -177,7 +194,7 @@ export default function Layout() {
         </header>
         <main className="flex-1 overflow-y-auto p-4 sm:p-6 lg:p-8">
           <div className="mx-auto w-full max-w-[1600px]">
-            <Outlet />
+            <Outlet context={{ queuePosition }} />
           </div>
         </main>
       </div>
