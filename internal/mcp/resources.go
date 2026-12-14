@@ -8,7 +8,6 @@ import (
 
 	"github.com/google/uuid"
 	mcplib "github.com/mark3labs/mcp-go/mcp"
-	mcpserver "github.com/mark3labs/mcp-go/server"
 
 	"github.com/ashita-ai/akashi/internal/authz"
 	"github.com/ashita-ai/akashi/internal/ctxutil"
@@ -57,31 +56,9 @@ func (s *Server) handleSessionCurrent(ctx context.Context, request mcplib.ReadRe
 		return nil, fmt.Errorf("mcp: authentication required")
 	}
 
-	var decisions []model.Decision
-	var err error
-
-	// Filter by the current MCP session ID when available, falling back
-	// gracefully to recent accessible decisions if none exist for this session.
-	if session := mcpserver.ClientSessionFromContext(ctx); session != nil {
-		if sid, parseErr := uuid.Parse(session.SessionID()); parseErr == nil {
-			decisions, _, err = s.db.QueryDecisions(ctx, orgID, model.QueryRequest{
-				Filters:  model.QueryFilters{SessionID: &sid},
-				OrderBy:  "valid_from",
-				OrderDir: "desc",
-				Limit:    10,
-			})
-			if err != nil {
-				return nil, fmt.Errorf("mcp: session current: %w", err)
-			}
-			decisions, err = authz.FilterDecisions(ctx, s.db, claims, decisions, s.grantCache)
-			if err != nil {
-				return nil, fmt.Errorf("mcp: session current: access filter: %w", err)
-			}
-		}
-	}
-
-	if len(decisions) == 0 {
-		decisions, _, err = s.db.QueryDecisions(ctx, orgID, model.QueryRequest{
+	recent := func(sessionID *uuid.UUID) ([]model.Decision, error) {
+		decisions, _, err := s.db.QueryDecisions(ctx, orgID, model.QueryRequest{
+			Filters:  model.QueryFilters{SessionID: sessionID},
 			OrderBy:  "valid_from",
 			OrderDir: "desc",
 			Limit:    10,
@@ -89,10 +66,23 @@ func (s *Server) handleSessionCurrent(ctx context.Context, request mcplib.ReadRe
 		if err != nil {
 			return nil, fmt.Errorf("mcp: session current: %w", err)
 		}
-		decisions, err = authz.FilterDecisions(ctx, s.db, claims, decisions, s.grantCache)
+		return authz.FilterDecisions(ctx, s.db, claims, decisions, s.grantCache)
+	}
+	sessionID, stdio := decisionSession(ctx)
+	decisions, err := recent(sessionID)
+	if err != nil {
+		return nil, err
+	}
+	// Keep the historical fallback for remote sessions. A newly started
+	// local process must not label another connection's work as its own.
+	if sessionID != nil && !stdio && len(decisions) == 0 {
+		decisions, err = recent(nil)
 		if err != nil {
-			return nil, fmt.Errorf("mcp: session current: access filter: %w", err)
+			return nil, err
 		}
+	}
+	if decisions == nil {
+		decisions = []model.Decision{}
 	}
 
 	data, err := json.MarshalIndent(decisions, "", "  ")

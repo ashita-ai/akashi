@@ -146,7 +146,7 @@ func run() int {
 	if err := mcpserver.ServeStdio(
 		mcpSrv.MCPServer(),
 		mcpserver.WithStdioContextFunc(func(ctx context.Context) context.Context {
-			return ctxutil.WithClaims(ctx, claims)
+			return mcp.WithStdioSession(ctxutil.WithClaims(ctx, claims))
 		}),
 	); err != nil {
 		logger.Error("stdio server error", "error", err)

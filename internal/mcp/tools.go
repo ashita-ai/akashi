@@ -1033,14 +1033,11 @@ func truncateRunes(s string, maxRunes int) string {
 // buildTraceContext assembles the server/client namespaced agent_context and
 // resolves/validates the canonical project name.
 func (s *Server) buildTraceContext(ctx context.Context, orgID uuid.UUID, claims *auth.Claims, request mcplib.CallToolRequest, args parsedTraceArgs) (*uuid.UUID, map[string]any, *mcplib.CallToolResult) {
-	var sessionID *uuid.UUID
+	sessionID, _ := decisionSession(ctx)
 	serverCtx := map[string]any{}
 	clientCtx := map[string]any{}
 
 	if session := mcpserver.ClientSessionFromContext(ctx); session != nil {
-		if sid, parseErr := uuid.Parse(session.SessionID()); parseErr == nil {
-			sessionID = &sid
-		}
 		if clientInfoSession, ok := session.(mcpserver.SessionWithClientInfo); ok {
 			info := clientInfoSession.GetClientInfo()
 			if info.Name != "" {

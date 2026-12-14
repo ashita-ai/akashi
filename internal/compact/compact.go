@@ -48,15 +48,28 @@ func Decision(d model.Decision) map[string]any {
 		}
 	}
 	setIfPresent(m, "session_id", d.SessionID)
-	if tool, ok := d.AgentContext["tool"]; ok {
-		m["tool"] = tool
+
+	// Prefer the same normalized fields used for filtering. MCP traces put
+	// caller and client information in separate namespaces. Older records
+	// can still carry flat string fields. Never copy arbitrary context.
+	server, _ := d.AgentContext["server"].(map[string]any)
+	client, _ := d.AgentContext["client"].(map[string]any)
+	attribution := func(key string, normalized *string, sources ...map[string]any) {
+		if normalized != nil && *normalized != "" {
+			m[key] = *normalized
+			return
+		}
+		for _, source := range sources {
+			if value, ok := source[key].(string); ok && value != "" {
+				m[key] = Truncate(value, MaxCompactReasoning)
+				return
+			}
+		}
 	}
-	if mdl, ok := d.AgentContext["model"]; ok {
-		m["model"] = mdl
-	}
-	if task, ok := d.AgentContext["task"]; ok {
-		m["task"] = task
-	}
+	attribution("project", d.Project, client, server, d.AgentContext)
+	attribution("tool", d.Tool, server, d.AgentContext)
+	attribution("model", d.Model, client, server, d.AgentContext)
+	attribution("task", nil, client, d.AgentContext)
 
 	// Consensus weight: [0.5, 1.0]; only include when there's meaningful data.
 	if cw := model.ComputeConsensusWeight(d.AgreementCount, d.ConflictCount); cw != nil {
