@@ -69,6 +69,13 @@ with `akashi_resolve` to record the choice.
   mixed-project groups one pair at a time. Bulk review checks both current
   decisions of every open pair before it changes anything.
 
+When reconciling settings, choose which declarations should remain active.
+The MCP tool `akashi_reconcile` retires both originals. In the dashboard,
+**Replace both decisions** does the same. A synthesis does not copy the
+original declarations. To check future choices against a replacement, record
+the agreed values with `akashi_trace` and explicit `bindings` in the same
+project. Never assume the implementation can infer them from the synthesis.
+
 The following semantic scoring sections apply to the full server.
 
 

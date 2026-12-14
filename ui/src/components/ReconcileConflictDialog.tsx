@@ -50,6 +50,8 @@ export function ReconcileConflictDialog({
   }, [open, conflict?.id]);
 
   const review = useReview(open ? conflict?.id : undefined, winner, replaceBoth);
+  const replacingBindings = replaceBoth && !review.scopeBlocked &&
+    (conflict?.scoring_method === "binding_v1" || conflict?.scoring_method === "binding_extracted_v1");
   const reconcileMutation = useMutation({
     onMutate: () => setErrorMsg(null),
     mutationFn: ({ id, ...body }: { id: string } & Parameters<typeof adjudicateConflict>[1]) =>
@@ -160,6 +162,13 @@ export function ReconcileConflictDialog({
                 setWinner(null);
               }}
             />
+            {replacingBindings && (
+              <p role="status" className="rounded-md border border-amber-500/50 bg-amber-500/10 p-3 text-sm">
+                The synthesis won’t copy the original bindings. For future checks, use{" "}
+                <code>akashi_trace</code> in the same project with explicit <code>bindings</code> for the new settings.
+                Uncheck “Replace both decisions” to keep both originals active.
+              </p>
+            )}
             {!replaceBoth && (
               <ConflictWinner
                 conflict={conflict}

@@ -643,6 +643,43 @@ func TestHandleReconcile_GroupID_ProjectInheritance_And_GateBypass(t *testing.T)
 	assert.InDelta(t, 0.9, float64(ms.lastAdjudicateParams.Decision.Confidence), 0.2)
 }
 
+func TestHandleReconcile_BindingFollowUp(t *testing.T) {
+	for _, method := range []string{"binding_v1", "binding_extracted_v1", "text_claims"} {
+		t.Run(method, func(t *testing.T) {
+			ms := newMCPMockStore()
+			id := uuid.New()
+			ms.conflicts[id] = &model.DecisionConflict{
+				ID: id, Status: "open", ScoringMethod: method,
+				AgentA: "agent-a", AgentB: "agent-b", DecisionAID: uuid.New(), DecisionBID: uuid.New(),
+			}
+			ms.agents["admin-1"] = model.Agent{AgentID: "admin-1", Role: model.RoleAdmin}
+			srv, _ := newUnitMCPServer(ms)
+			res, err := srv.handleReconcile(unitClaimsCtx("admin-1", model.RoleAdmin), mcplib.CallToolRequest{
+				Params: mcplib.CallToolParams{Arguments: map[string]any{
+					"conflict_id": id.String(), "outcome": "Set the cache TTL to 5 minutes.",
+				}},
+			})
+			require.NoError(t, err)
+			require.False(t, res.IsError, toolResultText(t, res))
+			var receipt map[string]any
+			require.NoError(t, json.Unmarshal([]byte(toolResultText(t, res)), &receipt))
+			assert.Equal(t, "resolved", receipt["status"])
+			assert.Len(t, receipt["supersedes"], 2)
+			assert.Empty(t, ms.lastAdjudicateParams.Bindings)
+			if method == "text_claims" {
+				assert.NotContains(t, receipt, "warnings")
+				return
+			}
+			warnings, ok := receipt["warnings"].([]any)
+			require.True(t, ok)
+			require.Len(t, warnings, 1)
+			assert.Contains(t, warnings[0], "does not copy their bindings")
+			assert.Contains(t, warnings[0], "akashi_trace in the same project")
+			assert.Contains(t, warnings[0], "explicit bindings")
+		})
+	}
+}
+
 func TestInheritConflictProject(t *testing.T) {
 	p1, p2 := "proj-a", "proj-b"
 	assert.Equal(t, "proj-a", inheritConflictProject(&model.DecisionConflict{ProjectA: &p1, ProjectB: &p1}))

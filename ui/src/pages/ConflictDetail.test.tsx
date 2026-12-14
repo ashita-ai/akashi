@@ -4,6 +4,8 @@ import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { AuthProvider } from "@/lib/auth";
+import { ReconcileConflictDialog } from "@/components/ReconcileConflictDialog";
+import { renderWithProviders } from "@/test/test-utils";
 import ConflictDetail from "./ConflictDetail";
 import type { ConflictDetail as ConflictDetailType } from "@/types/api";
 
@@ -330,6 +332,31 @@ describe("ConflictDetail page", () => {
     await waitFor(() => expect(saves.map(s => s.review.preview_token)).toEqual(["token-1", "token-3"]));
     expect(saves[1]?.resolution_note).toBe("Keep the audit trail");
   });
+
+  it.each(["binding_v1", "binding_extracted_v1", "text_claims"])(
+    "explains how to preserve settings only when replacing a binding conflict (%s)",
+    async (scoring_method) => {
+      const user = userEvent.setup();
+      vi.stubGlobal("fetch", vi.fn(async () => Response.json({ data: { token: "replace", related: [] } })));
+      renderWithProviders(
+        <ReconcileConflictDialog conflict={makeConflictDetail({ scoring_method })} open onOpenChange={vi.fn()} />,
+      );
+      const replace = screen.getByRole("checkbox", { name: /Replace both decisions/ });
+      expect(screen.queryByText("akashi_trace")).toBeNull();
+      await user.click(replace);
+      await screen.findByText("Only this conflict will close");
+      if (scoring_method === "text_claims") {
+        expect(screen.queryByText("akashi_trace")).toBeNull();
+        return;
+      }
+      const warning = screen.getByText(/won’t copy the original bindings/);
+      expect(warning).toBeVisible();
+      expect(warning).toHaveTextContent("akashi_trace in the same project with explicit bindings");
+      expect(warning).toHaveTextContent("keep both originals active");
+      await user.click(replace);
+      expect(screen.queryByText("akashi_trace")).toBeNull();
+    },
+  );
 
   it("requires an explicit choice to retire both decisions and clears the old winner", async () => {
     const user = userEvent.setup();

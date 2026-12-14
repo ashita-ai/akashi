@@ -2368,7 +2368,7 @@ func (s *Server) handleReconcile(ctx context.Context, request mcplib.CallToolReq
 		return errorResult(fmt.Sprintf("failed to reconcile conflict: %v", err)), nil
 	}
 
-	resultData, _ := json.MarshalIndent(map[string]any{
+	receipt := map[string]any{
 		"conflict_id":       conflictID,
 		"decision_id":       result.DecisionID,
 		"decision_type":     decisionType,
@@ -2376,7 +2376,16 @@ func (s *Server) handleReconcile(ctx context.Context, request mcplib.CallToolReq
 		"resolved_by":       resolvedBy,
 		"supersedes":        supersedesIDs,
 		"embedding_skipped": result.EmbeddingSkipped,
-	}, "", "  ")
+	}
+	switch conflict.ScoringMethod {
+	case "binding_v1", "binding_extracted_v1":
+		receipt["warnings"] = []string{
+			"Both original decisions are retired. The synthesis does not copy their bindings. " +
+				"To check future decisions against the new settings, call akashi_trace in the same project " +
+				"with explicit bindings encoded as a JSON array string of parameter and value pairs.",
+		}
+	}
+	resultData, _ := json.MarshalIndent(receipt, "", "  ")
 	return &mcplib.CallToolResult{
 		Content: []mcplib.Content{
 			mcplib.TextContent{Type: "text", Text: string(resultData)},
