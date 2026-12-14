@@ -18,10 +18,13 @@ func EvaluateLite(pairs []EvalPair) []EvalResult {
 		case i.TypeA != i.TypeB:
 			r.Explanation = "different decision types"
 		default:
-			topic, div, why := scoreClaimOverlap(liteClaims(i.OutcomeA), liteClaims(i.OutcomeB), i.OutcomeA, i.OutcomeB)
-			r.Explanation = why
-			r.ConflictActual = meetsLiteThreshold(topic, div)
+			a := prepareLiteOutcome(liteClaims(i.OutcomeA), i.OutcomeA)
+			b := prepareLiteOutcome(liteClaims(i.OutcomeB), i.OutcomeB)
+			e := scoreLiteOutcomes(a, b)
+			r.Explanation = e.explanation
+			r.ConflictActual = meetsLiteThreshold(e.topic, e.divergence)
 			if r.ConflictActual {
+				r.AlertBasis = e.basis
 				r.ActualRelationship = "contradiction"
 			}
 		}

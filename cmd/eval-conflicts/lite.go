@@ -130,6 +130,20 @@ func runLiteEval(ctx context.Context, path string, checkOrder, save bool, costRa
 		m := conflicts.ComputeMetrics(results)
 		fmt.Printf("TP %d   FP %d   TN %d   FN %d\n", m.TruePositives, m.FalsePositives, m.TrueNegatives, m.FalseNegatives)
 		fmt.Printf("Precision %.1f%%   Recall %.1f%%   F1 %.1f%%\n", 100*m.ConflictPrec, 100*m.ConflictRecall, 100*m.ConflictF1)
+		for _, basis := range []string{conflicts.LitePattern, conflicts.LiteWordOverlap} {
+			var tp, fp int
+			for _, r := range results {
+				if r.AlertBasis != basis {
+					continue
+				}
+				if r.ConflictExpected {
+					tp++
+				} else {
+					fp++
+				}
+			}
+			fmt.Printf("  %s alerts   TP %d   FP %d\n", basis, tp, fp)
+		}
 		printCostReport(m, costRatio, prevalence)
 		return results
 	}

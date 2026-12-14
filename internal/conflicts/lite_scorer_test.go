@@ -153,6 +153,11 @@ func insertSupersedesEdge(t *testing.T, db *sql.DB, supersedingID, supersededID,
 	require.NoError(t, err)
 }
 
+func scoreClaimOverlap(claimsA, claimsB []string, outcomeA, outcomeB string) (float32, float32, string) {
+	e := scoreLiteOutcomes(prepareLiteOutcome(claimsA, outcomeA), prepareLiteOutcome(claimsB, outcomeB))
+	return e.topic, e.divergence, e.explanation
+}
+
 func TestLiteScorer_NoConflictDifferentTypes(t *testing.T) {
 	db := openTestDB(t)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -202,6 +207,24 @@ func TestLiteScorer_DetectsContradiction(t *testing.T) {
 	assert.Equal(t, "cross_agent", conflictKind)
 	assert.Equal(t, "open", status)
 	assert.Equal(t, "text_claims", scoringMethod)
+}
+
+func TestLiteAlertExplainsItsEvidence(t *testing.T) {
+	for _, tc := range []struct{ a, b, want string }{
+		{"Enable TLS.", "Disable TLS.", "opposite instructions"},
+		{"MAX_WORKERS=42", "MAX_WORKERS=3", "incompatible values"},
+		{"Use Redis for the invoice session cache to reduce database load.", "Use Memcached for the invoice session cache to simplify operations.", "wording alone"},
+	} {
+		db := openTestDB(t)
+		scorer := NewLiteScorer(db, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		org, a, b := uuid.New(), uuid.New(), uuid.New()
+		insertTestDecision(t, db, a, org, "reviewer", "policy", tc.a)
+		insertTestDecision(t, db, b, org, "reviewer", "policy", tc.b)
+		scorer.ScoreForDecision(t.Context(), b, org)
+		var explanation string
+		require.NoError(t, db.QueryRow("SELECT explanation FROM scored_conflicts WHERE org_id = ?", org.String()).Scan(&explanation))
+		assert.Contains(t, explanation, tc.want)
+	}
 }
 
 func TestLiteScorer_NoDuplicateConflicts(t *testing.T) {

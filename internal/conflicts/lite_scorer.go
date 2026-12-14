@@ -96,20 +96,28 @@ func (s *LiteScorer) ScoreForDecision(ctx context.Context, decisionID, orgID uui
 			continue
 		}
 
-		topicSim, outcomeDivergence, explanation := scoreLiteOutcomes(srcClaims, prepareLiteOutcome(candClaims, cand.outcome))
-
-		// Threshold: need meaningful topic overlap with outcome divergence.
-		if !meetsLiteThreshold(topicSim, outcomeDivergence) {
-			continue
+		e := scoreLiteOutcomes(srcClaims, prepareLiteOutcome(candClaims, cand.outcome))
+		if meetsLiteThreshold(e.topic, e.divergence) {
+			s.persist(ctx, orgID, src, cand, e)
 		}
-
-		s.persist(ctx, orgID, src, cand, liteEvidence{method: "text_claims", topic: topicSim, divergence: outcomeDivergence, explanation: explanation})
 	}
 }
+
+// These distinguish the reasons for text alerts without changing the
+// persisted scoring method or interpreting the human-readable explanation.
+const (
+	LitePattern     = "pattern"
+	LiteWordOverlap = "word_overlap"
+)
 
 type liteEvidence struct {
 	method, explanation, topicLabel string
 	topic, divergence               float32
+	basis                           string
+}
+
+func litePatternMatch(reason string) liteEvidence {
+	return liteEvidence{method: "text_claims", topic: 1, divergence: 1, explanation: reason, basis: LitePattern}
 }
 
 func (s *LiteScorer) persist(ctx context.Context, orgID uuid.UUID, src, cand liteDecision, e liteEvidence) {
@@ -351,24 +359,20 @@ func prepareLiteOutcome(claims []string, outcome string) liteOutcome {
 	return out
 }
 
-func scoreClaimOverlap(claimsA, claimsB []string, outcomeA, outcomeB string) (float32, float32, string) {
-	return scoreLiteOutcomes(prepareLiteOutcome(claimsA, outcomeA), prepareLiteOutcome(claimsB, outcomeB))
-}
-
 // scoreLiteOutcomes compares exact instructions before using the general
 // word-overlap heuristic. An explicit contradiction in one sentence remains
 // evidence even when two decisions give very different rationales.
-func scoreLiteOutcomes(a, b liteOutcome) (topicSim, outcomeDivergence float32, explanation string) {
+func scoreLiteOutcomes(a, b liteOutcome) liteEvidence {
 	if len(a.claims) == 0 || len(b.claims) == 0 {
-		return 0, 0, ""
+		return liteEvidence{}
 	}
 	// Shared findings are agreement, even if they were reordered.
 	if !a.texts[b.claims[0].text] && !b.texts[a.claims[0].text] {
 		if reason := compareLiteReviews(a.review, b.review); reason != "" {
-			return 1, 1, reason
+			return litePatternMatch(reason)
 		}
 	}
-	topicSim = jaccardSimilarity(a.words, b.words)
+	topicSim := jaccardSimilarity(a.words, b.words)
 
 	// Index exact comparisons by subject so many short commands do not
 	// introduce a quadratic scan. Only substantial claims need fuzzy matching.
@@ -405,13 +409,13 @@ func scoreLiteOutcomes(a, b liteOutcome) (topicSim, outcomeDivergence float32, e
 		if x := ca.directive.setting; x != nil {
 			for _, cb := range bySetting[x.key] {
 				if sameEnvironment(ca.environment, cb.environment) && disjointSettings(x, cb.directive.setting) {
-					return 1, 1, "incompatible values for the same setting"
+					return litePatternMatch("incompatible values for the same setting")
 				}
 			}
 		}
 		for _, cb := range bySubject[ca.directive.subject] {
 			if opposed, _ := compareDirectives(ca.directive, cb.directive); opposed && sameEnvironment(ca.environment, cb.environment) {
-				return 1, 1, "opposite instructions for the same subject"
+				return litePatternMatch("opposite instructions for the same subject")
 			}
 		}
 		if useOverlap && ca.words != nil {
@@ -420,15 +424,24 @@ func scoreLiteOutcomes(a, b liteOutcome) (topicSim, outcomeDivergence float32, e
 			contradictions += divergent
 		}
 	}
-	if topicSim < 0.15 {
-		return topicSim, 0, "topics too dissimilar"
+	e := liteEvidence{method: "text_claims", topic: topicSim}
+	switch {
+	case topicSim < 0.15:
+		e.explanation = "topics too dissimilar"
+	case matchingPairs == 0:
+		e.explanation = "no divergent claim pairs"
+	default:
+		e.divergence = float32(contradictions) / float32(matchingPairs)
+		// Overlap is lexical. Two policies can use similar words and
+		// still apply to different conditions or different actions.
+		if meetsLiteThreshold(e.topic, e.divergence) {
+			e.basis = LiteWordOverlap
+			e.explanation = "Possible conflict based on wording alone. Check whether both decisions can apply together."
+		} else {
+			e.explanation = "word overlap below the alert threshold"
+		}
 	}
-	if matchingPairs == 0 {
-		return topicSim, 0, "no divergent claim pairs"
-	}
-	outcomeDivergence = float32(contradictions) / float32(matchingPairs)
-	explanation = fmt.Sprintf("%d/%d claim pairs diverge (topic overlap %.2f)", contradictions, matchingPairs, topicSim)
-	return topicSim, outcomeDivergence, explanation
+	return e
 }
 
 func (index liteOverlapIndex) compare(ca *liteClaim, longer []*liteClaim) (matchingPairs, contradictions int) {

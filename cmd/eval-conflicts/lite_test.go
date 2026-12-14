@@ -44,6 +44,8 @@ func TestLitePairsOffline(t *testing.T) {
 	require.Equal(t, 2, strings.Count(out, "TP 1   FP 1   TN 1   FN 1"), out)
 	require.Equal(t, 2, strings.Count(out, "Precision 50.0%   Recall 50.0%   F1 50.0%"))
 	require.Contains(t, out, "0 changed alerts")
+	require.Equal(t, 2, strings.Count(out, "pattern alerts   TP 1   FP 1"))
+	require.Equal(t, 2, strings.Count(out, "word_overlap alerts   TP 0   FP 0"))
 	require.NotContains(t, out, "private")
 
 	files, err := filepath.Glob("eval-results/lite_*.json")
@@ -61,6 +63,8 @@ func TestLitePairsOffline(t *testing.T) {
 	require.Equal(t, saved.Forward, saved.Reverse)
 	require.Equal(t, "line 3", saved.Forward[2].Label)
 	require.Empty(t, saved.Forward[2].Explanation)
+	require.Equal(t, conflicts.LitePattern, saved.Forward[0].AlertBasis)
+	require.Empty(t, saved.Forward[2].AlertBasis)
 }
 
 func TestLitePairsRejectInvalidInput(t *testing.T) {
@@ -136,6 +140,12 @@ func TestLiteRegressionCorpora(t *testing.T) {
 			}
 			for i, r := range conflicts.EvaluateLite(tc.pairs) {
 				require.Equal(t, forward[i].ConflictActual, r.ConflictActual, "order changed alert for %s", r.Label)
+				require.Equal(t, forward[i].AlertBasis, r.AlertBasis, "order changed evidence for %s", r.Label)
+				if r.ConflictActual {
+					require.Contains(t, []string{conflicts.LitePattern, conflicts.LiteWordOverlap}, r.AlertBasis)
+				} else {
+					require.Empty(t, r.AlertBasis)
+				}
 			}
 		})
 	}

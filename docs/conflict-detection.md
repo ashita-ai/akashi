@@ -277,6 +277,13 @@ without printing decision text or reporting partial metrics.
 
 Only Lite accepts `--pairs`. No decisions go to a server or model.
 The report counts TP, FP, TN and FN and shows precision, recall and F1.
+It breaks down true and false alerts by the evidence that triggered them.
+`pattern` covers opposing instructions, incompatible settings and conflicting
+review findings. `word_overlap` flags similar wording with different details.
+Check whether the decisions actually exclude each other. For example, a
+default page size and a maximum page size can coexist. Each alert gets
+one `alert_basis` in saved results. Misses stay in the overall counts.
+
 With `--check-order` it scores both directions separately and exits
 nonzero if swapping the outcomes changes any alert. For custom pairs,
 `--save` identifies predictions by line number and omits the supplied

@@ -23,12 +23,12 @@ func FuzzLiteConflictOrder(f *testing.F) {
 		}
 		left := prepareLiteOutcome(liteClaims(a), a)
 		right := prepareLiteOutcome(liteClaims(b), b)
-		topic, div, _ := scoreLiteOutcomes(left, right)
-		reverseTopic, reverseDiv, _ := scoreLiteOutcomes(right, left)
-		if topic != reverseTopic || div != reverseDiv || topic < 0 || topic > 1 || div < 0 || div > 1 {
-			t.Fatalf("inconsistent scores (%v, %v) vs (%v, %v)", topic, div, reverseTopic, reverseDiv)
+		fwd, rev := scoreLiteOutcomes(left, right), scoreLiteOutcomes(right, left)
+		topic, div := fwd.topic, fwd.divergence
+		if topic != rev.topic || div != rev.divergence || topic < 0 || topic > 1 || div < 0 || div > 1 || fwd.basis != rev.basis {
+			t.Fatalf("inconsistent evidence (%v, %v, %s) vs (%v, %v, %s)", topic, div, fwd.basis, rev.topic, rev.divergence, rev.basis)
 		}
-		if same, delta, _ := scoreLiteOutcomes(left, left); meetsLiteThreshold(same, delta) {
+		if same := scoreLiteOutcomes(left, left); meetsLiteThreshold(same.topic, same.divergence) {
 			t.Fatal("identical decision flagged")
 		}
 		if liteSingleInstruction(a) && liteSingleInstruction(b) {
