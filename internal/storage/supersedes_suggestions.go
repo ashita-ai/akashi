@@ -124,6 +124,13 @@ func (db *DB) ListSupersedesSuggestionsForDecisions(ctx context.Context, orgID u
 // decisions (both active: valid_to IS NULL) so callers get full display
 // metadata in a single query. Ordered newest-first by recorded_at.
 func (db *DB) ListPendingSupersedesSuggestions(ctx context.Context, orgID uuid.UUID, limit int) ([]model.SupersedesSuggestion, error) {
+	return db.ListPendingSupersedesSuggestionsScoped(ctx, orgID, limit, nil, uuid.Nil, uuid.Nil)
+}
+
+// ListPendingSupersedesSuggestionsScoped applies both grants before paging.
+// A link from a previous day's changes can put a visible older pair first.
+// A missing, closed or inaccessible pair leaves the normal order unchanged.
+func (db *DB) ListPendingSupersedesSuggestionsScoped(ctx context.Context, orgID uuid.UUID, limit int, allowed []string, successor, predecessor uuid.UUID) ([]model.SupersedesSuggestion, error) {
 	limit, _ = clampPagination(limit, 0, 50, 500)
 
 	rows, err := db.pool.Query(ctx,
@@ -140,9 +147,11 @@ func (db *DB) ListPendingSupersedesSuggestions(ctx context.Context, orgID uuid.U
 		   AND d_old.valid_to IS NULL
 		   AND NOT EXISTS (SELECT 1 FROM decision_erasures e
 		                   WHERE e.org_id=ds.org_id AND e.decision_id IN (ds.superseding_id, ds.superseded_id))
-		 ORDER BY ds.recorded_at DESC
+		   AND ($3::text[] IS NULL OR (d_new.agent_id=ANY($3) AND d_old.agent_id=ANY($3)))
+		 ORDER BY (ds.superseding_id=$4 AND ds.superseded_id=$5) DESC,
+		          ds.recorded_at DESC, ds.superseding_id, ds.superseded_id
 		 LIMIT $2`,
-		orgID, limit,
+		orgID, limit, allowed, successor, predecessor,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("storage: list pending supersedes suggestions: %w", err)

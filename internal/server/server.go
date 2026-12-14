@@ -208,6 +208,7 @@ func New(cfg ServerConfig) *Server {
 
 	// Decision timeline summary (reader+).
 	mux.Handle("GET /v1/decisions/timeline", readRole(http.HandlerFunc(h.HandleDecisionTimeline)))
+	mux.Handle("GET /v1/changes", readRole(http.HandlerFunc(h.HandleChanges)))
 
 	// Decision facets — distinct types & projects for filter dropdowns (reader+).
 	mux.Handle("GET /v1/decisions/facets", readRole(http.HandlerFunc(h.HandleDecisionFacets)))

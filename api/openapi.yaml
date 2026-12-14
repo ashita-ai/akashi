@@ -972,6 +972,47 @@ paths:
               schema:
                 $ref: "#/components/schemas/APIResponse_RecentDecisionsResponse"
 
+  /v1/changes:
+    get:
+      operationId: getDailyChanges
+      tags: [Query]
+      summary: Daily changes visible to the caller
+      description: |
+        Requires reader access. Returns a snapshot of up to 100 items.
+        Open conflicts and pending suggestions detected in the interval
+        come first, followed by confirmed transitions and closures, then
+        decisions recorded in the interval. Each group is newest first.
+        A decision can appear in multiple items. Access, erasure and the
+        optional project filter apply to both sources before truncation.
+        The interval must be positive and at most 26 hours.
+      parameters:
+        - name: from
+          in: query
+          required: true
+          description: Inclusive start of the local day in RFC 3339.
+          schema: { type: string, format: date-time }
+        - name: to
+          in: query
+          required: true
+          description: Exclusive end in RFC 3339.
+          schema: { type: string, format: date-time }
+        - name: project
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: Visible changes and whether more items were omitted.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/APIResponse_DailyChanges"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
   /v1/decisions/timeline:
     get:
       operationId: getDecisionTimeline
@@ -1897,7 +1938,15 @@ paths:
             maximum: 200
             default: 50
           description: Maximum number of suggestions to return (default 50, max 200).
+        - name: focus
+          in: query
+          description: |
+            Comma-separated successor and predecessor UUIDs. Show this
+            pair first if visible and still pending, then the newest others.
+          schema: { type: string }
       responses:
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "200":
           description: Pending supersedes suggestions.
           content:
@@ -5075,11 +5124,11 @@ components:
         superseding_id:
           type: string
           format: uuid
-          description: The newer decision the detector believes supersedes another.
+          description: The proposed replacement, which may have an earlier effective date.
         superseded_id:
           type: string
           format: uuid
-          description: The probable predecessor that the newer decision retires.
+          description: The active decision that would be retired on confirmation.
         suggested_by:
           type: string
           description: >
@@ -5102,7 +5151,7 @@ components:
           format: date-time
         superseding_outcome:
           type: string
-          description: Outcome text of the superseding decision (populated by org-wide pending list).
+          description: Proposed outcome. Compact checks include up to 180 characters before truncation.
         superseding_agent_id:
           type: string
           description: Agent ID of the superseding decision (populated by org-wide pending list).
@@ -5111,7 +5160,7 @@ components:
           description: Decision type of the superseding decision (populated by org-wide pending list).
         superseded_outcome:
           type: string
-          description: Outcome text of the superseded decision (populated by org-wide pending list).
+          description: Earlier outcome. Compact checks include up to 180 characters before truncation.
         superseded_agent_id:
           type: string
           description: Agent ID of the superseded decision (populated by org-wide pending list).
@@ -5612,6 +5661,62 @@ components:
       properties:
         data:
           $ref: "#/components/schemas/RecentDecisionsResponse"
+        meta:
+          $ref: "#/components/schemas/ResponseMeta"
+
+    ChangeSource:
+      type: object
+      required: [id, run_id, agent_id, decision_type, outcome, active]
+      properties:
+        id: { type: string, format: uuid }
+        run_id: { type: string, format: uuid }
+        agent_id: { type: string }
+        decision_type: { type: string }
+        project: { type: string }
+        outcome: { type: string }
+        active:
+          type: boolean
+          description: True when the decision is still current at read time.
+
+    DailyChange:
+      type: object
+      required: [kind, at, decision]
+      description: |
+        For replacement and reconciliation links, decision is the successor
+        and peer the predecessor. For conflict pairs the order is arbitrary.
+        Only a recorded item has no peer. A closure may have no winner.
+      properties:
+        kind:
+          type: string
+          enum: [recorded, supersedes, reconciles, suggested, conflict, resolved, false_positive]
+        at:
+          type: string
+          format: date-time
+          description: |
+            Recording, detection, suggestion or closure time. Confirmed
+            replacements use the retirement time of the predecessor,
+            no earlier than the recording time of its successor.
+        decision:
+          $ref: "#/components/schemas/ChangeSource"
+        peer:
+          $ref: "#/components/schemas/ChangeSource"
+        conflict_id: { type: string, format: uuid }
+        winning_decision_id: { type: string, format: uuid }
+
+    APIResponse_DailyChanges:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          required: [changes, truncated]
+          properties:
+            changes:
+              type: array
+              maxItems: 100
+              items:
+                $ref: "#/components/schemas/DailyChange"
+            truncated: { type: boolean }
         meta:
           $ref: "#/components/schemas/ResponseMeta"
 

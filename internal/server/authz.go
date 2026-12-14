@@ -33,3 +33,18 @@ func filterConflictsByAccess(ctx context.Context, db *storage.DB, claims *auth.C
 func filterLineageByAccess(ctx context.Context, db *storage.DB, claims *auth.Claims, lineage storage.DecisionLineage, cache *authz.GrantCache) (storage.DecisionLineage, error) {
 	return authz.FilterLineage(ctx, db, claims, lineage, cache)
 }
+
+// grantedAgentIDs preserves nil for unrestricted readers and a non-nil
+// empty slice for readers without grants. PostgreSQL distinguishes these.
+func grantedAgentIDs(granted map[string]bool) []string {
+	var allowed []string
+	if granted != nil {
+		allowed = make([]string, 0, len(granted))
+		for id, ok := range granted {
+			if ok {
+				allowed = append(allowed, id)
+			}
+		}
+	}
+	return allowed
+}
