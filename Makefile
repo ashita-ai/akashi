@@ -5,7 +5,9 @@
 
 BINARY := bin/akashi
 GO := go
-GOFLAGS := -race
+# Keep race instrumentation on test commands. GOFLAGS may be exported by
+# the caller and inherited by ordinary builds and their child processes.
+TEST_GOFLAGS := -race
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")
 LDFLAGS := -ldflags "-X main.version=$(VERSION)"
 
@@ -55,16 +57,16 @@ dev-ui:
 	cd ui && npm run dev
 
 test: ## Run all tests (unit + integration)
-	$(GO) test $(GOFLAGS) -tags integration ./... -v
+	$(GO) test $(TEST_GOFLAGS) -tags integration ./... -v
 
 test-unit: ## Run unit tests only (no containers, fast)
-	$(GO) test $(GOFLAGS) ./... -v
+	$(GO) test $(TEST_GOFLAGS) ./... -v
 
 test-integration: ## Run integration tests only (requires Docker)
-	$(GO) test $(GOFLAGS) -tags integration -run 'Test' ./internal/storage/ ./internal/server/ ./internal/authz/ ./internal/conflicts/ ./internal/mcp/ ./internal/service/... ./internal/search/ -v
+	$(GO) test $(TEST_GOFLAGS) -tags integration -run 'Test' ./internal/storage/ ./internal/server/ ./internal/authz/ ./internal/conflicts/ ./internal/mcp/ ./internal/service/... ./internal/search/ -v
 
 coverage: ## Run all tests with coverage and enforce the repository threshold
-	$(GO) test $(GOFLAGS) -tags integration -coverpkg=./... -coverprofile=coverage.out ./...
+	$(GO) test $(TEST_GOFLAGS) -tags integration -coverpkg=./... -coverprofile=coverage.out ./...
 	bash scripts/check_coverage.sh coverage.out
 
 # NOTE: CI uses golangci-lint v2.11.0. Install locally with:
