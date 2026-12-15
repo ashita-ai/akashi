@@ -959,3 +959,37 @@ func TestReScore_CorrectionOverridesPopularity(t *testing.T) {
 	*verdict = model.AssessmentSummary{Total: 1, Correct: 1}
 	assert.Equal(t, old, top())
 }
+
+func TestReScore_OverriddenPopularity(t *testing.T) {
+	at := time.Now()
+	old, selected := uuid.New(), uuid.New()
+	hits := []Result{{DecisionID: old, Score: 1}, {DecisionID: selected, Score: 1, QdrantRank: 1}}
+	popular := model.Decision{ID: old, ValidFrom: at, PrecedentCitationCount: 5, AgreementCount: 3,
+		ConflictFate: model.ConflictFate{Lost: 1, OverriddenBy: selected}}
+	decisions := map[uuid.UUID]model.Decision{
+		old: popular, selected: {ID: selected, ValidFrom: at, ConflictFate: model.ConflictFate{Won: 1}},
+	}
+	for _, opts := range []*ReScoreOpts{nil, {Percentiles: &OrgPercentiles{CitationBreakpoints: []float64{0, 1, 2, 3}}}} {
+		best := ReScore(hits, decisions, 1, opts)
+		require.Len(t, best, 1)
+		assert.Equal(t, selected, best[0].Decision.ID)
+		all := ReScore(hits, decisions, 2, opts)
+		require.Len(t, all, 2)
+		assert.Equal(t, old, all[1].Decision.ID)
+		assert.Equal(t, 5, all[1].Decision.PrecedentCitationCount)
+		assert.InDelta(t, 0.575, all[1].SimilarityScore, 0.001)
+	}
+	// Direct assessments can favor this decision in a different context.
+	popular.AssessmentSummary = &model.AssessmentSummary{Total: 1, Correct: 1}
+	decisions[old] = popular
+	reassessed := ReScore(hits, decisions, 1, nil)
+	require.Len(t, reassessed, 1)
+	assert.Equal(t, old, reassessed[0].Decision.ID)
+	assert.InDelta(t, 0.775, reassessed[0].SimilarityScore, 0.001)
+
+	// Reopening the review removes the loss and restores the original signals.
+	popular.ConflictFate = model.ConflictFate{}
+	popular.AssessmentSummary = nil
+	decisions[old] = popular
+	assert.InDelta(t, 0.75, ReScore(hits, decisions, 1, nil)[0].SimilarityScore, 0.001)
+}

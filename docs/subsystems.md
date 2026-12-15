@@ -204,6 +204,11 @@ Five outcome signals are combined into a weight that scales raw similarity, alon
 decay. Assessment feedback dominates at 40%, then citations, stability, agreement, and conflict
 win rate.
 
+A visible review loss removes the boosts for citations and agreement.
+The search result keeps the original counts. A reference may explain
+why an old rule changed. Direct assessments still count. A majority of
+incorrect assessments removes all five boosts.
+
 **The authoritative formula is the doc comment on `ReScore` in `internal/search/search.go`** —
 read it there rather than trusting a copy. The version this page used to carry had already
 drifted: it showed citations as a fixed logarithmic cap, when they are percentile-normalized
