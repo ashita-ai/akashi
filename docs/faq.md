@@ -176,10 +176,12 @@ per reviewer. The count excludes automatic feedback from citations.
 If a vector search returns `assessment_unavailable`, the feedback lookup
 failed. Verify the decision before acting on it.
 
-A prior resolution records what the reviewer chose at the time. A later
-assessment can challenge that choice. Check `winner_warning` even when
-the search only matched the losing decision. The original ruling stays
-in the history so the change is easy to follow.
+A prior resolution records what the reviewer chose at the time. Check
+`winner_warning` even when the search matched only the losing decision.
+The winner may have lost a different review, face an open conflict or
+have another review that closed without a winner. Direct assessments
+can also challenge the choice. The original ruling stays in history.
+Verify which rule applies before following a disputed winner.
 
 A typed search includes only prior resolutions involving a matched decision.
 If a specific search comes up empty, try fewer terms in the same project.

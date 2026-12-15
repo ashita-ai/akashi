@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/ashita-ai/akashi/internal/model"
+	"github.com/ashita-ai/akashi/internal/storage"
 )
 
 // Resolution leaves both decisions searchable. An agent should be able to
@@ -147,7 +148,7 @@ func TestLiteResolvedPrecedent(t *testing.T) {
 
 	// A typed search can return only the loser while the history names
 	// the winner. Keep the original ruling and flag its current feedback.
-	history := func(format string, corrected bool) {
+	history := func(format, warning string) {
 		t.Helper()
 		raw := call(ctx, "akashi_check", map[string]any{
 			"project": "inventory", "query": "60m", "decision_type": "architecture", "limit": 1, "format": format,
@@ -166,8 +167,8 @@ func TestLiteResolvedPrecedent(t *testing.T) {
 		require.Len(t, page.History, 1)
 		assert.Equal(t, winner, page.History[0].Winner)
 		assert.Equal(t, note, page.History[0].Note)
-		if corrected {
-			assert.Contains(t, page.History[0].Warning, "incorrect")
+		if warning != "" {
+			assert.Contains(t, page.History[0].Warning, warning)
 			if format == "concise" {
 				assert.Contains(t, page.Summary, "winner_warning")
 			}
@@ -175,10 +176,25 @@ func TestLiteResolvedPrecedent(t *testing.T) {
 			assert.Empty(t, page.History[0].Warning)
 		}
 	}
-	history("concise", true)
-	history("full", true)
+	history("concise", "incorrect")
+	history("full", "incorrect")
 	call(ctx, "akashi_assess", map[string]any{"decision_id": winner.String(), "outcome": "correct"})
-	history("concise", false)
+	history("concise", "")
+
+	// Keep the ruling in history when the selected decision loses a
+	// different review. The new winner is outside this search.
+	replacement := trace("30m", 0.9)
+	pairs, err := db.ListConflicts(ctx, uuid.Nil, storage.ConflictFilters{
+		DecisionIDs: []uuid.UUID{winner}, StatusIn: []string{"open"},
+	}, 2, 0)
+	require.NoError(t, err)
+	require.Len(t, pairs, 1)
+	history("concise", "open conflict")
+	call(ctx, "akashi_resolve", map[string]any{
+		"conflict_id": pairs[0].ID.String(), "status": "resolved", "winning_decision_id": replacement.String(),
+	})
+	history("concise", "overridden")
+	history("full", "overridden")
 }
 
 func TestLiteResolutionWithoutWinner(t *testing.T) {
