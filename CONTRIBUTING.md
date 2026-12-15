@@ -128,6 +128,17 @@ Each SDK lives under `sdk/` and has its own test suite:
 (cd sdk/typescript && npm ci && npm run typecheck && npm test && npm run build)
 ```
 
+After building the SDKs, exercise the framework adapters from the root.
+Keep the Python virtual environment active and use Node.js 22 for these tests.
+The CrewAI suite uses test doubles and needs no running crew or provider key.
+
+```sh
+python -m pip install -e "sdk/integrations/langchain[dev]"
+python -m pytest -q sdk/integrations/langchain/tests
+PYTHONPATH=sdk/integrations/crewai/src python -m pytest -q sdk/integrations/crewai/tests
+(cd sdk/integrations/vercel-ai && npm ci && npm run typecheck && npm test && npm run build)
+```
+
 SDK integration tests that hit a live server require `AKASHI_URL` and `AKASHI_API_KEY` to be set.
 
 ## Writing a migration

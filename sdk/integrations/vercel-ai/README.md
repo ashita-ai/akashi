@@ -1,22 +1,41 @@
 # akashi-vercel-ai
 
-Vercel AI SDK middleware that traces LLM calls to [Akashi](../../../README.md) -- version control for AI decisions.
+Record selected model calls in [Akashi](../../../README.md) with
+[Vercel AI SDK middleware](https://ai-sdk.dev/docs/ai-sdk-core/middleware).
+Wrap a model where its output represents a decision worth recording. A
+multi-step agent can make several provider calls per user request.
 
-Wraps any `LanguageModelV1`-compatible model so that every `generateText`, `generateObject`, `streamText`, and `streamObject` call automatically:
-1. Calls `check()` before generation to surface relevant precedents.
-2. Calls `trace()` after generation to record the LLM output as a decision.
+The default pre-generation check sends the last user message to Akashi.
+Its result stays out of the prompt. The middleware does not pick a
+precedent or attach a citation. To use a prior decision in generation,
+call `client.check()` in the application and verify that the decision
+applies. Disable the middleware check to avoid a duplicate request.
 
-All Akashi calls are **fire-and-forget**: errors are silently swallowed so they never interrupt the model call or the stream.
+To show the host a warning from a successful check, supply an optional
+observer. It runs before generation and can add latency. A failed observer
+does not stop generation. If a dispute must block a write, enforce that
+rule in the host before invoking the model.
 
-**Requirements:** Node.js 18+, `ai>=4.0.0`, `akashi>=0.1.0`
+```ts
+const middleware = createAkashiMiddleware(client, {
+  onCheck(result) {
+    if (result.scoring_warning || result.conflicts_unavailable) {
+      console.warn("Review history is incomplete.");
+    }
+  },
+});
+```
 
 ## Install
 
 ```bash
-npm install akashi-vercel-ai
-# peer dependencies (if not already installed):
-npm install ai akashi
+npm install akashi-vercel-ai ai akashi @ai-sdk/openai
 ```
+
+The adapter accepts `ai>=4` and `akashi>=0.1.0`. Use a provider package
+compatible with the installed AI SDK. AI SDK 7 and the development tests
+require Node.js 22 or newer. The adapter itself supports Node.js 18 or
+newer with a compatible older SDK.
 
 ## Quick start
 
@@ -26,151 +45,91 @@ import { openai } from "@ai-sdk/openai";
 import { AkashiClient } from "akashi";
 import { createAkashiMiddleware } from "akashi-vercel-ai";
 
-const akashi = new AkashiClient({
+const client = new AkashiClient({
   baseUrl: "https://your-akashi.example.com",
-  agentId: "my-agent",
+  agentId: "policy-agent",
   apiKey: process.env.AKASHI_API_KEY!,
 });
 
-// Wrap a model once. The middleware applies to every call made with it.
 const model = wrapLanguageModel({
   model: openai("gpt-4o"),
-  middleware: createAkashiMiddleware(akashi),
+  middleware: createAkashiMiddleware(client, {
+    decisionType: "retention",
+    onError: (_error, operation) => console.error("Akashi failed", operation),
+  }),
 });
 
-// generateText — check() before, trace() after.
 const { text } = await generateText({
   model,
-  prompt: "What is the capital of France?",
+  prompt: "Choose the retention period for draft invoices.",
 });
 
-// streamText — check() before, trace() after the stream closes.
-const result = await streamText({
+const result = streamText({
   model,
-  prompt: "Summarize the latest AI news in three bullet points.",
+  prompt: "Choose the retention period for cancelled invoices.",
 });
 for await (const chunk of result.textStream) {
   process.stdout.write(chunk);
 }
 ```
 
-## How it works
+## Timing and errors
 
-The middleware implements `LanguageModelV1Middleware` from the Vercel AI SDK:
+The check finishes before the provider starts. For ordinary generation,
+the trace finishes before the caller receives the result. Streaming
+forwards each part unchanged and waits for the trace during the final
+stream flush. Both calls can add latency, including client retries.
+Configure `timeoutMs` and `maxRetries` on the Akashi client to fit the
+application's latency budget.
 
-| AI SDK call | Middleware hook | Akashi call | Timing |
-|-------------|-----------------|-------------|--------|
-| `generateText` / `generateObject` | `wrapGenerate` | `check()` | Before `doGenerate()` |
-| `generateText` / `generateObject` | `wrapGenerate` | `trace()` | After `doGenerate()` resolves |
-| `streamText` / `streamObject` | `wrapStream` | `check()` | Before `doStream()` |
-| `streamText` / `streamObject` | `wrapStream` | `trace()` | After the stream closes (on `flush`) |
+An Akashi failure logs a warning through `console.warn` and invokes the
+optional `onError(error, operation)` callback. The model call continues
+after a failed check. A failed trace leaves the provider's response
+intact. The adapter ignores errors thrown or rejected by the callback.
+Provider errors still propagate to the application.
 
-**Check query:** The last user message in the prompt is extracted and sent as the `check()` query (truncated to 200 characters), giving Akashi enough context to find relevant prior decisions.
+## Data sent to Akashi
 
-**Stream tracing:** The original stream is piped through a `TransformStream` that accumulates `text-delta` parts. `trace()` is called in the `flush()` handler — exactly once, when the consumer finishes reading the stream. The stream itself is not buffered or delayed; chunks pass through immediately.
+- **Check.** Up to 200 characters from the last user message, or a query
+  without text when the message has no text.
+- **Generation.** Up to 500 characters from the text parts in order, or
+  the legacy `text` field. For a tool-only response, the trace records
+  names such as `tool:lookup` and omits arguments. No trace is written
+  for a result with neither text nor tool calls.
+- **Stream.** Up to 500 characters from `text-delta` parts, using `delta`
+  or the legacy `textDelta` field. The middleware skips empty streams,
+  cancellations, errors and explicit interruptions.
 
-**Non-streaming outcome:** For `generateText`, `result.text` is used. For `generateObject` and other tool-call responses, the outcome falls back to a `tool:<name>(<args>)` summary.
+Limits use JavaScript string length. Text can contain sensitive data.
+Use separate model wrappers or disable tracing where inputs or outputs
+must stay private.
 
-## API
+## Options
 
-### `createAkashiMiddleware(client, options?)`
+`createAkashiMiddleware(client, options?)` accepts the following settings.
 
-Returns a `LanguageModelV1Middleware` for use with `wrapLanguageModel`.
+| Option | Default | Behavior |
+| --- | --- | --- |
+| `decisionType` | `"llm_call"` | Label for each check and trace |
+| `confidence` | `0.7` | Confidence from 0 to 1 for recorded decisions |
+| `checkBeforeGenerate` | `true` | Await a check before each provider call |
+| `traceGenerations` | `true` | Trace non-streaming generations |
+| `traceStreams` | `true` | Trace text during stream flush |
+| `onCheck` | Unset | Observe each successful check before the provider call |
+| `onError` | Unset | Receive the error and operation (`"check"` or `"trace"`) |
 
-```typescript
-import { wrapLanguageModel } from "ai";
-import { createAkashiMiddleware } from "akashi-vercel-ai";
+## Local verification
 
-const model = wrapLanguageModel({
-  model: baseModel,
-  middleware: createAkashiMiddleware(client, {
-    decisionType: "summarization",
-    confidence: 0.8,
-  }),
-});
+Build the sibling TypeScript SDK first so the local `akashi` dependency
+has declarations. Then run the following from this directory.
+
+```bash
+npm ci
+npm run typecheck
+npm test
+npm run build
 ```
 
-**`client`** — A configured `AkashiClient` instance (required).
-
-**`options`** — All fields are optional:
-
-| Option | Type | Default | Description |
-|--------|------|---------|-------------|
-| `decisionType` | `string` | `"llm_call"` | Label recorded for every trace and check |
-| `confidence` | `number` | `0.7` | Confidence score for traces (0–1) |
-| `checkBeforeGenerate` | `boolean` | `true` | Call `check()` before each generation |
-| `traceGenerations` | `boolean` | `true` | Call `trace()` after non-streaming generations |
-| `traceStreams` | `boolean` | `true` | Call `trace()` after streaming generations |
-
-### Selective tracing
-
-Disable specific hooks to reduce trace volume or latency:
-
-```typescript
-// Observe only — never trace, just check for precedents.
-const model = wrapLanguageModel({
-  model: baseModel,
-  middleware: createAkashiMiddleware(client, {
-    checkBeforeGenerate: true,
-    traceGenerations: false,
-    traceStreams: false,
-  }),
-});
-
-// Trace but skip the pre-generation check.
-const model = wrapLanguageModel({
-  model: baseModel,
-  middleware: createAkashiMiddleware(client, {
-    checkBeforeGenerate: false,
-  }),
-});
-```
-
-### Multiple models, multiple decision types
-
-Create one middleware instance per model or use case:
-
-```typescript
-const summaryModel = wrapLanguageModel({
-  model: openai("gpt-4o-mini"),
-  middleware: createAkashiMiddleware(akashi, { decisionType: "summarization" }),
-});
-
-const reasoningModel = wrapLanguageModel({
-  model: openai("o1"),
-  middleware: createAkashiMiddleware(akashi, {
-    decisionType: "multi_step_reasoning",
-    confidence: 0.9,
-  }),
-});
-```
-
-## Error handling
-
-All Akashi calls are wrapped in `try/catch`. If the Akashi server is unreachable or returns an error:
-- The `check()` failure is silently ignored and `doGenerate()` / `doStream()` proceeds.
-- A `trace()` failure after generation does not affect the returned result or stream.
-- The model call always completes normally regardless of Akashi status.
-
-## Truncation
-
-| Field | Limit |
-|-------|-------|
-| `outcome` (generated text, stream accumulation) | 500 characters |
-| Check query (last user message) | 200 characters |
-
-## TypeScript
-
-The package is written in TypeScript and ships with full type declarations. No `@types` installation required.
-
-```typescript
-import type { AkashiMiddlewareOptions } from "akashi-vercel-ai";
-
-const opts: AkashiMiddlewareOptions = {
-  decisionType: "my_decision",
-  confidence: 0.85,
-  checkBeforeGenerate: true,
-  traceGenerations: true,
-  traceStreams: false,
-};
-```
+Tests exercise AI SDK 7 with its mock provider and keep fixtures for the
+[AI SDK 4 middleware](https://v4.ai-sdk.dev/docs/ai-sdk-core/middleware).
+No service or API key is needed.

@@ -1,21 +1,22 @@
 /**
- * Vercel AI SDK middleware for Akashi decision tracing.
- *
- * Wraps a language model so that:
- * - Before each generation, `check()` is called to surface relevant precedents.
- * - After each generation (streaming or not), `trace()` records the LLM output
- *   as a decision.
- *
- * All Akashi calls are fire-and-forget: errors are logged via `console.warn`
- * and never interrupt the model call. Supply an `onError` callback in options
- * for custom error handling (e.g. structured logging, metrics).
+ * Checks run before provider calls. Results never change the prompt.
+ * Traces run before generation returns or the stream finishes closing.
+ * Failures are reported without replacing the provider's result.
  */
+import type { AkashiClient, CheckResponse } from "akashi";
 
-import type { AkashiClient } from "akashi";
-import type {
-  LanguageModelV1Middleware,
-  LanguageModelV1StreamPart,
-} from "ai";
+// AI SDK 4 and 7 expose different middleware types. Describe only the
+// fields consumed here and preserve each provider's complete result type.
+type Client = Pick<AkashiClient, "check" | "trace">;
+type Prompt = ReadonlyArray<{ role: string; content: unknown }>;
+type Call = { params: { prompt: Prompt } };
+type Generation = {
+  text?: string | undefined;
+  finishReason?: unknown;
+  toolCalls?: ReadonlyArray<{ toolName: string }> | undefined;
+  content?: ReadonlyArray<{ type: string; text?: unknown; toolName?: unknown }>;
+};
+type StreamPart = { type: string; delta?: unknown; textDelta?: unknown; finishReason?: unknown };
 
 const MAX_OUTCOME = 500;
 const MAX_QUERY = 200;
@@ -33,10 +34,13 @@ export interface AkashiMiddlewareOptions {
   confidence?: number;
 
   /**
-   * If `true`, call `check()` before each generation to surface precedents.
+   * If `true`, await `check()` before each generation without changing the prompt.
    * Defaults to `true`.
    */
   checkBeforeGenerate?: boolean;
+
+  /** Observe a successful check before the provider runs. The prompt stays unchanged. */
+  onCheck?: (response: CheckResponse) => void | Promise<void>;
 
   /**
    * If `true`, call `trace()` after each completed non-streaming generation.
@@ -65,9 +69,7 @@ export interface AkashiMiddlewareOptions {
  * `check()` query.  Returns `undefined` if the prompt is empty or the last
  * message has no extractable text.
  */
-function extractLastUserQuery(
-  prompt: ReadonlyArray<{ role: string; content: unknown }>,
-): string | undefined {
+function extractLastUserQuery(prompt: Prompt): string | undefined {
   for (let i = prompt.length - 1; i >= 0; i--) {
     const msg = prompt[i];
     if (msg?.role !== "user") continue;
@@ -77,9 +79,9 @@ function extractLastUserQuery(
       return content.slice(0, MAX_QUERY);
     }
     if (Array.isArray(content)) {
-      const text = (content as Array<{ type?: string; text?: string }>)
-        .filter((p) => p.type === "text" && typeof p.text === "string")
-        .map((p) => p.text as string)
+      const text = content
+        .filter((part) => part?.type === "text" && typeof part.text === "string")
+        .map((part) => part.text)
         .join(" ");
       return text.slice(0, MAX_QUERY) || undefined;
     }
@@ -87,38 +89,79 @@ function extractLastUserQuery(
   return undefined;
 }
 
+// The legacy SDK uses a string. Newer providers report a unified reason.
+function failed(reason: unknown): boolean {
+  const status = reason && typeof reason === "object" && "unified" in reason
+    ? reason.unified
+    : reason;
+  return status === "error" || status === "interrupted";
+}
+
+function generatedOutcome(result: Generation): string {
+  if (result.text) return result.text;
+
+  let text = "";
+  const tools = result.toolCalls?.map((call) => `tool:${call.toolName}`) ?? [];
+  for (const part of result.content ?? []) {
+    if (part.type === "text" && typeof part.text === "string") {
+      text += part.text.slice(0, MAX_OUTCOME - text.length);
+    } else if (part.type === "tool-call" && typeof part.toolName === "string") {
+      tools.push(`tool:${part.toolName}`);
+    }
+  }
+  return text || tools.join(", ");
+}
+
+async function reportError(
+  error: unknown,
+  operation: "check" | "trace",
+  onError: AkashiMiddlewareOptions["onError"],
+): Promise<void> {
+  console.warn(`[akashi] ${operation} failed`);
+  try {
+    await onError?.(error, operation);
+  } catch {
+    // Failures in an error reporter must not interrupt model output.
+  }
+}
+
 async function safeCheck(
-  client: AkashiClient,
+  client: Client,
   decisionType: string,
   query: string | undefined,
-  onError?: (error: unknown, operation: "check" | "trace") => void,
+  options: AkashiMiddlewareOptions,
 ): Promise<void> {
+  let response: CheckResponse;
   try {
-    await client.check(decisionType, query);
+    response = await client.check(decisionType, query);
   } catch (err: unknown) {
-    console.warn("[akashi] check failed:", err);
-    try { onError?.(err, "check"); } catch { /* callback must not disrupt the model call */ }
+    void reportError(err, "check", options.onError);
+    return;
+  }
+  if (options.onCheck) {
+    try {
+      await options.onCheck(response);
+    } catch {
+      console.warn("[akashi] onCheck failed");
+    }
   }
 }
 
 async function safeTrace(
-  client: AkashiClient,
+  client: Client,
   decisionType: string,
   outcome: string,
   confidence: number,
-  onError?: (error: unknown, operation: "check" | "trace") => void,
-  reasoning?: string,
+  onError: AkashiMiddlewareOptions["onError"],
 ): Promise<void> {
   try {
     await client.trace({
       decisionType,
       outcome: outcome.slice(0, MAX_OUTCOME),
       confidence,
-      reasoning,
     });
   } catch (err: unknown) {
-    console.warn("[akashi] trace failed:", err);
-    try { onError?.(err, "trace"); } catch { /* callback must not disrupt the model call */ }
+    void reportError(err, "trace", onError);
   }
 }
 
@@ -147,9 +190,9 @@ async function safeTrace(
  * ```
  */
 export function createAkashiMiddleware(
-  client: AkashiClient,
+  client: Client,
   options: AkashiMiddlewareOptions = {},
-): LanguageModelV1Middleware {
+) {
   const {
     decisionType = "llm_call",
     confidence = 0.7,
@@ -160,75 +203,58 @@ export function createAkashiMiddleware(
   } = options;
 
   return {
-    // ------------------------------------------------------------------
-    // Non-streaming (generateText / generateObject)
-    // ------------------------------------------------------------------
-    wrapGenerate: async ({ doGenerate, params }) => {
+    async wrapGenerate<R extends Generation>({
+      doGenerate,
+      params,
+    }: Call & { doGenerate: () => PromiseLike<R> }): Promise<R> {
       if (checkBeforeGenerate) {
-        const query = extractLastUserQuery(
-          params.prompt as Array<{ role: string; content: unknown }>,
-        );
-        await safeCheck(client, decisionType, query, onError);
+        await safeCheck(client, decisionType, extractLastUserQuery(params.prompt), options);
       }
 
       const result = await doGenerate();
-
-      if (traceGenerations) {
-        // Prefer generated text; fall back to listing tool calls.
-        const text =
-          result.text ??
-          result.toolCalls
-            ?.map((c) => `tool:${c.toolName}(${JSON.stringify(c.args).slice(0, 100)})`)
-            .join(", ") ??
-          "";
-        await safeTrace(client, decisionType, text, confidence, onError);
+      if (traceGenerations && !failed(result.finishReason)) {
+        const outcome = generatedOutcome(result);
+        if (outcome) {
+          await safeTrace(client, decisionType, outcome, confidence, onError);
+        }
       }
-
       return result;
     },
 
-    // ------------------------------------------------------------------
-    // Streaming (streamText / streamObject)
-    // ------------------------------------------------------------------
-    wrapStream: async ({ doStream, params }) => {
+    async wrapStream<R extends { stream: ReadableStream<StreamPart> }>({
+      doStream,
+      params,
+    }: Call & { doStream: () => PromiseLike<R> }): Promise<R> {
       if (checkBeforeGenerate) {
-        const query = extractLastUserQuery(
-          params.prompt as Array<{ role: string; content: unknown }>,
-        );
-        await safeCheck(client, decisionType, query, onError);
+        await safeCheck(client, decisionType, extractLastUserQuery(params.prompt), options);
       }
 
       const result = await doStream();
+      if (!traceStreams) return result;
 
-      if (!traceStreams) {
-        return result;
-      }
-
-      // Pipe the original stream through a TransformStream that accumulates
-      // text-delta parts and traces on flush (i.e., when the stream closes).
       let accumulated = "";
-
-      const tracingTransform = new TransformStream<
-        LanguageModelV1StreamPart,
-        LanguageModelV1StreamPart
-      >({
+      let incomplete = false;
+      const tracingTransform = new TransformStream<StreamPart, StreamPart>({
         transform(chunk, controller) {
-          if (chunk.type === "text-delta") {
-            accumulated += chunk.textDelta;
+          if (chunk.type === "error" || (chunk.type === "finish" && failed(chunk.finishReason))) {
+            incomplete = true;
+          }
+          if (chunk.type === "text-delta" && accumulated.length < MAX_OUTCOME) {
+            const text = chunk.delta ?? chunk.textDelta;
+            if (typeof text === "string") {
+              accumulated += text.slice(0, MAX_OUTCOME - accumulated.length);
+            }
           }
           controller.enqueue(chunk);
         },
         async flush() {
-          if (accumulated) {
+          if (accumulated && !incomplete) {
             await safeTrace(client, decisionType, accumulated, confidence, onError);
           }
         },
       });
 
-      return {
-        ...result,
-        stream: result.stream.pipeThrough(tracingTransform),
-      };
+      return { ...result, stream: result.stream.pipeThrough(tracingTransform) };
     },
   };
 }
