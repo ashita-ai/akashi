@@ -124,7 +124,7 @@ func (db *DB) GetAssessmentSummary(ctx context.Context, orgID, decisionID uuid.U
 				outcome
 			FROM decision_assessments
 			WHERE decision_id = $1 AND org_id = $2
-			ORDER BY assessor_agent_id, created_at DESC
+			ORDER BY assessor_agent_id, created_at DESC, id DESC
 		) latest
 		GROUP BY outcome`,
 		decisionID, orgID,
@@ -157,6 +157,17 @@ func (db *DB) GetAssessmentSummary(ctx context.Context, orgID, decisionID uuid.U
 // GetAssessmentSummaryBatch returns latest-per-assessor outcome counts for
 // multiple decisions. Decisions with no assessments are omitted from the map.
 func (db *DB) GetAssessmentSummaryBatch(ctx context.Context, orgID uuid.UUID, decisionIDs []uuid.UUID) (map[uuid.UUID]model.AssessmentSummary, error) {
+	return db.assessmentSummaryBatch(ctx, orgID, decisionIDs, "")
+}
+
+// GetManualAssessmentSummaryBatch returns direct feedback for ranking and
+// citation advice. Counting a citation or conflict as a second, independent
+// assessment would amplify the same signal twice.
+func (db *DB) GetManualAssessmentSummaryBatch(ctx context.Context, orgID uuid.UUID, decisionIDs []uuid.UUID) (map[uuid.UUID]model.AssessmentSummary, error) {
+	return db.assessmentSummaryBatch(ctx, orgID, decisionIDs, model.AssessmentSourceManual)
+}
+
+func (db *DB) assessmentSummaryBatch(ctx context.Context, orgID uuid.UUID, decisionIDs []uuid.UUID, source string) (map[uuid.UUID]model.AssessmentSummary, error) {
 	if len(decisionIDs) == 0 {
 		return nil, nil
 	}
@@ -166,11 +177,11 @@ func (db *DB) GetAssessmentSummaryBatch(ctx context.Context, orgID uuid.UUID, de
 			SELECT DISTINCT ON (decision_id, assessor_agent_id)
 				decision_id, outcome
 			FROM decision_assessments
-			WHERE decision_id = ANY($1) AND org_id = $2
-			ORDER BY decision_id, assessor_agent_id, created_at DESC
+			WHERE decision_id = ANY($1) AND org_id = $2 AND ($3::text = '' OR source = $3)
+			ORDER BY decision_id, assessor_agent_id, created_at DESC, id DESC
 		) latest
 		GROUP BY decision_id, outcome`,
-		decisionIDs, orgID,
+		decisionIDs, orgID, source,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("storage: assessment summary batch: %w", err)

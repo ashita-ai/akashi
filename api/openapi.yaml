@@ -6447,11 +6447,11 @@ components:
           description: Count of high-confidence decisions that lost a resolved or false_positive conflict.
         assessed_count:
           type: integer
-          description: Count of high-confidence decisions that have a non-null outcome_score.
+          description: High-confidence decisions with direct feedback from an agent or person. Automatic signals are excluded.
         avg_outcome_score:
           type: number
           format: double
-          description: Mean outcome_score among assessed high-confidence decisions (0 if none).
+          description: Mean direct feedback score among assessed high-confidence decisions (0 if none). Each decision counts once.
 
     CompletenessMetrics:
       type: object

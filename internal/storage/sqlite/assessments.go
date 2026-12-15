@@ -90,6 +90,17 @@ func (l *LiteDB) UpdateOutcomeScore(ctx context.Context, orgID, decisionID uuid.
 
 // GetAssessmentSummaryBatch returns assessment counts per decision.
 func (l *LiteDB) GetAssessmentSummaryBatch(ctx context.Context, orgID uuid.UUID, decisionIDs []uuid.UUID) (map[uuid.UUID]model.AssessmentSummary, error) {
+	return l.assessmentSummaryBatch(ctx, orgID, decisionIDs, "")
+}
+
+// GetManualAssessmentSummaryBatch returns direct feedback for ranking and
+// citation advice. Counting a citation or conflict as a second, independent
+// assessment would amplify the same signal twice.
+func (l *LiteDB) GetManualAssessmentSummaryBatch(ctx context.Context, orgID uuid.UUID, decisionIDs []uuid.UUID) (map[uuid.UUID]model.AssessmentSummary, error) {
+	return l.assessmentSummaryBatch(ctx, orgID, decisionIDs, model.AssessmentSourceManual)
+}
+
+func (l *LiteDB) assessmentSummaryBatch(ctx context.Context, orgID uuid.UUID, decisionIDs []uuid.UUID, source string) (map[uuid.UUID]model.AssessmentSummary, error) {
 	if len(decisionIDs) == 0 {
 		return map[uuid.UUID]model.AssessmentSummary{}, nil
 	}
@@ -99,12 +110,12 @@ func (l *LiteDB) GetAssessmentSummaryBatch(ctx context.Context, orgID uuid.UUID,
 	rows, err := l.db.QueryContext(ctx,
 		`SELECT decision_id, outcome, COUNT(*) FROM (
 		     SELECT decision_id, outcome,
-		            ROW_NUMBER() OVER (PARTITION BY decision_id, assessor_agent_id ORDER BY created_at DESC) AS rn
+		            ROW_NUMBER() OVER (PARTITION BY decision_id, assessor_agent_id ORDER BY created_at DESC, rowid DESC) AS rn
 		     FROM decision_assessments
-		     WHERE decision_id IN (SELECT value FROM json_each(?)) AND org_id = ?
+		     WHERE decision_id IN (SELECT value FROM json_each(?)) AND org_id = ? AND (? = '' OR source = ?)
 		 ) WHERE rn = 1
 		 GROUP BY decision_id, outcome`,
-		idsJSON, uuidStr(orgID),
+		idsJSON, uuidStr(orgID), source, source,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: get assessment summary batch: %w", err)
@@ -290,7 +301,7 @@ func (l *LiteDB) GetAssessmentSummary(ctx context.Context, orgID, decisionID uui
 	rows, err := l.db.QueryContext(ctx,
 		`SELECT outcome, COUNT(*) FROM (
 		     SELECT outcome,
-		            ROW_NUMBER() OVER (PARTITION BY assessor_agent_id ORDER BY created_at DESC) AS rn
+		            ROW_NUMBER() OVER (PARTITION BY assessor_agent_id ORDER BY created_at DESC, rowid DESC) AS rn
 		     FROM decision_assessments
 		     WHERE decision_id = ? AND org_id = ?
 		 ) WHERE rn = 1
