@@ -327,7 +327,29 @@ examples. Both sets have informed development. They test regressions and
 do not estimate performance on a real review queue. The self-contained
 detector misses many paraphrases that require interpreting intent.
 
-It compares explicit values and bounds, including strict inequalities,
+### Switches and permissions
+
+`Turn on the preview` and `Leave the preview disabled` disagree.
+`Guests must enable previews` and `Editors must disable previews`
+refer to different actors. Two bans on changing a switch can both hold
+when nobody touches it. The detector keeps the actor, obligation and
+object together and leaves compound instructions to the fallback scorer.
+
+```sh
+go run ./cmd/eval-conflicts --mode=lite --pairs cmd/eval-conflicts/testdata/switch-pairs.jsonl --check-order
+```
+
+On 100 separately written synthetic pairs, the change raised detection
+from 36 to 38 of 50 conflicts and reduced false alerts from 34 to 29 of
+50 compatible pairs. Swapping the inputs gave the same results. Six
+true alerts came from explicit patterns. Word overlap accounted for
+the other 32 and all 29 false alerts. Treat a word-overlap alert as a
+reason to read both decisions before acting. The test scores supplied
+pairs directly and excludes candidate retrieval.
+
+### Numeric constraints
+
+The detector compares explicit values and bounds, including strict inequalities,
 duration units, signed decimals and per-account limits. For example,
 `drift >= -.5s` conflicts with `drift < -500ms`. This comparison is for
 instructions in prose. Declared bindings still require consistent units.

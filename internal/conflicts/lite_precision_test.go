@@ -67,6 +67,16 @@ func TestLiteSettingScope(t *testing.T) {
 	}
 }
 
+func TestCompoundScopeKeepsPartialOverlaps(t *testing.T) {
+	a := "Turn on sync for draft and live reports."
+	b := "For drafts, sync must be disabled."
+	for _, pair := range [][2]string{{a, b}, {b, a}} {
+		x, y := parseDirective(normalizeInstruction(pair[0])), parseDirective(normalizeInstruction(pair[1]))
+		_, known := compareDirectives(x, y)
+		assert.False(t, known)
+	}
+}
+
 func TestRecurringInstructions(t *testing.T) {
 	for _, tt := range []struct {
 		name, a, b string
@@ -82,6 +92,29 @@ func TestRecurringInstructions(t *testing.T) {
 		{"frequency", "Do not sync every folder on every save.", "Sync every folder on occasional saves.", false},
 		{"uncertain", "Never update the schema at startup.", "Should we update the schema at startup?", false},
 		{"modal", "Writers must always append a checksum.", "Writers must never append a checksum.", true},
+		{"opposite switches", "Release agents must enable automatic merging for protected branches.", "Release agents must disable automatic merging for protected branches.", true},
+		{"modal negation", "Workers must never enable audit exports.", "Workers must always enable audit exports.", true},
+		{"contracted", "Workers mustn’t disable the status panel.", "Workers must disable the status panel.", true},
+		{"can leave untouched", "Workers must not enable previews.", "Workers must not disable previews.", false},
+		{"phrasal prefix", "Turn on invoice editing.", "Disable invoice editing.", true},
+		{"phrasal suffix", "Switch the display off.", "Turn on the display.", true},
+		{"phrasal negation", "Do not turn on compact mode.", "Enable compact mode.", true},
+		{"explicit state", "Keep new account alerts enabled.", "New account alerts must be disabled.", true},
+		{"same state", "Leave signups off.", "Signups must be disabled.", false},
+		{"negated state", "Email previews must not be enabled.", "Disable email previews.", false},
+		{"separate state", "Set autosave to on.", "Disable autosave during import.", false},
+		{"phrasal and named", "Turn previews on.", "previews=false", true},
+		{"no state changes", "Never enable test logging.", "Never disable test logging.", false},
+		{"compatible negative", "Workers must not disable auditing.", "Workers must enable auditing.", false},
+		{"different switches", "Agents must enable build logs.", "Agents must enable test logs.", false},
+		{"different actors", "Maintainers must enable preview.", "Guests must disable preview.", false},
+		{"different environments", "Agents must enable logs in staging.", "Agents must disable logs in production.", false},
+		{"different times", "Workers must disable pruning before import.", "Workers must enable pruning after import.", false},
+		{"different conditions", "Workers must enable snapshots if online.", "Workers must disable snapshots if offline.", false},
+		{"permissions", "Editors must permit anonymous downloads.", "Editors must deny anonymous downloads.", true},
+		{"different download rules", "Editors must forbid guest exports.", "Editors must allow owner exports.", false},
+		{"permitted", "Workers must not deny public exports.", "Workers must allow public exports.", false},
+		{"keep scope", "Workers should permit card payments for registered accounts.", "Workers should prohibit card payments for registered accounts.", true},
 		{"negative match", "Never warm caches on startup.", "Do not warm caches on every startup.", false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
