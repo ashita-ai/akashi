@@ -9,7 +9,7 @@ from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 
-from examples.python.setting_guard import checked_setting
+from examples.python.setting_guard import checked_setting, read_setting
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -45,6 +45,9 @@ def exercise(directory, winner):
     original = b'{"preview.minutes": 5}\n'
     for stage, check in zip(STAGES, replies):
         allowed = stage in ("reviewed", "corrected")
+        direct = read_setting(check, project="configstore", parameter=PARAMETER)
+        if direct != ((winner, ids[winner]) if allowed else None):
+            raise AssertionError(f"Unexpected direct lookup during {stage}")
         changes = []
         for value in ids:
             for ref in ids.values():

@@ -1204,7 +1204,7 @@
         </div>
       </div>
       <p class="proof-note">With review history, the model scored 48/48 even without a suggested citation. It still proposed edits when a conflict was open or the winner had been marked incorrect. A client check blocked those edits by verifying the value and ID against the same reply.</p>
-      <p class="proof-note">This replay used 96 synthetic cases and one model. It measured proposals only.</p>
+      <p class="proof-note">This replay used 96 synthetic cases and one model. It measured proposals only. For an exact integer setting, the example client also read all 48 supported values and citations directly and returned no value in all 48 disputed cases. That step needed no model call.</p>
       <p class="proof-note">A separate test tries both values and both citations on temporary files. The example host allows 4 of 32 writes. Marking the winner wrong stops writes until the reviewer corrects the assessment. <a class="demo-link" href="https://github.com/ashita-ai/akashi/tree/main/examples/python/handoff">Run the file test and inspect the replies →</a></p>
     </figure>
   </div>

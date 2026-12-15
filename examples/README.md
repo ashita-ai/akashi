@@ -7,11 +7,23 @@ Working examples demonstrating the Akashi Python, TypeScript, and Go SDKs.
 [The Python example](python/setting_guard.py) checks one integer setting
 using the standard library. The host application supplies a fresh, trusted
 concise result from `akashi_check(project="library", query="cache.ttl")`.
-The agent proposes an integer and the ID of the decision it used.
-Pass the decoded JSON from the MCP client separately from the proposal.
+If the task only needs the declared value and its source, read them
+together. This step makes no model call.
 
 ```python
-from setting_guard import checked_setting
+from examples.python.setting_guard import read_setting
+
+candidate = read_setting(check, project="library", parameter="cache.ttl")
+if candidate is not None:
+    print(candidate.value, candidate.precedent_ref)
+```
+
+A candidate is evidence for the setting, not permission to edit a file.
+If an agent already proposed a change, pass the decoded JSON from the
+MCP client separately from that proposal.
+
+```python
+from examples.python.setting_guard import checked_setting
 
 proposal = {"value": 17, "precedent_ref": "8cda51c7-08ff-4977-bbaf-cd676e998a38"}
 accepted = checked_setting(check, proposal, project="library", parameter="cache.ttl")

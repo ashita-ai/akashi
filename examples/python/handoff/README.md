@@ -18,6 +18,30 @@ from the complete reply accepted all 48 supported changes and withheld all
 the model. It requires the proposed integer and ID to match the same
 eligible declaration.
 
+## Skip a model call for an exact integer
+
+When a task already names the project and parameter, the host can read the
+integer and its citation directly. Pass the fresh concise reply from the
+trusted MCP client to [`read_setting`](../setting_guard.py).
+
+```python
+from examples.python.setting_guard import read_setting
+
+result = read_setting(check, project="configstore", parameter="preview.minutes")
+if result is None:
+    print("No verified value. Leave the file unchanged.")
+else:
+    print(result.value, result.precedent_ref)
+```
+
+On the same 96 frozen examples this deterministic lookup returned the
+expected value and ID 48 times and no value on all 48 disputed cases.
+The file test below checks it against fresh replies too. The lookup
+requires a matching citation hint and an exact declaration in canonical
+signed 64-bit integer form. It cannot infer units, resolve aliases, grant
+write access or decide whether the setting is appropriate for a task.
+A caller that needs to interpret a policy should still consult the evidence.
+
 ## Try a real file change with fresh checks
 
 Run this command from the repository root with Go and Python 3.
