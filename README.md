@@ -2,24 +2,33 @@
 [![Go](https://img.shields.io/badge/Go-1.26-00ADD8.svg)](https://go.dev/)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-18-336791.svg)](https://www.postgresql.org/)
 
-**Version control for AI decisions.**
+**Akashi helps AI agents make decisions that hold up across sessions.**
 
-Agents in multi-agent systems have no shared memory. They contradict each other, relitigate settled questions, and leave no trail when things go wrong. Akashi fixes this: every agent checks for precedents before deciding and records its reasoning after. Conflicts are detected semantically, not by keyword — so when two agents quietly disagree about the same thing, you find out before production does.
+An agent picking up a task can ask what the team decided, why, and whether
+the decision still applies. When the agent makes a new choice, it leaves
+the evidence for whoever comes next.
 
 ## How it works
 
-Two primitives: **check before deciding, trace after deciding.**
+Imagine a team reviewed two inventory cache lifetimes. The newer proposal
+says 60 minutes. The reviewer chose 15 minutes because stock changes quickly.
+An agent reading the latest proposal could ship the rejected value.
 
-```
-Before deciding                   After deciding
-─────────────────────────         ───────────────────────
-akashi_check                      akashi_trace
-  → precedents found?               → decision stored
-  → conflicts flagged?               → embeddings computed
-                                     → conflicts detected
-```
+1. **Check before deciding.** Call `akashi_check` with the project and
+   `cache.ttl`. If both decisions declared that setting, one concise reply
+   can show the disagreement and point to the reviewed winner. While review
+   is open, verify the choice before acting.
+2. **Record the decision.** Call `akashi_trace` with the outcome, rationale,
+   confidence and evidence. Cite the earlier decision if it informed the
+   choice. Use `bindings` for settings the decision actually fixes.
+3. **Check the outcome.** When you observe the result, use `akashi_assess`
+   to record what held up. Feedback can affect future search rankings
+   and citation advice.
 
-Decisions are written atomically with reasoning, alternatives, and evidence. Conflict detection runs asynchronously against the org's full history. Over time, `akashi_assess` lets agents record whether past decisions turned out to be correct — and that feedback reshapes which precedents surface first.
+A search can miss relevant history, and similar wording can flag compatible
+decisions. A partial match is a lead. An empty result establishes no default.
+The [quality plan](docs/quality-plan.md) explains how to test whether agents
+make fewer mistakes with fewer calls and less context.
 
 See [Conflict Detection](docs/conflicts.md) and [Subsystems](docs/subsystems.md) for internals.
 
