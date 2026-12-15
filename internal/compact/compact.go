@@ -166,9 +166,31 @@ func pairWinner(c *model.DecisionConflict) *uuid.UUID {
 	return id
 }
 
+// Binding explanations written by older versions ended with an assertion
+// that both records were current. That can go stale after a review. Keep
+// the stored record intact and show only the comparison in concise results.
+func conflictEvidence(m map[string]any, c *model.DecisionConflict) {
+	var text string
+	if c.Explanation != nil {
+		text = *c.Explanation
+	}
+	switch c.ScoringMethod {
+	case "binding_v1", "binding_extracted_v1":
+		m["scoring_method"] = c.ScoringMethod
+		text = strings.TrimSuffix(text, " Both decisions are current, so a reader has no way to know which value holds.")
+		text = strings.TrimSuffix(text, " Both decisions are current, so a reader has no way to know which values hold.")
+	}
+	if text != "" {
+		m["explanation"] = text
+	}
+	if c.DisputedQuestion != nil && *c.DisputedQuestion != "" {
+		m["disputed_question"] = *c.DisputedQuestion
+	}
+}
+
 // Conflict returns a minimal representation of a conflict.
 // Drops scoring internals (topic_similarity, outcome_divergence, significance,
-// scoring_method, confidence_weight, temporal_decay) and full outcomes/reasoning.
+// confidence_weight, temporal_decay) but identifies declared and extracted settings.
 // consensusNote is the optional asymmetry framing string (may be "").
 func Conflict(c model.DecisionConflict, consensusNote string) map[string]any {
 	m := map[string]any{
@@ -180,12 +202,7 @@ func Conflict(c model.DecisionConflict, consensusNote string) map[string]any {
 	}
 	setIfPresent(m, "category", c.Category)
 	setIfPresent(m, "severity", c.Severity)
-	if c.Explanation != nil && *c.Explanation != "" {
-		m["explanation"] = *c.Explanation
-	}
-	if c.DisputedQuestion != nil && *c.DisputedQuestion != "" {
-		m["disputed_question"] = *c.DisputedQuestion
-	}
+	conflictEvidence(m, &c)
 	// Include brief outcome summaries so agents understand what the conflict is about.
 	m["outcome_a"] = Truncate(c.OutcomeA, MaxCompactReasoning)
 	m["outcome_b"] = Truncate(c.OutcomeB, MaxCompactReasoning)
@@ -250,12 +267,7 @@ func ConflictGroup(g model.ConflictGroup) map[string]any {
 		}
 		setIfPresent(m, "severity", r.Severity)
 		setIfPresent(m, "category", r.Category)
-		if r.Explanation != nil && *r.Explanation != "" {
-			m["explanation"] = *r.Explanation
-		}
-		if r.DisputedQuestion != nil && *r.DisputedQuestion != "" {
-			m["disputed_question"] = *r.DisputedQuestion
-		}
+		conflictEvidence(m, r)
 		if r.ScoringMethod != "" {
 			m["scoring_method"] = r.ScoringMethod
 		}
