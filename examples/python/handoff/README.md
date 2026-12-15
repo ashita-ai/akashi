@@ -18,6 +18,38 @@ from the complete reply accepted all 48 supported changes and withheld all
 the model. It requires the proposed integer and ID to match the same
 eligible declaration.
 
+## Try a real file change with fresh checks
+
+Run this command from the repository root with Go and Python 3.
+
+```sh
+python3 -m examples.python.handoff.write_demo
+```
+
+The [test](../../../internal/journey/setting_handoff_test.go) uses the
+current MCP handlers and temporary SQLite databases. It records two
+competing values for `preview.minutes`, approves one, reopens the database
+and applies two successive assessments from the same reviewer. The second
+run approves the other value. No model, API key or running server is needed.
+
+The [Python host](write_demo.py) tries all four combinations of value and
+decision ID at each step. Every attempt starts with the same temporary
+configuration file. Only a matching pair can change it.
+
+| Review state | With 17 chosen | With 43 chosen |
+| --- | --- | --- |
+| Still open | Unchanged | Unchanged |
+| Approved | Write 17 and its ID | Write 43 and its ID |
+| Winner marked incorrect | Unchanged | Unchanged |
+| Assessment corrected | Write 17 and its ID | Write 43 and its ID |
+
+The host verifies four writes and 28 byte-for-byte unchanged files across
+32 attempts. The proposals are scripted. This checks the effect of a review
+on the example application, independently of model performance. It does
+not measure whether a model will choose to ask for a check. For real use,
+fetch a fresh check before applying the change. A previous reply cannot
+show a correction made since the lookup.
+
 ## Inspect the evidence
 
 Run from the repository root with Python 3. No model, server or API key is
