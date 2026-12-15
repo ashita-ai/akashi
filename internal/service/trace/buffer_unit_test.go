@@ -2,6 +2,7 @@ package trace
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -161,4 +162,81 @@ func TestTrimBufferSlice_ModeratePrefixZeroesWithoutCompacting(t *testing.T) {
 		assert.Nil(t, original[i].AfterData, "flushed audit slot %d AfterData should be zeroed", i)
 	}
 	assert.Equal(t, "req", rem[0].RequestID)
+}
+
+// Model the interval between the server committing a COPY and the client
+// receiving its acknowledgement. Cancelling then can strand a committed
+// prefix in the buffer. Replaying the same IDs fails on the primary key.
+type committedBatchStore struct {
+	eventStore
+	committed chan struct{}
+	ack       chan struct{}
+	attempts  int
+}
+
+func (s *committedBatchStore) InsertEventsWithAudit(ctx context.Context, events []model.AgentEvent, _ []storage.MutationAuditEntry) (int64, error) {
+	s.attempts++
+	if s.attempts > 1 {
+		return 0, errors.New("duplicate event ID")
+	}
+	close(s.committed)
+	<-s.ack
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	return int64(len(events)), nil
+}
+
+func TestBufferShutdownDuringCommit(t *testing.T) {
+	for _, trigger := range []string{"drain", "parent"} {
+		t.Run(trigger, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				store := &committedBatchStore{committed: make(chan struct{}), ack: make(chan struct{})}
+				buf := NewBuffer(store, testLogger(), 100, time.Second, nil)
+				buf.events = testEvents(2)
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				buf.Start(ctx)
+				<-store.committed
+				done := make(chan error, 1)
+				if trigger == "drain" {
+					go func() {
+						deadline, stop := context.WithTimeout(t.Context(), 2*time.Second)
+						defer stop()
+						done <- buf.Drain(deadline)
+					}()
+				} else {
+					cancel()
+				}
+				synctest.Wait()
+				close(store.ack)
+				<-buf.done
+				if trigger == "drain" {
+					assert.NoError(t, <-done)
+				}
+				assert.Equal(t, 1, store.attempts)
+				assert.Zero(t, buf.Len())
+				assert.True(t, buf.draining.Load())
+			})
+		})
+	}
+}
+
+func TestBufferLateAcknowledgement(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := &committedBatchStore{committed: make(chan struct{}), ack: make(chan struct{})}
+		buf := NewBuffer(store, testLogger(), 100, time.Second, nil)
+		buf.events = testEvents(2)
+		buf.Start(t.Context())
+		<-store.committed
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		assert.ErrorIs(t, buf.Drain(ctx), context.DeadlineExceeded)
+		_, err := buf.Append(t.Context(), uuid.Nil, "new", uuid.Nil, []model.EventInput{{}})
+		assert.ErrorIs(t, err, ErrBufferDraining)
+		close(store.ack)
+		assert.NoError(t, buf.Drain(t.Context()))
+		assert.Equal(t, 1, store.attempts)
+		assert.Zero(t, buf.Len())
+	})
 }
