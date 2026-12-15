@@ -509,6 +509,7 @@ func TestResolutionAndActionNeeded(t *testing.T) {
 	now := time.Now().UTC()
 	winID := uuid.New()
 	res := model.ConflictResolution{
+		ID:                uuid.New(),
 		DecisionType:      "architecture",
 		WinningDecisionID: winID,
 		WinningAgent:      "agent-a",
@@ -520,6 +521,7 @@ func TestResolutionAndActionNeeded(t *testing.T) {
 		ResolutionNote:    strPtr("adopted in Q4"),
 	}
 	m := compact.Resolution(res)
+	assert.Equal(t, res.ID.String(), m["conflict_id"])
 	assert.Equal(t, "architecture", m["decision_type"])
 	assert.Equal(t, winID, m["winning_decision_id"])
 	assert.Equal(t, "agent-a", m["winning_agent"])

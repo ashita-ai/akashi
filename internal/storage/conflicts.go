@@ -65,7 +65,10 @@ func (db *DB) ListConflicts(ctx context.Context, orgID uuid.UUID, filters Confli
 // conflictSelectBase is the common SELECT+JOIN clause for all conflict queries.
 // Repair legacy agent ordering only when both decision owners confirm
 // the reversal. Never substitute agents from outside the recorded pair.
-const conflictSelectBase = `SELECT sc.id, sc.conflict_kind, sc.decision_a_id, sc.decision_b_id, sc.org_id,
+const conflictSelectBase = conflictSelectHead + "sc.resolution_decision_id" + conflictSelectTail
+const conflictGroupSelect = conflictSelectHead + "replacement.id" + conflictSelectTail
+
+const conflictSelectHead = `SELECT sc.id, sc.conflict_kind, sc.decision_a_id, sc.decision_b_id, sc.org_id,
 		 CASE WHEN da.agent_id = sc.agent_b AND db.agent_id = sc.agent_a THEN sc.agent_b ELSE sc.agent_a END,
 		 CASE WHEN da.agent_id = sc.agent_b AND db.agent_id = sc.agent_a THEN sc.agent_a ELSE sc.agent_b END,
 		 sc.decision_type_a, sc.decision_type_b, sc.outcome_a, sc.outcome_b,
@@ -73,7 +76,9 @@ const conflictSelectBase = `SELECT sc.id, sc.conflict_kind, sc.decision_a_id, sc
 		 sc.explanation, sc.detected_at,
 		 sc.category, sc.severity, sc.status,
 		 sc.resolved_by, sc.resolved_at, sc.resolution_note,
-		 sc.relationship, sc.confidence_weight, sc.temporal_decay, sc.resolution_decision_id,
+		 sc.relationship, sc.confidence_weight, sc.temporal_decay, `
+
+const conflictSelectTail = `,
 		 sc.winning_decision_id, sc.group_id,
 		 sc.claim_text_a, sc.claim_text_b, sc.disputed_question,
 		 sc.reopens_resolution_id,

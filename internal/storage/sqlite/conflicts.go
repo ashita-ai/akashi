@@ -16,7 +16,10 @@ import (
 
 // Repair legacy agent ordering only when both decision owners confirm
 // the reversal. Never substitute agents from outside the recorded pair.
-const conflictSelectBase = `SELECT sc.id, sc.conflict_kind, sc.decision_a_id, sc.decision_b_id, sc.org_id,
+const conflictSelectBase = conflictSelectHead + "sc.resolution_decision_id" + conflictSelectTail
+const conflictGroupSelect = conflictSelectHead + "replacement.id" + conflictSelectTail
+
+const conflictSelectHead = `SELECT sc.id, sc.conflict_kind, sc.decision_a_id, sc.decision_b_id, sc.org_id,
 		        CASE WHEN da.agent_id = sc.agent_b AND db.agent_id = sc.agent_a THEN sc.agent_b ELSE sc.agent_a END,
 		        CASE WHEN da.agent_id = sc.agent_b AND db.agent_id = sc.agent_a THEN sc.agent_a ELSE sc.agent_b END,
 		        sc.decision_type_a, sc.decision_type_b,
@@ -26,7 +29,9 @@ const conflictSelectBase = `SELECT sc.id, sc.conflict_kind, sc.decision_a_id, sc
 		        sc.category, sc.severity, sc.status,
 		        sc.resolved_by, sc.resolved_at, sc.resolution_note,
 		        sc.relationship, sc.confidence_weight, sc.temporal_decay,
-		        sc.resolution_decision_id, sc.winning_decision_id, sc.group_id,
+		        `
+
+const conflictSelectTail = `, sc.winning_decision_id, sc.group_id,
 		        sc.project_a, sc.project_b,
 		        da.run_id, db.run_id, da.confidence, db.confidence,
 		        da.reasoning, db.reasoning, da.valid_from, db.valid_from
@@ -103,7 +108,7 @@ func (l *LiteDB) ListConflictGroups(ctx context.Context, orgID uuid.UUID, filter
 			ids = append(ids, g.ID)
 		}
 		join, args := scope.Members(uuidSliceToJSON(ids))
-		rows, err := tx.QueryContext(ctx, conflictSelectBase+join, args...)
+		rows, err := tx.QueryContext(ctx, conflictGroupSelect+join, args...)
 		if err != nil {
 			return nil, fmt.Errorf("sqlite: list conflict group members: %w", err)
 		}

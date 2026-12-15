@@ -144,3 +144,37 @@ func TestResolveConflictGroup_UntaggedAndOrgScope(t *testing.T) {
 	require.NotNil(t, other)
 	require.Equal(t, "open", other.Status)
 }
+
+func TestGroupResolutionVisibility(t *testing.T) {
+	ctx := t.Context()
+	db, group := newLegacyGroup(t)
+	id := insertLegacyPair(t, db, group, nil, nil)
+	replacement := createTestDecision(t, db, uuid.Nil, "reviewer", "Use a third option")
+	_, err := db.RawDB().ExecContext(ctx,
+		`UPDATE scored_conflicts SET status='resolved', resolution_decision_id=? WHERE org_id=? AND id=?`,
+		replacement.ID.String(), uuid.Nil.String(), id.String())
+	require.NoError(t, err)
+	check := func(grants map[string]bool, want *uuid.UUID) {
+		t.Helper()
+		page, err := db.ListConflictGroups(ctx, uuid.Nil, storage.ConflictGroupFilters{Granted: grants}, 1, 0)
+		require.NoError(t, err)
+		require.Len(t, page, 1)
+		require.NotNil(t, page[0].Representative)
+		require.Nil(t, page[0].Representative.WinningDecisionID)
+		require.Equal(t, want, page[0].Representative.ResolutionDecisionID)
+	}
+	check(nil, &replacement.ID)
+	grants := map[string]bool{"agent-a": true, "agent-b": true}
+	check(grants, nil)
+	grants["reviewer"] = true
+	check(grants, &replacement.ID)
+
+	_, err = db.RawDB().ExecContext(ctx, `UPDATE decisions SET valid_to=datetime('now') WHERE org_id=? AND id=?`,
+		uuid.Nil.String(), replacement.ID.String())
+	require.NoError(t, err)
+	check(nil, nil)
+	_, err = db.RawDB().ExecContext(ctx, `UPDATE decisions SET valid_to=NULL, outcome=? WHERE org_id=? AND id=?`,
+		model.ErasedSentinel, uuid.Nil.String(), replacement.ID.String())
+	require.NoError(t, err)
+	check(grants, nil)
+}
