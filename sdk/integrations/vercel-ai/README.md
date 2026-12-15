@@ -132,4 +132,6 @@ npm run build
 
 Tests exercise AI SDK 7 with its mock provider and keep fixtures for the
 [AI SDK 4 middleware](https://v4.ai-sdk.dev/docs/ai-sdk-core/middleware).
-No service or API key is needed.
+The suite also checks that the middleware exposes the literal `"v3"` tag
+required by AI SDK 6. The adapter sets it automatically. No service or
+API key is needed.
