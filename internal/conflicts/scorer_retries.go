@@ -43,7 +43,8 @@ func providerVersion(provider any) string {
 	}
 }
 
-func (s *Scorer) scoringVersion() string {
+// ScoringVersion identifies the retry rows this worker can consume.
+func (s *Scorer) ScoringVersion() string {
 	provider := providerVersion(s.validator)
 	if s.pairwiseScorer != nil {
 		provider = "external:" + providerVersion(s.pairwiseScorer)
@@ -108,12 +109,7 @@ func (s *Scorer) commitValidation(ctx context.Context, d model.Decision, refs []
 	failure := ""
 	switch {
 	case res.err != nil:
-		failure = "validation"
-		if errors.Is(res.err, context.DeadlineExceeded) {
-			failure = "timeout"
-		} else if errors.Is(res.err, context.Canceled) {
-			failure = "cancelled"
-		}
+		failure = validationFailure(res.err)
 	case res.verdict.supersession != nil:
 		err = s.recordSupersedesSuggestionFromValidator(ctx, d, sc.cand, sc.topicSim, *res.verdict.supersession)
 	case res.isConflict:
@@ -126,6 +122,19 @@ func (s *Scorer) commitValidation(ctx context.Context, d model.Decision, refs []
 		return saved, err
 	}
 	return saved, s.finishAttempt(ctx, res.attempt, failure)
+}
+
+func validationFailure(err error) string {
+	switch {
+	case errors.Is(err, errModelUnavailable):
+		return "model_unavailable"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, context.Canceled):
+		return "cancelled"
+	default:
+		return "validation"
+	}
 }
 
 func (s *Scorer) finishAttempt(ctx context.Context, attempt *storage.ScoringAttempt, failure string) error {

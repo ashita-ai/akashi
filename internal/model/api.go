@@ -204,12 +204,13 @@ type APIResponse struct {
 // The array of items is in Data; Total is omitted when access-filtering
 // makes the DB total unreliable (i.e., some rows were hidden by grants).
 type ListResponse struct {
-	Data    any          `json:"data"`
-	Total   *int         `json:"total,omitempty"`
-	HasMore bool         `json:"has_more"`
-	Limit   int          `json:"limit"`
-	Offset  int          `json:"offset"`
-	Meta    ResponseMeta `json:"meta"`
+	ScoringWarning string       `json:"scoring_warning,omitempty"`
+	Data           any          `json:"data"`
+	Total          *int         `json:"total,omitempty"`
+	HasMore        bool         `json:"has_more"`
+	Limit          int          `json:"limit"`
+	Offset         int          `json:"offset"`
+	Meta           ResponseMeta `json:"meta"`
 }
 
 // APIError is the standard error response envelope.

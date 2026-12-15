@@ -2836,3 +2836,28 @@ func TestEnrichCheckUnavailableHistory(t *testing.T) {
 		})
 	}
 }
+
+type unfinishedScoringStore struct {
+	*hydrateStore
+	filter storage.ConflictGroupFilters
+}
+
+func (db *unfinishedScoringStore) HasUnfinishedScoring(_ context.Context, _ uuid.UUID, f storage.ConflictGroupFilters) (bool, error) {
+	db.filter = f
+	return true, nil
+}
+
+func TestEnrichCheckScopesScoringWarning(t *testing.T) {
+	id, winner, other := uuid.New(), uuid.New(), uuid.New()
+	db := &unfinishedScoringStore{hydrateStore: &hydrateStore{signals: map[uuid.UUID]model.OutcomeSignals{
+		id: {ConflictFate: model.ConflictFate{Lost: 1, OverriddenBy: winner}}, winner: {}, other: {},
+	}}}
+	svc := newTestService(db, nil, nil)
+	resp := model.CheckResponse{Decisions: []model.Decision{{ID: id}, {ID: other}}}
+	svc.EnrichCheck(t.Context(), uuid.Nil, &resp, nil)
+	assert.Equal(t, []uuid.UUID{id}, db.filter.ScoringDecisionIDs)
+	assert.NotEmpty(t, resp.ScoringWarning)
+	resp.Decisions = append(resp.Decisions, model.Decision{ID: winner})
+	svc.EnrichCheck(t.Context(), uuid.Nil, &resp, nil)
+	assert.Equal(t, []uuid.UUID{id, winner}, db.filter.ScoringDecisionIDs)
+}

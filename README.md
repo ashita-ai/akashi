@@ -30,6 +30,15 @@ decisions. A partial match is a lead. An empty result establishes no default.
 The [quality plan](docs/quality-plan.md) explains how to test whether agents
 make fewer mistakes with fewer calls and less context.
 
+[See the same coding task with two different approved rules](https://akashi.ai/#experiment).
+The agents wrote different code and cited the decisions behind it. A third
+agent left the code alone while the decision was still open.
+
+**An empty conflict queue does not prove agreement.** Akashi checks selected
+pairs. With services, [failed comparisons](docs/scoring-retries.md) can
+produce a `scoring_warning` even when the list is empty. Verify the rule
+before relying on it.
+
 See [Conflict Detection](docs/conflicts.md) and [Subsystems](docs/subsystems.md) for internals.
 
 ## Run Akashi

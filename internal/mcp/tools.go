@@ -34,77 +34,36 @@ func (s *Server) registerTools() {
 	// akashi_check — look up precedents and active conflicts before deciding.
 	s.mcpServer.AddTool(
 		mcplib.NewTool("akashi_check",
-			mcplib.WithDescription(`Check the black box for decision precedents before making a new one.
-
-WHEN TO USE: Before architecture, design, trade-off, or security decisions —
-choices where contradicting a prior decision would cause real damage.
-
-DO NOT CALL for mechanical changes (formatting, typo fixes, renaming,
-test updates), pure implementation of an already-decided approach, or
-reading/exploring code. The IDE hook gate handles edit permissions
-automatically — you do not need to call this tool just to unlock edits.
-
-Pass a natural language query describing what you're about to decide,
-and optionally narrow by decision_type. If the audit trail shows
-precedents, factor them into your reasoning. If conflicts exist, resolve them.
-
-WHAT YOU GET BACK:
-- has_precedent: whether any relevant prior decisions exist
-- decisions: the most relevant prior decisions (up to limit)
-- conflicts: any active conflicts in this decision area
-- prior_resolutions: resolved conflicts for this decision type that had a
-  declared winner. Each entry shows winning_outcome (the approach that
-  prevailed), winning_agent, losing_outcome (the approach that was rejected),
-  and winning_decision_id. Use winning_decision_id as precedent_ref in
-  akashi_trace to build explicitly on the validated approach. This is the
-  mechanism that prevents agents from resurrecting losing approaches after
-  a conflict has been formally resolved.
-- supersedes_suggestions: latent supersedes_id links the detector inferred
-  for the returned decisions — typically same-agent same-ticket refinements
-  where supersedes_id was not set on the newer trace. Each entry names a
-  superseding_id (one of the returned decisions) and a probable
-  superseded_id predecessor. To CONFIRM, re-trace the superseding decision
-  with supersedes_id set to the suggested superseded_id; the server records
-  the confirmed link and retires the suggestion atomically. To DISMISS,
-  take no action — the retention loop prunes stale suggestions.
-- precedent_ref_hint: UUID to copy into akashi_trace's precedent_ref field
-
-decision_type is optional. When omitted the search spans all types —
-useful when you're not sure how past decisions were categorized.
-prior_resolutions are only returned when decision_type is specified.
-
-EXAMPLE: Before choosing a caching strategy, call akashi_check with
-query="caching strategy for session data" to find relevant precedents
-regardless of whether they were tagged "architecture" or "trade_off".`),
+			mcplib.WithDescription(`Before a consequential choice or review, find relevant decisions and disputes in the current project. Skip routine edits. Start with query and a known project. Stop when answered. Check scope, scoring_warning and open conflicts even when action_needed is false. Partial matches and recent activity are leads. A past loser is history. Supersedes suggestions are unconfirmed. Cite precedent_ref_hint only when that decision directly applies. An empty result does not establish a default.`),
 			mcplib.WithReadOnlyHintAnnotation(true),
 			mcplib.WithIdempotentHintAnnotation(true),
 			mcplib.WithOpenWorldHintAnnotation(false),
 			mcplib.WithString("query",
-				mcplib.Description("Natural language description of the decision you're about to make. Drives semantic search. If omitted, returns recent decisions filtered by decision_type."),
+				mcplib.Description("The decision question without sensitive details or an exact setting (cache.ttl), work ID (BOOK-42) or repository path (src/read.go). Omit to browse recent activity."),
 			),
 			mcplib.WithString("decision_type",
-				mcplib.Description("Optional: narrow results to a specific category (e.g. architecture, security, trade_off). Case-insensitive. Omit to search across all types."),
+				mcplib.Description("Omit unless restricting results to a known category. Required only for prior_resolutions."),
 			),
 			mcplib.WithString("agent_id",
-				mcplib.Description("Optional: only check decisions from a specific agent"),
+				mcplib.Description("Restrict to one author."),
 			),
 			mcplib.WithString("project",
-				mcplib.Description("Optional: filter by project name (e.g. \"akashi\", \"my-langchain-app\"). Auto-detected from the working directory when omitted. Pass \"*\" to disable filtering and see decisions across all projects."),
+				mcplib.Description("Use a known project. HTTP needs project or repo_url to scope the search. Without detection or with *, all accessible projects are searched."),
 			),
 			mcplib.WithString("cwd",
-				mcplib.Description(`Absolute path to your current git working directory. Used as a fallback when MCP roots are unavailable — the server runs git there to determine the canonical project name.`),
+				mcplib.Description("Local stdio only. Absolute Git directory if MCP roots are unavailable."),
 			),
 			mcplib.WithString("repo_url",
-				mcplib.Description(`Git remote URL (e.g. "git@github.com:org/repo.git"). Used as a fallback when cwd is also unavailable. Parsed server-side to extract the canonical project name.`),
+				mcplib.Description("Credential-free Git remote URL for project detection."),
 			),
 			mcplib.WithNumber("limit",
-				mcplib.Description("Maximum number of precedents to return"),
+				mcplib.Description("Maximum decisions."),
 				mcplib.Min(1),
 				mcplib.Max(100),
 				mcplib.DefaultNumber(5),
 			),
 			mcplib.WithString("format",
-				mcplib.Description(`Response format: "concise" (default) returns summary + action_needed + compact decisions. "full" returns complete decision objects.`),
+				mcplib.Description("concise (default) includes action_needed and citation advice. full returns complete records."),
 			),
 		),
 		s.handleCheck,
@@ -113,134 +72,77 @@ regardless of whether they were tagged "architecture" or "trade_off".`),
 	// akashi_trace — record a decision to the black box.
 	s.mcpServer.AddTool(
 		mcplib.NewTool("akashi_trace",
-			mcplib.WithDescription(`Record a decision to the black box so there is proof of why it was made.
-
-IMPORTANT: Call akashi_check FIRST to look for existing precedents before
-recording. Tracing without checking risks contradicting prior decisions
-and duplicating work that was already done.
-
-WHEN TO USE: After you make any non-trivial decision — choosing a model,
-selecting an approach, picking a data source, resolving an ambiguity,
-or committing to a course of action.
-
-THREE REQUIRED FIELDS — everything else is optional:
-- decision_type: A short category (see enum for standard types)
-- outcome: What you decided, stated as a fact ("chose gpt-4o for summarization")
-- confidence: How certain you are (0.0-1.0). Use this calibration guide:
-    0.3-0.4 = educated guess, limited information, could easily be wrong
-    0.5-0.6 = reasonable choice but real uncertainty remains
-    0.7      = solid decision with good supporting evidence
-    0.8      = strong conviction, have considered alternatives carefully
-    0.9+     = near-certain, would be surprised if this is wrong
-  Most decisions should land between 0.4 and 0.8. If you find yourself
-  always above 0.8, you are probably not being honest about uncertainty.
-
-OPTIONAL FIELDS (each improves completeness score and future usefulness):
-- reasoning: Your chain of thought. Why this choice over alternatives?
-  More detail = higher completeness score. Aim for >100 characters.
-- alternatives: JSON array of options you considered and rejected.
-  Format: [{"label":"option description","rejection_reason":"why not chosen"}]
-  Include 2-3 alternatives with substantive rejection reasons (>20 chars each).
-  This is the single biggest driver of completeness after reasoning.
-- evidence: JSON array of supporting facts.
-  Format: [{"source_type":"tool_output","content":"test suite passed with 0 failures"},
-           {"source_type":"document","content":"ADR-007 requires event sourcing","source_uri":"adrs/007.md"},
-           {"source_type":"metrics","content":"NER benchmark","metrics":{"accuracy":0.93,"f1":0.87}}]
-  source_type values: document, api_response, agent_output, user_input, search_result,
-                      tool_output, memory, database_query, metrics
-  For source_type "metrics", include a "metrics" object with numeric key-value pairs.
-  The "content" field is optional for metrics (used as a human-readable summary).
-  Include at least 2 pieces of evidence to maximize completeness.
-- project: The project or app this belongs to (e.g. "akashi", "my-langchain-app").
-  Enables project-scoped queries. Auto-detected from working directory if omitted.
-- precedent_ref: Copy the value of precedent_ref_hint from akashi_check's response.
-  Wires the attribution graph so the audit trail shows how decisions evolved.
-- precedent_reason: When setting precedent_ref, briefly explain WHY the prior decision
-  applies. This makes the attribution chain self-documenting for future agents.
-
-EXAMPLE: After choosing a caching strategy, record decision_type="architecture",
-outcome="chose Redis with 5min TTL for session cache", confidence=0.7,
-reasoning="Redis handles our expected QPS, TTL prevents stale reads. Memcached lacks native clustering in our stack. In-memory cache won't share across instances.",
-task="session infrastructure redesign",
-project="my-service",
-precedent_ref="<paste precedent_ref_hint from akashi_check here, if applicable>",
-precedent_reason="extends ADR-003 shared-nothing mandate to session storage layer",
-alternatives='[{"label":"in-memory cache","rejection_reason":"not shared across instances, would require sticky sessions"},{"label":"Memcached","rejection_reason":"no native clustering in our stack, adds operational overhead"}]',
-evidence='[{"source_type":"tool_output","content":"load test showed 8k req/s with Redis, 2k with DB"},{"source_type":"document","content":"ADR-003 mandates shared-nothing architecture"}]'
-
-TRACE AFTER: completing a review, choosing an approach, creating issues/PRs,
-finishing a task with choices, making security or access judgments.
-SKIP: formatting, typo fixes, running tests, reading code, asking questions.`),
+			mcplib.WithDescription(`Write one new decision with permission. Requires decision_type, outcome and confidence. Include the rationale and evidence. Skip read-only tasks, routine work and duplicates.`),
 			mcplib.WithDestructiveHintAnnotation(false),
 			mcplib.WithIdempotentHintAnnotation(false),
 			mcplib.WithOpenWorldHintAnnotation(true),
 			mcplib.WithString("agent_id",
-				mcplib.Description(`Your role in this task — "reviewer", "coder", "planner", "security-auditor", or similar. Describes what you're doing, not who you authenticate as. Defaults to your authenticated identity if omitted.`),
+				mcplib.Description("Defaults to your authenticated ID. Only admins can trace for another agent."),
 			),
 			mcplib.WithString("decision_type",
-				mcplib.Description("Category of decision. Common types: architecture, security, code_review, investigation, planning, assessment, trade_off, feature_scope, deployment, error_handling, model_selection, data_source. Any string is accepted. Stored lowercase."),
+				mcplib.Description("Short category stored lowercase, e.g. architecture, security, code_review or trade_off."),
 				mcplib.Required(),
 			),
 			mcplib.WithString("outcome",
-				mcplib.Description("What you decided, stated as a fact. Be specific: 'chose Redis with 5min TTL' not 'picked a cache'"),
+				mcplib.Description(`State the specific choice and scope, e.g. "Cache sessions in Redis for 5m".`),
 				mcplib.Required(),
 			),
 			mcplib.WithNumber("confidence",
-				mcplib.Description("How certain you are (0.0-1.0). Required; missing or null values are rejected so stored confidence reflects the caller's actual claim."),
+				mcplib.Description("Required number from 0 to 1. Use 0.4 for a guess, 0.7 for solid evidence and 0.9+ for near certainty."),
 				mcplib.Min(0),
 				mcplib.Max(1),
 				mcplib.Required(),
 			),
 			mcplib.WithString("reasoning",
-				mcplib.Description("Your chain of thought. Why this choice? What trade-offs did you consider?"),
+				mcplib.Description("Brief rationale. Note affected callers, exceptions and how to verify the behavior."),
 			),
 			mcplib.WithString("model",
-				mcplib.Description(`The model powering you (e.g. "claude-opus-4-6", "gpt-4o"). Helps distinguish decisions by capability tier.`),
+				mcplib.Description("Model name if known."),
 			),
 			mcplib.WithString("task",
-				mcplib.Description(`What you're working on (e.g. "codebase review", "implement rate limiting"). Groups related decisions.`),
+				mcplib.Description("Task name with its work ID when known, e.g. BOOK-42."),
 			),
 			mcplib.WithString("project",
-				mcplib.Description(`The repository or project name (e.g. "akashi", "my-langchain-app"). Auto-detected from the git remote when omitted — prefer omitting unless you know the exact canonical name. Do NOT use workspace directory names. If the server rejects your value with "unknown project", retry with cwd or repo_url instead of guessing again.`),
+				mcplib.Description("Canonical project name. Required in an existing workspace unless detected. Git detection takes precedence."),
 			),
 			mcplib.WithString("cwd",
-				mcplib.Description(`Absolute path to your current git working directory. When provided, the server runs "git -C <cwd> remote get-url origin" to determine the canonical project name — more reliable than self-reporting the project string. Use this when MCP roots aren't configured, or when a trace has been rejected as "unknown project".`),
+				mcplib.Description("Local stdio only. Absolute Git working directory."),
 			),
 			mcplib.WithString("repo_url",
-				mcplib.Description(`The git remote URL of the repository (e.g. "git@github.com:org/repo.git" or "https://github.com/org/repo"). The server parses this to extract the canonical project name. Useful when you know the remote URL but can't supply a local path (e.g. running outside a working copy).`),
+				mcplib.Description("Credential-free Git remote URL for project detection."),
 			),
 			mcplib.WithString("git_branch",
-				mcplib.Description(`The git branch you're working on (e.g. "main", "feature/add-caching"). Auto-detected from the working directory when omitted. Used for branch-aware conflict suppression — parallel operations on different branches won't generate spurious conflicts.`),
+				mcplib.Description("Current branch if undetected. Helps separate parallel work."),
 			),
 			mcplib.WithString("idempotency_key",
-				mcplib.Description("Optional key for retry safety. Same key + same payload replays the original response. Same key + different payload returns an error. Use a UUID or deterministic identifier per logical operation."),
+				mcplib.Description("Reuse a unique key with identical input on retries to get the original response. Changed input fails."),
 			),
 			mcplib.WithString("evidence",
-				mcplib.Description(`JSON array of supporting facts. Each item: {"source_type":"<type>","content":"<text>","source_uri":"<optional>","relevance_score":<0-1 optional>}. source_type values: document, api_response, agent_output, user_input, search_result, tool_output, memory, database_query.`),
+				mcplib.Description(`JSON array encoded as a string, e.g. [{"source_type":"tool_output","content":"Tests passed"}]. Optional source_uri and relevance_score (0-1). Other sources include document, api_response, agent_output, user_input, search_result, memory, database_query. For source_type "metrics", include "metrics" with numeric values.`),
 			),
 			mcplib.WithString("evidence_files",
-				mcplib.Description(`Comma-separated file paths referenced in this decision. Each path becomes an evidence record (source_type="document"). Much easier than constructing evidence JSON. Example: "internal/server/handlers.go,adrs/007.md"`),
+				mcplib.Description("Comma-separated repository paths that support the decision, including relevant tests."),
 			),
 			mcplib.WithString("evidence_snippets",
-				mcplib.Description(`Observations separated by "|||". Each snippet becomes an evidence record (source_type="tool_output"). Use for test output, error messages, benchmark numbers, or any factual observation. Example: "test suite passed with 0 failures|||latency p99 dropped from 120ms to 45ms"`),
+				mcplib.Description("Tool observations separated by |||."),
 			),
 			mcplib.WithString("evidence_urls",
-				mcplib.Description(`Comma-separated URLs referenced in this decision. Each URL becomes an evidence record (source_type="document"). Example: "https://docs.example.com/api,https://github.com/org/repo/issues/42"`),
+				mcplib.Description("Comma-separated public URLs without credentials."),
 			),
 			mcplib.WithString("alternatives",
-				mcplib.Description(`JSON array of options you considered and rejected. Each item: {"label":"<description of option>","rejection_reason":"<why you didn't choose it>"}. Providing alternatives improves completeness scoring and helps future agents understand your reasoning. Example: [{"label":"Use Redis for caching","rejection_reason":"adds operational overhead for our traffic levels"},{"label":"In-memory cache","rejection_reason":"not shared across instances"}]`),
+				mcplib.Description(`Rejected options as a JSON array encoded as a string, e.g. [{"label":"Local cache","rejection_reason":"Cannot share sessions across replicas"}].`),
 			),
 			mcplib.WithString("bindings",
-				mcplib.Description(`JSON array of named parameters this decision SETS, and the values it sets them to. Each item: {"parameter":"<name>","value":"<value>"}. Use it when your decision fixes a specific knob — a config key, flag, threshold, version, file path, or setting — not for prose summaries. Two decisions that bind the same parameter to different values are detected as a conflict exactly, by lookup rather than by a language model, so this is the highest-signal field you can supply. Values are compared literally: "5m" and "300s" count as different. Example: [{"parameter":"qdrant.create_field_index_on_startup","value":"false"},{"parameter":"cache.ttl","value":"5m"}]`),
+				mcplib.Description(`Settings fixed by this decision as a JSON array encoded as a string, e.g. [{"parameter":"cache.ttl","value":"5m"}]. Up to 16 distinct parameters. Use consistent units because 5m and 300s conflict.`),
 			),
 			mcplib.WithString("precedent_ref",
-				mcplib.Description("UUID of the prior decision this one directly builds on. Copy the value from akashi_check's precedent_ref_hint field. Wires the attribution graph so the audit trail shows how decisions evolved over time. Omit if there is no clear antecedent."),
+				mcplib.Description("UUID of a decision you built on. Use precedent_ref_hint only if it applies."),
 			),
 			mcplib.WithString("precedent_reason",
-				mcplib.Description("Brief explanation of why the cited precedent_ref applies to this decision. Helps future agents understand the reasoning lineage without re-reading both decisions. Example: \"extends the first_detected_at fix to also handle rescored decisions\". Omit if precedent_ref is not set."),
+				mcplib.Description("How the cited precedent informed this choice. Omit without precedent_ref."),
 			),
 			mcplib.WithString("supersedes_id",
-				mcplib.Description("UUID of a prior decision that this one explicitly replaces. The superseded decision will be invalidated (valid_to set) and its open conflicts auto-resolved. Use this when your decision reverses or replaces a prior one, rather than just building on it. Omit for new decisions or refinements."),
+				mcplib.Description("UUID of a decision fully replaced by this one. Retires it and closes its open conflicts. Must differ from precedent_ref."),
 			),
 		),
 		s.handleTrace,
@@ -249,79 +151,58 @@ SKIP: formatting, typo fixes, running tests, reading code, asking questions.`),
 	// akashi_query — structured or semantic query over the decision audit trail.
 	s.mcpServer.AddTool(
 		mcplib.NewTool("akashi_query",
-			mcplib.WithDescription(`Query the decision audit trail with structured filters or free-text search.
-
-WHEN TO USE: When you need to explore or filter past decisions —
-either by exact criteria (agent, type, confidence) or by natural language.
-
-TWO MODES:
-- With "query": semantic/text search — finds decisions by meaning, not exact match.
-  Use this when you don't know exact field values: "caching decisions", "rate limit choices".
-- Without "query": structured filter — exact match on the fields you provide.
-  Use this when you know exactly what you want: all architecture decisions by agent-7
-  with confidence >= 0.8.
-
-Results always sorted by recency. Use limit + offset for pagination.
-The "task" field is returned for each decision when set (e.g. "codebase review",
-"CI pipeline fix"). Use semantic search with the task name as query to find
-all decisions from a specific work session.
-
-EXAMPLES:
-- Semantic: query="how did we handle rate limiting?"
-- By task: query="dashboard redesign" (finds decisions grouped under that task)
-- Structured: decision_type="architecture", confidence_min=0.8, agent_id="planner"
-- Recent activity: no filters, limit=20 (returns newest decisions)`),
+			mcplib.WithDescription(`Omit query for current decisions newest first. Use session_id for a handoff or the exact outcome to verify a trace. With query, semantic or text search uses only project and confidence_min as filters and ignores offset.`),
 			mcplib.WithReadOnlyHintAnnotation(true),
 			mcplib.WithIdempotentHintAnnotation(true),
 			mcplib.WithOpenWorldHintAnnotation(false),
 			mcplib.WithString("query",
-				mcplib.Description("Natural language search query. When provided, performs semantic/text search and ignores structured filters except confidence_min and project. When omitted, uses structured filter mode."),
+				mcplib.Description(`Distinctive search terms, e.g. "session cache".`),
 			),
 			mcplib.WithString("decision_type",
-				mcplib.Description("Filter by decision type (any string, e.g. architecture, security, code_review). Case-insensitive. Ignored when query is provided."),
+				mcplib.Description("Case-insensitive category."),
 			),
 			mcplib.WithString("agent_id",
-				mcplib.Description("Filter by agent ID — whose decisions to look at. Ignored when query is provided."),
+				mcplib.Description("Agent that made the decision."),
 			),
 			mcplib.WithString("outcome",
-				mcplib.Description("Filter by exact outcome text. Ignored when query is provided."),
+				mcplib.Description("Exact, complete outcome text."),
 			),
 			mcplib.WithNumber("confidence_min",
-				mcplib.Description("Minimum confidence threshold (0.0-1.0). Use 0.7+ for reliable decisions. Applied in both modes."),
+				mcplib.Description("Minimum confidence in either mode."),
 				mcplib.Min(0),
 				mcplib.Max(1),
 			),
 			mcplib.WithString("session_id",
-				mcplib.Description("Filter by session UUID. Ignored when query is provided."),
+				mcplib.Description("Session UUID."),
 			),
 			mcplib.WithString("tool",
-				mcplib.Description("Filter by tool name (e.g. 'claude-code', 'cursor'). Ignored when query is provided."),
+				mcplib.Description("Client name, e.g. cursor."),
 			),
 			mcplib.WithString("model",
-				mcplib.Description("Filter by model name (e.g. 'claude-opus-4-6'). Ignored when query is provided."),
+				mcplib.Description("Model name."),
 			),
 			mcplib.WithString("project",
-				mcplib.Description("Filter by project name (e.g. \"akashi\", \"my-langchain-app\"). Auto-detected from the working directory when omitted. Pass \"*\" to query across all projects. Applied in both modes."),
+				mcplib.Description(`Project name. Auto-detected if possible, otherwise all projects. "*" selects all.`),
 			),
 			mcplib.WithString("cwd",
-				mcplib.Description(`Absolute path to your current git working directory. Used as a fallback when MCP roots are unavailable — the server runs git there to determine the canonical project name.`),
+				mcplib.Description("Local stdio only. Absolute Git working directory."),
 			),
 			mcplib.WithString("repo_url",
-				mcplib.Description(`Git remote URL (e.g. "git@github.com:org/repo.git"). Used as a fallback when cwd is also unavailable. Parsed server-side to extract the canonical project name.`),
+				mcplib.Description("Credential-free Git remote URL for project detection."),
 			),
 			mcplib.WithNumber("limit",
-				mcplib.Description("Maximum results to return"),
+				mcplib.Description("Maximum decisions."),
 				mcplib.Min(1),
 				mcplib.Max(100),
 				mcplib.DefaultNumber(10),
 			),
 			mcplib.WithNumber("offset",
-				mcplib.Description("Number of results to skip for pagination. Only applies in structured filter mode."),
+				mcplib.Description("Rows to skip without query."),
 				mcplib.Min(0),
 				mcplib.DefaultNumber(0),
 			),
 			mcplib.WithString("format",
-				mcplib.Description(`Response format: "concise" (default) returns compact decisions. "full" returns complete decision objects.`),
+				mcplib.Description(`concise (default) or full. Full search results nest each decision under "decision".`),
 			),
 		),
 		s.handleQuery,
@@ -330,20 +211,7 @@ EXAMPLES:
 	// akashi_stats — aggregate statistics about the decision trail.
 	s.mcpServer.AddTool(
 		mcplib.NewTool("akashi_stats",
-			mcplib.WithDescription(`Get aggregate statistics about the decision audit trail.
-
-WHEN TO USE: To understand the overall health and usage of the decision
-trail at a glance. Returns trace health metrics (completeness, evidence
-coverage, conflict summary), agent count, decision quality statistics,
-and the rolling 30-day false_positive_rate (false positive rate for conflict
-detection).
-
-The false_positive_rate field shows resolved/false_positive counts and the
-ratio false_positive/(resolved+false_positive). An elevated rate signals
-LLM validator drift.
-
-Useful at the start of a session for situational awareness, or when
-reporting on the state of decision tracking.`),
+			mcplib.WithDescription(`Get organization-wide trace health, evidence coverage, conflict counts, agent count and the 30-day dismissal share among closed conflicts, including automatic closures. Zero can mean no closures.`),
 			mcplib.WithReadOnlyHintAnnotation(true),
 			mcplib.WithIdempotentHintAnnotation(true),
 			mcplib.WithOpenWorldHintAnnotation(false),
@@ -354,49 +222,42 @@ reporting on the state of decision tracking.`),
 	// akashi_conflicts — list and filter conflicts.
 	s.mcpServer.AddTool(
 		mcplib.NewTool("akashi_conflicts",
-			mcplib.WithDescription(`List detected conflicts between decisions.
-
-WHEN TO USE: When you want to see what contradictions or disagreements
-exist in the decision trail. Useful for understanding where agents
-disagree and what needs resolution.
-
-Returns conflict groups filtered by type, agent, status, severity, or category.
-Defaults to groups with open conflicts; pass status="all" to see everything.`),
+			mcplib.WithDescription(`List conflict groups for review. In concise results, id identifies the group and conflict_id identifies the representative pair. Check the pair status and scoring_warning before acting. An empty list does not prove agreement.`),
 			mcplib.WithReadOnlyHintAnnotation(true),
 			mcplib.WithIdempotentHintAnnotation(true),
 			mcplib.WithOpenWorldHintAnnotation(false),
 			mcplib.WithString("decision_type",
-				mcplib.Description("Filter by decision type"),
+				mcplib.Description("Decision type, e.g. architecture."),
 			),
 			mcplib.WithString("agent_id",
-				mcplib.Description("Filter by agent involved in the conflict"),
+				mcplib.Description("Either participating agent."),
 			),
 			mcplib.WithString("status",
-				mcplib.Description("Filter by status: open (default), resolved, false_positive, or all."),
+				mcplib.Description("open (default), resolved, false_positive or all."),
 			),
 			mcplib.WithString("severity",
-				mcplib.Description("Filter by severity: critical, high, medium, low"),
+				mcplib.Description("critical, high, medium or low."),
 			),
 			mcplib.WithString("category",
-				mcplib.Description("Filter by category: factual, assessment, strategic, temporal"),
+				mcplib.Description("factual, assessment, strategic or temporal."),
 			),
 			mcplib.WithString("project",
-				mcplib.Description("Filter by project name. Auto-detected from the working directory when omitted. Pass \"*\" to disable filtering and see conflicts across all projects."),
+				mcplib.Description(`Project name. Auto-detected if possible, otherwise all projects. "*" selects all.`),
 			),
 			mcplib.WithString("cwd",
-				mcplib.Description(`Absolute path to your current git working directory. Used as a fallback when MCP roots are unavailable — the server runs git there to determine the canonical project name.`),
+				mcplib.Description("Local stdio only. Absolute Git working directory."),
 			),
 			mcplib.WithString("repo_url",
-				mcplib.Description(`Git remote URL (e.g. "git@github.com:org/repo.git"). Used as a fallback when cwd is also unavailable. Parsed server-side to extract the canonical project name.`),
+				mcplib.Description("Credential-free Git remote URL for project detection."),
 			),
 			mcplib.WithNumber("limit",
-				mcplib.Description("Maximum results to return"),
+				mcplib.Description("Maximum groups."),
 				mcplib.Min(1),
 				mcplib.Max(100),
 				mcplib.DefaultNumber(10),
 			),
 			mcplib.WithString("format",
-				mcplib.Description(`Response format: "concise" (default) returns compact conflicts. "full" returns complete conflict objects.`),
+				mcplib.Description("concise (default) or full group objects."),
 			),
 		),
 		s.handleConflicts,
@@ -405,33 +266,20 @@ Defaults to groups with open conflicts; pass status="all" to see everything.`),
 	// akashi_assess — record explicit outcome feedback for a prior decision.
 	s.mcpServer.AddTool(
 		mcplib.NewTool("akashi_assess",
-			mcplib.WithDescription(`Record explicit outcome feedback for a prior decision.
-
-WHEN TO USE: After you observe whether a prior decision turned out to be
-correct — e.g., the build passed, the approach worked, the prediction was
-right. Call this to close the learning loop.
-
-Use the decision_id from the original akashi_trace response, or from
-the id field of a decision returned by akashi_check. You can only assess decisions within
-your org. Each call appends a new row — re-assessing creates a revision
-record rather than overwriting, preserving the full assessment history.
-
-EXAMPLE: A coder agent implemented a planner's architecture decision.
-After testing, the coder calls akashi_assess to mark it correct:
-  decision_id="<uuid>", outcome="correct", notes="All tests pass, no regressions"`),
+			mcplib.WithDescription(`Record an observed outcome for a decision in your organization. Each call appends a revision.`),
 			mcplib.WithDestructiveHintAnnotation(false),
 			mcplib.WithIdempotentHintAnnotation(false),
 			mcplib.WithOpenWorldHintAnnotation(true),
 			mcplib.WithString("decision_id",
-				mcplib.Description("UUID of the decision being assessed"),
+				mcplib.Description("Decision UUID from akashi_trace, akashi_check or akashi_pending_assessments."),
 				mcplib.Required(),
 			),
 			mcplib.WithString("outcome",
-				mcplib.Description(`Assessment verdict: "correct", "incorrect", or "partially_correct"`),
+				mcplib.Description("correct, incorrect or partially_correct."),
 				mcplib.Required(),
 			),
 			mcplib.WithString("notes",
-				mcplib.Description("Optional free-text explanation of the assessment outcome"),
+				mcplib.Description("What you observed."),
 			),
 		),
 		s.handleAssess,
@@ -440,49 +288,26 @@ After testing, the coder calls akashi_assess to mark it correct:
 	// akashi_resolve — resolve or mark a conflict as false positive.
 	s.mcpServer.AddTool(
 		mcplib.NewTool("akashi_resolve",
-			mcplib.WithDescription(`Resolve a conflict or mark it as a false positive.
-
-WHEN TO USE: When you or the user decides the outcome of a conflict detected
-by akashi. For example, after reviewing two contradictory decisions, you can
-declare one the winner or mark the conflict as a false positive if the
-detector was wrong.
-
-Use the conflict id from akashi_check or akashi_conflicts results. The id
-can be either a scored_conflict ID or a conflict_group ID — both work.
-When a group ID is provided, all open conflicts in the group are resolved
-with the same status and resolution note.
-
-You must provide a status: "resolved" (with a winner) or "false_positive"
-(the detector was wrong — automatically labels the conflict for ground truth
-tracking so the detector can be improved).
-
-When status is "resolved" and winning_decision_id is provided, the system
-will also cascade-resolve other open conflicts in the same group whose
-outcome embeddings align with the winner (cosine similarity >= 0.80).
-
-EXAMPLE: After a user says "go with approach A", call akashi_resolve with
-  conflict_id="<uuid>", status="resolved",
-  winning_decision_id="<uuid of decision A>",
-  resolution_note="User chose approach A because ..."`),
+			mcplib.WithDescription(`Resolve a reviewed conflict or mark a false alarm only with authority. A group UUID affects every open pair in the group. Choosing a winner for one pair may also resolve similar pairs in that group.`),
 			mcplib.WithDestructiveHintAnnotation(false),
 			mcplib.WithIdempotentHintAnnotation(false),
 			mcplib.WithOpenWorldHintAnnotation(true),
 			mcplib.WithString("conflict_id",
-				mcplib.Description("UUID of the conflict or conflict group to resolve"),
+				mcplib.Description("Prefer the reviewed pair UUID. Use the group UUID only for a group-wide ruling."),
 				mcplib.Required(),
 			),
 			mcplib.WithString("status",
-				mcplib.Description(`New status: "resolved" or "false_positive"`),
+				mcplib.Description("resolved for a real conflict or false_positive for a false alarm."),
 				mcplib.Required(),
 			),
 			mcplib.WithString("winning_decision_id",
-				mcplib.Description("UUID of the winning decision. Only valid when status is \"resolved\". Must be one of the two decisions in the conflict."),
+				mcplib.Description("Only for resolved. Omit to close without endorsing either side. Use a participating decision UUID. For groups, its agent wins across open pairs. Resolve same-agent pairs individually."),
 			),
 			mcplib.WithString("false_positive_label",
-				mcplib.Description(`Optional label when status is "false_positive": "unrelated_false_positive" (default) or "related_not_contradicting"`),
+				mcplib.Description("Only for false_positive. Use unrelated_false_positive (default) or related_not_contradicting."),
 			),
 			mcplib.WithString("resolution_note",
-				mcplib.Description("Optional explanation of why the conflict was resolved this way"),
+				mcplib.Description("Why this ruling applies."),
 			),
 		),
 		s.handleResolve,
@@ -491,24 +316,20 @@ EXAMPLE: After a user says "go with approach A", call akashi_resolve with
 	// akashi_reconcile — synthesize a new decision that retires both conflict sides.
 	s.mcpServer.AddTool(
 		mcplib.NewTool("akashi_reconcile",
-			mcplib.WithDescription(`Resolve a conflict with a synthesis decision that retires both original decisions.
-
-Use this when neither side should win outright. The tool records a
-decision_type="reconciliation" trace, resolves the conflict, writes supersedes
-edges for both sides, and invalidates both original decisions in one transaction.`),
+			mcplib.WithDescription(`With authorization, replace both decisions atomically. This retires both originals and closes their other open conflicts, even outside the group. Bindings are not copied.`),
 			mcplib.WithDestructiveHintAnnotation(false),
 			mcplib.WithIdempotentHintAnnotation(false),
 			mcplib.WithOpenWorldHintAnnotation(true),
 			mcplib.WithString("conflict_id",
-				mcplib.Description("UUID of the scored conflict to reconcile"),
+				mcplib.Description("Use the reviewed pair conflict_id. A group UUID selects its newest open pair across all filters."),
 				mcplib.Required(),
 			),
 			mcplib.WithString("outcome",
-				mcplib.Description("The synthesized decision that replaces both conflict sides"),
+				mcplib.Description("Decision replacing both sides."),
 				mcplib.Required(),
 			),
 			mcplib.WithString("reasoning",
-				mcplib.Description("Optional explanation for the synthesis"),
+				mcplib.Description("Why the replacement fits."),
 			),
 		),
 		s.handleReconcile,
@@ -518,48 +339,27 @@ edges for both sides, and invalidates both original decisions in one transaction
 	// that have no recorded assessment from any source (issue #716).
 	s.mcpServer.AddTool(
 		mcplib.NewTool("akashi_pending_assessments",
-			mcplib.WithDescription(`Find prior decisions that are past their outcome-assessment window
-and still have no recorded assessment from any source.
-
-WHEN TO USE: Call at session start (or when picking up a previous thread of
-work) to discover prior decisions you should evaluate via akashi_assess.
-Closing the assessment loop is what makes confidence calibration meaningful
-across agents — without it, "I'm 85% confident" never gets compared to
-ground truth.
-
-WHAT YOU GET BACK: a list of decisions older than the configured per-type
-window (default: 7 days for architecture/security/design/trade_off, 30 days
-for planning). Decisions auto-assessed by supersession, conflict resolution,
-or precedent-citation threshold are NOT returned — any-source assessment
-counts as already-assessed.
-
-DEFAULT SCOPE: decisions YOU traced (caller's agent_id). Pass agent_id="*"
-to see all decisions you have access to.
-
-NEXT STEP: for each returned decision_id, observe whether the choice held
-up in practice, then call akashi_assess with outcome of "correct",
-"partially_correct", or "incorrect" and a short notes field describing
-what you observed.`),
+			mcplib.WithDescription(`Find decisions past their assessment window with no manual or automatic assessment. Use akashi_assess only after observing the outcome.`),
 			mcplib.WithReadOnlyHintAnnotation(true),
 			mcplib.WithIdempotentHintAnnotation(true),
 			mcplib.WithOpenWorldHintAnnotation(false),
 			mcplib.WithString("agent_id",
-				mcplib.Description(`Optional. Defaults to the caller's agent_id. Pass "*" to see all decisions the caller can access (subject to per-org grant filtering).`),
+				mcplib.Description(`Defaults to you. "*" includes all accessible agents.`),
 			),
 			mcplib.WithString("decision_type",
-				mcplib.Description("Optional: narrow to a single decision_type (e.g. architecture, security). Returns empty if the type has no configured window."),
+				mcplib.Description("Types without a configured window return no results."),
 			),
 			mcplib.WithString("project",
-				mcplib.Description(`Optional project filter. Auto-detected from MCP roots/cwd/repo_url if omitted; pass "*" to disable.`),
+				mcplib.Description(`Project name. Auto-detected if possible, otherwise all projects. "*" selects all.`),
 			),
 			mcplib.WithString("cwd",
-				mcplib.Description("Absolute path to your current git working directory; used for project auto-detection."),
+				mcplib.Description("Local stdio only. Absolute Git working directory."),
 			),
 			mcplib.WithString("repo_url",
-				mcplib.Description("Git remote URL; used for project auto-detection when cwd is unavailable."),
+				mcplib.Description("Credential-free Git remote URL for project detection."),
 			),
 			mcplib.WithNumber("limit",
-				mcplib.Description("Maximum decisions to return. Defaults to the server's configured prompt limit."),
+				mcplib.Description("Maximum decisions. Defaults to the server prompt limit."),
 				mcplib.Min(1),
 				mcplib.Max(100),
 			),
@@ -1930,15 +1730,16 @@ func (s *Server) handleConflicts(ctx context.Context, request mcplib.CallToolReq
 		groups = []model.ConflictGroup{}
 	}
 
-	var payload any
-	if format == "full" {
-		payload = map[string]any{"conflicts": groups, "total": len(groups)}
-	} else {
+	payload := map[string]any{"conflicts": groups, "total": len(groups)}
+	if warning := storage.ConflictScoringWarning(ctx, s.db, orgID, groupFilters); warning != "" {
+		payload["scoring_warning"] = warning
+	}
+	if format != "full" {
 		compact := make([]map[string]any, len(groups))
 		for i, g := range groups {
 			compact[i] = compactConflictGroup(g)
 		}
-		payload = map[string]any{"conflicts": compact, "total": len(groups)}
+		payload["conflicts"] = compact
 	}
 
 	resultData, _ := json.MarshalIndent(payload, "", "  ")

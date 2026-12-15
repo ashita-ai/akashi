@@ -186,6 +186,9 @@ type CheckResponse struct {
 	// a transient error. Callers should treat the conflicts slice as incomplete
 	// and exercise extra caution before proceeding.
 	ConflictsUnavailable bool `json:"conflicts_unavailable,omitempty"`
+	// ScoringWarning describes incomplete comparison work for the leading
+	// result or its visible winner. No citation is advised while it is set.
+	ScoringWarning string `json:"scoring_warning,omitempty"`
 	// PrecedentSignalsUnavailable suppresses citation advice when assessment
 	// or replacement checks failed. The search results are still usable.
 	PrecedentSignalsUnavailable bool `json:"-"`

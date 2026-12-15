@@ -301,6 +301,8 @@ func describeTopMatch(resp model.CheckResponse, candidate *model.Decision) strin
 		return fmt.Sprintf("The top match was overridden. The recorded winner was %q.", strings.TrimSuffix(Truncate(candidate.Outcome, 100), "."))
 	case d.ConflictFate.Lost > 0:
 		return "The top match was overridden. Do not apply or cite it. Defer the choice until you verify the winner in the resolved conflict."
+	case resp.ScoringWarning != "":
+		return "Verify the top match before applying it."
 	case resp.ConflictsUnavailable:
 		return "Check the conflict history again before citing a decision."
 	case needsReview(resp, d):
@@ -582,6 +584,10 @@ func CheckResult(resp model.CheckResponse, canSuggestPrecedent bool) map[string]
 	if resp.ConflictsUnavailable {
 		result["conflicts_unavailable"] = true
 	}
+	if resp.ScoringWarning != "" {
+		result["scoring_warning"] = resp.ScoringWarning
+		result["action_needed"] = true
+	}
 
 	if resp.PartialMatch {
 		result["partial_match"] = true
@@ -636,7 +642,7 @@ func compactCheckedBindings(resp model.CheckResponse, rows []map[string]any, can
 // an unrelated lower-ranked result, infer a winner from votes, or look outside
 // the caller's already authorized results.
 func precedentCandidate(resp model.CheckResponse) *model.Decision {
-	if resp.BrowseOnly || resp.PartialMatch || resp.ConflictsUnavailable || resp.PrecedentSignalsUnavailable || len(resp.Decisions) == 0 {
+	if resp.ScoringWarning != "" || resp.BrowseOnly || resp.PartialMatch || resp.ConflictsUnavailable || resp.PrecedentSignalsUnavailable || len(resp.Decisions) == 0 {
 		return nil
 	}
 	d := &resp.Decisions[0]

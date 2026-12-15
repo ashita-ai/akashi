@@ -244,7 +244,8 @@ export default function Conflicts() {
     status: status === "all" ? undefined : status === "resolved" || status === "false_positive" ? status : "open",
   } satisfies NonNullable<Parameters<typeof listConflictGroups>[0]>;
   const extraCount = [filters.agent_id, filters.project, filters.decision_type, filters.conflict_kind].filter(Boolean).length;
-  const hasFilters = extraCount > 0 || filters.status !== "open" || filters.severity;
+  const hasOtherFilters = extraCount > 0 || !!filters.severity;
+  const hasFilters = hasOtherFilters || filters.status !== "open";
   const [showExtra, setShowExtra] = useState(extraCount > 0);
 
   const { data: facets } = useQuery({
@@ -631,6 +632,12 @@ export default function Conflicts() {
               </div>
             </div>
 
+            {!isError && data?.scoring_warning && (
+              <div role="alert" className="flex items-start gap-2 rounded-md border p-3 text-sm">
+                <AlertTriangle className="mt-0.5 size-4 shrink-0 text-amber-600" aria-hidden="true" />
+                <span>{data.scoring_warning}</span>
+              </div>
+            )}
             {isPending ? (
               <div className="space-y-4">
                 {Array.from({ length: 3 }).map((_, i) => (
@@ -670,21 +677,21 @@ export default function Conflicts() {
                 </div>
               </div>
             ) : !groups?.length ? (
-              <div className="flex flex-col items-center py-14 text-center">
-                <div className="relative mb-4">
-                  <div className={`absolute inset-0 rounded-full blur-xl ${hasFilters ? "bg-primary/8" : "bg-emerald-500/10"}`} />
-                  <AlertTriangle className={`relative h-10 w-10 ${hasFilters ? "text-primary/25" : "text-emerald-500/30"}`} />
-                </div>
-                <p className="text-sm font-medium text-muted-foreground">
-                  {hasFilters
-                    ? "No conflicts match the current filters"
-                    : "No open conflicts"}
+              <div className="mx-auto max-w-md space-y-2 py-14 text-center text-sm">
+                <p role="status" className="font-medium">
+                  {!hasFilters ? "No open conflicts"
+                    : !hasOtherFilters && !filters.status ? "No recorded conflicts"
+                    : "No conflicts match the current filters"}
                 </p>
-                <p className="text-xs text-muted-foreground mt-1">
-                  {hasFilters
-                    ? "Try adjusting your filters."
-                    : "No detected conflicts are waiting for review."}
+                <p className="leading-relaxed text-muted-foreground">
+                  This queue shows recorded conflicts only when you can view both decisions.
+                  Akashi checks selected pairs and can miss disagreements.
                 </p>
+                {filters.status === "open" && (
+                  <Button variant="outline" size="sm" onClick={() => changeParam("status", "all")}>
+                    Include closed conflicts
+                  </Button>
+                )}
               </div>
             ) : (
               <>

@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"os/exec"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -176,6 +177,16 @@ func testScoringReplay(t *testing.T, pair storage.ScoringPair) {
 		a, b = b, a
 	}
 	args := []string{"-v", "replay=on", "-v", "decision_a_id=" + a, "-v", "decision_b_id=" + b, "-v", "scorer_version=" + pair.Version}
+	replacement := pair
+	replacement.Version = "v1-" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	switchVersion := append(args, "-v", "target_version="+replacement.Version)
+	require.Contains(t, run(uuid.New(), switchVersion...), "INSERT 0 0")
+	require.Contains(t, run(pair.OrgID, switchVersion...), "INSERT 0 1")
+	require.Contains(t, run(pair.OrgID, switchVersion...), "INSERT 0 0")
+	due, err := testDB.DueScoringPairs(t.Context(), replacement.Version, 10)
+	require.NoError(t, err)
+	require.Equal(t, []storage.ScoringPair{replacement}, due, "preserve input direction")
+	require.Contains(t, run(pair.OrgID), pair.Version, "keep the original failure")
 	require.Contains(t, run(uuid.New(), args...), "UPDATE 0")
 	require.Contains(t, run(pair.OrgID, args...), "UPDATE 1")
 	require.Contains(t, run(pair.OrgID, args...), "UPDATE 0")
@@ -226,4 +237,60 @@ func TestErasedDecisionRejectsLateScoringWork(t *testing.T) {
 		FROM decisions WHERE org_id=$1 AND id=$2`, pair.OrgID, pair.SourceID).Scan(&clear, &queued))
 	assert.True(t, clear)
 	assert.False(t, queued)
+}
+
+func TestUnfinishedScoringScopeAndRecovery(t *testing.T) {
+	ctx := t.Context()
+	pair := createScoringPair(t)
+	var a, b string
+	require.NoError(t, testDB.Pool().QueryRow(ctx, `
+		SELECT a.agent_id, b.agent_id FROM decisions a JOIN decisions b ON a.org_id=b.org_id
+		WHERE a.org_id=$1 AND a.id=$2 AND b.id=$3`, pair.OrgID, pair.SourceID, pair.CandidateID).Scan(&a, &b))
+	f := storage.ConflictGroupFilters{AgentID: &a}
+	check := func(want bool) {
+		t.Helper()
+		got, err := testDB.HasUnfinishedScoring(ctx, pair.OrgID, f)
+		require.NoError(t, err)
+		assert.Equal(t, want, got)
+	}
+	claim, err := testDB.BeginScoringPair(ctx, pair, false, 0)
+	require.NoError(t, err)
+	require.NotNil(t, claim)
+	check(false)
+	_, err = testDB.FinishScoringPair(ctx, claim, "model_unavailable")
+	require.NoError(t, err)
+	check(true)
+	foreign, err := testDB.HasUnfinishedScoring(ctx, uuid.New(), f)
+	require.NoError(t, err)
+	assert.False(t, foreign)
+	f.ScoringDecisionIDs = []uuid.UUID{uuid.New()}
+	check(false)
+	f.ScoringDecisionIDs = []uuid.UUID{pair.CandidateID}
+	check(true)
+	f.ScoringDecisionIDs = []uuid.UUID{pair.SourceID}
+	f.Granted = map[string]bool{}
+	check(false)
+	f.Granted[a], f.Granted[b] = true, false
+	check(false)
+	f.Granted[b] = true
+	check(true)
+	other, kind, cross, self := "unrelated", "ARCHITECTURE", "cross_agent", "self_contradiction"
+	f.Project = &other
+	check(false)
+	f.Project, f.DecisionType = nil, &other
+	check(false)
+	f.DecisionType, f.ConflictKind = &kind, &self
+	check(false)
+	f.ConflictKind = &cross
+	check(true)
+	// Completion of the same pair under a replacement version clears the
+	// warning. The original failed record remains available for auditing.
+	pair.Version = uuid.NewString()
+	claim, err = testDB.BeginScoringPair(ctx, pair, false, 0)
+	require.NoError(t, err)
+	require.NotNil(t, claim)
+	check(true)
+	_, err = testDB.FinishScoringPair(ctx, claim, "")
+	require.NoError(t, err)
+	check(false)
 }

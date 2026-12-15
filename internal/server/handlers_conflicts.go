@@ -88,7 +88,10 @@ func (h *Handlers) HandleListConflictGroups(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	writeListJSON(w, r, groups, &total, offset+len(groups) < total, limit, offset)
+	writeListResponse(w, r, model.ListResponse{
+		Data: groups, Total: &total, HasMore: offset+len(groups) < total, Limit: limit, Offset: offset,
+		ScoringWarning: storage.ConflictScoringWarning(r.Context(), h.db, orgID, filters),
+	})
 }
 
 // cascadeSimilarityThreshold is the minimum cosine similarity between a

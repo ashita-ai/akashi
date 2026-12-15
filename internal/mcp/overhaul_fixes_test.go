@@ -1349,3 +1349,41 @@ func TestServer_AllowLocalGitEnabled_ProbesValidCwdAndRejectsUnsafePaths(t *test
 	require.NotNil(t, got)
 	assert.Equal(t, "local-repo", *got)
 }
+
+type scoringWarningStore struct {
+	*mcpMockStore
+	pending bool
+	err     error
+}
+
+func (s *scoringWarningStore) HasUnfinishedScoring(_ context.Context, _ uuid.UUID, f storage.ConflictGroupFilters) (bool, error) {
+	if f.Project == nil || *f.Project != "akashi" {
+		return false, nil
+	}
+	return s.pending, s.err
+}
+
+func TestHandleConflictsScoringWarning(t *testing.T) {
+	ms := newMCPMockStore()
+	srv, _ := newUnitMCPServer(ms)
+	store := &scoringWarningStore{mcpMockStore: ms, pending: true}
+	srv.db = store
+	list := func(status, format string) string {
+		t.Helper()
+		res, err := srv.handleConflicts(unitClaimsCtx("admin-1", model.RoleAdmin), mcplib.CallToolRequest{
+			Params: mcplib.CallToolParams{Arguments: map[string]any{"project": "akashi", "status": status, "format": format}},
+		})
+		require.NoError(t, err)
+		require.False(t, res.IsError)
+		return toolResultText(t, res)
+	}
+	assert.Contains(t, list("open", "concise"), "scoring_warning")
+	assert.Contains(t, list("all", "full"), "failed check")
+	assert.NotContains(t, list("resolved", "full"), "scoring_warning")
+	store.pending = false
+	assert.NotContains(t, list("open", "concise"), "scoring_warning")
+	store.err = fmt.Errorf("private details")
+	result := list("open", "concise")
+	assert.Contains(t, result, "could not check")
+	assert.NotContains(t, result, "private details")
+}

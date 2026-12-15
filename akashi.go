@@ -343,6 +343,10 @@ func New(opts ...Option) (*App, error) {
 		conflictScorer = conflictScorer.WithPairwiseScorer(&externalScorerAdapter{scorer: o.conflictScorer})
 	}
 
+	if conflictScorer.HasLLMValidator() || o.conflictScorer != nil {
+		logger.Info("conflict scoring: retry worker configured", "scorer_version", conflictScorer.ScoringVersion())
+	}
+
 	// Create decision service.
 	decisionSvc := decisions.New(db, embedder, searcher, logger, conflictScorer)
 	decisionSvc.SetStandardTypes(cfg.StandardDecisionTypes)

@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -166,8 +165,7 @@ func (e *OpenAIBindingExtractor) ExtractBindings(ctx context.Context, outcome, r
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return nil, fmt.Errorf("openai binding extractor: status %d: %s", resp.StatusCode, string(respBody))
+		return nil, openAIStatusError("binding extractor", e.model, resp)
 	}
 
 	var result openAIChatResponse

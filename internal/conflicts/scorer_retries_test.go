@@ -3,7 +3,13 @@
 package conflicts
 
 import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
 	"log/slog"
+	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,13 +19,13 @@ import (
 func TestScoringVersion(t *testing.T) {
 	t.Parallel()
 	version := func(v Validator) string {
-		return NewScorer(nil, slog.Default(), 0.1, v, 1, 0).scoringVersion()
+		return NewScorer(nil, slog.Default(), 0.1, v, 1, 0).ScoringVersion()
 	}
 	base := version(NewOpenAIValidator("one", "model-a"))
 	assert.Equal(t, base, version(NewOpenAIValidator("two", "model-a")), "credential rotation should not invalidate successes")
 	assert.NotEqual(t, base, version(NewOpenAIValidator("one", "model-b")))
 	assert.NotEqual(t, base, version(NewOllamaValidator("", "model-a", 1)))
-	assert.NotEqual(t, base, NewScorer(nil, slog.Default(), 0.2, NewOpenAIValidator("one", "model-a"), 1, 0).scoringVersion())
+	assert.NotEqual(t, base, NewScorer(nil, slog.Default(), 0.2, NewOpenAIValidator("one", "model-a"), 1, 0).ScoringVersion())
 	screen := NewOpenAIValidator("one", "cheap")
 	assert.NotEqual(t, version(NewCascadingValidator(screen, NewOpenAIValidator("one", "model-a"))),
 		version(NewCascadingValidator(screen, NewOpenAIValidator("one", "model-b"))))
@@ -56,4 +62,27 @@ func TestOllamaJudgeSettingsVersionAndBudget(t *testing.T) {
 	assert.Equal(t, "ollama(think=false):judge", providerVersion(fast))
 	assert.Contains(t, providerVersion(normalJSON), "parser=2")
 	assert.Contains(t, providerVersion(directJSON), "parser=2")
+}
+
+func TestValidationFailure(t *testing.T) {
+	t.Parallel()
+	assert.Equal(t, "timeout", validationFailure(context.DeadlineExceeded))
+	assert.Equal(t, "cancelled", validationFailure(context.Canceled))
+	assert.Equal(t, "validation", validationFailure(errors.New("model_not_found")))
+
+	for _, tc := range []struct {
+		body string
+		want string
+	}{
+		{`{"error":{"code":"model_not_found","message":"private prompt"}}`, "model_unavailable"},
+		{`{"error":{"code":"other","message":"private prompt"}}`, "validation"},
+		{"private prompt", "validation"},
+	} {
+		resp := &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader(tc.body))}
+		err := openAIStatusError("validator", "screen-model", resp)
+		assert.Equal(t, tc.want, validationFailure(fmt.Errorf("screen failed: %w", err)))
+		assert.ErrorContains(t, err, "status 404")
+		assert.ErrorContains(t, err, "screen-model")
+		assert.NotContains(t, err.Error(), "private prompt")
+	}
 }

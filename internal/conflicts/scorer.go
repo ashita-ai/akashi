@@ -674,7 +674,7 @@ func (s *Scorer) validateCandidatesParallel(
 		return results
 	}
 
-	version := s.scoringVersion()
+	version := s.ScoringVersion()
 	var g errgroup.Group
 	g.SetLimit(maxConcurrentValidations)
 
@@ -1530,7 +1530,7 @@ func (s *Scorer) BackfillScoring(ctx context.Context, batchSize int) (int, error
 	var refs []storage.DecisionRef
 	var err error
 	if s.HasLLMValidator() || s.pairwiseScorer != nil {
-		retries, err = s.db.DueScoringPairs(ctx, s.scoringVersion(), batchSize)
+		retries, err = s.db.DueScoringPairs(ctx, s.ScoringVersion(), batchSize)
 		if err != nil {
 			return 0, err
 		}
@@ -1675,7 +1675,7 @@ func (s *Scorer) ClearAllConflicts(ctx context.Context) (int, error) {
 
 	// A forced rescore is an explicit request to pay for fresh validations.
 	// Keep other scorer versions' history and pending work intact.
-	version := s.scoringVersion()
+	version := s.ScoringVersion()
 	decisions, pairs, err := storage.ResetConflictScoringTx(ctx, tx, version)
 	if err != nil {
 		return 0, err

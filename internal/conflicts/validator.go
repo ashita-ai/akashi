@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -1133,6 +1134,22 @@ type openAIChatResponse struct {
 	} `json:"choices"`
 }
 
+// Provider responses may echo request data. Keep a bounded, actionable
+// failure class for operators and discard the raw error body.
+var errModelUnavailable = errors.New("model unavailable (model_not_found), check the configured model and account access")
+
+func openAIStatusError(operation, model string, resp *http.Response) error {
+	var body struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&body); err == nil && body.Error.Code == "model_not_found" {
+		return fmt.Errorf("openai %s: status %d for model %q: %w", operation, resp.StatusCode, model, errModelUnavailable)
+	}
+	return fmt.Errorf("openai %s: status %d for model %q", operation, resp.StatusCode, model)
+}
+
 func (v *OpenAIValidator) Validate(ctx context.Context, input ValidateInput) (ValidationResult, error) {
 	callCtx, cancel := context.WithTimeout(ctx, v.timeout)
 	defer cancel()
@@ -1163,8 +1180,7 @@ func (v *OpenAIValidator) Validate(ctx context.Context, input ValidateInput) (Va
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return ValidationResult{}, fmt.Errorf("openai validator: status %d: %s", resp.StatusCode, string(respBody))
+		return ValidationResult{}, openAIStatusError("validator", v.model, resp)
 	}
 
 	var result openAIChatResponse

@@ -672,19 +672,19 @@ func computePagination(returned, preFilter, limit, offset, dbTotal int) (total *
 
 // writeListJSON writes a standard list response envelope (data array + pagination metadata).
 func writeListJSON(w http.ResponseWriter, r *http.Request, items any, total *int, hasMore bool, limit, offset int) {
+	writeListResponse(w, r, model.ListResponse{
+		Data: items, Total: total, HasMore: hasMore, Limit: limit, Offset: offset,
+	})
+}
+
+func writeListResponse(w http.ResponseWriter, r *http.Request, response model.ListResponse) {
+	response.Meta = model.ResponseMeta{
+		RequestID: RequestIDFromContext(r.Context()),
+		Timestamp: time.Now().UTC(),
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
-	if err := json.NewEncoder(w).Encode(model.ListResponse{
-		Data:    items,
-		Total:   total,
-		HasMore: hasMore,
-		Limit:   limit,
-		Offset:  offset,
-		Meta: model.ResponseMeta{
-			RequestID: RequestIDFromContext(r.Context()),
-			Timestamp: time.Now().UTC(),
-		},
-	}); err != nil {
+	if err := json.NewEncoder(w).Encode(response); err != nil {
 		slog.Warn("failed to encode list JSON response",
 			"error", err,
 			"request_id", RequestIDFromContext(r.Context()))
