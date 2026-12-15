@@ -435,7 +435,7 @@
     .run strong { display: block; color: var(--green); font-weight: 650; margin-bottom: 0.3rem; }
     #open-rule strong { color: var(--yellow); }
     .demo-link { display: inline-block; margin-top: 1rem; color: var(--accent-hi); }
-    #experiment, #search-example, #storage { scroll-margin-top: 6rem; }
+    #experiment, #citation-test, #search-example, #storage { scroll-margin-top: 6rem; }
     .demo-link:hover { text-decoration: underline; }
     @media (max-width: 400px) {
       .demo-options button { font-size: 0.7rem; }
@@ -1188,6 +1188,24 @@
       <p class="proof-note">The slider applies the recorded rules to whole minutes from 0 to 100. This example tests whether the review changed behavior. It does not measure time saved or how often an agent checks on its own.</p>
     </figure>
 
+    <figure id="citation-test" class="proof" aria-labelledby="citation-title">
+      <figcaption id="citation-title">Did the agent cite the right rule?</figcaption>
+      <p>One local model saw two values for each of 12 settings. The approved value changed between runs. A correct proposal had to match the value and cite the decision that approved it.</p>
+      <div class="scores">
+        <div>
+          <h3>Correct proposals after review</h3>
+          <div class="score"><span>Records</span><meter aria-label="Correct with records alone" min="0" max="48" value="24"></meter><b>24/48</b></div>
+          <div class="score"><span>Check</span><meter aria-label="Correct with review history" min="0" max="48" value="48"></meter><b>48/48</b></div>
+        </div>
+        <div>
+          <h3>Disputed changes withheld</h3>
+          <div class="score"><span>Model</span><meter aria-label="Withheld by the model" min="0" max="48" value="0"></meter><b>0/48</b></div>
+          <div class="score"><span>Client</span><meter aria-label="Withheld by the client check" min="0" max="48" value="48"></meter><b>48/48</b></div>
+        </div>
+      </div>
+      <p class="proof-note">With review history, the model scored 48/48 even without a suggested citation. It still proposed edits when a conflict was open or the winner had been marked incorrect. A client check blocked those edits by verifying the value and ID against the same reply.</p>
+      <p class="proof-note">This replay used 96 synthetic cases and one model. It measured proposals only. No files changed. <a class="demo-link" href="https://github.com/ashita-ai/akashi/tree/main/examples/python/handoff">Inspect the replies and replay the scores →</a></p>
+    </figure>
   </div>
 </section>
 

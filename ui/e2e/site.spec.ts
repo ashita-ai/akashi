@@ -88,6 +88,17 @@ test("review outcome changes the recorded implementation, citation and result", 
   await expect(page.locator("#experiment")).toBeInViewport();
 });
 
+test("the citation replay separates model proposals from client checks", async ({ page }) => {
+  await page.goto(site + "#citation-test");
+  const proof = page.locator("#citation-test");
+  await expect(proof.getByRole("meter", { name: "Correct with records alone" })).toHaveAttribute("value", "24");
+  await expect(proof.getByRole("meter", { name: "Correct with review history" })).toHaveAttribute("value", "48");
+  await expect(proof.getByRole("meter", { name: "Withheld by the model" })).toHaveAttribute("value", "0");
+  await expect(proof.getByRole("meter", { name: "Withheld by the client check" })).toHaveAttribute("value", "48");
+  await expect(proof.getByRole("link")).toHaveAttribute("href", /examples\/python\/handoff$/);
+  await expect(proof).toContainText("96 synthetic cases");
+});
+
 test("compare approved policies across every tested minute", async ({ page }) => {
   await page.goto(site + "#experiment");
   const age = page.getByRole("slider", { name: "Age of arrival estimate" });
