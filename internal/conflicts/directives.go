@@ -22,21 +22,26 @@ type setting struct {
 	literal        string // set only for identifier assignments such as DB_DRIVER=postgres
 	// A missing endpoint is unbounded.
 	minimum, maximum *big.Rat
-	exclusive        bool // true only for a strict one-sided bound
+	minOpen, maxOpen bool
 }
 
-// Only explicit assignments or one-sided constraints are comparable. Do not
+// Only explicit assignments or bounds are comparable. Do not
 // infer a setting from arbitrary numbers in a decision or its rationale.
 var symbolicBound = regexp.MustCompile(`^([a-z_][a-z0-9_.-]*) *(<=|>=|<|>) *(.+)$`)
 var namedAssignment = regexp.MustCompile(`^([a-z_][a-z0-9_.-]*) *= *([a-z_][a-z0-9_.-]*)$`)
-var scalarSetting = regexp.MustCompile(`^(at least |at most |more than |less than )?([+-]?(?:[0-9]{1,16}(?:\.[0-9]{1,6})?|\.[0-9]{1,6})) ?(%|ms|s|m|h|milliseconds?|seconds?|minutes?|hours?|days?|weeks?)?( per [a-z][a-z-]*(?: [a-z][a-z-]*){0,2}?)?( minimum| maximum)?$`)
+var scalarSetting = regexp.MustCompile(`^(at least |at most |more than |less than |no greater than |over |under |above |below |greater than |fewer than |no more than |no less than |at or above |at or below |exactly )?([+-]?(?:[0-9]{1,16}(?:\.[0-9]{1,6})?|\.[0-9]{1,6})) ?(%|ms|s|m|h|microseconds?|milliseconds?|seconds?|minutes?|hours?|days?|weeks?|characters?|entries|pixels?|threads?|connections?|workers?|sockets?|requests?|messages?)?( per [a-z][a-z-]*(?: [a-z][a-z-]*){0,2}?)?( minimum| maximum)?$`)
 
 func parseSetting(text string) *setting {
-	body := strings.TrimPrefix(strings.TrimPrefix(text, "set "), "configure ")
+	body := strings.TrimPrefix(strings.TrimPrefix(strings.TrimPrefix(text, "set "), "configure "), "pin ")
 	// Restrict symbolic bounds to identifiers. A condition such as
 	// "if queue > 5, ..." is not an assignment to the queue.
 	if m := symbolicBound.FindStringSubmatch(body); m != nil {
 		return numericSetting(m[1], m[3], m[2])
+	}
+	if strings.ContainsAny(text, "0123456789") && !strings.ContainsAny(text, "<>=!") {
+		if constraint := parseProseBound(text); constraint != nil {
+			return constraint
+		}
 	}
 	var key, value string
 	for _, sep := range []string{"=", " must be ", " should be ", " is ", " to ", " for "} {
@@ -71,7 +76,7 @@ func parseSetting(text string) *setting {
 	if m := namedAssignment.FindStringSubmatch(body); m != nil {
 		return &setting{key: m[1], dimension: "name", literal: m[2]}
 	}
-	return numericSetting(key, value, "")
+	return parseNumericConstraint(key, value)
 }
 
 func numericSetting(key, value, op string) *setting {
@@ -80,7 +85,30 @@ func numericSetting(key, value, op string) *setting {
 		(op != "" && (match[1] != "" || match[5] != "")) {
 		return nil
 	}
-	number, unit := match[2], match[3]
+	result := numericEndpoint(match[2], match[3])
+	if result == nil {
+		return nil
+	}
+	result.key = key + match[4]
+	// The validation above guarantees at most one bound marker.
+	switch op + match[1] + match[5] {
+	case ">", "more than ", "above ", "over ", "greater than ":
+		result.maximum, result.minOpen = nil, true
+	case "<", "less than ", "below ", "under ", "fewer than ":
+		result.minimum, result.maxOpen = nil, true
+	case ">=", "no less than ", "at or above ", "at least ", " minimum":
+		result.maximum = nil
+	case "<=", "no greater than ", "no more than ", "at or below ", "at most ", " maximum":
+		result.minimum = nil
+	case "", "exactly ":
+		// Exact equality keeps both endpoints.
+	default:
+		return nil
+	}
+	return result
+}
+
+func numericEndpoint(number, unit string) *setting {
 	// Keep signs and leading decimal points (e.g. "-.5") on the value.
 	// Exact decimal comparison avoids rounding both fractional durations
 	// and counters larger than 2^53. The regexp bounds parsing work.
@@ -88,22 +116,14 @@ func numericSetting(key, value, op string) *setting {
 	if !ok {
 		return nil
 	}
-	if millis := durationMillis(unit); millis != 0 {
+	if unit == "microsecond" || unit == "microseconds" {
+		n.Quo(n, big.NewRat(1000, 1))
+		unit = "duration"
+	} else if millis := durationMillis(unit); millis != 0 {
 		n.Mul(n, big.NewRat(millis, 1))
 		unit = "duration"
 	}
-	result := &setting{key: key + match[4], dimension: unit, minimum: n, maximum: n}
-	switch {
-	case op == ">" || match[1] == "more than ":
-		result.maximum, result.exclusive = nil, true
-	case op == "<" || match[1] == "less than ":
-		result.minimum, result.exclusive = nil, true
-	case op == ">=" || match[1] == "at least " || match[5] == " minimum":
-		result.maximum = nil
-	case op == "<=" || match[1] == "at most " || match[5] == " maximum":
-		result.minimum = nil
-	}
-	return result
+	return &setting{dimension: unit, minimum: n, maximum: n}
 }
 
 func durationMillis(unit string) int64 {
@@ -138,7 +158,7 @@ func disjointSettings(x, y *setting) bool {
 			return false
 		}
 		cmp := a.maximum.Cmp(b.minimum)
-		return cmp < 0 || cmp == 0 && (a.exclusive || b.exclusive)
+		return cmp < 0 || cmp == 0 && (a.maxOpen || b.minOpen)
 	}
 	return before(x, y) || before(y, x)
 }
@@ -155,6 +175,13 @@ func parseDirective(text string) directive {
 	// scope or condition in the instruction itself.
 	head := instructionHead(text)
 	d := directive{subject: strings.TrimPrefix(head, "always ")}
+	// Parse an upper bound before generic negation strips "not".
+	if strings.Contains(d.subject, " must not exceed ") {
+		if upper := parseSetting(d.subject); upper != nil {
+			d.setting = upper
+			return d
+		}
+	}
 	if rest := prohibitedAction(head); rest != "" {
 		d.subject = rest
 		d.negative = true

@@ -214,9 +214,11 @@ jobs:
       - name: Test frontend
         run: cd ui && npm test
 
+      # The pinned runner includes the browser libraries. Refreshing every
+      # system package feed here can block Chromium on unrelated outages.
       - name: Install Chromium
         working-directory: ui
-        run: npx playwright install --with-deps --only-shell chromium
+        run: npx playwright install --only-shell chromium
 
       - name: Test browser workflows and public site
         working-directory: ui
