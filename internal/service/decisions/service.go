@@ -1313,7 +1313,7 @@ func (s *Service) SearchScoped(ctx context.Context, orgID uuid.UUID, query strin
 				case err != nil:
 					s.logger.Warn("search: qdrant query failed, falling back to text", "error", err)
 				case len(results) > 0:
-					hydrated, err := s.hydrateAndReScore(ctx, orgID, results, limit, granted)
+					hydrated, err := s.hydrateAndReScore(ctx, orgID, results, filters, limit, granted)
 					if err != nil || len(hydrated) > 0 {
 						return hydrated, err
 					}
@@ -1331,9 +1331,28 @@ func (s *Service) SearchScoped(ctx context.Context, orgID uuid.UUID, query strin
 	return s.db.SearchDecisionsByText(ctx, orgID, query, filters, limit)
 }
 
+// matchesSearchFilters mirrors structured search on the authoritative row.
+// SearchScoped already narrowed AgentIDs to the caller's grants.
+func matchesSearchFilters(d model.Decision, f model.QueryFilters) bool {
+	if tr := f.TimeRange; tr != nil {
+		if tr.From != nil && d.ValidFrom.Before(*tr.From) || tr.To != nil && d.ValidFrom.After(*tr.To) {
+			return false
+		}
+	}
+	return (len(f.AgentIDs) == 0 || slices.Contains(f.AgentIDs, d.AgentID)) &&
+		(f.RunID == nil || d.RunID == *f.RunID) &&
+		(f.DecisionType == nil || d.DecisionType == *f.DecisionType) &&
+		(f.ConfidenceMin == nil || d.Confidence >= *f.ConfidenceMin) &&
+		(f.Outcome == nil || d.Outcome == *f.Outcome) &&
+		(f.SessionID == nil || d.SessionID != nil && *d.SessionID == *f.SessionID) &&
+		(f.Tool == nil || d.Tool != nil && *d.Tool == *f.Tool) &&
+		(f.Model == nil || d.Model != nil && *d.Model == *f.Model) &&
+		(f.Project == nil || d.Project != nil && *d.Project == *f.Project)
+}
+
 // hydrateAndReScore fetches full decisions from Postgres, enriches them with outcome signals,
 // and applies completeness+outcome+recency re-scoring (spec 36).
-func (s *Service) hydrateAndReScore(ctx context.Context, orgID uuid.UUID, results []search.Result, limit int, granted map[string]bool) ([]model.SearchResult, error) {
+func (s *Service) hydrateAndReScore(ctx context.Context, orgID uuid.UUID, results []search.Result, filters model.QueryFilters, limit int, granted map[string]bool) ([]model.SearchResult, error) {
 	if len(results) == 0 {
 		return []model.SearchResult{}, nil
 	}
@@ -1348,12 +1367,22 @@ func (s *Service) hydrateAndReScore(ctx context.Context, orgID uuid.UUID, result
 		return nil, fmt.Errorf("search: hydrate decisions: %w", err)
 	}
 
-	if len(decisions) == 0 {
+	// The index is asynchronous. A project move can leave a valid ID
+	// pointing outside this search until the outbox updates its payload.
+	ids = ids[:0]
+	for id, d := range decisions {
+		if !matchesSearchFilters(d, filters) {
+			delete(decisions, id)
+			continue
+		}
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
 		return []model.SearchResult{}, nil
 	}
 
-	// Enrich with outcome signals (3 batched SQL queries, no N+1).
-	signals, err := s.db.GetDecisionOutcomeSignalsBatch(ctx, ids, orgID)
+	// Enrich only matching rows with outcome signals.
+	signals, err := s.db.GetDecisionOutcomeSignalsBatch(ctx, ids, orgID, granted)
 	if err != nil {
 		return nil, fmt.Errorf("search: outcome signals: %w", err)
 	}
@@ -1374,10 +1403,6 @@ func (s *Service) hydrateAndReScore(ctx context.Context, orgID uuid.UUID, result
 			return nil, fmt.Errorf("search: visible conflict signals: %w", err)
 		}
 		for id, d := range decisions {
-			if !granted[d.AgentID] {
-				delete(decisions, id)
-				continue
-			}
 			d.ConflictFate = visible[id].Fate
 			d.ConflictCount = visible[id].Open
 			d.AgreementCount = 0
@@ -1404,7 +1429,8 @@ func (s *Service) hydrateAndReScore(ctx context.Context, orgID uuid.UUID, result
 	var opts *search.ReScoreOpts
 	if s.percentileCache != nil || s.rescoreMetrics != nil {
 		opts = &search.ReScoreOpts{Ctx: ctx}
-		if s.percentileCache != nil {
+		// An organization-wide distribution includes hidden authors.
+		if granted == nil && s.percentileCache != nil {
 			opts.Percentiles = s.percentileCache.Get(orgID)
 		}
 		if s.rescoreMetrics != nil {

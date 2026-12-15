@@ -2,6 +2,7 @@ package journey
 
 import (
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -121,6 +122,70 @@ func TestLiteResolvedPrecedent(t *testing.T) {
 	assert.True(t, only.ActionNeeded)
 	assert.Contains(t, strings.ToLower(only.Summary), "overridden")
 	assert.Contains(t, only.Summary, "Do not apply or cite it")
+
+	// Citations record downstream use. They do not undo a resolution.
+	for i := range 5 {
+		call(ctx, "akashi_trace", map[string]any{
+			"repo_url":      "https://example.invalid/org/inventory.git",
+			"decision_type": "testing", "confidence": 0.9,
+			"outcome":       fmt.Sprintf("Test the inventory refresh for region %d.", i),
+			"precedent_ref": winner.String(),
+		})
+	}
+	require.NoError(t, svc.DrainAsync(ctx))
+	popular := check("cache.ttl", 2)
+	assert.False(t, popular.ActionNeeded)
+	assert.Equal(t, &winner, popular.Hint)
+	assert.NotContains(t, popular.Summary, "Declared values differ")
+
+	// Direct negative feedback still takes priority over popularity.
+	call(ctx, "akashi_assess", map[string]any{"decision_id": winner.String(), "outcome": "incorrect"})
+	require.NoError(t, svc.DrainAsync(ctx))
+	blocked := check("cache.ttl", 2)
+	assert.True(t, blocked.ActionNeeded)
+	assert.Nil(t, blocked.Hint)
+}
+
+func TestLiteResolutionWithoutWinner(t *testing.T) {
+	ctx := t.Context()
+	db, svc, call := openLiteJourney(t, filepath.Join(t.TempDir(), "no-winner.db"))
+	defer db.Close(ctx)
+	require.NoError(t, db.EnsureDefaultOrg(ctx))
+	for _, ttl := range []string{"15m", "60m"} {
+		call(ctx, "akashi_trace", map[string]any{
+			"repo_url":      "https://example.invalid/org/inventory.git",
+			"decision_type": "architecture", "confidence": 0.9,
+			"outcome":  "Keep inventory lookups for " + ttl + ".",
+			"bindings": `[{"parameter":"cache.ttl","value":"` + ttl + `"}]`,
+		})
+		require.NoError(t, svc.DrainAsync(ctx))
+	}
+	var page struct {
+		Conflicts []struct {
+			ID uuid.UUID `json:"conflict_id"`
+		} `json:"conflicts"`
+	}
+	raw := call(ctx, "akashi_conflicts", map[string]any{"project": "inventory", "status": "open"})
+	require.NoError(t, json.Unmarshal([]byte(raw), &page))
+	require.Len(t, page.Conflicts, 1)
+	call(ctx, "akashi_resolve", map[string]any{
+		"conflict_id": page.Conflicts[0].ID.String(), "status": "resolved",
+		"resolution_note": "Neither interval applies. Ask the catalog owner.",
+	})
+	for _, ttl := range []string{"15m", "60m"} {
+		var check struct {
+			Action  bool       `json:"action_needed"`
+			Hint    *uuid.UUID `json:"precedent_ref_hint"`
+			Summary string     `json:"summary"`
+		}
+		raw = call(ctx, "akashi_check", map[string]any{"query": ttl, "project": "inventory", "limit": 1})
+		require.NoError(t, json.Unmarshal([]byte(raw), &check))
+		assert.True(t, check.Action)
+		assert.Nil(t, check.Hint)
+		assert.Contains(t, check.Summary, "without a winner")
+		raw = call(ctx, "akashi_query", map[string]any{"query": ttl, "project": "inventory"})
+		assert.Contains(t, raw, "without a winner")
+	}
 }
 
 func TestLiteScopedSetting(t *testing.T) {

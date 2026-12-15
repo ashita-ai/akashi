@@ -9,7 +9,7 @@ import (
 )
 
 // ConflictSignals includes only visible pairs. BlockCitation is internal:
-// an unseen open conflict or loss still makes an automatic citation unsafe.
+// a hidden pair can block a recommendation without revealing its status.
 type ConflictSignals struct {
 	Open          int
 	Fate          model.ConflictFate
@@ -39,7 +39,7 @@ func (q ConflictGroupQuery) Signals(ids any) (string, []any) {
 	       COUNT(*) FILTER (WHERE visible AND status = 'resolved' AND winner <> id),
 	       COUNT(*) FILTER (WHERE visible AND status = 'resolved' AND winner IS NULL),
 	       MIN(CAST(winner AS TEXT)) FILTER (WHERE visible AND status = 'resolved' AND winner <> id),
-	       COUNT(*) FILTER (WHERE visible IS NOT TRUE AND (status = 'open' OR winner <> id)) > 0
+	       COUNT(*) FILTER (WHERE visible IS NOT TRUE AND (winner IS NULL OR winner <> id)) > 0
 	FROM pairs GROUP BY id`
 	return query, a.values
 }

@@ -37,19 +37,29 @@ func TestLiteFeedbackCorrection(t *testing.T) {
 	check := func(warning string, votes model.AssessmentSummary) {
 		t.Helper()
 		raw := call(ctx, "akashi_check", map[string]any{"project": "inventory", "query": "stockroom", "limit": 1})
+		type entry struct {
+			ID       uuid.UUID               `json:"id"`
+			Feedback model.AssessmentSummary `json:"assessment_summary"`
+			Note     string                  `json:"context_note"`
+		}
 		var reply struct {
-			Decisions []struct {
-				ID       uuid.UUID               `json:"id"`
-				Feedback model.AssessmentSummary `json:"assessment_summary"`
-				Note     string                  `json:"context_note"`
-			} `json:"decisions"`
-			Action  bool       `json:"action_needed"`
-			Hint    *uuid.UUID `json:"precedent_ref_hint"`
-			Summary string     `json:"summary"`
+			Decisions []entry    `json:"decisions"`
+			Action    bool       `json:"action_needed"`
+			Hint      *uuid.UUID `json:"precedent_ref_hint"`
+			Summary   string     `json:"summary"`
 		}
 		require.NoError(t, json.Unmarshal([]byte(raw), &reply))
 		require.Len(t, reply.Decisions, 1)
 		d := reply.Decisions[0]
+		for _, query := range []string{"", "stockroom"} {
+			raw := call(ctx, "akashi_query", map[string]any{"project": "inventory", "query": query, "limit": 1})
+			var history struct {
+				Decisions []entry `json:"decisions"`
+			}
+			require.NoError(t, json.Unmarshal([]byte(raw), &history))
+			require.Len(t, history.Decisions, 1)
+			assert.Equal(t, d, history.Decisions[0], "query %q and check should surface the same feedback", query)
+		}
 		assert.Equal(t, trace.ID, d.ID)
 		assert.Equal(t, votes, d.Feedback)
 		assert.Equal(t, warning != "", reply.Action)

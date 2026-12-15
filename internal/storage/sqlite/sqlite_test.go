@@ -1154,14 +1154,14 @@ func TestGetDecisionOutcomeSignalsBatch_Empty(t *testing.T) {
 	orgID := uuid.Nil
 
 	t.Run("empty ids returns empty", func(t *testing.T) {
-		result, err := db.GetDecisionOutcomeSignalsBatch(ctx, nil, orgID)
+		result, err := db.GetDecisionOutcomeSignalsBatch(ctx, nil, orgID, nil)
 		require.NoError(t, err)
 		assert.Empty(t, result)
 	})
 
 	t.Run("nonexistent ids returns zero signals", func(t *testing.T) {
 		id := uuid.New()
-		result, err := db.GetDecisionOutcomeSignalsBatch(ctx, []uuid.UUID{id}, orgID)
+		result, err := db.GetDecisionOutcomeSignalsBatch(ctx, []uuid.UUID{id}, orgID, nil)
 		require.NoError(t, err)
 		assert.Contains(t, result, id)
 		sig := result[id]
@@ -2156,11 +2156,18 @@ func TestGetDecisionOutcomeSignalsBatch_WithData(t *testing.T) {
 		"relationship": "complementary",
 	})
 
-	signals, err := db.GetDecisionOutcomeSignalsBatch(ctx, []uuid.UUID{d1.ID, d2.ID, d4.ID, d4.ID}, orgID)
+	signals, err := db.GetDecisionOutcomeSignalsBatch(ctx, []uuid.UUID{d1.ID, d2.ID, d4.ID, d4.ID}, orgID, nil)
 	require.NoError(t, err)
 
 	assert.NotNil(t, signals[d1.ID].SupersessionVelocityHours)
 	assert.Equal(t, 1, signals[d2.ID].PrecedentCitationCount)
+	for _, grants := range []map[string]bool{{}, {"sig-agent": false}, {"peer": true}, {"sig-agent": true}} {
+		restricted, err := db.GetDecisionOutcomeSignalsBatch(ctx, []uuid.UUID{d1.ID, d2.ID, d4.ID}, orgID, grants)
+		require.NoError(t, err)
+		assert.Equal(t, grants["sig-agent"], restricted[d2.ID].PrecedentCitationCount == 1)
+		assert.Equal(t, grants["sig-agent"], restricted[d1.ID].SupersessionVelocityHours != nil)
+		assert.Zero(t, restricted[d4.ID].ConflictFate, "restricted callers get scoped conflict counts separately")
+	}
 	assert.Equal(t, 1, signals[d4.ID].ConflictFate.Won)
 	assert.Equal(t, 1, signals[d4.ID].ConflictCount)
 	assert.Zero(t, signals[d4.ID].AgreementCount, "a complementary pair cannot count as another agent agreeing")

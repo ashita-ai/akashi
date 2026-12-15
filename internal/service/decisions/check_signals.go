@@ -26,7 +26,7 @@ func (s *Service) EnrichCheck(ctx context.Context, orgID uuid.UUID, resp *model.
 	} else {
 		countErr = s.EnrichScopedConsensus(ctx, orgID, resp.Decisions, granted)
 	}
-	signals, signalErr := s.db.GetDecisionOutcomeSignalsBatch(ctx, ids, orgID)
+	signals, signalErr := s.db.GetDecisionOutcomeSignalsBatch(ctx, ids, orgID, granted)
 	if countErr != nil || signalErr != nil {
 		resp.ConflictsUnavailable = true
 		s.logger.Warn("check: incomplete conflict history", "counts", countErr, "outcomes", signalErr)

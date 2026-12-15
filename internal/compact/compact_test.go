@@ -688,6 +688,14 @@ func TestCheckedSettingNeedsAnUnambiguousValue(t *testing.T) {
 	resp.Decisions[1].ConflictFate.OverriddenBy = resp.Decisions[0].ID
 	result = compact.CheckResult(resp, true)
 	assert.Equal(t, resp.Decisions[0].ID.String(), result["precedent_ref_hint"])
+	winner := resp.Decisions[0].ID.String()
+	resp.Decisions[0].PrecedentCitationCount = 5
+	for range 2 {
+		result = compact.CheckResult(resp, true)
+		assert.Equal(t, false, result["action_needed"])
+		assert.Equal(t, winner, result["precedent_ref_hint"])
+		resp.Decisions[0], resp.Decisions[1] = resp.Decisions[1], resp.Decisions[0]
+	}
 	resp.Decisions = append(resp.Decisions, row("3"))
 	assert.NotContains(t, compact.CheckResult(resp, true), "precedent_ref_hint", "third declaration still disagrees")
 	resp.Decisions = resp.Decisions[:1]

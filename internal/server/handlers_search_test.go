@@ -38,7 +38,7 @@ func (searchHandlerStore) GetDecisionsByIDs(_ context.Context, orgID uuid.UUID, 
 	return map[uuid.UUID]model.Decision{ids[0]: {ID: ids[0], OrgID: orgID, ValidFrom: time.Now()}}, nil
 }
 
-func (searchHandlerStore) GetDecisionOutcomeSignalsBatch(context.Context, []uuid.UUID, uuid.UUID) (map[uuid.UUID]model.OutcomeSignals, error) {
+func (searchHandlerStore) GetDecisionOutcomeSignalsBatch(context.Context, []uuid.UUID, uuid.UUID, map[string]bool) (map[uuid.UUID]model.OutcomeSignals, error) {
 	return nil, nil
 }
 

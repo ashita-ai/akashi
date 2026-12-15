@@ -159,8 +159,9 @@ func (l *LiteDB) assessmentSummaryBatch(ctx context.Context, orgID uuid.UUID, de
 	return result, rows.Err()
 }
 
-// GetDecisionOutcomeSignalsBatch returns outcome signals for multiple decisions.
-func (l *LiteDB) GetDecisionOutcomeSignalsBatch(ctx context.Context, ids []uuid.UUID, orgID uuid.UUID) (map[uuid.UUID]model.OutcomeSignals, error) {
+// GetDecisionOutcomeSignalsBatch counts references visible to the caller.
+// With non-nil grants, callers get conflict fate from GetConflictSignalsBatchScoped.
+func (l *LiteDB) GetDecisionOutcomeSignalsBatch(ctx context.Context, ids []uuid.UUID, orgID uuid.UUID, granted map[string]bool) (map[uuid.UUID]model.OutcomeSignals, error) {
 	if len(ids) == 0 {
 		return map[uuid.UUID]model.OutcomeSignals{}, nil
 	}
@@ -172,14 +173,24 @@ func (l *LiteDB) GetDecisionOutcomeSignalsBatch(ctx context.Context, ids []uuid.
 		result[id] = model.OutcomeSignals{}
 	}
 
+	var owners any
+	if granted != nil {
+		encoded, err := json.Marshal(granted)
+		if err != nil {
+			return nil, fmt.Errorf("sqlite: encode grants: %w", err)
+		}
+		owners = string(encoded)
+	}
+
 	// 1. Supersession velocity: hours between decision and its supersession.
 	sRows, err := l.db.QueryContext(ctx,
 		`SELECT d.id,
 		        (julianday(s.valid_from) - julianday(d.valid_from)) * 24.0 AS hours
 		 FROM decisions d
 		 JOIN decisions s ON s.supersedes_id = d.id AND s.org_id = d.org_id
-		 WHERE d.id IN (SELECT value FROM json_each(?)) AND d.org_id = ?`,
-		idsJSON, uuidStr(orgID),
+		 WHERE d.id IN (SELECT value FROM json_each(?)) AND d.org_id = ?
+		   AND (?3 IS NULL OR s.agent_id IN (SELECT key FROM json_each(?3) WHERE value = 1))`,
+		idsJSON, uuidStr(orgID), owners,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: supersession velocity: %w", err)
@@ -205,8 +216,10 @@ func (l *LiteDB) GetDecisionOutcomeSignalsBatch(ctx context.Context, ids []uuid.
 		`SELECT precedent_ref, COUNT(*) FROM decisions
 		 WHERE precedent_ref IN (SELECT value FROM json_each(?))
 		   AND org_id = ? AND valid_to IS NULL
+		   AND (?3 IS NULL OR agent_id IN (SELECT key FROM json_each(?3) WHERE value = 1))
+		   AND outcome <> ?4
 		 GROUP BY precedent_ref`,
-		idsJSON, uuidStr(orgID),
+		idsJSON, uuidStr(orgID), owners, model.ErasedSentinel,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: precedent citations: %w", err)
@@ -225,6 +238,10 @@ func (l *LiteDB) GetDecisionOutcomeSignalsBatch(ctx context.Context, ids []uuid.
 	}
 	if err := pRows.Err(); err != nil {
 		return nil, fmt.Errorf("sqlite: citation rows: %w", err)
+	}
+
+	if granted != nil {
+		return result, nil
 	}
 
 	// 3. Conflict fate.
@@ -338,8 +355,8 @@ func (l *LiteDB) GetPrecedentCitationCount(ctx context.Context, orgID uuid.UUID,
 	var count int
 	err := l.db.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM decisions
-		 WHERE precedent_ref = ? AND org_id = ? AND valid_to IS NULL`,
-		uuidStr(decisionID), uuidStr(orgID),
+		 WHERE precedent_ref = ? AND org_id = ? AND valid_to IS NULL AND outcome <> ?`,
+		uuidStr(decisionID), uuidStr(orgID), model.ErasedSentinel,
 	).Scan(&count)
 	if err != nil {
 		return 0, fmt.Errorf("sqlite: precedent citation count: %w", err)
