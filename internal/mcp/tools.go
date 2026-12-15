@@ -72,7 +72,7 @@ func (s *Server) registerTools() {
 	// akashi_trace — record a decision to the black box.
 	s.mcpServer.AddTool(
 		mcplib.NewTool("akashi_trace",
-			mcplib.WithDescription(`Write one new decision with permission. Requires decision_type, outcome and confidence. Include the rationale and evidence. Skip read-only tasks, routine work and duplicates.`),
+			mcplib.WithDescription(`Write one new decision with permission. The THREE REQUIRED FIELDS are decision_type, outcome and confidence. Include the rationale and evidence. Skip read-only tasks, routine work and duplicates.`),
 			mcplib.WithDestructiveHintAnnotation(false),
 			mcplib.WithIdempotentHintAnnotation(false),
 			mcplib.WithOpenWorldHintAnnotation(true),
