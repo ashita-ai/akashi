@@ -236,7 +236,7 @@ type Store interface {
 	// GetConflictStatusCounts returns conflict status breakdown. from/to scope conflicts by detected_at.
 	GetConflictStatusCounts(ctx context.Context, orgID uuid.UUID, from, to *time.Time) (ConflictStatusCounts, error)
 	GetFalsePositiveRate(ctx context.Context, orgID uuid.UUID) (FalsePositiveRate, error)
-	// GetOutcomeSignalsSummary returns outcome signals. from/to scope decisions by valid_from.
+	// GetOutcomeSignalsSummary filters decisions by valid_from and pairs by resolved_at.
 	GetOutcomeSignalsSummary(ctx context.Context, orgID uuid.UUID, from, to *time.Time) (OutcomeSignalsSummary, error)
 	// GetConfidenceDistribution returns confidence histogram and per-agent stats. from/to scope decisions by valid_from.
 	GetConfidenceDistribution(ctx context.Context, orgID uuid.UUID, from, to *time.Time) (ConfidenceDistribution, error)

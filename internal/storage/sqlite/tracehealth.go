@@ -181,7 +181,7 @@ const firstRevisionJoin = `
 const revisedWithin48h = `rev.revised_at >= julianday(d.valid_from) AND rev.revised_at < julianday(d.valid_from) + 2`
 
 // GetOutcomeSignalsSummary returns aggregate outcome signal metrics for an org.
-// When from/to are non-nil, only decisions with valid_from in [from, to) are included.
+// The window uses valid_from for decisions and resolved_at for pairs.
 func (l *LiteDB) GetOutcomeSignalsSummary(ctx context.Context, orgID uuid.UUID, from, to *time.Time) (storage.OutcomeSignalsSummary, error) {
 	var os storage.OutcomeSignalsSummary
 	q := `SELECT
@@ -195,21 +195,6 @@ func (l *LiteDB) GetOutcomeSignalsSummary(ctx context.Context, orgID uuid.UUID, 
 		     COALESCE(SUM(CASE WHEN EXISTS (
 		         SELECT 1 FROM decisions cite
 		         WHERE cite.precedent_ref = d.id AND cite.org_id = d.org_id AND cite.valid_to IS NULL
-		     ) THEN 1 ELSE 0 END), 0),
-		     COALESCE(SUM(CASE WHEN EXISTS (
-		         SELECT 1 FROM scored_conflicts sc
-		         WHERE (sc.decision_a_id = d.id OR sc.decision_b_id = d.id)
-		           AND sc.winning_decision_id = d.id
-		     ) THEN 1 ELSE 0 END), 0),
-		     COALESCE(SUM(CASE WHEN EXISTS (
-		         SELECT 1 FROM scored_conflicts sc
-		         WHERE (sc.decision_a_id = d.id OR sc.decision_b_id = d.id)
-		           AND sc.winning_decision_id IS NOT NULL AND sc.winning_decision_id != d.id
-		     ) THEN 1 ELSE 0 END), 0),
-		     COALESCE(SUM(CASE WHEN EXISTS (
-		         SELECT 1 FROM scored_conflicts sc
-		         WHERE (sc.decision_a_id = d.id OR sc.decision_b_id = d.id)
-		           AND sc.status = 'resolved' AND sc.winning_decision_id IS NULL
 		     ) THEN 1 ELSE 0 END), 0)
 		 FROM decisions d` + firstRevisionJoin + ` WHERE d.org_id = ?1`
 	args := []any{uuidStr(orgID)}
@@ -224,14 +209,13 @@ func (l *LiteDB) GetOutcomeSignalsSummary(ctx context.Context, orgID uuid.UUID, 
 	err := l.db.QueryRowContext(ctx, q, args...).Scan(
 		&os.DecisionsTotal, &os.NeverSuperseded, &os.RevisedWithin48h,
 		&os.NeverCited, &os.CitedAtLeastOnce,
-		&os.ConflictsWon, &os.ConflictsLost, &os.ConflictsNoWinner,
 	)
 	if err != nil {
 		return storage.OutcomeSignalsSummary{}, fmt.Errorf("sqlite: outcome signals summary: %w", err)
 	}
-	query, reviewArgs := storage.ReviewedCitationQuery(orgID, from, to, true)
-	if err := os.ReviewedCitations.Scan(l.db.QueryRowContext(ctx, query, reviewArgs...)); err != nil {
-		return storage.OutcomeSignalsSummary{}, fmt.Errorf("sqlite: citations after review: %w", err)
+	query, reviewArgs := storage.ReviewOutcomeQuery(orgID, from, to, true)
+	if err := os.ScanReviewOutcomes(l.db.QueryRowContext(ctx, query, reviewArgs...)); err != nil {
+		return storage.OutcomeSignalsSummary{}, fmt.Errorf("sqlite: review outcomes: %w", err)
 	}
 	return os, nil
 }
@@ -513,9 +497,7 @@ func (l *LiteDB) GetHighConfOutcomeSignals(ctx context.Context, orgID uuid.UUID,
 	             SELECT 1 FROM scored_conflicts sc
 	             WHERE sc.org_id = d.org_id
 	               AND (sc.decision_a_id = d.id OR sc.decision_b_id = d.id)
-	               AND sc.status IN ('resolved', 'false_positive')
-	               AND sc.winning_decision_id IS NOT NULL
-	               AND sc.winning_decision_id != d.id
+	               AND ` + storage.ResolvedWinnerSQL + ` <> d.id
 	         ) THEN 1 ELSE 0 END), 0),
 	         COUNT(feedback.score),
 	         COALESCE(AVG(feedback.score), 0)

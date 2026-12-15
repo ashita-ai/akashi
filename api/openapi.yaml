@@ -6401,9 +6401,15 @@ components:
             revised_within_48h: { type: integer }
             never_cited: { type: integer }
             cited_at_least_once: { type: integer }
-            conflicts_won: { type: integer }
-            conflicts_lost: { type: integer }
-            conflicts_no_winner: { type: integer }
+            conflicts_won:
+              type: integer
+              description: Resolved pairs with a selected participant in the resolution window.
+            conflicts_lost:
+              type: integer
+              description: One loss for each pair counted in conflicts_won.
+            conflicts_no_winner:
+              type: integer
+              description: Resolved pairs without a selected participant in the resolution window.
             reviewed_citations:
               type: object
               description: >

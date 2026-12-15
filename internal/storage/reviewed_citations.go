@@ -16,11 +16,12 @@ type ReviewedCitations struct {
 	DistinctTargets int `json:"distinct_targets"`
 }
 
-// ReviewedCitationQuery compares recording times. The ordinary report
+// ReviewOutcomeQuery counts current resolutions by review date and later
+// references by citing decision. The ordinary report
 // window still applies to the citing decision's effective date. A backdated
 // decision recorded after review is a later citation, not evidence that the
 // author knew of the ruling on the earlier date.
-func ReviewedCitationQuery(orgID uuid.UUID, from, to *time.Time, sqlite bool) (string, []any) {
+func ReviewOutcomeQuery(orgID uuid.UUID, from, to *time.Time, sqlite bool) (string, []any) {
 	a := &groupArgs{sqlite: sqlite}
 	var org string
 	if sqlite {
@@ -43,12 +44,15 @@ func ReviewedCitationQuery(orgID uuid.UUID, from, to *time.Time, sqlite bool) (s
 		}
 		return a.bind(t)
 	}
-	window := ""
-	if from != nil {
-		window += " AND " + stamp("d.valid_from") + " >= " + boundary(*from)
-	}
-	if to != nil {
-		window += " AND " + stamp("d.valid_from") + " < " + boundary(*to)
+	window := func(column string) string {
+		var clause string
+		if from != nil {
+			clause += " AND " + stamp(column) + " >= " + boundary(*from)
+		}
+		if to != nil {
+			clause += " AND " + stamp(column) + " < " + boundary(*to)
+		}
+		return clause
 	}
 	visible := ""
 	if !sqlite {
@@ -70,19 +74,32 @@ func ReviewedCitationQuery(orgID uuid.UUID, from, to *time.Time, sqlite bool) (s
     AND d.outcome <> ` + erased + ` AND p.outcome <> ` + erased + ` AND peer.outcome <> ` + erased + `
     AND sc.status = 'resolved' AND sc.decision_a_id <> sc.decision_b_id
     AND sc.winning_decision_id IN (sc.decision_a_id, sc.decision_b_id)
-    AND ` + stamp("sc.resolved_at") + " < " + stamp("d.transaction_time") + visible + window + `
+    AND ` + stamp("sc.resolved_at") + " < " + stamp("d.transaction_time") + visible + window("d.valid_from") + `
   GROUP BY d.id, d.precedent_ref, d.agent_id, p.agent_id
+ ), rulings AS (
+  SELECT COUNT(*) FILTER (WHERE ` + ResolvedWinnerSQL + ` IS NOT NULL) AS decided,
+         COUNT(*) FILTER (WHERE ` + ResolvedWinnerSQL + ` IS NULL) AS no_winner
+  FROM scored_conflicts sc
+  WHERE sc.org_id = ` + org + ` AND sc.status = 'resolved'` + window("sc.resolved_at") + `
  )
+ SELECT rulings.decided, rulings.no_winner, citations.*
+ FROM rulings CROSS JOIN (
  SELECT COUNT(*) FILTER (WHERE won=1 AND lost=0),
         COUNT(*) FILTER (WHERE won=0 AND lost=1),
         COUNT(*) FILTER (WHERE won=1 AND lost=1),
         COUNT(*) FILTER (WHERE other_author),
         COUNT(DISTINCT precedent_ref)
- FROM refs`
+ FROM refs
+ ) citations`
 	return q, a.values
 }
 
-// Scan decodes the shared PostgreSQL and SQLite projection.
-func (c *ReviewedCitations) Scan(row interface{ Scan(...any) error }) error {
-	return row.Scan(&c.Selected, &c.Overridden, &c.Mixed, &c.OtherAgent, &c.DistinctTargets)
+// ScanReviewOutcomes counts one win and one loss per decided pair.
+func (s *OutcomeSignalsSummary) ScanReviewOutcomes(row interface{ Scan(...any) error }) error {
+	c := &s.ReviewedCitations
+	if err := row.Scan(&s.ConflictsWon, &s.ConflictsNoWinner, &c.Selected, &c.Overridden, &c.Mixed, &c.OtherAgent, &c.DistinctTargets); err != nil {
+		return err
+	}
+	s.ConflictsLost = s.ConflictsWon
+	return nil
 }

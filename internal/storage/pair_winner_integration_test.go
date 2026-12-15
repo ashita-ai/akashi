@@ -23,7 +23,7 @@ func TestPairWinnerPostgres(t *testing.T) {
 	checkPairWinner(t, testDB, org, id, a, b, c, func(t *testing.T, tc pairWinnerCase) {
 		t.Helper()
 		_, err := testDB.Pool().Exec(ctx, `UPDATE scored_conflicts
-			SET status=$3, winning_decision_id=$4, resolved_at=now()
+			SET status=$3, winning_decision_id=$4, resolved_at='2026-01-01 00:00:00+00'
 			WHERE org_id=$1 AND id=$2`, org, id, tc.status, tc.recorded)
 		require.NoError(t, err)
 		single, err := testDB.GetDecisionOutcomeSignals(ctx, a, org)

@@ -186,6 +186,15 @@ Gate activity is observable via two OTel counters labeled by `decision_type`:
 - `akashi.trace.completeness_gate_rejects`
 - `akashi.trace.completeness_gate_warns`
 
+## Review counts
+
+In `GET /v1/trace-health`, each resolved pair with a selected participant
+adds one to both `conflicts_won` and `conflicts_lost`. A resolution with no
+eligible selection adds one to `conflicts_no_winner`. Open and dismissed
+pairs contribute to none of these totals. The report window uses the time
+of resolution, including the start and excluding the end. The same decision
+can participate in several pairs.
+
 ## Citations after review
 
 The admin report at `GET /v1/trace-health` includes
