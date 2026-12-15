@@ -788,7 +788,11 @@ func (s *Server) parseTraceEvidence(request mcplib.CallToolRequest, args *parsed
 // parseTraceLinkage parses precedent_ref, precedent_reason, and supersedes_id.
 func (s *Server) parseTraceLinkage(request mcplib.CallToolRequest, args *parsedTraceArgs) *mcplib.CallToolResult {
 	if pr := request.GetString("precedent_ref", ""); pr != "" {
-		if id, parseErr := uuid.Parse(pr); parseErr == nil {
+		id, parseErr := uuid.Parse(pr)
+		if parseErr == nil && id == uuid.Nil {
+			parseErr = errors.New("UUID cannot be nil")
+		}
+		if parseErr == nil {
 			args.precedentRef = &id
 		} else {
 			s.logger.Warn("akashi_trace: ignoring invalid precedent_ref UUID",
@@ -1127,16 +1131,11 @@ func (s *Server) formatTraceResponse(ctx context.Context, args parsedTraceArgs, 
 		effectiveType = args.decisionType
 	}
 
-	// Keep reported completeness_score consistent with the exact score stored in DB.
-	decision := args.traceDecision()
-	decision.DecisionType = effectiveType
-	completenessScore := quality.Score(decision, args.precedentRef != nil)
-
-	// Consume the hint even on successful attribution. A later trace in the
-	// same session must not inherit a reminder from a completed decision.
+	// Consume the hint even on a replacement. A trace cannot cite the same
+	// decision it supersedes, and a later trace must not inherit the reminder.
 	missedHint := false
 	if session := mcpserver.ClientSessionFromContext(ctx); session != nil && session.SessionID() != "" {
-		missedHint = s.checkCache.TakeHint(session.SessionID()) && args.precedentRef == nil
+		missedHint = s.checkCache.TakeHint(session.SessionID()) && args.precedentRef == nil && args.supersedesID == nil
 	}
 
 	hasModel := extractAgentContextString(agentContext, "model") != ""
@@ -1150,7 +1149,7 @@ func (s *Server) formatTraceResponse(ctx context.Context, args parsedTraceArgs, 
 		"run_id":             result.RunID,
 		"decision_id":        result.DecisionID,
 		"status":             "recorded",
-		"completeness_score": fmt.Sprintf("%.0f%%", completenessScore*100),
+		"completeness_score": fmt.Sprintf("%.0f%%", result.Decision.CompletenessScore*100),
 	}
 	if effectiveType != args.decisionType {
 		responseMap["decision_type_normalized"] = effectiveType

@@ -688,6 +688,21 @@ func (l *LiteDB) QueryDecisionsTemporal(ctx context.Context, orgID uuid.UUID, re
 	return scanDecisionRows(rows)
 }
 
+// PrecedentExists checks visibility without excluding historical decisions.
+func (l *LiteDB) PrecedentExists(ctx context.Context, orgID, id uuid.UUID, granted map[string]bool) (bool, error) {
+	var owner string
+	err := l.db.QueryRowContext(ctx,
+		`SELECT agent_id FROM decisions WHERE org_id = ? AND id = ? AND outcome <> ?`,
+		uuidStr(orgID), uuidStr(id), model.ErasedSentinel).Scan(&owner)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return granted == nil || granted[owner], nil
+}
+
 // GetDecisionsByIDs returns decisions by their IDs.
 func (l *LiteDB) GetDecisionsByIDs(ctx context.Context, orgID uuid.UUID, ids []uuid.UUID) (map[uuid.UUID]model.Decision, error) {
 	if len(ids) == 0 {

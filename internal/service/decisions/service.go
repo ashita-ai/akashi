@@ -383,7 +383,7 @@ type TraceResult struct {
 	// for this decision.
 	EmbeddingSkipped bool
 	// Warnings are non-fatal advisories produced during prepareTrace —
-	// currently the completeness gate (#715) in warn mode. Callers append
+	// including dropped citations and completeness gate warnings. Callers append
 	// these to the user-visible response so agents see them alongside
 	// existing warnings (high-confidence-no-evidence, etc).
 	Warnings []string
@@ -410,7 +410,9 @@ func (s *Service) Trace(ctx context.Context, orgID uuid.UUID, input TraceInput) 
 	}
 
 	s.createDecisionTypeAliasAfterCommit(ctx, orgID, aliasCandidate)
-	s.suggestCitedReplacement(ctx, orgID, decision.ID, input)
+	if decision.PrecedentRef != nil {
+		s.suggestCitedReplacement(ctx, orgID, decision.ID, input)
+	}
 	s.postTraceAsync(ctx, orgID, input, decision)
 	return TraceResult{
 		RunID:            run.ID,
@@ -455,10 +457,30 @@ func (s *Service) AdjudicateConflictWithTrace(ctx context.Context, orgID uuid.UU
 	}, nil
 }
 
+// canCitePrecedent uses the same grants as check. Internal service calls
+// without request claims remain limited to the supplied organization.
+func (s *Service) canCitePrecedent(ctx context.Context, orgID, id uuid.UUID) (bool, error) {
+	if id == uuid.Nil {
+		return false, nil
+	}
+	var granted map[string]bool
+	if claims := ctxutil.ClaimsFromContext(ctx); claims != nil {
+		if claims.OrgID != orgID {
+			return false, nil
+		}
+		var err error
+		granted, err = authz.LoadGrantedSet(ctx, s.db, claims, nil)
+		if err != nil {
+			return false, err
+		}
+	}
+	return s.db.PrecedentExists(ctx, orgID, id, granted)
+}
+
 // prepareTrace handles all pre-transaction work: OTEL span, embeddings, quality
 // scoring, alternatives, evidence, and audit entry construction. Returns the
 // fully-prepared CreateTraceParams, any non-fatal warnings produced during
-// preparation (currently from the completeness gate in warn mode), and an
+// preparation (unavailable citations or completeness gate warnings), and an
 // error if the trace must be refused (currently CompletenessRejection when
 // the gate is in reject mode and the score is below the threshold).
 func (s *Service) prepareTrace(ctx context.Context, orgID uuid.UUID, input TraceInput) (storage.CreateTraceParams, []string, *decisionTypeAliasCandidate, error) {
@@ -505,6 +527,19 @@ func (s *Service) prepareTrace(ctx context.Context, orgID uuid.UUID, input Trace
 	)
 	if input.TraceID != nil {
 		span.SetAttributes(attribute.String("akashi.trace_id", *input.TraceID))
+	}
+
+	// Only a visible citation can earn credit or satisfy the completeness
+	// gate. Use the same warning for absent, erased and inaccessible targets.
+	if input.PrecedentRef != nil {
+		ok, err := s.canCitePrecedent(ctx, orgID, *input.PrecedentRef)
+		if err != nil {
+			return storage.CreateTraceParams{}, nil, nil, fmt.Errorf("trace: check precedent: %w", err)
+		}
+		if !ok {
+			input.PrecedentRef, input.PrecedentReason = nil, nil
+			warnings = append(warnings, "Ignored precedent_ref and precedent_reason because the referenced decision is unavailable.")
+		}
 	}
 
 	// 1. Compute quality score.
@@ -909,7 +944,7 @@ func (s *Service) postTraceAsync(ctx context.Context, orgID uuid.UUID, input Tra
 
 	// Auto-assess based on observable signals. Runs in a goroutine so it
 	// doesn't block the trace response (DB queries + assessment writes).
-	if s.autoAssessor != nil && (input.SupersedesID != nil || len(input.SupersedesIDs) > 0 || input.PrecedentRef != nil) {
+	if s.autoAssessor != nil && (input.SupersedesID != nil || len(input.SupersedesIDs) > 0 || decision.PrecedentRef != nil) {
 		s.asyncWg.Add(1)
 		go func() {
 			defer s.asyncWg.Done()
@@ -930,13 +965,13 @@ func (s *Service) postTraceAsync(ctx context.Context, orgID uuid.UUID, input Tra
 				}
 				s.autoAssessor.OnSuperseded(assessCtx, orgID, supersededID, decision.ID)
 			}
-			if input.PrecedentRef != nil {
-				citCount, err := s.db.GetPrecedentCitationCount(assessCtx, orgID, *input.PrecedentRef)
+			if decision.PrecedentRef != nil {
+				citCount, err := s.db.GetPrecedentCitationCount(assessCtx, orgID, *decision.PrecedentRef)
 				if err != nil {
 					s.logger.Warn("trace: failed to get citation count for auto-assessment",
-						"decision_id", *input.PrecedentRef, "error", err)
+						"decision_id", *decision.PrecedentRef, "error", err)
 				} else {
-					s.autoAssessor.OnCitationThreshold(assessCtx, orgID, *input.PrecedentRef, citCount)
+					s.autoAssessor.OnCitationThreshold(assessCtx, orgID, *decision.PrecedentRef, citCount)
 				}
 			}
 		}()

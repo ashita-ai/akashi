@@ -103,6 +103,15 @@ func (m *mcpMockStore) ListGrantedAgentIDs(_ context.Context, _ uuid.UUID, _ uui
 	return out, nil
 }
 
+func (m *mcpMockStore) PrecedentExists(_ context.Context, orgID, id uuid.UUID, granted map[string]bool) (bool, error) {
+	for _, d := range m.decisions {
+		if d.OrgID == orgID && d.ID == id && d.Outcome != model.ErasedSentinel {
+			return granted == nil || granted[d.AgentID], nil
+		}
+	}
+	return false, nil
+}
+
 func (m *mcpMockStore) ResolveDecisionTypeAlias(_ context.Context, _ uuid.UUID, alias string) (string, error) {
 	return m.resolveTypeAlias[alias], nil
 }
@@ -934,6 +943,8 @@ func TestComputeMissingFields_EveryTipPercentageEqualsExactScoreDelta(t *testing
 
 func TestTraceReminderRequiresAnUnconsumedCitationHint(t *testing.T) {
 	ms := newMCPMockStore()
+	prior := uuid.New()
+	ms.decisions = []model.Decision{{ID: prior, AgentID: "agent-1"}}
 	ms.agents["agent-1"] = model.Agent{AgentID: "agent-1", Role: model.RoleAgent}
 	srv, _ := newUnitMCPServer(ms)
 	sid := uuid.NewString()
@@ -942,7 +953,7 @@ func TestTraceReminderRequiresAnUnconsumedCitationHint(t *testing.T) {
 		t.Helper()
 		args := map[string]any{"decision_type": "architecture", "outcome": outcome, "confidence": 0.7}
 		if cite {
-			args["precedent_ref"] = uuid.NewString()
+			args["precedent_ref"] = prior.String()
 		}
 		res, err := srv.handleTrace(ctx, mcplib.CallToolRequest{Params: mcplib.CallToolParams{Arguments: args}})
 		require.NoError(t, err)
@@ -952,12 +963,67 @@ func TestTraceReminderRequiresAnUnconsumedCitationHint(t *testing.T) {
 	assert.NotContains(t, trace("No recommendation was made", false), "precedent_ref")
 	srv.checkCache.Store(sid, true)
 	assert.NotContains(t, trace("Build on the recommended precedent", true), "precedent_ref_missed")
+	assert.Equal(t, &prior, ms.lastTraceParams.Decision.PrecedentRef)
 	assert.NotContains(t, trace("Independent decision after a citation", false), "precedent_ref")
 	srv.checkCache.Store(sid, true)
 	tip := trace("Review an earlier recommendation", false)
 	assert.Contains(t, tip, "precedent_ref_missed")
 	assert.Contains(t, tip, "only if this decision built on it")
 	assert.NotContains(t, trace("One reminder per check", false), "precedent_ref")
+}
+
+func TestTraceReminderConsumedByReplacement(t *testing.T) {
+	ms := newMCPMockStore()
+	ms.agents["agent-1"] = model.Agent{AgentID: "agent-1", Role: model.RoleAgent}
+	srv, _ := newUnitMCPServer(ms)
+	sid := uuid.NewString()
+	ctx := withSession(unitClaimsCtx("agent-1", model.RoleAgent), sid)
+	srv.checkCache.Store(sid, true)
+	res, err := srv.handleTrace(ctx, mcplib.CallToolRequest{Params: mcplib.CallToolParams{Arguments: map[string]any{
+		"decision_type": "architecture", "outcome": "Replace the previous routing policy", "confidence": 0.7,
+		"supersedes_id": uuid.NewString(),
+	}}})
+	require.NoError(t, err)
+	require.False(t, res.IsError, toolResultText(t, res))
+	assert.NotContains(t, toolResultText(t, res), "precedent_ref")
+	assert.False(t, srv.checkCache.TakeHint(sid), "a later trace should not inherit the reminder")
+}
+
+func TestTraceInvalidPrecedent(t *testing.T) {
+	other := uuid.New()
+	for name, id := range map[string]uuid.UUID{"zero": uuid.Nil, "missing": uuid.New(), "not granted": other} {
+		t.Run(name, func(t *testing.T) {
+			ms := newMCPMockStore()
+			ms.agents["agent-1"] = model.Agent{AgentID: "agent-1", Role: model.RoleAgent}
+			srv, _ := newUnitMCPServer(ms)
+			ctx := unitClaimsCtx("agent-1", model.RoleAgent)
+			ms.decisions = []model.Decision{{ID: other, AgentID: "other-agent"}}
+			d := model.TraceDecision{DecisionType: "architecture", Outcome: "Keep the routing policy", Confidence: 0.7}
+			res, err := srv.handleTrace(ctx, mcplib.CallToolRequest{Params: mcplib.CallToolParams{Arguments: map[string]any{
+				"decision_type": d.DecisionType, "outcome": d.Outcome, "confidence": 0.7,
+				"precedent_ref": id.String(), "precedent_reason": "Earlier analysis",
+			}}})
+			require.NoError(t, err)
+			require.False(t, res.IsError, toolResultText(t, res))
+			var payload struct {
+				CompletenessScore string   `json:"completeness_score"`
+				Warnings          []string `json:"warnings"`
+			}
+			require.NoError(t, json.Unmarshal([]byte(toolResultText(t, res)), &payload))
+			require.Len(t, payload.Warnings, 1)
+			if id == uuid.Nil {
+				assert.Contains(t, payload.Warnings[0], "invalid precedent_ref UUID")
+			} else {
+				assert.Equal(t, "Ignored precedent_ref and precedent_reason because the referenced decision is unavailable.", payload.Warnings[0])
+			}
+			stored := ms.lastTraceParams.Decision
+			assert.Nil(t, stored.PrecedentRef)
+			assert.Nil(t, stored.PrecedentReason)
+			want := quality.Score(d, false)
+			assert.Equal(t, want, stored.CompletenessScore)
+			assert.Equal(t, fmt.Sprintf("%.0f%%", want*100), payload.CompletenessScore)
+		})
+	}
 }
 
 func TestHandleTrace_PostNormalizedTypeUsedForTipsAndScoreMatchesDB(t *testing.T) {
