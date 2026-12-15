@@ -619,14 +619,6 @@ func (h *Handlers) HandleSearch(w http.ResponseWriter, r *http.Request) {
 		req.Limit = 100
 	}
 
-	// Detect whether Qdrant is reachable before the search. If the searcher is
-	// absent or unhealthy, the service falls back to text search — we signal this
-	// to the caller via X-Search-Backend so they know results are not semantic.
-	searchBackend := "qdrant"
-	if h.searcher == nil || h.searcher.Healthy(r.Context()) != nil {
-		searchBackend = "text"
-	}
-
 	granted, err := authz.LoadGrantedSet(r.Context(), h.db, claims, h.grantCache)
 	if err != nil {
 		h.writeInternalError(w, r, "authorization check failed", err)
@@ -644,6 +636,12 @@ func (h *Handlers) HandleSearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// SearchScoped returns a single backend's results. Every vector hit has
+	// a one-based rank, and an empty vector search falls back to text.
+	searchBackend := "text"
+	if len(results) > 0 && results[0].QdrantRank > 0 {
+		searchBackend = "qdrant"
+	}
 	total := len(results)
 	w.Header().Set("X-Search-Backend", searchBackend)
 	writeListJSON(w, r, results, &total, false, len(results), 0)
