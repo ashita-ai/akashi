@@ -177,7 +177,8 @@ func TestFetchCandidatesWithStore_MergesAndDeduplicates60sHotZone(t *testing.T) 
 
 	// Verify scoreAndRankCandidates computes local cosine similarity for the
 	// hot-zone decision cleanly.
-	ranked, _ := scorer.scoreAndRankCandidates(ctx, d, orgID, cands, nil, nil, nil)
+	ranked, _, rankErr := scorer.scoreAndRankCandidates(ctx, d, orgID, cands, nil, nil, nil)
+	require.NoError(t, rankErr)
 	require.Len(t, ranked, 3)
 	var foundHotZone bool
 	for _, r := range ranked {
@@ -465,7 +466,8 @@ func TestFetchCandidatesUsesDecisionTimeBeforeRanking(t *testing.T) {
 		t.Helper()
 		// Qdrant stores whole seconds, so each boundary may include a point
 		// that exceeds the exact window by a microsecond.
-		ranked, _ := scorer.scoreAndRankCandidates(t.Context(), d, d.OrgID, rows, nil, nil, nil)
+		ranked, _, rankErr := scorer.scoreAndRankCandidates(t.Context(), d, d.OrgID, rows, nil, nil, nil)
+		require.NoError(t, rankErr)
 		require.Len(t, ranked, 2)
 		assert.ElementsMatch(t, []time.Time{anchor.Add(-gap), anchor.Add(gap)}, []time.Time{ranked[0].cand.ValidFrom, ranked[1].cand.ValidFrom})
 	}
@@ -496,7 +498,8 @@ func TestRepeatedDecisionDoesNotReachSemanticScoring(t *testing.T) {
 	rep.ValidFrom = d.ValidFrom.Add(time.Hour)
 	s := NewScorer(nil, slog.Default(), 0.1, nil, 1, 0)
 	rank := func() int {
-		scored, _ := s.scoreAndRankCandidates(t.Context(), d, d.OrgID, []model.Decision{rep}, nil, nil, nil)
+		scored, _, rankErr := s.scoreAndRankCandidates(t.Context(), d, d.OrgID, []model.Decision{rep}, nil, nil, nil)
+		require.NoError(t, rankErr)
 		return len(scored)
 	}
 	assert.True(t, isRepeatedDecision(d, rep))

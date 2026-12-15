@@ -671,12 +671,78 @@ func TestBestClaimConflict_AboveFloors(t *testing.T) {
 	require.NoError(t, err)
 
 	scorer := NewScorer(testDB, slog.Default(), 0.1, stubConflictValidator{}, 0, 0)
-	sig, div, claimA, claimB := scorer.bestClaimConflict(ctx, dA.ID, dB.ID, orgID, 0.90)
+	claims, err := testDB.FindScoringClaims(ctx, orgID, dA.ID, []uuid.UUID{dB.ID})
+	require.NoError(t, err)
+	sig, div, claimA, claimB := scorer.bestClaimConflict(claims[dA.ID], claims[dB.ID], 0.90)
 
 	assert.Greater(t, sig, 0.0, "significance should be positive when both floors are satisfied")
 	assert.InDelta(t, 0.30, div, 0.02, "divergence should be ~0.30 for cos sim 0.70")
 	assert.Equal(t, "Redis has pub/sub support.", claimA)
 	assert.Equal(t, "Memcached is simpler and faster.", claimB)
+}
+
+func TestRankClaimBatch(t *testing.T) {
+	ctx := t.Context()
+	agent := "batch-" + uuid.NewString()
+	org := uuid.Nil
+	run := createRun(t, agent, org)
+	topic := makeEmbedding(201, 1)
+	out := makeEmbedding(202, 1)
+	one, two := makeClaimVectorPair(301, 302, 0.70)
+	newDecision := func(text string) model.Decision {
+		t.Helper()
+		d, err := testDB.CreateDecision(ctx, model.Decision{RunID: run.ID, AgentID: agent, OrgID: org, DecisionType: "policy", Outcome: text, Confidence: 0.8, Embedding: &topic, OutcomeEmbedding: &out})
+		require.NoError(t, err)
+		d.Embedding, d.OutcomeEmbedding = &topic, &out
+		return d
+	}
+	source := newDecision("Batches must complete within one hour.")
+	first := newDecision("Complete the batch after three hours.")
+	second := newDecision("Leave this batch for the next day.")
+	missing := newDecision("Track batch duration.")
+	require.NoError(t, testDB.InsertClaims(ctx, []storage.Claim{
+		{DecisionID: source.ID, OrgID: org, ClaimIdx: 0, ClaimText: "one hour", Embedding: &one},
+		{DecisionID: first.ID, OrgID: org, ClaimIdx: 1, ClaimText: "tie", Embedding: &two},
+		{DecisionID: first.ID, OrgID: org, ClaimIdx: 0, ClaimText: "three hours", Embedding: &two},
+		{DecisionID: second.ID, OrgID: org, ClaimIdx: 0, ClaimText: "next day", Embedding: &two},
+	}))
+	s := NewScorer(testDB, slog.Default(), 0.1, nil, 1, 0)
+	scores, _, err := s.scoreAndRankCandidates(ctx, source, org, []model.Decision{missing, first, second}, nil, nil, nil)
+	require.NoError(t, err)
+	require.Len(t, scores, 3)
+	fragments := map[uuid.UUID]string{first.ID: "three hours", second.ID: "next day"}
+	for _, sc := range scores[:2] {
+		assert.Equal(t, "claim", sc.bestMethod)
+		assert.InDelta(t, 0.24, sc.bestSig, 0.0001)
+		require.NotNil(t, sc.claimFragB)
+		assert.Equal(t, fragments[sc.cand.ID], *sc.claimFragB)
+	}
+	assert.Equal(t, missing.ID, scores[2].cand.ID)
+	assert.Equal(t, "embedding", scores[2].bestMethod)
+	for _, test := range []struct{ org, source uuid.UUID }{{uuid.New(), source.ID}, {org, missing.ID}} {
+		got, err := testDB.FindScoringClaims(ctx, test.org, test.source, []uuid.UUID{first.ID})
+		require.NoError(t, err)
+		assert.Empty(t, got)
+	}
+	// Even if old claim vectors remain, retired or erased candidates
+	// must contribute no text.
+	_, err = testDB.Pool().Exec(ctx, `UPDATE decisions SET valid_to = now() WHERE org_id=$1 AND id=$2`, org, second.ID)
+	require.NoError(t, err)
+	_, err = testDB.Pool().Exec(ctx, `INSERT INTO decision_erasures(decision_id,org_id,erased_by,original_hash,erased_hash)
+		VALUES ($1,$2,'reviewer','previous','erased')`, first.ID, org)
+	require.NoError(t, err)
+	current, err := testDB.FindScoringClaims(ctx, org, source.ID, []uuid.UUID{first.ID, second.ID})
+	require.NoError(t, err)
+	require.Len(t, current, 1)
+	assert.Contains(t, current, source.ID)
+
+	// A canceled lookup is retryable. Revisions must not issue a read.
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, _, err = s.scoreAndRankCandidates(canceled, source, org, []model.Decision{first}, nil, nil, nil)
+	require.ErrorIs(t, err, context.Canceled)
+	_, _, err = s.scoreAndRankCandidates(canceled, source, org, []model.Decision{first}, map[uuid.UUID]bool{first.ID: true}, nil, nil)
+	require.NoError(t, err)
 }
 
 func TestBestClaimConflict_BelowSimFloor(t *testing.T) {
@@ -724,7 +790,9 @@ func TestBestClaimConflict_BelowSimFloor(t *testing.T) {
 	require.NoError(t, err)
 
 	scorer := NewScorer(testDB, slog.Default(), 0.1, stubConflictValidator{}, 0, 0)
-	sig, div, claimA, claimB := scorer.bestClaimConflict(ctx, dA.ID, dB.ID, orgID, 0.90)
+	claims, err := testDB.FindScoringClaims(ctx, orgID, dA.ID, []uuid.UUID{dB.ID})
+	require.NoError(t, err)
+	sig, div, claimA, claimB := scorer.bestClaimConflict(claims[dA.ID], claims[dB.ID], 0.90)
 
 	assert.Equal(t, 0.0, sig, "significance should be 0 when claim sim is below floor")
 	assert.Equal(t, 0.0, div, "divergence should be 0 when no qualifying pairs exist")
@@ -777,7 +845,9 @@ func TestBestClaimConflict_BelowDivFloor(t *testing.T) {
 	require.NoError(t, err)
 
 	scorer := NewScorer(testDB, slog.Default(), 0.1, stubConflictValidator{}, 0, 0)
-	sig, div, claimA, claimB := scorer.bestClaimConflict(ctx, dA.ID, dB.ID, orgID, 0.90)
+	claims, err := testDB.FindScoringClaims(ctx, orgID, dA.ID, []uuid.UUID{dB.ID})
+	require.NoError(t, err)
+	sig, div, claimA, claimB := scorer.bestClaimConflict(claims[dA.ID], claims[dB.ID], 0.90)
 
 	assert.Equal(t, 0.0, sig, "significance should be 0 when claims effectively agree (div < floor)")
 	assert.Equal(t, 0.0, div)
@@ -817,7 +887,9 @@ func TestBestClaimConflict_NoClaims(t *testing.T) {
 
 	// No claims inserted for either decision.
 	scorer := NewScorer(testDB, slog.Default(), 0.1, stubConflictValidator{}, 0, 0)
-	sig, div, claimA, claimB := scorer.bestClaimConflict(ctx, dA.ID, dB.ID, orgID, 0.90)
+	claims, err := testDB.FindScoringClaims(ctx, orgID, dA.ID, []uuid.UUID{dB.ID})
+	require.NoError(t, err)
+	sig, div, claimA, claimB := scorer.bestClaimConflict(claims[dA.ID], claims[dB.ID], 0.90)
 
 	assert.Equal(t, 0.0, sig, "no claims means no claim-level conflict")
 	assert.Equal(t, 0.0, div)
@@ -873,7 +945,9 @@ func TestBestClaimConflict_MultiplePairs_ReturnsBest(t *testing.T) {
 	require.NoError(t, err)
 
 	scorer := NewScorer(testDB, slog.Default(), 0.1, stubConflictValidator{}, 0, 0)
-	sig, div, claimA, claimB := scorer.bestClaimConflict(ctx, dA.ID, dB.ID, orgID, 0.90)
+	claims, err := testDB.FindScoringClaims(ctx, orgID, dA.ID, []uuid.UUID{dB.ID})
+	require.NoError(t, err)
+	sig, div, claimA, claimB := scorer.bestClaimConflict(claims[dA.ID], claims[dB.ID], 0.90)
 
 	assert.Greater(t, sig, 0.0, "should find a claim-level conflict")
 	// The pair with higher divergence (0.35) should be selected as best.

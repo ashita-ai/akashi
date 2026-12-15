@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -179,7 +180,7 @@ func testScoringReplay(t *testing.T, pair storage.ScoringPair) {
 	args := []string{"-v", "replay=on", "-v", "decision_a_id=" + a, "-v", "decision_b_id=" + b, "-v", "scorer_version=" + pair.Version}
 	replacement := pair
 	replacement.Version = "v1-" + strings.ReplaceAll(uuid.NewString(), "-", "")
-	switchVersion := append(args, "-v", "target_version="+replacement.Version)
+	switchVersion := append(slices.Clone(args), "-v", "target_version="+replacement.Version)
 	require.Contains(t, run(uuid.New(), switchVersion...), "INSERT 0 0")
 	require.Contains(t, run(pair.OrgID, switchVersion...), "INSERT 0 1")
 	require.Contains(t, run(pair.OrgID, switchVersion...), "INSERT 0 0")

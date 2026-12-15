@@ -420,7 +420,8 @@ func TestWithMaxGap_BuilderAndPrefilter(t *testing.T) {
 		},
 	}
 
-	ranked, _ := scorer.scoreAndRankCandidates(context.Background(), d, uuid.New(), candidates, nil, nil, nil)
+	ranked, _, rankErr := scorer.scoreAndRankCandidates(context.Background(), d, uuid.New(), candidates, nil, nil, nil)
+	require.NoError(t, rankErr)
 	require.Len(t, ranked, 1)
 	assert.Equal(t, recentID, ranked[0].cand.ID, "pair exceeding maxGap must be skipped")
 }

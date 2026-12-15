@@ -163,7 +163,10 @@ func (s *Scorer) retryPair(ctx context.Context, pair storage.ScoringPair) error 
 		}
 		return s.finishAttempt(ctx, attempt, failure)
 	}
-	scored, _ := s.scoreAndRankCandidates(ctx, d, pair.OrgID, []model.Decision{candidate}, nil, nil, nil)
+	scored, _, err := s.scoreAndRankCandidates(ctx, d, pair.OrgID, []model.Decision{candidate}, nil, nil, nil)
+	if err != nil {
+		return s.finishAttempt(ctx, attempt, "load")
+	}
 	if len(scored) == 0 {
 		return s.finishAttempt(ctx, attempt, "")
 	}
