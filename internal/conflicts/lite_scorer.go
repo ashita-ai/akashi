@@ -32,7 +32,7 @@ func (s *LiteScorer) ScoreForDecision(ctx context.Context, decisionID, orgID uui
 	// 1. Load the source decision.
 	src, err := s.loadDecision(ctx, decisionID, orgID)
 	if err != nil {
-		s.logger.Debug("lite conflict scorer: skip decision", "decision_id", decisionID, "error", err)
+		s.logger.Debug("akashi-local skipped conflict scoring for decision", "decision_id", decisionID, "error", err)
 		return
 	}
 
@@ -46,7 +46,7 @@ func (s *LiteScorer) ScoreForDecision(ctx context.Context, decisionID, orgID uui
 	// join table per ADR-016) and any future relationship that does not invalidate.
 	revisionChain, err := queryRevisionChainIDs(ctx, s.db, decisionID, orgID)
 	if err != nil {
-		s.logger.Warn("lite conflict scorer: revision chain query failed", "decision_id", decisionID, "error", err)
+		s.logger.Warn("akashi-local failed to query the revision chain", "decision_id", decisionID, "error", err)
 		return
 	}
 
@@ -58,7 +58,7 @@ func (s *LiteScorer) ScoreForDecision(ctx context.Context, decisionID, orgID uui
 	if len(srcClaims.claims) > 0 {
 		candidates, err = s.loadCandidates(ctx, orgID, src, revisionChain)
 		if err != nil {
-			s.logger.Warn("lite conflict scorer: load candidates failed", "decision_id", decisionID, "error", err)
+			s.logger.Warn("akashi-local failed to load conflict candidates", "decision_id", decisionID, "error", err)
 			candidates = nil
 		}
 	}
@@ -66,7 +66,7 @@ func (s *LiteScorer) ScoreForDecision(ctx context.Context, decisionID, orgID uui
 	// Binding evidence takes priority and can stand alone on short outcomes.
 	pairs, err := s.bindingMatches(ctx, orgID, src, revisionChain)
 	if err != nil {
-		s.logger.Warn("lite conflict scorer: load bindings", "error", err)
+		s.logger.Warn("akashi-local failed to load bindings", "error", err)
 	}
 	bound := make(map[uuid.UUID]bool, len(pairs))
 	for _, pair := range pairs {
@@ -121,9 +121,9 @@ func litePatternMatch(reason string) liteEvidence {
 func (s *LiteScorer) persist(ctx context.Context, orgID uuid.UUID, src, cand liteDecision, e liteEvidence) {
 	inserted, err := s.insertConflict(ctx, orgID, src, cand, e)
 	if err != nil {
-		s.logger.Warn("lite conflict scorer: insert conflict", "error", err)
+		s.logger.Warn("akashi-local failed to insert conflict", "error", err)
 	} else if inserted {
-		s.logger.Info("lite conflict scored", "decision_a", src.id, "decision_b", cand.id, "method", e.method)
+		s.logger.Info("akashi-local scored conflict", "decision_a", src.id, "decision_b", cand.id, "method", e.method)
 	}
 }
 

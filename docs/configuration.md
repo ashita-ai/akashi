@@ -1,6 +1,8 @@
 # Configuration Reference
 
-All configuration is via environment variables. See [`.env.example`](../.env.example) for a minimal starting point.
+These environment variables configure Akashi [with services](../README.md#with-services).
+See [`.env.example`](../.env.example) for an example. For SQLite, see the
+[self-contained setup](../README.md#self-contained).
 
 ## Required
 
@@ -68,7 +70,9 @@ For `Authorization: ApiKey <agent_id>:<api_key>`, send `X-Akashi-Org-ID` when th
 | `OPENAI_API_KEY` | _(empty)_ | OpenAI API key. Required when provider is `openai` |
 | `AKASHI_EMBEDDING_MODEL` | `text-embedding-3-small` | OpenAI embedding model |
 
-In `auto` mode: Ollama is tried first (health check with 2s timeout), then OpenAI if `OPENAI_API_KEY` is set, then noop (zero vectors, semantic search disabled). See [ADR-006](../adrs/ADR-006-embedding-provider-chain.md).
+In `auto` mode, the server checks Ollama at startup, then OpenAI if
+`OPENAI_API_KEY` is set. If neither is available, `noop` skips embedding
+generation. See [ADR-006](../adrs/ADR-006-embedding-provider-chain.md).
 
 ## Vector Search (Qdrant)
 
@@ -80,7 +84,10 @@ In `auto` mode: Ollama is tried first (health check with 2s timeout), then OpenA
 | `AKASHI_OUTBOX_POLL_INTERVAL` | `1s` | How often the outbox worker checks for pending syncs |
 | `AKASHI_OUTBOX_BATCH_SIZE` | `100` | Max decisions synced to Qdrant per poll cycle |
 
-Qdrant is optional. When not configured, search falls back to PostgreSQL full-text search (tsvector/tsquery) with ILIKE as secondary fallback. See [ADR-002](../adrs/ADR-002-unified-postgres-storage.md).
+Leave `QDRANT_URL` unset for PostgreSQL full-text search. Semantic search
+and similarity-based conflict checks require both Qdrant and embeddings.
+Once configured, Qdrant must be reachable at startup. See the
+[self-hosting guide](self-hosting.md#2-with-qdrant-vector-search).
 
 ## Rate Limiting
 
@@ -313,7 +320,9 @@ AKASHI_MIN_COMPLETENESS=0.30
 
 In `reject` mode the HTTP API returns `422 Unprocessable Entity` with the `COMPLETENESS_BELOW_THRESHOLD` error code and a `details` object carrying `decision_type`, `completeness_score`, and `required_min`. The MCP `akashi_trace` tool returns the same information in a tool-error message. Rejected trace attempts are recorded in `mutation_audit_log` with operation `trace_decision_rejected` before the 422/tool error is returned. In `warn` mode the trace is persisted (201) and a string is appended to the response `warnings` array. The gate exposes two OTel counters: `akashi.trace.completeness_gate_rejects` and `akashi.trace.completeness_gate_warns`, both labeled by `decision_type`.
 
-**Scope.** The gate fires for any caller of the trace pipeline — HTTP `POST /v1/trace`, the MCP `akashi_trace` tool, and the IDE auto-trace hook. The local-lite binary (`cmd/akashi-local`) ignores these variables and always runs with the gate off; it's intended for single-developer use where structural enforcement isn't useful.
+When running with services, the gate applies to HTTP `POST /v1/trace`,
+the MCP `akashi_trace` tool and the IDE auto-trace hook. The self-contained
+binary (`akashi-local`) ignores these variables and keeps the gate off.
 
 ## Data retention
 

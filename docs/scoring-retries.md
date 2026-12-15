@@ -4,8 +4,8 @@ Akashi records each external pair score or LLM validation in PostgreSQL.
 A validator outage leaves the affected pair in the retry queue. The original
 decision can finish discovery, so the outage cannot block later decisions
 behind it. A completed positive or negative verdict is reused when either
-decision rediscovers the pair. Lite uses local text checks and has no paid
-validation queue.
+decision rediscovers the pair. The self-contained setup checks text and
+declared settings locally, without a validation queue.
 
 ## Inspect pending work
 

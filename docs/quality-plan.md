@@ -56,8 +56,8 @@ reviewer. A third reviewer settles disagreements. Keep decision text and ratings
   suppressions. A sample of suppressed pairs alone cannot establish recall.
   Set the observation rate on a bounded test deployment before collecting data.
 - Report weighted precision, recall, counts and uncertainty for declared bindings,
-  extracted bindings and semantic scoring. Analyze Lite separately. Track timeouts,
-  incomplete reviews and costs alongside accuracy.
+  extracted bindings and semantic scoring. Analyze self-contained results
+  separately. Track timeouts, incomplete reviews and costs alongside accuracy.
 
 ## 2. Find the first stage that missed each disagreement
 
@@ -80,7 +80,7 @@ inconclusive, or precision or recall regresses. See also the
 ## 3. Verify resolutions and measure durability
 
 Use [reviewed resolutions](reviewed-resolutions.md) in **Conflicts**. Preview the
-impact, save, and open **My reviews** to inspect or undo a batch. Compare single
+impact, save, and open **Your reviews** to inspect or undo a batch. Compare single
 reviews with cascades over equivalent follow-up windows. Track amended batches,
 undos, reopened disagreements and median time from detection to a lasting resolution.
 The personal view covers the most recent 100 visible reviews. Use a fixed cohort
@@ -97,9 +97,10 @@ Review the [erasure upgrade notes](erasure.md#what-gets-scrubbed) first. Run ser
   replay, resynchronization and idempotent hooks. Existing open conflicts remain in
   the queue when the new notification journal starts.
 - [Regression journeys](../internal/journey/) exercise detection, resolution,
-  recurrence, audit history and project isolation through HTTP and SSE with
-  PostgreSQL and Qdrant, and through Lite MCP with SQLite. The full journey uses a
-  deterministic validator. It tests the integration independently of model accuracy.
+  recurrence, audit history and project isolation. The self-contained test uses
+  MCP over stdio with SQLite. The test with services uses HTTP and SSE with
+  PostgreSQL, Qdrant and a deterministic validator so the test runs
+  independently of model accuracy.
 - [Frontend tests](../CONTRIBUTING.md) run the production browser bundle with mock
   API responses and exercise the offline reviewer. Include concurrent reviewer tests
   against PostgreSQL when changing preview, save or undo behavior.

@@ -60,9 +60,9 @@ func main() {
 
 func run() int {
 	mode := flag.String("mode", "validator", "evaluation mode: validator, scorer, lite, ollama, benchmark, or gold")
-	checkOrder := flag.Bool("check-order", false, "lite and ollama modes: repeat each pair in reverse order")
+	checkOrder := flag.Bool("check-order", false, "repeat each pair in reverse order (--mode=lite or --mode=ollama)")
 	var pairsPath string
-	flag.Func("pairs", "lite mode only: read labeled pairs from a local JSONL file", func(path string) error {
+	flag.Func("pairs", "read labeled pairs from a local JSONL file (requires --mode=lite)", func(path string) error {
 		if strings.TrimSpace(path) == "" {
 			return errors.New("expected a local JSONL file path")
 		}

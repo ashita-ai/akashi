@@ -20,13 +20,13 @@ func applySchema(ctx context.Context, db *sql.DB) error {
 		return err
 	}
 	if version < 0 || version > 2 {
-		return fmt.Errorf("unsupported Lite schema version %d, use a compatible akashi-local binary", version)
+		return fmt.Errorf("unsupported SQLite schema version %d, use a compatible akashi-local binary", version)
 	}
 	var restoreLinks, restoreGroups bool
 	if version == 0 {
 		restoreLinks, err = prepareLegacy(ctx, tx)
 		if err != nil {
-			return fmt.Errorf("prepare legacy Lite tables: %w", err)
+			return fmt.Errorf("prepare legacy SQLite tables: %w", err)
 		}
 	}
 	if version < 2 {
@@ -58,7 +58,7 @@ func applySchema(ctx context.Context, db *sql.DB) error {
 			WHERE d.supersedes_id IS NOT NULL;
 			UPDATE scored_conflicts SET status='open' WHERE status='acknowledged';
 			UPDATE scored_conflicts SET status='false_positive' WHERE status='wont_fix';`); err != nil {
-			return fmt.Errorf("upgrade Lite history: %w", err)
+			return fmt.Errorf("upgrade decision and conflict history: %w", err)
 		}
 	}
 	if restoreGroups {
@@ -75,7 +75,7 @@ func applySchema(ctx context.Context, db *sql.DB) error {
 	}
 	if version < 2 {
 		if _, err := tx.ExecContext(ctx, "PRAGMA user_version = 2"); err != nil {
-			return fmt.Errorf("set Lite schema version: %w", err)
+			return fmt.Errorf("set SQLite schema version: %w", err)
 		}
 	}
 	return tx.Commit()

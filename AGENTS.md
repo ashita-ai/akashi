@@ -58,14 +58,14 @@ go test -race -count=1 -tags integration ./...
 | Go server and trace ingestion | `cmd/akashi`, `internal/server`, `internal/service/decisions`, [trace flow](docs/decisions.md) | `go test ./internal/server ./internal/service/decisions` |
 | Conflict detection | `internal/conflicts`, `cmd/eval-conflicts`, [evaluation guide](docs/conflict-detection.md) | `go run ./cmd/eval-conflicts --mode=lite --check-order` |
 | Review and undo | [review rules](docs/reviewed-resolutions.md), `internal/storage`, `internal/journey` | `go test -race -count=1 -tags integration ./internal/journey` |
-| Lite MCP over stdio | `cmd/akashi-local`, `internal/mcp`, `internal/storage/sqlite` | `go test -race -count=1 -tags lite ./internal/journey` |
+| Self-contained MCP over stdio | `cmd/akashi-local`, `internal/mcp`, `internal/storage/sqlite` | `go test -race -count=1 -tags lite ./internal/journey` |
 | React dashboard | `ui/src`, `ui/e2e`, [Chromium setup](CONTRIBUTING.md#running-ui-tests) | `(cd ui && npm ci && npm test && npm run build && npm run test:e2e)` |
 | Client SDKs | Separate Go, Python and TypeScript packages in `sdk/` | [SDK checks](CONTRIBUTING.md#running-sdk-tests) |
 | CI and releases | [workflows](.github/workflows), [candidate verification](docs/releases.md) | `python3 -m unittest discover -s scripts` |
 
-`make build-local` writes `bin/akashi-local`. `make build-with-ui` embeds the
-dashboard in `bin/akashi`. Run it **after** preflight if you need the dashboard,
-since `make build` and preflight overwrite that binary without UI assets.
+`make build-local` builds `bin/akashi-local` for self-contained use. To run
+Akashi with services and the dashboard, use `make build-with-ui` **after**
+preflight. Both `make build` and preflight overwrite `bin/akashi` without UI assets.
 `make ci` covers local Go checks. See [CI](.github/workflows/ci.yml) for the
 separate browser, SDK, coverage and packaging jobs.
 

@@ -22,7 +22,7 @@ End every PR description with the [required blockquote](AGENTS.md#commits-and-pu
 ### Prerequisites
 
 - **Go 1.26.1+** ([install](https://go.dev/dl/))
-- **Docker** (only for integration tests and the local stack — unit tests need none)
+- **Docker** for integration tests and running local services with Compose
 - **Atlas CLI** ([install](https://atlasgo.io/getting-started#installation)) — database migration tool
 - **Python 3** — `make preflight` runs `scripts/check_doc_config_consistency.py`
 - **golangci-lint v2.11.0** — `go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.11.0`
@@ -38,7 +38,7 @@ audit versions used on pull requests.
 
 Tests use [testcontainers-go](https://golang.testcontainers.org/) to spin up ephemeral TimescaleDB instances automatically — no manual database setup required for most work.
 
-If you want a persistent local stack for manual testing or running the server:
+To keep PostgreSQL and Qdrant running for manual tests, use Docker Compose.
 
 ```sh
 docker compose -f docker-compose.complete.yml up -d postgres qdrant
@@ -55,13 +55,13 @@ psql postgres://akashi:akashi@localhost:5432/akashi -c 'select 1'
 If you already run Postgres or Qdrant locally, the bind fails loudly. Set `POSTGRES_PORT` or
 `QDRANT_PORT` to move the published port, and adjust `DATABASE_URL` to match.
 
-For the complete stack (database + Qdrant + Ollama + Akashi server):
+To run Akashi with services, including PostgreSQL, Qdrant and Ollama, use the following command.
 
 ```sh
 docker compose -f docker-compose.complete.yml up -d
 ```
 
-First launch downloads Ollama models (~7 GB total) and takes 15–25 minutes. Track progress with:
+Ollama downloads models in the background on first launch. Follow the logs to check progress.
 
 ```sh
 docker compose -f docker-compose.complete.yml logs -f ollama-init
@@ -69,8 +69,10 @@ docker compose -f docker-compose.complete.yml logs -f ollama-init
 
 ### Running the server from source
 
-Once the database is reachable, point a locally built binary at it. Akashi reads a `.env` from
-the working directory on startup. Keep your existing file if you have one.
+For a [self-contained setup](README.md#self-contained), run `make build-local`
+and start `bin/akashi-local`. To run with services, point `bin/akashi` at
+PostgreSQL. The server reads a `.env` from the working directory on startup.
+Keep your existing file if you have one.
 
 ```sh
 cp -n .env.example .env
@@ -82,8 +84,9 @@ Then edit `.env` for a host run — `.env.example` is written for the container:
   exist on your host. **Comment both out.** When both are empty, Akashi generates an ephemeral
   Ed25519 keypair in memory — fine for development, and it means
   tokens do not survive a restart.
-- `AKASHI_EMBEDDING_PROVIDER=noop` keeps the server off Ollama and OpenAI. Semantic search and
-  conflict detection then run at low recall by design — see [Embedding provider note](#embedding-provider-note).
+- `AKASHI_EMBEDDING_PROVIDER=noop` disables embedding generation. Full-text
+  search and declared setting checks still work. See the
+  [embedding provider note](#embedding-provider-note).
 
 ```sh
 make build         # use make build-with-ui for the dashboard
@@ -166,12 +169,12 @@ changes before regenerating `migrations/atlas.sum`.
 ## Before pushing
 
 Run [both required race suites](AGENTS.md#required-checks) from the repository
-root. Docker is needed for integration tests. Exercise the relevant UI, SDK
-and Lite paths separately. The Go module at the repository root excludes
-`sdk/go`.
+root. Docker is needed for integration tests. Test the UI, SDKs
+and self-contained setup separately as needed. The Go module at the
+repository root excludes `sdk/go`.
 
 `make ci` runs preflight, govulncheck and integration-tagged Go tests.
-[GitHub Actions](.github/workflows/ci.yml) also covers the Lite build tag,
+[GitHub Actions](.github/workflows/ci.yml) also covers the `lite` build tag,
 maintenance scripts, browser flows, SDKs, coverage and release candidates.
 
 ## Running UI tests
@@ -201,7 +204,8 @@ Vitest unit test for any non-trivial logic.
 
 Select one target per invocation. The [nightly matrix](.github/workflows/fuzz-nightly.yml)
 lists the names and packages. Use a count budget to avoid a Go 1.26 deadline
-race. For example, exercise the order of Lite conflict pairs with
+race. The following target tests both orders of a conflict pair in the
+self-contained setup.
 
 ```sh
 go test -run='^$' -fuzz='^FuzzLiteConflictOrder$' -fuzztime=10000x ./internal/conflicts
@@ -212,9 +216,11 @@ matches. Ordinary unit tests replay the checked-in seeds.
 
 ## Embedding provider note
 
-Tests that exercise conflict detection or semantic search need an embedding provider. When none is configured (the default for local development), the noop embedder is used and vector similarity is disabled. Tests that assert on semantic results will produce low recall in this mode. **This is expected behavior, not a bug.**
-
-To enable embeddings locally, set the appropriate environment variables (e.g., `AKASHI_EMBEDDING_PROVIDER=ollama`, `OLLAMA_URL=http://localhost:11434`). The complete docker-compose stack handles this automatically.
+Tests for declared settings and self-contained text comparisons run without
+embeddings. Server tests that rely on semantic search or similarity-based
+conflict checks need Qdrant and an embedding provider. The Compose command
+above configures both. For a separate installation, follow the
+[self-hosting guide](docs/self-hosting.md#2-with-qdrant-vector-search).
 
 ## Architecture reference
 

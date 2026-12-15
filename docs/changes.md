@@ -27,13 +27,13 @@ section, so adding them together will double-count some decisions.
 - When you are explicitly replacing an identified decision, trace the
   successor with `supersedes_id`. The trace retires the predecessor.
 - For a citation, use `precedent_ref`. A citation alone leaves the original
-  active. If the outcome or `precedent_reason` starts with a direct statement
-  such as “This replaces the cited decision.” the server and Lite can
-  suggest a replacement without an embedding service. The two current
+  active. In either setup, Akashi can suggest a replacement without an
+  embedding service when the outcome or `precedent_reason` starts with a
+  direct statement such as “This replaces the cited decision.” The two current
   decisions must share an author, a named project and a decision type.
-- The full detector can also suggest links from a judge's verdict or a
-  shared ticket. Topic similarity describes how closely the subjects match.
-  It cannot tell you how likely a replacement is to be correct. A later
+- With services, the detector can also suggest links from a judge's
+  verdict or a shared ticket. Topic similarity describes how closely the
+  subjects match. It cannot tell you how likely a replacement is to be correct. A later
   timestamp alone does not establish which decision is authoritative.
 - Use `akashi_check` to inspect proposals on returned decisions. In the
   dashboard, **Review replacement** shows the two full outcomes. Confirming

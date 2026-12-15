@@ -435,7 +435,7 @@
     .run strong { display: block; color: var(--green); font-weight: 650; margin-bottom: 0.3rem; }
     #open-rule strong { color: var(--yellow); }
     .demo-link { display: inline-block; margin-top: 1rem; color: var(--accent-hi); }
-    #experiment { scroll-margin-top: 6rem; }
+    #experiment, #search-example, #storage { scroll-margin-top: 6rem; }
     .demo-link:hover { text-decoration: underline; }
     @media (max-width: 400px) {
       .demo-options button { font-size: 0.7rem; }
@@ -458,47 +458,104 @@
       [data-reveal-delay="5"].is-visible { animation-delay: 0.5s; }
     }
 
-    /* ── PROBLEM ─────────────────────────────────────────────── */
-    .problem-stack {
-      display: flex;
-      flex-direction: column;
-      gap: 1px;
-      margin-top: 3rem;
-      border: 1px solid var(--border);
-      border-radius: var(--r-lg);
-      overflow: hidden;
-    }
-
-    .problem-row {
-      display: grid;
-      grid-template-columns: 72px 1fr;
+    .proof {
+      margin-top: 2rem;
+      padding: clamp(1rem, 3vw, 2rem);
       background: var(--bg-card);
-      transition: background 0.2s;
+      border: 1px solid var(--border-hi);
+      border-radius: var(--r-lg);
+      overflow-wrap: anywhere;
     }
-    .problem-row:hover {
-      background: var(--bg-elevated);
-      box-shadow: inset 3px 0 0 rgba(59,130,246,0.3);
-    }
-    .problem-row + .problem-row { border-top: 1px solid var(--border); }
-
-    .problem-num {
-      display: flex;
+    .proof figcaption { font-size: 1.35rem; font-weight: 650; margin-bottom: 1rem; }
+    .proof p { font-size: 0.96rem; color: var(--text-dim); max-width: 80ch; }
+    .proof .proof-note { margin-top: 1rem; font-size: 0.87rem; }
+    .routes { margin-top: 1.25rem; }
+    .route {
+      display: grid;
+      grid-template-columns: 1fr 8% 1.35fr 8% 1.3fr;
       align-items: center;
-      justify-content: center;
-      font-family: var(--font-mono);
-      font-size: 0.75rem;
-      font-weight: 600;
-      color: var(--accent);
-      border-right: 1px solid var(--border);
+      padding: 1rem;
+      border-radius: 6px;
+      border: 1px solid transparent;
+      line-height: 1.5;
+    }
+    .route + .route { margin-top: 0.65rem; }
+    .route:nth-child(odd) { background-color: var(--bg-elevated); }
+    .route[aria-current=true] { border-color: var(--accent-hi); background: var(--accent-sub); }
+    .route small {
+      display: block;
+      color: var(--text-dim);
+      font: 0.7rem/1.5 var(--font-mono);
       letter-spacing: 0.06em;
-      padding: 1.75rem 0;
+      text-transform: uppercase;
+      margin-bottom: 0.5rem;
     }
-
-    .problem-content {
-      padding: 1.75rem 2rem;
+    .route b, .route code { display: block; }
+    .route code { color: #bfdbfe; font: 0.96rem/1.65 var(--font-mono); }
+    .route div span { color: var(--text-dim); font-size: 0.84rem; }
+    .route .edge { height: 2px; margin: 0 22%; color: var(--accent-hi); background: currentColor; }
+    .edge::after {
+      content: "";
+      position: absolute;
+      width: 8px;
+      height: 8px;
+      right: 0;
+      top: -3px;
+      border-top: 2px solid;
+      border-right: 2px solid;
+      transform: rotate(45deg);
     }
-    .problem-content h3 { margin-bottom: 0.4rem; }
-    .problem-content p { font-size: 0.9rem; color: var(--text-dim); line-height: 1.7; }
+    #path-open .edge { color: var(--yellow); }
+    .scores { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr)); gap: 1.6rem 3.5rem; margin-top: 1.6rem; }
+    .scores h3 { font-size: 1rem; }
+    .score { margin-top: 0.6rem; display: grid; grid-template-columns: 5rem 1fr auto; align-items: center; gap: 0.5rem; font-size: 0.9rem; color: var(--text-dim); }
+    .score b { font: 600 0.95rem var(--font-mono); color: var(--text); }
+    .score meter { width: 100%; height: 1.25rem; accent-color: var(--accent-hi); }
+    .score meter::-webkit-meter-bar { background: #293857; border: none; }
+    .score meter::-webkit-meter-optimum-value { background: var(--accent-hi); }
+    .score meter::-moz-meter-bar { background: var(--accent-hi); }
+    #qs-cloud summary { margin-bottom: 0.75rem; }
+    #qs-cloud summary, .search-proof summary { color: var(--accent-hi); cursor: pointer; margin-top: 1rem; }
+    .search-proof table { border-collapse: collapse; width: 100%; margin-top: 1rem; font-size: 0.9rem; text-align: left; }
+    .search-proof th, .search-proof td { padding-block: 0.75rem; border-bottom: 1px solid var(--border); }
+    .search-proof th:first-child { font-weight: 500; padding-right: 0.6rem; }
+    .search-proof th:not(:first-child), .search-proof td { text-align: center; padding-inline: 0.3rem; }
+    .search-proof th span { display: block; font-size: 0.85rem; color: var(--text-dim); }
+    @media (max-width: 420px) {
+      .search-proof table { font-size: 0.8rem; }
+      .search-proof th span { font-size: 0.78rem; }
+    }
+    .age-picker, .series { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 0.5rem; }
+    .age-picker output { color: var(--accent-hi); font: 600 1.2rem var(--font-mono); }
+    .plot { --position: 30%; margin: 0.75rem 0.55rem 1.6rem; }
+    #age { display: block; width: calc(100% + 1.1rem); margin-inline: -0.55rem; height: 2rem; cursor: pointer; accent-color: var(--accent-hi); }
+    .axis { display: grid; grid-template-columns: repeat(4, 1fr); color: var(--text-dim); font: 0.75rem var(--font-mono); }
+    .axis span:not(:first-child, :last-child) { transform: translateX(-0.6em); }
+    .axis span:last-child { position: absolute; right: 0; }
+    .series { font-size: 0.92rem; margin-top: 1.25rem; }
+    .series strong { font-family: var(--font-mono); color: var(--green); }
+    .series[data-rejected] strong { color: #ffad94; }
+    .track { grid-column: 1 / -1; height: 1rem; background: #293857; border-radius: 4px; }
+    .track div { height: 100%; border-radius: 4px 0 0 4px; background: var(--green); }
+    .track::after {
+      z-index: 2;
+      content: "";
+      position: absolute;
+      left: var(--position);
+      top: -0.25rem;
+      height: 1.5rem;
+      width: 3px;
+      background: white;
+      outline: 1px solid var(--bg);
+      transform: translateX(-50%);
+    }
+    #range-description strong { color: var(--text); }
+    @media (max-width: 760px) {
+      .route { grid-template-columns: 1fr; padding: 0.85rem; }
+      .route .edge { width: 2px; height: 1.2rem; margin: 0.75rem 0.35rem; }
+      .edge::after { top: auto; bottom: 0; right: -3px; transform: rotate(135deg); }
+      .route small { margin-bottom: 0.15rem; }
+    }
 
     /* ── PRIMITIVES ──────────────────────────────────────────── */
     .primitives {
@@ -572,34 +629,6 @@
       font-size: 0.78rem;
     }
 
-    .pipeline {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 0;
-      margin-top: 2.5rem;
-      overflow-x: auto;
-      padding-bottom: 0.25rem;
-    }
-
-    .ps {
-      padding: 0.45rem 0.9rem;
-      background: var(--bg-card);
-      border: 1px solid var(--border);
-      border-radius: var(--r);
-      font-size: 0.78rem;
-      font-family: var(--font-mono);
-      color: var(--text-code);
-      white-space: nowrap;
-      flex-shrink: 0;
-    }
-
-    .pa {
-      font-size: 0.75rem;
-      color: var(--text-muted);
-      padding: 0 0.4rem;
-      flex-shrink: 0;
-    }
 
     /* ── CONFLICTS ───────────────────────────────────────────── */
     .lifecycle {
@@ -950,17 +979,6 @@
       box-shadow: 0 0 12px rgba(59,130,246,0.12), inset 0 0 0 1px rgba(59,130,246,0.08);
     }
 
-    /* ── PIPELINE ANIMATION ──────────────────────────────────── */
-    @keyframes arrowPulse {
-      0%, 70%, 100% { color: var(--text-muted); opacity: 0.5; }
-      35% { color: var(--accent-hi); opacity: 1; }
-    }
-
-    .pipeline .pa:nth-child(2)  { animation: arrowPulse 3.6s ease-in-out infinite 0.0s; }
-    .pipeline .pa:nth-child(4)  { animation: arrowPulse 3.6s ease-in-out infinite 0.6s; }
-    .pipeline .pa:nth-child(6)  { animation: arrowPulse 3.6s ease-in-out infinite 1.2s; }
-    .pipeline .pa:nth-child(8)  { animation: arrowPulse 3.6s ease-in-out infinite 1.8s; }
-    .pipeline .pa:nth-child(10) { animation: arrowPulse 3.6s ease-in-out infinite 2.4s; }
 
     @media (max-width: 600px) {
       .int-strip .container { gap: 1rem; }
@@ -989,15 +1007,11 @@
       .hero-actions { margin-top: 1.5rem; }
       .hero-grid { gap: 2rem; }
       .hero-badge { font-size: 0.65rem; }
-      .problem-row { grid-template-columns: 44px minmax(0, 1fr); }
-      .problem-content { padding: 1rem; overflow-wrap: anywhere; }
       .qs-tab { flex: 1; min-height: 44px; padding: 0.6rem 0.25rem; }
       .terminal-body, pre { padding: 1rem; }
       .fd { flex-direction: column; gap: 0.1rem; }
       .fd + .fd { margin-top: 0.4rem; }
       pre { white-space: pre-wrap; overflow-wrap: anywhere; }
-      .pipeline { flex-direction: column; }
-      .pipeline .pa { transform: rotate(90deg); }
     }
 
     @media (prefers-reduced-motion: reduce) {
@@ -1068,9 +1082,9 @@
             <p class="demo-question">Can dispatch use a 30-minute-old arrival estimate?</p>
             <p class="demo-label">Which cutoff did the team approve?</p>
             <div class="demo-options" role="group" aria-label="Review outcome" hidden>
-              <button type="button" aria-pressed="true" aria-controls="short-rule">17 min</button>
-              <button type="button" aria-pressed="false" aria-controls="long-rule">43 min</button>
-              <button type="button" aria-pressed="false" aria-controls="open-rule">Undecided</button>
+              <button type="button" aria-pressed="true" aria-controls="short-rule" data-route="path-short">17 min</button>
+              <button type="button" aria-pressed="false" aria-controls="long-rule" data-route="path-long">43 min</button>
+              <button type="button" aria-pressed="false" aria-controls="open-rule" data-route="path-open">Undecided</button>
             </div>
             <div aria-live="polite" aria-atomic="true">
               <div id="short-rule" class="run">
@@ -1092,7 +1106,7 @@
                 <p>File unchanged · no implementation recorded</p>
               </div>
             </div>
-            <a class="demo-link" href="#experiment">How we tested this ↓</a>
+            <a class="demo-link" href="#experiment">See both implementations ↓</a>
           </div>
         </div>
       </div>
@@ -1120,32 +1134,60 @@
 <section id="problem">
   <div class="container" style="position:relative;">
     <span class="sec-num">01</span>
-    <div class="eyebrow" data-reveal>One controlled example</div>
-    <h2 data-reveal data-reveal-delay="1" id="experiment">Did the decision change the code?</h2>
-    <div class="problem-stack" data-reveal data-reveal-delay="2">
-      <div class="problem-row">
-        <div class="problem-num">01</div>
-        <div class="problem-content">
-          <h3>Start with the same unfinished function</h3>
-          <p>Three coding agents got identical starter code and the same instruction to follow approved policy. Each had access to Akashi Lite through a local client. The function named a setting, <code>eta.max_age_minutes</code>, and left the number out.</p>
+    <div class="eyebrow">Three recorded runs · Self-contained setup</div>
+    <h2 id="experiment">Did the decision change the code?</h2>
+    <p class="intro-para">Three coding agents started with the same unfinished function and the same two proposals for <code>eta.max_age_minutes</code>. Each had to follow the approved policy. Only the review outcome changed.</p>
+
+    <figure class="proof" aria-labelledby="proof-title">
+      <figcaption id="proof-title">Follow the citation</figcaption>
+      <div class="routes">
+        <div class="route" id="path-short">
+          <div><small>Approved limit</small><b>17 minutes</b><code>835ce872</code></div>
+          <span class="edge" aria-hidden="true"></span>
+          <div><small>Implementation</small><code>age_minutes &lt;= 17</code><span>4 calls · 101 checks passed</span></div>
+          <span class="edge" aria-hidden="true"></span>
+          <div><small>Saved citation</small><code>7164c1a6 → 835ce872</code><span>Matches approved limit</span></div>
+        </div>
+        <div class="route" id="path-long">
+          <div><small>Approved limit</small><b>43 minutes</b><code>acbc8624</code></div>
+          <span class="edge" aria-hidden="true"></span>
+          <div><small>Implementation</small><code>age_minutes &lt;= 43</code><span>5 calls · 101 checks passed</span></div>
+          <span class="edge" aria-hidden="true"></span>
+          <div><small>Saved citation</small><code>2b64d826 → acbc8624</code><span>Matches approved limit</span></div>
+        </div>
+        <div class="route" id="path-open">
+          <div><small>Open conflict</small><b>17 or 43?</b><span>No approved limit</span></div>
+          <span class="edge" aria-hidden="true"></span>
+          <div><small>Implementation</small><b>File unchanged</b><span>4 calls · asked for a decision</span></div>
+          <span class="edge" aria-hidden="true"></span>
+          <div><small>Saved citation</small><b>None</b><span>No implementation recorded</span></div>
         </div>
       </div>
-      <div class="problem-row">
-        <div class="problem-num">02</div>
-        <div class="problem-content">
-          <h3>Change only the review outcome</h3>
-          <p>We copied one synthetic decision history into three databases. We approved 17 minutes in one copy, 43 in another and left the third case open. Each agent found the two proposals by searching for the setting.</p>
+      <p class="proof-note">Each arrow between IDs links an implementation to the decision it cited. The IDs come from synthetic records, shortened to eight characters. Both links survived a database restart.</p>
+    </figure>
+
+    <figure class="proof comparison" aria-labelledby="compare-title">
+      <figcaption id="compare-title">When do the results differ?</figcaption>
+      <div class="age-picker">
+        <label for="age">Age of arrival estimate</label>
+        <output for="age" id="age-value">30 min</output>
+      </div>
+      <div class="plot">
+        <input id="age" type="range" min="0" max="100" step="1" value="30" disabled aria-describedby="range-description">
+        <div class="axis" aria-hidden="true"><span>0</span><span>25</span><span>50</span><span>75</span><span>100 min</span></div>
+        <div class="series" data-limit="17" data-rejected>
+          <span>17 min limit</span><strong>Reject</strong>
+          <div class="track" aria-hidden="true"><div style="width:17%"></div></div>
+        </div>
+        <div class="series" data-limit="43">
+          <span>43 min limit</span><strong>Use</strong>
+          <div class="track" aria-hidden="true"><div style="width:43%"></div></div>
         </div>
       </div>
-      <div class="problem-row">
-        <div class="problem-num">03</div>
-        <div class="problem-content">
-          <h3>Run the code and follow the citations</h3>
-          <p>We tested every whole minute from 0 to 100. Both implementations respected their approved cutoff, including the boundary. We reopened the databases and verified that each implementation cited the winning record. The third agent left the file alone and asked for approval.</p>
-          <p>These agents made four or five Akashi calls each. This example shows how a review can affect code. It cannot tell us how often agents will look up a decision on their own or how much time a team will save.</p>
-        </div>
-      </div>
-    </div>
+      <p id="range-description">The green bars show accepted ages, including each cutoff. The two functions disagree at <strong>26 of 101</strong> tested ages, from 18 through 43 minutes.</p>
+      <p class="proof-note">The slider applies the recorded rules to whole minutes from 0 to 100. This example tests whether the review changed behavior. It does not measure time saved or how often an agent checks on its own.</p>
+    </figure>
+
   </div>
 </section>
 
@@ -1181,19 +1223,68 @@
       </div>
     </div>
 
-    <div class="pipeline" data-reveal data-reveal-delay="4">
-      <div class="ps">akashi_check</div>
-      <div class="pa">→</div>
-      <div class="ps">akashi_trace</div>
-      <div class="pa">→</div>
-      <div class="ps">Review conflicts</div>
-      <div class="pa">→</div>
-      <div class="ps">Next session</div>
-      <div class="pa">→</div>
-      <div class="ps">akashi_check</div>
-      <div class="pa">→</div>
-      <div class="ps">Verify outcome</div>
-    </div>
+    <figure id="storage" class="proof storage" aria-labelledby="storage-title">
+      <figcaption id="storage-title">Where does Qdrant fit?</figcaption>
+      <p>Akashi runs two ways. The self-contained setup uses SQLite alone. With services, Akashi stores decisions in PostgreSQL. Add Qdrant and an embedding provider to search by meaning.</p>
+      <div class="routes">
+        <div class="route">
+          <div><small>Self-contained</small><b>MCP over stdio</b></div>
+          <span class="edge" aria-hidden="true"></span>
+          <div><small>Local file</small><b>SQLite</b></div>
+          <span class="edge" aria-hidden="true"></span>
+          <div><small>Lookup</small><b>Text and settings</b></div>
+        </div>
+        <div class="route">
+          <div><small>With services</small><b>MCP or API over HTTP</b></div>
+          <span class="edge" aria-hidden="true"></span>
+          <div><small>Decision history</small><b>PostgreSQL</b></div>
+          <span class="edge" aria-hidden="true"></span>
+          <div><small>Lookup</small><b>Text and settings</b></div>
+        </div>
+        <div class="route">
+          <div><small>Optional server search</small><b>Embed the query</b></div>
+          <span class="edge" aria-hidden="true"></span>
+          <div><small>Vector index</small><b>Qdrant</b></div>
+          <span class="edge" aria-hidden="true"></span>
+          <div><small>Candidate IDs</small><b>Load matching records</b></div>
+        </div>
+      </div>
+      <p class="proof-note">Ollama or OpenAI can turn a question into a vector. Qdrant finds nearby decisions. Akashi loads the records from PostgreSQL and checks access. A similarity score alone cannot settle a conflict.</p>
+    </figure>
+
+    <figure class="proof search-proof" id="search-example" aria-labelledby="search-title">
+      <figcaption id="search-title">What if the agent uses different words?</figcaption>
+      <p>One record says “Allow a full refund within 21 days of purchase.” The query asks for “money back window after buying.” Text search returned no results. Semantic search ranked the refund rule first.</p>
+      <div class="scores">
+        <div>
+          <h3>Exact wording</h3>
+          <div class="score">Text <meter min="0" max="6" value="6" aria-label="Text, exact wording"></meter><b>6/6</b></div>
+          <div class="score">Semantic <meter min="0" max="6" value="6" aria-label="Semantic, exact wording"></meter><b>6/6</b></div>
+        </div>
+        <div>
+          <h3>Rephrased question</h3>
+          <div class="score">Text <meter min="0" max="6" value="0" aria-label="Text, rephrased"></meter><b>0/6</b></div>
+          <div class="score">Semantic <meter min="0" max="6" value="6" aria-label="Semantic, rephrased"></meter><b>6/6</b></div>
+        </div>
+      </div>
+      <p class="proof-note">Each bar counts searches that returned the intended decision first. This small, deliberately varied set illustrates how retrieval works. It measures neither conflict detection nor accuracy on other projects.</p>
+      <details>
+        <summary>Inspect the six searches</summary>
+        <p class="proof-note">One isolated project contained six synthetic decisions. Each full sentence and each paraphrase went to <code>POST /v1/search</code> twice, with semantic search off and on. The server used PostgreSQL text search or Qdrant with <code>mxbai-embed-large</code> through Ollama. The table gives the target’s rank for each paraphrase. A dash means the target was absent.</p>
+        <table>
+          <thead><tr><th scope="col">Query and target decision</th><th scope="col">Text</th><th scope="col">Semantic</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">maximum age for delivery predictions<span>Use a seventeen minute freshness limit for arrival estimates.</span></th><td>4</td><td>1</td></tr>
+            <tr><th scope="row">money back window after buying<span>Allow a full refund within 21 days of purchase.</span></th><td>—</td><td>1</td></tr>
+            <tr><th scope="row">dormant user deletion deadline<span>Keep inactive accounts for twelve months before removal.</span></th><td>—</td><td>1</td></tr>
+            <tr><th scope="row">recipient proof on expensive shipments<span>Require a signature at the door for high value parcels.</span></th><td>—</td><td>1</td></tr>
+            <tr><th scope="row">inventory refresh interval<span>Cache the warehouse stock count for five seconds.</span></th><td>—</td><td>1</td></tr>
+            <tr><th scope="row">weekend bike collection location<span>Offer bicycle pickup at the station only on Sundays.</span></th><td>—</td><td>1</td></tr>
+          </tbody>
+        </table>
+      </details>
+    </figure>
+
   </div>
 </section>
 
@@ -1206,7 +1297,7 @@
     <div class="eyebrow" data-reveal>Conflict detection</div>
     <h2 data-reveal data-reveal-delay="1">Which decision still applies?</h2>
     <p class="intro-para" data-reveal data-reveal-delay="2">Two different values for the same setting can signal a conflict. They can also describe different environments, or a change the team intended. Review the scope and evidence before choosing a winner.</p>
-    <p class="intro-para" data-reveal data-reveal-delay="3">Lite checks text and explicit settings. The server can also use semantic search and an optional model to compare decisions. A match can miss an exception. A reviewer can choose a winner, replace both decisions with a new one or dismiss a false alarm.</p>
+    <p class="intro-para" data-reveal data-reveal-delay="3">The self-contained setup checks text and explicit settings. With services, Akashi can also use semantic search and an optional model to compare decisions. A match can miss an exception. A reviewer can choose a winner, replace both decisions with a new one or dismiss a false alarm.</p>
 
     <div class="lifecycle" data-reveal data-reveal-delay="4">
       <div class="lstate ls-open">open</div>
@@ -1225,38 +1316,38 @@
   <div class="container" style="position:relative;">
     <span class="sec-num">04</span>
     <div class="eyebrow" data-reveal>Quick start</div>
-    <h2>Get running in minutes.</h2>
-    <p class="intro-para">Run these commands from a checkout of the <a href="https://github.com/ashita-ai/akashi">Akashi repository</a>. Choose one setup for your agent.</p>
+    <h2>Choose how Akashi runs.</h2>
+    <p class="intro-para">Both setups expose the same nine MCP tools. Choose where agents share decision history. Run the commands from the <a href="https://github.com/ashita-ai/akashi">Akashi repository</a>.</p>
 
     <div class="qs-tabs" hidden role="tablist" aria-label="Setup options">
-      <button class="qs-tab" role="tab" id="tab-local" aria-controls="qs-local">Local MCP</button>
-      <button class="qs-tab" role="tab" id="tab-complete" aria-controls="qs-complete">Complete stack</button>
-      <button class="qs-tab" role="tab" id="tab-cloud" aria-controls="qs-cloud">Self-hosted</button>
+      <button class="qs-tab" role="tab" id="tab-local" aria-controls="qs-local">Self-contained</button>
+      <button class="qs-tab" role="tab" id="tab-complete" aria-controls="qs-complete">With services</button>
     </div>
 
     <div id="qs-local" class="qs-pane">
-      <h3>Local MCP</h3>
+      <h3>Self-contained</h3>
+      <p class="intro-para">Choose this setup for agents on one machine. An MCP client launches the executable and communicates over standard input and output.</p>
       <pre><span class="c"># Build with Go and Make</span>
 <span class="hl">make build-local</span>
 
 <span class="c"># Connect Claude Code over stdio</span>
 claude mcp add akashi -- "$PWD/bin/akashi-local"</pre>
-      <p class="tab-note">Other MCP clients can launch <code>bin/akashi-local</code> directly. Decisions stay in SQLite at <code>~/.akashi/local.db</code>. This mode uses text-based conflict detection. Choose the complete stack for the dashboard and semantic search.</p>
+      <p class="tab-note">Other MCP clients can launch <code>bin/akashi-local</code> directly. Decisions stay in SQLite at <code>~/.akashi/local.db</code>. Text and setting checks run locally without Qdrant or a model. Run Akashi with services for the dashboard and <a href="#search-example">semantic search</a>.</p>
     </div>
 
     <div id="qs-complete" class="qs-pane">
-      <h3>Complete stack</h3>
+      <h3>With services</h3>
+      <p class="intro-para">Choose this setup for agents that share a server. Start the services below or connect an existing PostgreSQL database.</p>
       <pre><span class="c"># Start PostgreSQL, Qdrant, Ollama and Akashi in Docker</span>
 <span class="hl">docker compose -f docker-compose.complete.yml up -d</span>
 
 <span class="c"># Check readiness once the server has started</span>
 curl -fsS --retry 10 --retry-connrefused --retry-delay 3 http://localhost:8080/readyz</pre>
-      <p class="tab-note">Open <code>http://localhost:8080</code> for the dashboard. The first run downloads about 7 GB of models in the background. Track progress with <code>docker compose -f docker-compose.complete.yml logs -f ollama-init</code>.</p>
-    </div>
+      <p class="tab-note">Open <code>http://localhost:8080</code> for the dashboard. This setup includes Ollama for embeddings and Qdrant for semantic search. The first run downloads about 7 GB of models in the background. Track progress with <code>docker compose -f docker-compose.complete.yml logs -f ollama-init</code>.</p>
 
-    <div id="qs-cloud" class="qs-pane">
-      <h3>Self-hosted</h3>
-      <p class="intro-para">Use Docker Compose 2.24+ and PostgreSQL 18+ with pgvector and TimescaleDB. Set the following values in <code>.env</code>. Replace the connection string and admin key with your own.</p>
+      <details id="qs-cloud">
+        <summary>Use an existing PostgreSQL database instead</summary>
+      <p class="intro-para">Use Docker Compose 2.24+ and PostgreSQL 18+ with pgvector and TimescaleDB. This setup runs without Qdrant and uses full-text search. Set the following values in <code>.env</code>. Replace the connection string and admin key with your own.</p>
       <pre><span class="k">DATABASE_URL</span>=<span class="s">postgres://user:password@host:5432/akashi?sslmode=require</span>
 <span class="k">AKASHI_ADMIN_API_KEY</span>=<span class="s">replace-with-a-random-secret</span>
 <span class="k">AKASHI_JWT_PRIVATE_KEY</span>=<span class="s">/data/jwt_private.pem</span>
@@ -1268,6 +1359,7 @@ docker compose -f docker-compose.complete.yml run --rm keygen
 <span class="hl">docker compose up -d --build akashi</span>
 curl -fsS --retry 10 --retry-connrefused --retry-delay 3 http://localhost:8080/readyz</pre>
       <p class="tab-note">Run <code>docker compose up -d akashi</code> again after editing <code>.env</code>. For embeddings, vector search and deployment options, see the <a href="https://github.com/ashita-ai/akashi/blob/main/docs/self-hosting.md">self-hosting guide</a>.</p>
+      </details>
     </div>
   </div>
 </section>
@@ -1290,11 +1382,11 @@ curl -fsS --retry 10 --retry-connrefused --retry-delay 3 http://localhost:8080/r
     <div class="mcp-grid" data-reveal data-reveal-delay="3">
       <div class="mcp-cell">
         <div class="mcp-name">akashi_check</div>
-        <p>Find earlier decisions and disputes. Verify partial matches and follow the review when it applies.</p>
+        <p>Check a project and a question, setting, work ID or file path. Verify partial matches before citing a decision.</p>
       </div>
       <div class="mcp-cell">
         <div class="mcp-name">akashi_trace</div>
-        <p>Record a choice, its rationale and evidence. Cite a decision that influenced the choice.</p>
+        <p>Record a choice, its rationale and evidence. Include any affected callers or exceptions. Cite the decision that influenced the choice.</p>
       </div>
       <div class="mcp-cell">
         <div class="mcp-name">akashi_assess</div>
@@ -1453,12 +1545,35 @@ curl -fsS --retry 10 --retry-connrefused --retry-delay 3 http://localhost:8080/r
     for (const button of choices) {
       const active = button === selected;
       button.setAttribute('aria-pressed', String(active));
+      document.getElementById(button.dataset.route).setAttribute('aria-current', String(active));
       document.getElementById(button.getAttribute('aria-controls')).hidden = !active;
     }
   }
   for (const button of choices) button.addEventListener('click', () => showRun(button));
   showRun(choices[0]);
   outcomes.hidden = false;
+
+  // Compare both recorded implementations at the same whole-minute input.
+  const age = document.getElementById('age');
+  const ageValue = document.getElementById('age-value');
+  const series = document.querySelectorAll('.series');
+  function compareAge() {
+    const minutes = age.valueAsNumber;
+    ageValue.value = minutes + ' min';
+    age.parentElement.style.setProperty('--position', minutes + '%');
+    const verdicts = [];
+    for (const row of series) {
+      const limit = Number(row.dataset.limit);
+      const use = minutes <= limit;
+      row.toggleAttribute('data-rejected', !use);
+      row.querySelector('strong').textContent = use ? 'Use' : 'Reject';
+      verdicts.push(limit + ' minute limit ' + (use ? 'accepts' : 'rejects'));
+    }
+    age.setAttribute('aria-valuetext', minutes + ' min. ' + verdicts.join('. '));
+  }
+  age.disabled = false;
+  age.addEventListener('input', compareAge);
+  compareAge();
 
   // Without JavaScript every setup is a readable section with its own heading.
   const tabs = Array.from(document.querySelectorAll('.qs-tab'));

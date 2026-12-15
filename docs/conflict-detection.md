@@ -231,7 +231,7 @@ Related knobs: `AKASHI_CONFLICT_LLM_MODEL` (Ollama text model), `AKASHI_CONFLICT
 > 1. **Your own labelled corpus.** Run the detector against your own decision trail, label the
 >    scored pairs blind against the four-way taxonomy in §3.2, and report precision the way §3.3
 >    describes — re-weighted onto true class sizes, with the sample size and interval attached.
->    This is the strongest evidence available and it does not require our data.
+>    This approach works without the private corpus.
 > 2. **A counter-example with a mechanism.** A concrete pair the detector gets wrong, plus which
 >    stage produced the error (structural suppressor, significance threshold, judge verdict, or
 >    parser contract) and the reasoning for the fix. Structural suppressors are individually
@@ -246,7 +246,9 @@ Related knobs: `AKASHI_CONFLICT_LLM_MODEL` (Ollama text model), `AKASHI_CONFLICT
 > the prompt it was written alongside, and §5 records the alternatives already rejected with
 > their numbers. Read both before proposing one.
 
-### Quick local check for Lite
+<a name="quick-local-check-for-lite"></a>
+
+### Test the self-contained detector
 
 Run `go run ./cmd/eval-conflicts --mode=lite` from the repository root.
 This uses the built-in labeled pairs without a database, model or API key.
@@ -275,12 +277,12 @@ is required. Optional `family` and `why` strings are ignored. Keep each
 line below 1 MiB. Empty files, blank lines and invalid rows fail the run
 without printing decision text or reporting partial metrics.
 
-Only Lite accepts `--pairs`. No decisions go to a server or model.
+Only `--mode=lite` accepts `--pairs`. No decisions go to a server or model.
 The report counts TP, FP, TN and FN and shows precision, recall and F1.
 It breaks down true and false alerts by the evidence that triggered them.
 `pattern` covers opposing instructions, incompatible settings and conflicting
 review findings. `word_overlap` flags similar wording with different details.
-Lite discounts a repeated event such as “during regional recovery” when
+The detector discounts a repeated event such as “during regional recovery” when
 two short instructions ask for independent checks on different objects.
 Explicit opposition and conflicting bindings still take precedence.
 Check whether the decisions actually exclude each other. For example, a
@@ -301,10 +303,10 @@ go run ./cmd/eval-conflicts --mode=lite --pairs cmd/eval-conflicts/testdata/poli
 These 120 synthetic pairs cover ten topics with equal numbers of conflicts
 and compatible policies. They were generated separately from the built-in
 examples. Both sets have informed development. They test regressions and
-do not estimate performance on a real review queue. In particular, Lite
-misses many paraphrases that require interpreting intent.
+do not estimate performance on a real review queue. The self-contained
+detector misses many paraphrases that require interpreting intent.
 
-Lite compares explicit values and bounds, including strict inequalities,
+It compares explicit values and bounds, including strict inequalities,
 duration units, signed decimals and per-account limits. For example,
 `drift >= -.5s` conflicts with `drift < -500ms`. This comparison is for
 instructions in prose. Declared bindings still require consistent units. It can also recognize opposing access
@@ -320,8 +322,9 @@ go test -count=1 -run 'TestLite(Retrieval|SemanticRegression)' ./internal/confli
 
 Measure older decisions separately. A pair that scores highly on text
 overlap can disappear when 50 newer eligible decisions intervene. The
-older window admits only explicit opposites. Test the [Lite study](conflict-study.md#lite)
-on an authorized snapshot to see what the queue missed. Synthetic precision
+older window admits only explicit opposites. Run the
+[self-contained study](conflict-study.md#self-contained-setup) on an
+authorized snapshot to see what the queue missed. Synthetic precision
 and recall cannot predict production performance.
 
 ### Test the Ollama judge directly
@@ -362,7 +365,7 @@ the schema and returns plain text produces a failed call. The judge does not
 silently retry with a different prompt. A change to the format creates a new
 scorer version, so results cached in text mode cannot mask the effect.
 
-As in Lite mode, only contradictions count as positive for the open queue.
+As in the self-contained test, only contradictions count as positive for the open queue.
 The server's validator benchmark also counts supersessions as actionable.
 Compare equivalent targets. The CLI displays precision, recall and the number
 of paired successful calls whose alert or relationship changed. Sampling

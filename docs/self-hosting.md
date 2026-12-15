@@ -1,24 +1,37 @@
 # Self-Hosting Guide
 
-Use PostgreSQL for a minimal server. Add Qdrant and either Ollama or OpenAI for semantic search. See [configuration.md](configuration.md) for the complete env var reference.
+For a local MCP client, see the [self-contained setup](../README.md#self-contained)
+with SQLite. This guide covers running Akashi **with services**. Start with
+PostgreSQL for a shared HTTP endpoint and dashboard.
+Add **both Qdrant and an embedding provider** for semantic search and
+similarity-based conflict checks. See the [configuration reference](configuration.md).
 
 ## Prerequisites
 
 - **Docker and Docker Compose** (v2.24+ for optional env files)
 - **PostgreSQL 18+** with the [pgvector](https://github.com/pgvector/pgvector) and [TimescaleDB](https://www.timescale.com/) extensions
 
-The complete Compose file includes PostgreSQL. The default Compose file runs only Akashi. Run the commands below from the same repository directory so the services share a Compose network. If you bring your own Postgres, install both extensions before starting Akashi — the server checks for them at startup.
+The complete Compose file includes PostgreSQL. The default file runs only
+Akashi. Run the commands from the same repository directory so the services
+share a Compose network.
 
-The init script that the Docker images use is at [`docker/init.sql`](../docker/init.sql):
+For an existing PostgreSQL server, enable both extensions as in
+[`docker/init.sql`](../docker/init.sql). The [initial migration](../migrations/001_initial.sql)
+also enables `pg_trgm`. The schema uses pgvector columns even when embeddings
+are disabled.
 
 ```sql
 CREATE EXTENSION IF NOT EXISTS vector;
 CREATE EXTENSION IF NOT EXISTS timescaledb;
 ```
 
-## 1. Minimal setup (Postgres only)
+<a name="1-minimal-setup-postgres-only"></a>
 
-Search uses PostgreSQL full-text search. Explicit parameter bindings can still flag collisions between current decisions. Similarity-based conflict detection requires embeddings.
+## 1. PostgreSQL only
+
+Leave `QDRANT_URL` unset. The server stores decisions, searches their text
+and flags conflicting values for the same declared setting. For example,
+two agents can declare different values for `cache.ttl` in `bindings`.
 
 For a local test, create a `.env` file with the values below. Replace the example credentials before deployment.
 
@@ -30,7 +43,9 @@ AKASHI_JWT_PRIVATE_KEY=/data/jwt_private.pem
 AKASHI_JWT_PUBLIC_KEY=/data/jwt_public.pem
 ```
 
-Start the database, initialize the keys and writable WAL directory, then build the server.
+For an existing PostgreSQL instance, set `DATABASE_URL` to its address and
+skip the first command. The remaining commands initialize the keys and
+writable WAL directory, then build and start the server.
 
 ```bash
 docker compose -f docker-compose.complete.yml up -d --wait postgres
@@ -44,7 +59,9 @@ Setting `AKASHI_EMBEDDING_PROVIDER=noop` explicitly disables embeddings. The def
 
 ## 2. With Qdrant (vector search)
 
-Adding [Qdrant](https://qdrant.tech/) enables semantic vector search. You also need an embedding provider (see sections 3 and 4).
+[Qdrant](https://qdrant.tech/) indexes decision vectors. Pair it with
+[Ollama](#3-with-ollama-local-embeddings) or [OpenAI](#4-with-openai-cloud-embeddings)
+to generate those vectors.
 
 For a fresh volume, set `QDRANT_IMAGE=qdrant/qdrant:v1.16.2` in `.env` to match
 the Go client and the end-to-end integration test. The complete Compose file
@@ -63,7 +80,10 @@ QDRANT_URL=http://qdrant:6334
 # QDRANT_COLLECTION=akashi_decisions    # default, change if running multiple instances
 ```
 
-When `QDRANT_URL` is set, Akashi syncs decision embeddings via an outbox worker. Without Qdrant, search falls back to PostgreSQL full-text search automatically.
+When `QDRANT_URL` is set, the server must reach Qdrant and initialize
+the collection before it can start. A background worker copies embeddings
+from PostgreSQL into the index, so newly recorded decisions can take time
+to appear in semantic results.
 
 ## 3. With Ollama (local embeddings)
 
@@ -165,9 +185,11 @@ is over 75% of capacity — the server is still serving, but ingest is outrunnin
 `buffer_status` will read `critical`. `unhealthy` means the Postgres ping failed, and the
 endpoint returns 503 alongside it.
 
-`/health` is a liveness probe and reports 200 while degraded. For orchestrators deciding whether
-to route traffic, use `GET /readyz` instead: it returns 503 when any dependency required to serve
-requests is unreachable, with a per-dependency `checks` map.
+Use `GET /readyz` for traffic routing. It returns 503 when PostgreSQL
+or a configured Qdrant instance is unreachable. During a Qdrant outage,
+`/health` can still return 200 with `qdrant` set to `disconnected`.
+Requests that reach the server can still use PostgreSQL text search and
+check declared settings. Similarity-based conflict checks pause.
 
 Record a test decision:
 
@@ -232,9 +254,12 @@ The server refuses to start without a bootstrap admin key when no agents exist y
 
 You are using ephemeral JWT signing keys (the default). Generate persistent keys as described in [section 5](#5-persistent-jwt-signing-keys) above.
 
-### Embeddings stuck at zero vectors / semantic search returns nothing
+### Missing embeddings or unexpected text search results
 
-Check which embedding provider is active in the startup logs:
+Check the embedding provider in the startup logs. If `auto` selected
+`noop`, restart after configuring a provider. If a running provider fails,
+traces can be saved without embeddings and searches fall back to text.
+The server retries missing embeddings at startup and every five minutes.
 
 ```bash
 docker compose logs akashi | grep -i embed
@@ -260,7 +285,10 @@ Verify Qdrant is reachable:
 curl -s http://localhost:6333/collections | jq .
 ```
 
-If the collection does not exist, Akashi creates it automatically on first sync. If the collection exists but has a different vector dimension, delete it and let Akashi recreate it.
+Akashi creates a missing collection at startup. If its dimensions differ
+from the configured model, check `AKASHI_EMBEDDING_DIMENSIONS` and
+`QDRANT_COLLECTION` before changing the index. See the
+[reconciliation steps](runbook.md#postgresqdrant-reconciliation) for missing points.
 
 ### Port already in use
 

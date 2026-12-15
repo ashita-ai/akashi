@@ -1,4 +1,4 @@
-"""Exercise a built Akashi image or Lite executable against isolated local data."""
+"""Exercise a built Akashi image or akashi-local executable against isolated local data."""
 
 import argparse
 import asyncio
@@ -49,7 +49,7 @@ async def lite_session(binary, home, version, *, traces=(), previous=None):
         send({"id": i, "method": method, "params": params})
         while True:
             line = await process.stdout.readline()
-            check(line, f"Lite closed stdout during {method}")
+            check(line, f"akashi-local closed stdout during {method}")
             reply = json.loads(line)
             check(reply.get("jsonrpc") == "2.0", "invalid MCP protocol response")
             if reply.get("method") == "roots/list":
@@ -76,7 +76,7 @@ async def lite_session(binary, home, version, *, traces=(), previous=None):
             },
         )
         info = hello["serverInfo"]
-        check(info["name"] == "akashi" and info["version"] == version, f"wrong Lite build: {info}")
+        check(info["name"] == "akashi" and info["version"] == version, f"wrong akashi-local build: {info}")
         send({"method": "notifications/initialized"})
         names = {t["name"] for t in (await rpc(2, "tools/list", {}))["tools"]}
         check({"akashi_trace", "akashi_conflicts", "akashi_resolve"} <= names, "missing MCP tools")
@@ -87,7 +87,7 @@ async def lite_session(binary, home, version, *, traces=(), previous=None):
             groups = await tool(3, "akashi_conflicts", status="open", format="full", project="*")
             check(groups["total"] == 1, f"expected one {method} group after restart")
             group = groups["conflicts"][0]
-            check(group["open_count"] == 1, "expected one open Lite conflict")
+            check(group["open_count"] == 1, "expected one open conflict in akashi-local")
             conflict = group["representative"]
             check_conflict(conflict, ids, method)
             if method == "binding_v1":
@@ -101,9 +101,9 @@ async def lite_session(binary, home, version, *, traces=(), previous=None):
                 winning_decision_id=ids[0],
                 resolution_note=note,
             )
-            check(receipt["new_status"] == "resolved", "Lite resolution failed")
+            check(receipt["new_status"] == "resolved", "akashi-local failed to resolve the conflict")
             remaining = await tool(5, "akashi_conflicts", status="open", project="*")
-            check(remaining["total"] == 0, "resolved Lite conflict still open")
+            check(remaining["total"] == 0, "resolved conflict still open in akashi-local")
 
         written = []
         for i, item in enumerate(traces, start=6):
@@ -118,7 +118,7 @@ async def lite_session(binary, home, version, *, traces=(), previous=None):
             if process.returncode is None:
                 process.kill()
                 await process.wait()
-        check(process.returncode == 0, f"Lite exited with {process.returncode}")
+        check(process.returncode == 0, f"akashi-local exited with {process.returncode}")
 
 
 async def smoke_lite(binary, version):
@@ -132,7 +132,7 @@ async def smoke_lite(binary, version):
         first = dict(
             agent_id="smoke-cache",
             decision_type="architecture",
-            outcome="Reuse our existing cluster.",
+            outcome="Reuse the existing cluster.",
             bindings=json.dumps([{"parameter": "imageCache.backend", "value": "redis"}]),
         )
         second = dict(
@@ -342,7 +342,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--image", help="locally built Akashi image")
-    mode.add_argument("--lite", type=Path, help="built akashi-local executable")
+    mode.add_argument("--lite", type=Path, metavar="PATH", help="built akashi-local executable")
     parser.add_argument("--version", required=True, help="exact main.version injected during the build")
     parser.add_argument("--frontend", type=Path, help="compare the dashboard to this built UI")
     args = parser.parse_args()
@@ -351,7 +351,7 @@ def main():
         smoke_image(args.image, args.version, args.frontend)
     else:
         asyncio.run(asyncio.wait_for(smoke_lite(args.lite.resolve(), args.version), timeout=45))
-    print(f"Akashi {args.version} {'image' if args.image else 'Lite'} smoke passed")
+    print(f"{'Akashi image' if args.image else 'akashi-local'} {args.version} smoke test passed")
 
 
 if __name__ == "__main__":

@@ -147,7 +147,7 @@ func runLiteEval(ctx context.Context, path string, checkOrder, save bool, costRa
 		printCostReport(m, costRatio, prevalence)
 		return results
 	}
-	fmt.Printf("Lite open-conflict evaluation on %d labeled pairs (includes type and project gates, excludes retrieval)\n", len(pairs))
+	fmt.Printf("Evaluating conflict detection in self-contained mode on %d labeled pairs (includes type and project checks, excludes retrieval)\n", len(pairs))
 	forward := evaluate()
 	var report any = forward
 	changed := 0
@@ -167,7 +167,7 @@ func runLiteEval(ctx context.Context, path string, checkOrder, save bool, costRa
 	}
 	if save {
 		if err := saveResults("lite", report); err != nil {
-			fmt.Fprintf(os.Stderr, "failed to save Lite results: %v\n", err)
+			fmt.Fprintf(os.Stderr, "failed to save evaluation results: %v\n", err)
 			return 1
 		}
 	}

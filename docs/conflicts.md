@@ -1,8 +1,7 @@
 # Conflict Detection and Resolution
 
-Akashi automatically detects when AI agents make contradictory decisions. This document
-covers the full conflict pipeline: how conflicts are found, how they're scored, and how
-to resolve them.
+Akashi flags decisions that may contradict each other. This guide explains how
+Akashi finds and scores potential conflicts and how reviewers can resolve them.
 
 > This page describes the mechanism. For the detector's **measured** behaviour — its operating
 > point, base rate, judge-model comparison, how to evaluate a change, and the alternatives
@@ -11,10 +10,15 @@ to resolve them.
 
 ## Overview
 
-When a decision is recorded via `POST /v1/trace`, Akashi asynchronously:
+Akashi checks declared settings for conflicting values in both setups.
+When Akashi runs with services, PostgreSQL alone supports these checks.
+During a Qdrant outage, text search remains available and similarity-based
+conflict checks pause.
 
-1. **Retrieves candidates** — finds semantically similar past decisions via Qdrant, falling
-   back to PostgreSQL text search when Qdrant is not configured.
+With Qdrant and embeddings, the server also runs these steps asynchronously.
+
+1. **Retrieves candidates** — finds similar decisions via Qdrant and adds
+   recent decisions from PostgreSQL to cover indexing delays.
 2. **Scores significance** — computes a composite score from topic similarity, outcome
    divergence, confidence, and temporal decay.
 3. **Validates via LLM** (optional) — classifies the relationship as contradiction,
@@ -22,21 +26,25 @@ When a decision is recorded via `POST /v1/trace`, Akashi asynchronously:
 4. **Persists conflicts** — the built-in judge routes supersessions to suggestions for review. Contradictions enter the conflict queue.
 5. **Notifies** — sends a `LISTEN/NOTIFY` event on `akashi_conflicts` when a pair first opens. Repeated scoring preserves its original detection time.
 
-Everything below this line describes the full pipeline. **Local-lite mode
-(`cmd/akashi-local`) runs a different, much simpler detector** — `LiteScorer` in
-`internal/conflicts/lite_scorer.go`. It checks declared settings across decision types
-and compares outcome text within the same organization, project and type. It recognizes some explicit negations
+### Self-contained checks
+
+The self-contained binary (`akashi-local`) uses
+[`LiteScorer`](../internal/conflicts/lite_scorer.go). It checks declared settings
+across decision types and compares outcome text within the same organization,
+project and type. It recognizes some explicit negations
 such as “do not” and “must not”, ignores reordered copies of the same claims and
 distinguishes explicit environment suffixes such as “in staging” and “in production”.
-Lite checks the latest 50 eligible decisions, excluding confirmed revision
+The detector checks the latest 50 eligible decisions, excluding confirmed revision
 links before counting. For a single short instruction it can inspect another
 128 and admit up to 12 explicit opposites. For example, “Enable invoice
 watermarking” conflicts with “Disable invoice watermarking”. The detector
 treats “1 minute” and “60 seconds” as the same duration in matching settings.
 Older paraphrases and instructions with long rationales can be missed. See
-[the local evaluation](conflict-detection.md#quick-local-check-for-lite).
+[the local evaluation](conflict-detection.md#test-the-self-contained-detector).
 
-### Settings in Lite
+<a name="settings-in-lite"></a>
+
+### Declared settings with SQLite
 
 An agent can declare the settings it chooses, even if its outcome text
 doesn't repeat the values. Supply `bindings` to `akashi_trace` as a JSON
@@ -55,7 +63,7 @@ a change in decision type. Either type filter finds it. The explanation
 names both values. Use the individual conflict ID and winning decision ID
 with `akashi_resolve` to record the choice.
 
-- Lite compares up to 100 recent conflicting decisions in the same organization
+- Akashi compares up to 100 recent conflicting decisions in the same organization
   and project, after excluding retired decisions and confirmed revisions.
   Unscoped decisions match only other unscoped decisions.
 - Parameter names match across case, separators and camel case. Values
@@ -76,7 +84,8 @@ original declarations. To check future choices against a replacement, record
 the agreed values with `akashi_trace` and explicit `bindings` in the same
 project. Never assume the implementation can infer them from the synthesis.
 
-The following semantic scoring sections apply to the full server.
+The following semantic scoring sections apply when running with services,
+including Qdrant and an embedding provider.
 
 
 ## Significance scoring
@@ -241,7 +250,7 @@ subset. The batch group endpoint affects the whole group.
 ## Resolution methods
 
 The web app uses [reviewed resolutions](reviewed-resolutions.md). Preview related
-closures before saving and use **My reviews** to undo eligible changes.
+closures before saving and use **Your reviews** to undo eligible changes.
 
 ### Simple status update
 

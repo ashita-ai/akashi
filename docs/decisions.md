@@ -24,7 +24,8 @@ Decisions are bi-temporal: `valid_from`/`valid_to` (business time) and `transact
 
 ## Trace Flow
 
-`POST /v1/trace` records a decision, in this order:
+When running Akashi [with services](../README.md#with-services), a request to
+`POST /v1/trace` records a decision in this order.
 
 1. **Type canonicalization** — `decision_type` is lowercased, then mapped through the org's
    alias table or Levenshtein-matched to a standard type. The submitted spelling is kept in
@@ -36,8 +37,8 @@ Decisions are bi-temporal: `valid_from`/`valid_to` (business time) and `transact
 3. **Ingest gate** (optional, off by default) — Refuses or warns when the score is below the
    configured floor for that type. Runs before any embedding work so a reject costs nothing.
 
-4. **Embeddings** — Two vectors computed concurrently (full + outcome-only), plus one per
-   evidence item. See [subsystems.md](subsystems.md#what-gets-embedded).
+4. **Embeddings** — If enabled, compute two vectors concurrently (full and
+   outcome-only), plus one per evidence item. See [subsystems.md](subsystems.md#what-gets-embedded).
 
 5. **Confidence deflation** — Self-reported confidence is reduced when unsupported by
    evidence, alternatives, or reasoning; the original is kept in metadata. See
@@ -48,15 +49,17 @@ Decisions are bi-temporal: `valid_from`/`valid_to` (business time) and `transact
 
 7. **Notifications** — `akashi_decisions` (LISTEN/NOTIFY) for real-time subscribers.
 
-8. **Claims and conflict scoring** — Async, post-commit. Claims are extracted and embedded,
-   then the scorer finds similar decisions and inserts into `scored_conflicts` when
-   significance ≥ threshold and the judge confirms.
+8. **Claims and conflict scoring** — After commit, Akashi checks declared settings.
+   With Qdrant and embeddings, it also compares similar decisions.
 
 ---
 
 ## Embeddings
 
-Two embeddings are computed per decision (`embedding` and `outcome_embedding`). Both are nullable — when the embedder is noop or fails, they are NULL and backfilled at next startup. See [subsystems.md § Embedding Provider](subsystems.md#embedding-provider) for input construction, truncation, and provider details.
+With services, Akashi can store two vectors per decision (`embedding` and
+`outcome_embedding`). Missing embeddings stay `NULL` until a provider is
+available. The server retries at startup and every five minutes. See the
+[embedding provider reference](subsystems.md#embedding-provider).
 
 ---
 
@@ -66,7 +69,9 @@ For the full conflict detection pipeline, scoring, LLM validation, resolution me
 
 Key points relevant to the decision model:
 
-- `decision_type` is **not** used during detection — cross-type conflicts are found when embeddings are semantically similar. It is available only as a query filter.
+- Both setups check declared settings across decision types. The self-contained
+  setup compares outcome text within a type. With services, semantic checks
+  can compare decisions across types.
 - Decisions linked via `supersedes_id` (intentional revisions) are excluded from conflict scoring.
 - Two embeddings per decision enable independent measurement of topic similarity (full embedding) and outcome divergence (outcome-only embedding).
 

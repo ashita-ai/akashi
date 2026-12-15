@@ -1,7 +1,7 @@
 # Review and undo conflict resolutions
 
-The PostgreSQL web app records reviews when you resolve a conflict, dismiss a
-false positive or reconcile two decisions. Open **Conflicts → My reviews** or use
+When running with services, Akashi records reviews when you resolve a conflict,
+dismiss a false positive or reconcile two decisions. Open **Conflicts → Your reviews** or use
 **View or undo** after saving. The history shows your latest 100 visible reviews
 in this organization. Access to both sides of every pair is required for a batch
 to appear. Older writes and automated resolutions have no review receipt.
@@ -33,7 +33,7 @@ the batch. You can still resolve the original pair alone if you have access.
 
 ## Undo
 
-Confirm **Undo** in **My reviews**. Only the original reviewer can do this.
+Confirm **Undo** in **Your reviews**. Only the original reviewer can do this.
 
 - A single review or ordinary cascade reopens unchanged conflicts and reports
   how many members it skipped. Later edits to a note or label protect that member.

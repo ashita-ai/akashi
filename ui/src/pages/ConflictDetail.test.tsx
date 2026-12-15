@@ -327,7 +327,7 @@ describe("ConflictDetail page", () => {
     expect(save).toBeDisabled();
     expect(note).toHaveValue("Keep the audit trail");
     expect(saves).toHaveLength(1);
-    await user.click(screen.getByRole("button", { name: "I reviewed the changes" }));
+    await user.click(screen.getByRole("button", { name: "Acknowledge updated preview" }));
     await user.click(save);
     await waitFor(() => expect(saves.map(s => s.review.preview_token)).toEqual(["token-1", "token-3"]));
     expect(saves[1]?.resolution_note).toBe("Keep the audit trail");
