@@ -754,6 +754,29 @@ func suggestedTaskLabel(cwd string) string {
 	return label
 }
 
+// A reported confidence score is a poor summary once a reviewer has
+// challenged or overridden a decision. Keep the warning in the same
+// line so even a truncated handoff retains the review state.
+func hookReviewLabel(d model.Decision, unavailable bool) string {
+	switch {
+	case unavailable:
+		return "review unavailable, verify before use"
+	case d.ConflictFate.Lost > 0:
+		return "overridden, do not reuse"
+	case d.AssessmentSummary.NeedsReview():
+		if d.AssessmentSummary.Incorrect > d.AssessmentSummary.Total/2 {
+			return "assessed incorrect, do not reuse"
+		}
+		return "mixed or partial feedback, verify before use"
+	case d.ConflictCount > 0:
+		return "open conflict, verify before use"
+	case d.ConflictFate.ResolvedNoWinner > 0:
+		return "closed without a winner, verify before use"
+	default:
+		return fmt.Sprintf("%.0f%% confidence", d.Confidence*100)
+	}
+}
+
 // buildSessionContext creates a compact text summary of recent decisions and conflicts
 // for injection into the IDE session context. When taskLabel is non-empty, a one-line
 // hint is appended so the agent can use it as the task field in akashi_trace calls.
@@ -774,9 +797,18 @@ func (h *Handlers) buildSessionContext(ctx context.Context, project, taskLabel s
 		OrderDir: "desc",
 		Limit:    5,
 	})
+	historyUnavailable := err != nil
 	if err != nil {
 		h.logger.Debug("hook session-start: query decisions failed", "error", err)
 		recent = nil
+	}
+
+	reviewUnavailable := false
+	if len(recent) > 0 {
+		if reviewErr := h.decisionSvc.EnrichHistory(ctx, orgID, recent, nil); reviewErr != nil {
+			h.logger.Debug("hook session-start: review signals failed", "error", reviewErr)
+			reviewUnavailable = true
+		}
 	}
 
 	// Query open conflict groups — scoped by project when known and bounded
@@ -794,6 +826,7 @@ func (h *Handlers) buildSessionContext(ctx context.Context, project, taskLabel s
 	}
 	conflictGroups, err := h.db.ListConflictGroups(ctx, orgID, groupFilter, 5, 0)
 	if err != nil {
+		historyUnavailable = true
 		h.logger.Debug("hook session-start: list conflict groups failed", "error", err)
 		conflictGroups = nil
 	}
@@ -804,6 +837,7 @@ func (h *Handlers) buildSessionContext(ctx context.Context, project, taskLabel s
 	// on what "recent open" means.
 	openCount, err := h.db.CountConflictGroups(ctx, orgID, groupFilter)
 	if err != nil {
+		historyUnavailable = true
 		h.logger.Debug("hook session-start: count conflict groups failed", "error", err)
 		openCount = len(conflictGroups)
 	}
@@ -811,7 +845,7 @@ func (h *Handlers) buildSessionContext(ctx context.Context, project, taskLabel s
 	// Track whether this project has any decision history.
 	// Empty projects get a relaxed edit gate in HandleHookPreToolUse.
 	if project != "" {
-		if len(recent) == 0 && openCount == 0 {
+		if !historyUnavailable && len(recent) == 0 && openCount == 0 {
 			h.hookChecks.MarkProjectEmpty(project)
 		} else {
 			h.hookChecks.ClearProjectEmpty(project)
@@ -832,14 +866,17 @@ func (h *Handlers) buildSessionContext(ctx context.Context, project, taskLabel s
 			len(recent), conflictsLabel))
 	}
 
+	if historyUnavailable {
+		parts = append(parts, "Some history could not be loaded. Check for updates before acting.")
+	}
 	// Compact decision summaries.
 	if len(recent) > 0 {
 		parts = append(parts, "\nRecent decisions:")
 		for _, d := range recent {
 			age := time.Since(d.CreatedAt)
 			ageStr := formatAge(age)
-			line := fmt.Sprintf("- [%s] %s (%.0f%% confidence) — %s ago",
-				d.DecisionType, truncateHook(d.Outcome, 80), d.Confidence*100, ageStr)
+			line := fmt.Sprintf("- [%s] %s (%s) — %s ago",
+				d.DecisionType, truncateHook(d.Outcome, 80), hookReviewLabel(d, reviewUnavailable), ageStr)
 			parts = append(parts, line)
 		}
 	}

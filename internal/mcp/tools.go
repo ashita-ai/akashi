@@ -1607,48 +1607,23 @@ func (s *Server) handleQuery(ctx context.Context, request mcplib.CallToolRequest
 	for i := range hits {
 		page = append(page, &hits[i].Decision)
 	}
-	ids := make([]uuid.UUID, 0, len(page))
+	visible := make([]*model.Decision, 0, len(page))
 	for _, d := range page {
 		if granted == nil || granted[d.AgentID] {
-			ids = append(ids, d.ID)
+			visible = append(visible, d)
 		}
 	}
-	if len(ids) != len(page) {
-		total = len(ids)
+	if len(visible) != len(page) {
+		total = len(visible)
 	}
-	if len(ids) == 0 {
-		return queryResponse([]any{}, total), nil
-	}
-	// Vector hits already received manual feedback before ranking.
-	// Structured and text pages must show the same direct corrections.
 	vector := len(hits) > 0 && hits[0].QdrantRank > 0
-	var feedback map[uuid.UUID]model.AssessmentSummary
-	if !vector {
-		feedback, err = s.db.GetManualAssessmentSummaryBatch(ctx, orgID, ids)
-		if err != nil {
-			return errorResult(fmt.Sprintf("assessment summaries failed: %v", err)), nil
-		}
+	if err := s.decisionSvc.EnrichHistoryPage(ctx, orgID, visible, granted, vector); err != nil {
+		return errorResult(err.Error()), nil
 	}
-	// Restricted vector hits already received scoped signals before ranking.
-	var signals map[uuid.UUID]storage.ConflictSignals
-	if !vector || granted == nil {
-		signals, err = s.db.GetConflictSignalsBatchScoped(ctx, ids, orgID, granted)
-		if err != nil {
-			return errorResult(fmt.Sprintf("conflict signals failed: %v", err)), nil
-		}
-	}
-	items := make([]any, 0, len(ids))
+	items := make([]any, 0, len(visible))
 	for i, d := range page {
 		if granted != nil && !granted[d.AgentID] {
 			continue
-		}
-		if summary, ok := feedback[d.ID]; ok {
-			d.AssessmentSummary = &summary
-		}
-		if signals != nil {
-			d.ConflictCount = signals[d.ID].Open
-			d.ConflictFate = signals[d.ID].Fate
-			d.ConflictCitationBlocked = signals[d.ID].BlockCitation
 		}
 		switch {
 		case query != "" && full:

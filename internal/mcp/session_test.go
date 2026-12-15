@@ -15,6 +15,7 @@ import (
 	"github.com/ashita-ai/akashi/internal/model"
 	"github.com/ashita-ai/akashi/internal/service/decisions"
 	"github.com/ashita-ai/akashi/internal/service/embedding"
+	"github.com/ashita-ai/akashi/internal/storage"
 	"github.com/ashita-ai/akashi/internal/storage/sqlite"
 )
 
@@ -93,5 +94,103 @@ func TestDecisionSessionPreservesTransportUUIDs(t *testing.T) {
 		id, stdio = decisionSession(ctx)
 		assert.Nil(t, id)
 		assert.False(t, stdio)
+	}
+}
+
+func TestRecentResourceFeedback(t *testing.T) {
+	ctx := t.Context()
+	logger := slog.Default()
+	db, err := sqlite.New(ctx, filepath.Join(t.TempDir(), "recent.db"), logger)
+	require.NoError(t, err)
+	defer db.Close(ctx)
+	require.NoError(t, db.EnsureDefaultOrg(ctx))
+	svc := decisions.New(db, embedding.NewNoopProvider(3), nil, logger, nil)
+	srv := New(db, svc, nil, logger, "test", 0.85, nil)
+	session := uuid.New()
+	write := func(agent string) uuid.UUID {
+		t.Helper()
+		_, d, err := db.CreateTraceTx(ctx, storage.CreateTraceParams{AgentID: agent, OrgID: uuid.Nil,
+			Decision: model.Decision{DecisionType: "policy", Outcome: "Rule for " + agent, Confidence: 0.8, SessionID: &session},
+		})
+		require.NoError(t, err)
+		return d.ID
+	}
+	owner := write("owner")
+	_, err = db.CreateAssessment(ctx, uuid.Nil, model.DecisionAssessment{
+		DecisionID: owner, AssessorAgentID: "owner", Outcome: model.AssessmentIncorrect, Source: model.AssessmentSourceManual,
+	})
+	require.NoError(t, err)
+	// More than a full page of newer decisions should not evict the
+	// only accessible decision in either resource.
+	for range 21 {
+		write("hidden")
+	}
+	reader := withSession(unitClaimsCtx("owner", model.RoleAgent), session.String())
+	for _, read := range []func(context.Context, mcplib.ReadResourceRequest) ([]mcplib.ResourceContents, error){
+		srv.handleDecisionsRecent, srv.handleSessionCurrent, srv.handleAgentHistory,
+	} {
+		contents, err := read(reader, mcplib.ReadResourceRequest{Params: mcplib.ReadResourceParams{URI: "akashi://agent/owner/history"}})
+		require.NoError(t, err)
+		require.Len(t, contents, 1)
+		raw := []byte(contents[0].(mcplib.TextResourceContents).Text)
+		var rows []model.Decision
+		if len(raw) > 0 && raw[0] == '{' {
+			var result struct {
+				Decisions []model.Decision `json:"decisions"`
+			}
+			require.NoError(t, json.Unmarshal(raw, &result))
+			rows = result.Decisions
+		} else {
+			require.NoError(t, json.Unmarshal(raw, &rows))
+		}
+		require.Len(t, rows, 1)
+		require.Equal(t, owner, rows[0].ID)
+		require.NotNil(t, rows[0].AssessmentSummary)
+		require.Equal(t, 1, rows[0].AssessmentSummary.Incorrect)
+	}
+}
+
+func (*mcpMockStore) GetManualAssessmentSummaryBatch(context.Context, uuid.UUID, []uuid.UUID) (map[uuid.UUID]model.AssessmentSummary, error) {
+	return nil, nil
+}
+func (*mcpMockStore) GetConflictSignalsBatchScoped(context.Context, []uuid.UUID, uuid.UUID, map[string]bool) (map[uuid.UUID]storage.ConflictSignals, error) {
+	return nil, nil
+}
+
+// A successful lookup must not imply a clean history if a review query fails.
+type unavailableHistory struct {
+	*mcpMockStore
+	failFeedback bool
+}
+
+func (db *unavailableHistory) GetManualAssessmentSummaryBatch(context.Context, uuid.UUID, []uuid.UUID) (map[uuid.UUID]model.AssessmentSummary, error) {
+	if db.failFeedback {
+		return nil, context.DeadlineExceeded
+	}
+	return nil, nil
+}
+func (*unavailableHistory) GetConflictSignalsBatchScoped(context.Context, []uuid.UUID, uuid.UUID, map[string]bool) (map[uuid.UUID]storage.ConflictSignals, error) {
+	return nil, context.DeadlineExceeded
+}
+func TestHistoryResourceErrors(t *testing.T) {
+	db := &unavailableHistory{mcpMockStore: newMCPMockStore()}
+	db.decisions = []model.Decision{{ID: uuid.New(), AgentID: "owner"}}
+	log := slog.New(slog.DiscardHandler)
+	svc := decisions.New(db, embedding.NewNoopProvider(3), nil, log, nil)
+	srv := New(db, svc, nil, log, "test", 0.85, nil)
+	ctx := unitClaimsCtx("owner", model.RoleAdmin)
+	req := mcplib.ReadResourceRequest{Params: mcplib.ReadResourceParams{URI: "akashi://agent/owner/history"}}
+	rows, err := srv.resourceHistory(ctx, uuid.Nil, map[string]bool{}, model.QueryRequest{})
+	require.NoError(t, err)
+	require.Empty(t, rows)
+	for _, failFeedback := range []bool{true, false} {
+		db.failFeedback = failFeedback
+		_, err := srv.handleDecisionsRecent(ctx, req)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		_, err = srv.handleAgentHistory(ctx, req)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		res, err := srv.handleQuery(ctx, mcplib.CallToolRequest{})
+		require.NoError(t, err)
+		require.True(t, res.IsError)
 	}
 }

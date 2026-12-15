@@ -49,6 +49,29 @@ func (s *Server) registerResources() {
 	)
 }
 
+// Page only over authorized rows, then verify the returned owners before
+// reading any review signals. An empty grant set must never broaden a query.
+func (s *Server) resourceHistory(ctx context.Context, orgID uuid.UUID, granted map[string]bool, req model.QueryRequest) ([]model.Decision, error) {
+	if !authz.ScopeAgents(&req.Filters, granted) {
+		return []model.Decision{}, nil
+	}
+	req.OrderBy, req.OrderDir = "valid_from", "desc"
+	rows, _, err := s.db.QueryDecisions(ctx, orgID, req)
+	if err != nil {
+		return nil, fmt.Errorf("mcp: recent decisions: %w", err)
+	}
+	visible := make([]model.Decision, 0, len(rows))
+	for _, d := range rows {
+		if granted == nil || granted[d.AgentID] {
+			visible = append(visible, d)
+		}
+	}
+	if err := s.decisionSvc.EnrichHistory(ctx, orgID, visible, granted); err != nil {
+		return nil, fmt.Errorf("mcp: history: %w", err)
+	}
+	return visible, nil
+}
+
 func (s *Server) handleSessionCurrent(ctx context.Context, request mcplib.ReadResourceRequest) ([]mcplib.ResourceContents, error) {
 	orgID := ctxutil.OrgIDFromContext(ctx)
 	claims := ctxutil.ClaimsFromContext(ctx)
@@ -56,17 +79,14 @@ func (s *Server) handleSessionCurrent(ctx context.Context, request mcplib.ReadRe
 		return nil, fmt.Errorf("mcp: authentication required")
 	}
 
+	granted, err := authz.LoadGrantedSet(ctx, s.db, claims, s.grantCache)
+	if err != nil {
+		return nil, fmt.Errorf("mcp: session access: %w", err)
+	}
 	recent := func(sessionID *uuid.UUID) ([]model.Decision, error) {
-		decisions, _, err := s.db.QueryDecisions(ctx, orgID, model.QueryRequest{
-			Filters:  model.QueryFilters{SessionID: sessionID},
-			OrderBy:  "valid_from",
-			OrderDir: "desc",
-			Limit:    10,
+		return s.resourceHistory(ctx, orgID, granted, model.QueryRequest{
+			Filters: model.QueryFilters{SessionID: sessionID}, Limit: 10,
 		})
-		if err != nil {
-			return nil, fmt.Errorf("mcp: session current: %w", err)
-		}
-		return authz.FilterDecisions(ctx, s.db, claims, decisions, s.grantCache)
 	}
 	sessionID, stdio := decisionSession(ctx)
 	decisions, err := recent(sessionID)
@@ -81,10 +101,6 @@ func (s *Server) handleSessionCurrent(ctx context.Context, request mcplib.ReadRe
 			return nil, err
 		}
 	}
-	if decisions == nil {
-		decisions = []model.Decision{}
-	}
-
 	data, err := json.MarshalIndent(decisions, "", "  ")
 	if err != nil {
 		return nil, fmt.Errorf("mcp: marshal session: %w", err)
@@ -106,19 +122,15 @@ func (s *Server) handleDecisionsRecent(ctx context.Context, request mcplib.ReadR
 		return nil, fmt.Errorf("mcp: authentication required")
 	}
 
-	decisions, _, err := s.db.QueryDecisions(ctx, orgID, model.QueryRequest{
-		OrderBy:  "valid_from",
-		OrderDir: "desc",
-		Limit:    20,
-		Include:  []string{"alternatives"},
+	granted, err := authz.LoadGrantedSet(ctx, s.db, claims, s.grantCache)
+	if err != nil {
+		return nil, fmt.Errorf("mcp: recent access: %w", err)
+	}
+	decisions, err := s.resourceHistory(ctx, orgID, granted, model.QueryRequest{
+		Limit: 20, Include: []string{"alternatives"},
 	})
 	if err != nil {
-		return nil, fmt.Errorf("mcp: recent decisions: %w", err)
-	}
-
-	decisions, err = authz.FilterDecisions(ctx, s.db, claims, decisions, s.grantCache)
-	if err != nil {
-		return nil, fmt.Errorf("mcp: recent decisions: access filter: %w", err)
+		return nil, err
 	}
 
 	data, err := json.MarshalIndent(decisions, "", "  ")
@@ -165,6 +177,14 @@ func (s *Server) handleAgentHistory(ctx context.Context, request mcplib.ReadReso
 	decisions, _, err := s.db.GetDecisionsByAgent(ctx, orgID, agentID, 20, 0, nil, nil)
 	if err != nil {
 		return nil, fmt.Errorf("mcp: agent history: %w", err)
+	}
+
+	granted, err := authz.LoadGrantedSet(ctx, s.db, claims, s.grantCache)
+	if err != nil {
+		return nil, fmt.Errorf("mcp: history access: %w", err)
+	}
+	if err := s.decisionSvc.EnrichHistory(ctx, orgID, decisions, granted); err != nil {
+		return nil, fmt.Errorf("mcp: history: %w", err)
 	}
 
 	data, err := json.MarshalIndent(map[string]any{
