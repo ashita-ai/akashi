@@ -18,6 +18,7 @@ type EvalPair struct {
 
 // EvalResult holds the outcome of evaluating a single pair.
 type EvalResult struct {
+	AlertBasis           string `json:"alert_basis,omitempty"` // Lite text alerts only.
 	Label                string `json:"label"`
 	ScoringMethod        string `json:"scoring_method,omitempty"`
 	ExpectedRelationship string `json:"expected_relationship"`

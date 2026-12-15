@@ -37,6 +37,6 @@ func (l *LiteDB) HasAnyProjects(_ context.Context, _ uuid.UUID) (bool, error) {
 
 // DistinctProjects returns nil in lite mode. Project suggestions are a
 // server-mode feature; lite mode skips the validation that would surface them.
-func (l *LiteDB) DistinctProjects(_ context.Context, _ uuid.UUID) ([]string, error) {
+func (l *LiteDB) DistinctProjects(_ context.Context, _ uuid.UUID, _ map[string]bool) ([]string, error) {
 	return nil, nil
 }

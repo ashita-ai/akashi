@@ -16,9 +16,12 @@ POST /v1/decisions/{id}/erase
 
 ```json
 {
-  "reason": "GDPR erasure request from user@example.com"
+  "reason": "Request ER-2026-0042"
 }
 ```
+
+Use an opaque request ID for the reason. The audit trail preserves this
+field, so keep names, email addresses and decision text out of it.
 
 ### What gets scrubbed
 
@@ -36,10 +39,27 @@ POST /v1/decisions/{id}/erase
 | Evidence `embedding` | `NULL` |
 | Claim `claim_text` | `"[erased]"` |
 | Claim `embedding` | `NULL` |
+| Decision `precedent_reason` | `NULL` |
+| Decision bindings | Removed |
+| Conflict outcome for the erased side | `"[erased]"` |
+| Conflict claim for the erased side | `NULL` |
+| Generated explanation and disputed question for the pair | `NULL` |
+| Supersession suggestion reason for the pair | `NULL` |
 
 Claims (`decision_claims`) are sentence-level statements derived from the outcome and
 reasoning, so they carry the same PII as the text they were extracted from and are scrubbed
 in the same transaction. The response reports how many rows of each kind were affected.
+
+PostgreSQL migration 116 also scrubs earlier erasures. It clears generated
+group topic labels because older labels have no link to the decision they
+came from. The API derives the topic from the visible representative when
+it reads a group. The other decision, resolution status, reviewer notes and
+audit history are preserved. Free text written independently by reviewers
+can still contain sensitive material.
+
+For this upgrade, drain older scoring workers before applying migration 116
+and restart them on the matching server build. Plan for writes to pause while
+PostgreSQL builds the conflict index and updates previously stored copies.
 
 ### Response
 
@@ -74,6 +94,14 @@ Each erasure creates:
 2. A `DecisionErased` event in the `agent_events` hypertable.
 3. A mutation audit entry capturing before/after state.
 4. A search outbox deletion (removes the decision from Qdrant).
+
+## Retention and agent deletion
+
+A retention purge preserves erased rows and their immutable erasure evidence.
+Other eligible decisions can still be purged. Deleting an agent who owns an
+erased decision returns HTTP 409 and leaves the account and credentials intact.
+Revoke keys separately if access must end. See the
+[operator checklist](runbook.md#retention-purge-checklist).
 
 ## Legal holds
 

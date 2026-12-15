@@ -62,22 +62,8 @@ type EmbeddingBackfillItem struct {
 // BackfillEmbedding updates a decision's embedding and queues a search outbox
 // entry so the outbox worker syncs it to Qdrant. Both writes are atomic.
 func (db *DB) BackfillEmbedding(ctx context.Context, id, orgID uuid.UUID, emb pgvector.Vector) error {
-	return db.WithTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx,
-			`UPDATE decisions SET embedding = $1 WHERE id = $2 AND org_id = $3 AND valid_to IS NULL`,
-			emb, id, orgID)
-		if err != nil {
-			return fmt.Errorf("storage: update embedding: %w", err)
-		}
-		if tag.RowsAffected() == 0 {
-			return nil // Decision was revised or deleted — skip silently.
-		}
-
-		if err := queueSearchOutbox(ctx, tx, id, orgID, "upsert"); err != nil {
-			return fmt.Errorf("storage: queue backfill outbox: %w", err)
-		}
-		return nil
-	})
+	_, err := db.BackfillEmbeddingsBatch(ctx, []EmbeddingBackfillItem{{DecisionID: id, OrgID: orgID, Embedding: emb}})
+	return err
 }
 
 // BackfillEmbeddingsBatch updates embeddings for a batch of active decisions
@@ -100,11 +86,15 @@ func (db *DB) BackfillEmbeddingsBatch(ctx context.Context, items []EmbeddingBack
 
 	var updated int
 	err := db.WithTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		if _, err := lockScoringTargets(ctx, tx, ids, orgIDs); err != nil {
+			return err
+		}
 		rows, err := tx.Query(ctx,
 			`UPDATE decisions d
 			 SET embedding = u.emb
 			 FROM unnest($1::uuid[], $2::uuid[], $3::vector[]) AS u(id, org_id, emb)
 			 WHERE d.id = u.id AND d.org_id = u.org_id AND d.valid_to IS NULL
+			   AND NOT EXISTS(SELECT 1 FROM decision_erasures e WHERE e.org_id=d.org_id AND e.decision_id=d.id)
 			 RETURNING d.id, d.org_id`,
 			ids, orgIDs, embeddings,
 		)
@@ -189,16 +179,8 @@ func (db *DB) FindDecisionsMissingOutcomeEmbedding(ctx context.Context, limit in
 // BackfillEmbedding, this does not queue an outbox entry — outcome_embedding
 // is used only for semantic conflict detection, not for Qdrant vector search.
 func (db *DB) BackfillOutcomeEmbedding(ctx context.Context, id, orgID uuid.UUID, emb pgvector.Vector) error {
-	tag, err := db.pool.Exec(ctx,
-		`UPDATE decisions SET outcome_embedding = $1 WHERE id = $2 AND org_id = $3 AND valid_to IS NULL`,
-		emb, id, orgID)
-	if err != nil {
-		return fmt.Errorf("storage: update outcome embedding: %w", err)
-	}
-	if tag.RowsAffected() == 0 {
-		return nil // Decision was revised or deleted — skip silently.
-	}
-	return nil
+	_, err := db.BackfillOutcomeEmbeddingsBatch(ctx, []EmbeddingBackfillItem{{DecisionID: id, OrgID: orgID, Embedding: emb}})
+	return err
 }
 
 // BackfillOutcomeEmbeddingsBatch updates outcome_embedding for a batch of
@@ -221,11 +203,15 @@ func (db *DB) BackfillOutcomeEmbeddingsBatch(ctx context.Context, items []Embedd
 
 	var updated int
 	err := db.WithTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		if _, err := lockScoringTargets(ctx, tx, ids, orgIDs); err != nil {
+			return err
+		}
 		tag, err := tx.Exec(ctx,
 			`UPDATE decisions d
 			 SET outcome_embedding = u.emb
 			 FROM unnest($1::uuid[], $2::uuid[], $3::vector[]) AS u(id, org_id, emb)
-			 WHERE d.id = u.id AND d.org_id = u.org_id AND d.valid_to IS NULL`,
+			 WHERE d.id = u.id AND d.org_id = u.org_id AND d.valid_to IS NULL
+			   AND NOT EXISTS(SELECT 1 FROM decision_erasures e WHERE e.org_id=d.org_id AND e.decision_id=d.id)`,
 			ids, orgIDs, embeddings,
 		)
 		if err != nil {
@@ -273,6 +259,7 @@ func (f *PgCandidateFinder) FindSimilar(ctx context.Context, orgID uuid.UUID, em
 		q = `SELECT id, 1 - (embedding <=> $3) AS score
 		     FROM decisions
 		     WHERE org_id = $1 AND id != $2 AND embedding IS NOT NULL AND outcome_embedding IS NOT NULL AND valid_to IS NULL
+		       AND NOT EXISTS(SELECT 1 FROM decision_erasures e WHERE e.org_id=$1 AND e.decision_id=decisions.id)
 		       AND project IS NULL
 		     ORDER BY embedding <=> $3
 		     LIMIT $4`
@@ -281,6 +268,7 @@ func (f *PgCandidateFinder) FindSimilar(ctx context.Context, orgID uuid.UUID, em
 		q = `SELECT id, 1 - (embedding <=> $3) AS score
 		     FROM decisions
 		     WHERE org_id = $1 AND id != $2 AND embedding IS NOT NULL AND outcome_embedding IS NOT NULL AND valid_to IS NULL
+		       AND NOT EXISTS(SELECT 1 FROM decision_erasures e WHERE e.org_id=$1 AND e.decision_id=decisions.id)
 		       AND project = $5
 		     ORDER BY embedding <=> $3
 		     LIMIT $4`
@@ -289,6 +277,7 @@ func (f *PgCandidateFinder) FindSimilar(ctx context.Context, orgID uuid.UUID, em
 		q = `SELECT id, 1 - (embedding <=> $3) AS score
 		     FROM decisions
 		     WHERE org_id = $1 AND id != $2 AND embedding IS NOT NULL AND outcome_embedding IS NOT NULL AND valid_to IS NULL
+		       AND NOT EXISTS(SELECT 1 FROM decision_erasures e WHERE e.org_id=$1 AND e.decision_id=decisions.id)
 		       AND project = ANY($5)
 		     ORDER BY embedding <=> $3
 		     LIMIT $4`
@@ -325,7 +314,8 @@ func (db *DB) GetDecisionEmbeddings(ctx context.Context, ids []uuid.UUID, orgID 
 		`SELECT id, embedding, outcome_embedding
 		 FROM decisions
 		 WHERE id = ANY($1) AND org_id = $2 AND valid_to IS NULL
-		   AND embedding IS NOT NULL AND outcome_embedding IS NOT NULL`,
+		   AND embedding IS NOT NULL AND outcome_embedding IS NOT NULL
+		   AND NOT EXISTS(SELECT 1 FROM decision_erasures e WHERE e.org_id=$2 AND e.decision_id=decisions.id)`,
 		ids, orgID)
 	if err != nil {
 		return nil, fmt.Errorf("storage: get decision embeddings: %w", err)
@@ -432,6 +422,7 @@ func (db *DB) FindEmbeddedDecisionIDsSince(ctx context.Context, limit int, since
 		   AND embedding IS NOT NULL
 		   AND outcome_embedding IS NOT NULL
 		   AND conflict_scored_at IS NULL
+		   AND NOT EXISTS(SELECT 1 FROM decision_erasures e WHERE e.org_id=decisions.org_id AND e.decision_id=decisions.id)
 		   AND ($2::timestamptz IS NULL OR valid_from >= $2)
 		 ORDER BY valid_from ASC
 		 LIMIT $1`, limit, sinceArg)
@@ -474,7 +465,8 @@ func (db *DB) CountUnscoredDecisions(ctx context.Context) (int64, error) {
 		 WHERE valid_to IS NULL
 		   AND embedding IS NOT NULL
 		   AND outcome_embedding IS NOT NULL
-		   AND conflict_scored_at IS NULL`).Scan(&count)
+		   AND conflict_scored_at IS NULL
+		   AND NOT EXISTS(SELECT 1 FROM decision_erasures e WHERE e.org_id=decisions.org_id AND e.decision_id=decisions.id)`).Scan(&count)
 	if err != nil {
 		return 0, fmt.Errorf("storage: count unscored decisions: %w", err)
 	}
@@ -489,7 +481,24 @@ func (db *DB) CountUnscoredDecisions(ctx context.Context) (int64, error) {
 // scoring. Scoping per-org would require iterating ListOrganizationIDs and
 // yield the same result since the condition is server-wide (HasLLMValidator).
 func (db *DB) ResetConflictScoredAt(ctx context.Context) (int64, error) {
-	tag, err := db.pool.Exec(ctx,
+	return resetConflictScoredAt(ctx, db.pool)
+}
+
+// ResetConflictScoringTx invalidates discovery and the active judge's pair
+// history together with the caller's removal of open conflicts. Otherwise a
+// successful validation could suppress its own replacement after a rescore.
+// SECURITY: Intentionally global, only used by the forced startup rescore.
+func ResetConflictScoringTx(ctx context.Context, tx pgx.Tx, version string) (decisions, pairs int64, err error) {
+	tag, err := tx.Exec(ctx, `DELETE FROM conflict_scoring_pairs WHERE scorer_version = $1`, version)
+	if err != nil {
+		return 0, 0, fmt.Errorf("storage: clear pair ledger for rescore: %w", err)
+	}
+	decisions, err = resetConflictScoredAt(ctx, tx)
+	return decisions, tag.RowsAffected(), err
+}
+
+func resetConflictScoredAt(ctx context.Context, exec pgxExecer) (int64, error) {
+	tag, err := exec.Exec(ctx,
 		`UPDATE decisions SET conflict_scored_at = NULL WHERE conflict_scored_at IS NOT NULL`)
 	if err != nil {
 		return 0, fmt.Errorf("storage: reset conflict scored_at: %w", err)
@@ -497,31 +506,40 @@ func (db *DB) ResetConflictScoredAt(ctx context.Context) (int64, error) {
 	return tag.RowsAffected(), nil
 }
 
-// CountUnvalidatedConflicts returns the number of open scored_conflicts that were
-// not scored by the current LLM classifier (llm_v2), exact binding detector
-// (binding_v1, binding_extracted_v1), or external scorers, and are not protected
-// by gold labels or referenced by conflict_resolutions.
-// Used to decide whether to clear old conflicts at startup when transitioning
-// to LLM validation. Matches ClearUnvalidatedConflicts's predicate 1:1 so it
-// returns 0 once all eligible open conflicts are validated or protected,
-// ensuring subsequent restarts skip the migration cleanly.
-// SECURITY: Intentionally global — startup check that determines whether the
-// LLM migration path should fire. A non-zero count anywhere triggers the
-// migration for all orgs.
+// Binding conflicts can exist without embeddings, so a semantic rescore
+// cannot reliably regenerate them. Both label tables cascade on deletion.
+const resettableConflicts = `
+	status = 'open'
+	AND scoring_method NOT IN ('binding_v1','binding_extracted_v1')
+	AND ($1::boolean OR scoring_method NOT IN ('llm_v2','external'))
+	AND NOT EXISTS (SELECT 1 FROM conflict_gold_labels g WHERE g.scored_conflict_id=scored_conflicts.id)
+	AND NOT EXISTS (SELECT 1 FROM conflict_labels l WHERE l.scored_conflict_id=scored_conflicts.id)
+	AND NOT EXISTS (SELECT 1 FROM conflict_resolutions r WHERE r.conflict_id=scored_conflicts.id)`
+
+// ClearScoringConflictsTx removes only recoverable open conflicts. A forced
+// rescore includes previously validated results. Keep this predicate shared
+// with the startup count to avoid repeatedly triggering a no-op migration.
+// SECURITY: Intentionally global startup maintenance across organizations.
+func ClearScoringConflictsTx(ctx context.Context, tx pgx.Tx, force bool) (int, error) {
+	tag, err := tx.Exec(ctx, "DELETE FROM scored_conflicts WHERE "+resettableConflicts, force)
+	if err != nil {
+		return 0, fmt.Errorf("storage: clear scoring conflicts: %w", err)
+	}
+	if tag.RowsAffected() > 0 {
+		if _, err := tx.Exec(ctx, `DELETE FROM conflict_groups cg WHERE NOT EXISTS (
+			SELECT 1 FROM scored_conflicts sc WHERE sc.group_id=cg.id
+		)`); err != nil {
+			return 0, fmt.Errorf("storage: prune orphaned conflict groups: %w", err)
+		}
+	}
+	return int(tag.RowsAffected()), nil
+}
+
+// CountUnvalidatedConflicts counts eligible conflicts across all organizations
+// to decide whether to run the one-time migration to LLM validation.
 func (db *DB) CountUnvalidatedConflicts(ctx context.Context) (int, error) {
 	var count int
-	err := db.pool.QueryRow(ctx,
-		`SELECT COUNT(*) FROM scored_conflicts
-		 WHERE status = 'open'
-		   AND scoring_method NOT IN ('llm_v2', 'binding_v1', 'binding_extracted_v1', 'external')
-		   AND NOT EXISTS (
-		       SELECT 1 FROM conflict_gold_labels g
-		       WHERE g.scored_conflict_id = scored_conflicts.id
-		   )
-		   AND NOT EXISTS (
-		       SELECT 1 FROM conflict_resolutions cr
-		       WHERE cr.conflict_id = scored_conflicts.id
-		   )`).Scan(&count)
+	err := db.pool.QueryRow(ctx, `SELECT COUNT(*) FROM scored_conflicts WHERE `+resettableConflicts, false).Scan(&count)
 	if err != nil {
 		return 0, fmt.Errorf("storage: count unvalidated conflicts: %w", err)
 	}
@@ -537,7 +555,8 @@ func (db *DB) GetDecisionForScoring(ctx context.Context, id, orgID uuid.UUID) (m
 		`SELECT id, run_id, agent_id, org_id, decision_type, outcome, confidence, reasoning,
 		 valid_from, embedding, outcome_embedding, session_id, agent_context, project, transaction_time,
 		 precedent_ref, supersedes_id
-		 FROM decisions WHERE id = $1 AND org_id = $2 AND valid_to IS NULL`,
+		 FROM decisions WHERE id = $1 AND org_id = $2 AND valid_to IS NULL
+		   AND NOT EXISTS(SELECT 1 FROM decision_erasures e WHERE e.org_id=$2 AND e.decision_id=$1)`,
 		id, orgID,
 	).Scan(
 		&d.ID, &d.RunID, &d.AgentID, &d.OrgID, &d.DecisionType, &d.Outcome, &d.Confidence, &d.Reasoning,
@@ -578,6 +597,7 @@ func (db *DB) FindRecentDecisionsInProject(
 		   AND id <> $2
 		   AND valid_to IS NULL
 		   AND project IS NOT DISTINCT FROM $3::text
+		   AND NOT EXISTS(SELECT 1 FROM decision_erasures e WHERE e.org_id=$1 AND e.decision_id=decisions.id)
 		   AND created_at >= $4
 		 ORDER BY created_at DESC
 		 LIMIT $5`,

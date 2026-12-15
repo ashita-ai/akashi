@@ -266,13 +266,14 @@ func parseExtractedBindings(raw string) ([]model.Binding, error) {
 		}
 		b.Provenance = model.BindingProvenanceExtracted
 
+		valueKey := b.ComparisonValueKey()
 		st, seen := states[b.ParameterKey]
 		if !seen {
-			states[b.ParameterKey] = keyState{valueKey: b.ValueKey}
+			states[b.ParameterKey] = keyState{valueKey: valueKey}
 			candidates = append(candidates, b)
 			continue
 		}
-		if st.valueKey != b.ValueKey {
+		if st.valueKey != valueKey {
 			st.conflicting = true
 			states[b.ParameterKey] = st
 		}

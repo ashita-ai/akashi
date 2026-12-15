@@ -5,6 +5,12 @@ metadata:
   labels:
     {{- include "akashi.labels" . | nindent 4 }}
 data:
+  AKASHI_WAL_DIR: "/data/wal"
+  AKASHI_SKIP_EMBEDDED_MIGRATIONS: {{ .Values.akashi.skipEmbeddedMigrations | default false | quote }}
+  {{- if .Values.akashi.jwtSecretName }}
+  AKASHI_JWT_PRIVATE_KEY: "/run/akashi/jwt_private.pem"
+  AKASHI_JWT_PUBLIC_KEY: "/run/akashi/jwt_public.pem"
+  {{- end }}
   AKASHI_PORT: {{ .Values.akashi.port | quote }}
   AKASHI_LOG_LEVEL: {{ .Values.akashi.logLevel | quote }}
   AKASHI_EMBEDDING_PROVIDER: {{ .Values.embedding.provider | quote }}

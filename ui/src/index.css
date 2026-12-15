@@ -355,3 +355,13 @@
   from { transform: scaleX(0); }
   to { transform: scaleX(1); }
 }
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-page, .animate-list-item, .progress-fill-animated,
+  .animate-pulse, .animate-pulse-glow, .shimmer {
+    animation: none;
+  }
+  .shimmer {
+    background: hsl(var(--muted));
+  }
+}

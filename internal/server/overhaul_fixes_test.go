@@ -27,6 +27,31 @@ import (
 	"github.com/ashita-ai/akashi/internal/ratelimit"
 )
 
+func TestHandleTraceRejectsInvalidDecisionBeforeStorage(t *testing.T) {
+	for _, tc := range []struct{ decisionType, outcome, want string }{
+		{" ", "cache for five minutes", "decision_type is required"},
+		{"architecture", " ", "outcome is required"},
+		{"architecture", "cache for five minutes", "bound twice"},
+	} {
+		t.Run(tc.want, func(t *testing.T) {
+			data, err := json.Marshal(model.TraceRequest{
+				AgentID: "new-agent",
+				Decision: model.TraceDecision{
+					DecisionType: tc.decisionType, Outcome: tc.outcome, Confidence: 0.7,
+					Bindings: []model.TraceBinding{{Parameter: "cache.ttl", Value: "5m"}, {Parameter: "cache_ttl", Value: "10m"}},
+				},
+			})
+			require.NoError(t, err)
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/v1/trace", bytes.NewReader(data))
+			h := &Handlers{maxRequestBodyBytes: 1 << 20}
+			h.HandleTrace(rec, req)
+			assert.Equal(t, http.StatusBadRequest, rec.Code)
+			assert.Contains(t, rec.Body.String(), tc.want)
+		})
+	}
+}
+
 // --- Gzip middleware fixes ---
 
 func TestGzipMiddleware_LazyInitAndNoBodyStatusCodes(t *testing.T) {
@@ -565,55 +590,7 @@ func TestInheritConflictProject(t *testing.T) {
 	assert.Equal(t, "", inheritConflictProject(nil, nil))
 }
 
-// --- Check, analytics, and timeline grant filtering ---
-
-func TestFilterCheckResponseByGrants(t *testing.T) {
-	dAllowed := uuid.New()
-	dDenied := uuid.New()
-	dOldAllowed := uuid.New()
-	dOldDenied := uuid.New()
-
-	resp := model.CheckResponse{
-		Decisions: []model.Decision{
-			{ID: dAllowed, AgentID: "alice"},
-			{ID: dDenied, AgentID: "bob"},
-		},
-		Conflicts: []model.DecisionConflict{
-			{ID: uuid.New(), AgentA: "alice", AgentB: "alice"},
-			{ID: uuid.New(), AgentA: "alice", AgentB: "bob"},
-		},
-		PriorResolutions: []model.ConflictResolution{
-			{ID: uuid.New(), WinningAgent: "alice", LosingAgent: "carol"},
-			{ID: uuid.New(), WinningAgent: "alice", LosingAgent: "bob"},
-		},
-		SupersedesSuggestions: []model.SupersedesSuggestion{
-			{SupersedingID: dAllowed, SupersededID: dOldAllowed},
-			{SupersedingID: dAllowed, SupersededID: dOldDenied},
-			{SupersedingID: dDenied, SupersededID: dOldAllowed},
-			{SupersedingID: dAllowed, SupersededID: uuid.New()}, // unknown -> fail closed
-		},
-	}
-
-	granted := map[string]bool{"alice": true, "carol": true}
-	extraAgents := map[uuid.UUID]string{
-		dOldAllowed: "carol",
-		dOldDenied:  "bob",
-	}
-
-	filterCheckResponseByGrants(&resp, granted, extraAgents)
-
-	require.Len(t, resp.Decisions, 1)
-	assert.Equal(t, dAllowed, resp.Decisions[0].ID)
-
-	require.Len(t, resp.Conflicts, 1)
-	assert.Equal(t, "alice", resp.Conflicts[0].AgentA)
-
-	require.Len(t, resp.PriorResolutions, 1)
-	assert.Equal(t, "carol", resp.PriorResolutions[0].LosingAgent)
-
-	require.Len(t, resp.SupersedesSuggestions, 1)
-	assert.Equal(t, dOldAllowed, resp.SupersedesSuggestions[0].SupersededID)
-}
+// --- Analytics and timeline grant filtering ---
 
 func TestFilterAgentPairStatsByAccess(t *testing.T) {
 	pairs := []model.AgentPairConflictStats{

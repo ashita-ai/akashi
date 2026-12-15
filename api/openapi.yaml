@@ -350,8 +350,9 @@ paths:
       summary: Delete an agent and all associated data
       description: |
         Permanently deletes the agent and all associated runs, events,
-        decisions, evidence, alternatives, and access grants. This is a
-        GDPR-compliant erasure operation. Cannot delete the "admin" agent.
+        decisions, evidence, alternatives, and access grants. Requires
+        AKASHI_ENABLE_DESTRUCTIVE_DELETE. The admin agent, active holds
+        and immutable erasure records prevent deletion.
         Requires `admin` role or higher.
       parameters:
         - $ref: "#/components/parameters/AgentIDPath"
@@ -369,11 +370,11 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
-          description: Agent data is covered by an active legal hold and cannot be deleted.
+          description: The agent owns data under an active hold or an immutable erasure record. The agent and credentials remain in place.
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/ErrorResponse"
+                $ref: "#/components/schemas/APIError"
 
   /v1/agents/{agent_id}/stats:
     get:
@@ -538,7 +539,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/ErrorResponse"
+                $ref: "#/components/schemas/APIError"
 
   /v1/runs/{run_id}/complete:
     post:
@@ -970,6 +971,47 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/APIResponse_RecentDecisionsResponse"
+
+  /v1/changes:
+    get:
+      operationId: getDailyChanges
+      tags: [Query]
+      summary: Daily changes visible to the caller
+      description: |
+        Requires reader access. Returns a snapshot of up to 100 items.
+        Open conflicts and pending suggestions detected in the interval
+        come first, followed by confirmed transitions and closures, then
+        decisions recorded in the interval. Each group is newest first.
+        A decision can appear in multiple items. Access, erasure and the
+        optional project filter apply to both sources before truncation.
+        The interval must be positive and at most 26 hours.
+      parameters:
+        - name: from
+          in: query
+          required: true
+          description: Inclusive start of the local day in RFC 3339.
+          schema: { type: string, format: date-time }
+        - name: to
+          in: query
+          required: true
+          description: Exclusive end in RFC 3339.
+          schema: { type: string, format: date-time }
+        - name: project
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: Visible changes and whether more items were omitted.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/APIResponse_DailyChanges"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
 
   /v1/decisions/timeline:
     get:
@@ -1481,7 +1523,9 @@ paths:
       description: |
         Returns aggregated conflict metrics over a time window: summary stats,
         breakdowns by agent pair / decision type / severity, and a daily
-        detected-vs-resolved trend.
+        detected-vs-resolved trend. Each UTC date intersecting the time window
+        gets a point. The start is inclusive and the end is exclusive. A rolling
+        seven-day window can include two partial dates and six full dates.
         Requires `reader` role or higher.
       parameters:
         - name: period
@@ -1662,10 +1706,117 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/APIResponse_DecisionConflict"
+        "409":
+          $ref: "#/components/responses/ReviewConflict"
         "400":
           $ref: "#/components/responses/BadRequest"
         "404":
           $ref: "#/components/responses/NotFound"
+
+  /v1/conflicts/{id}/preview:
+    post:
+      operationId: previewResolution
+      tags: [Query]
+      summary: Preview additional conflicts affected by a reviewed write
+      description: |
+        Requires agent access to every affected pair. Choose a winner to preview
+        a cascade, or replace_both to preview a reconciliation. No writes.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                winning_decision_id: { type: string, format: uuid }
+                replace_both: { type: boolean }
+              oneOf:
+                - required: [winning_decision_id]
+                - required: [replace_both]
+                  properties:
+                    replace_both: { enum: [true] }
+      responses:
+        "200":
+          description: Version token and affected pairs excluding the requested conflict.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    required: [token, related]
+                    properties:
+                      token: { type: string }
+                      related:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/ReviewImpact"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          description: Cannot access every affected decision.
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/ReviewConflict"
+
+  /v1/resolution-batches:
+    get:
+      operationId: listMyReviews
+      tags: [Query]
+      summary: Return the caller's latest 100 accessible reviews
+      responses:
+        "200":
+          description: Recent reviews in reverse chronological order.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ReviewRecord"
+
+  /v1/resolution-batches/{batch}/undo:
+    post:
+      operationId: undoReview
+      tags: [Query]
+      summary: Reopen unchanged members of your own batch
+      description: |
+        Requires agent access. Changed members are skipped. Reversing a
+        synthesis requires the complete unchanged batch and no later dependencies.
+      parameters:
+        - name: batch
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Number of conflicts reopened and skipped.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    required: [reopened, skipped]
+                    properties:
+                      reopened: { type: integer }
+                      skipped: { type: integer }
+        "403":
+          description: Access to a member was revoked.
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: Already undone, no unchanged members or a dependent synthesis.
 
   /v1/conflicts/{id}/adjudicate:
     post:
@@ -1699,6 +1850,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/APIResponse_DecisionConflict"
+        "409":
+          $ref: "#/components/responses/ReviewConflict"
         "400":
           $ref: "#/components/responses/BadRequest"
         "404":
@@ -1785,7 +1938,15 @@ paths:
             maximum: 200
             default: 50
           description: Maximum number of suggestions to return (default 50, max 200).
+        - name: focus
+          in: query
+          description: |
+            Comma-separated successor and predecessor UUIDs. Show this
+            pair first if visible and still pending, then the newest others.
+          schema: { type: string }
       responses:
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "200":
           description: Pending supersedes suggestions.
           content:
@@ -2064,9 +2225,12 @@ paths:
     post:
       operationId: scorerEval
       tags: [Admin]
-      summary: Compute scorer precision from ground truth labels
+      summary: Compute scorer precision from adjudication labels
       description: |
-        Computes precision from ground truth labels on existing scored conflicts.
+        Reports precision overall and by current scoring method for labeled pairs.
+        Uses adjudication labels from conflict_labels. Blind gold labels are evaluated separately.
+        With no labels, total_labeled is zero, message explains the absence of data,
+        and by_scoring_method is omitted. A measured zero has a positive total_labeled.
         Precision = genuine / (genuine + related_not_contradicting + unrelated_false_positive).
         Requires `admin` role or higher.
       responses:
@@ -2418,7 +2582,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/ErrorResponse"
+                $ref: "#/components/schemas/APIError"
 
   # ── Usage ────────────────────────────────────────────────────────
   /v1/usage:
@@ -2502,9 +2666,9 @@ paths:
       tags: [Retention]
       summary: Update retention policy
       description: |
-        Create or update the organisation's retention policy. At least one of
-        `retention_days` or `retention_exclude_types` must be provided.
-        `retention_days` must be >= 1. Requires `admin` role.
+        Replace the organisation's retention policy. Omitted or null days
+        disable automatic purging. Omitted exclusions clear the list.
+        When set, `retention_days` must be >= 1. Requires `admin` role.
       requestBody:
         required: true
         content:
@@ -2531,8 +2695,10 @@ paths:
       description: |
         Delete decisions older than a given timestamp, optionally filtered by
         decision type and/or agent. Supports dry-run mode to preview the
-        impact before committing. Decisions under active legal holds are
-        excluded. Requires `admin` role.
+        impact before committing. Active holds and erasure tombstones are
+        protected. A decision type filter also restricts event deletion to
+        runs that can safely be associated with the selected decisions.
+        Counts can change between preview and execution. Requires `admin` role.
       requestBody:
         required: true
         content:
@@ -2614,8 +2780,9 @@ paths:
       description: |
         Returns deduplicated conflict groups — one entry per logical cluster of
         related conflicts. Each group includes the highest-significance
-        representative conflict and all open conflicts in the group. Supports
-        filtering by decision type, agent, conflict kind, and status.
+        representative conflict and its matching open conflicts. Project, severity
+        and category must match the same member. Counts and status are scoped to
+        those members. Group timestamps describe the entire cluster.
         Access-filtered by grants. Requires `reader` role or higher.
       parameters:
         - name: decision_type
@@ -2637,7 +2804,21 @@ paths:
           schema:
             type: string
             enum: [open, resolved, false_positive]
-          description: Filter by lifecycle status.
+          description: Open requires an open member. Resolved means all matching members are closed. False positive additionally requires at least one dismissal.
+        - name: project
+          in: query
+          schema: {type: string}
+          description: Match either side of a conflict in this project.
+        - name: severity
+          in: query
+          schema: {type: string, enum: [critical, high, medium, low]}
+        - name: category
+          in: query
+          schema: {type: string}
+        - name: detected_since
+          in: query
+          schema: {type: string, format: date-time}
+          description: Earliest last detection time of the group.
         - name: limit
           in: query
           schema:
@@ -2902,6 +3083,13 @@ paths:
         new decisions, run completions, and other events within the
         authenticated agent's organization. Long-lived connection.
         Requires `reader` role or higher.
+        Conflict events include an event_id UUID. Resume with Last-Event-ID.
+        An expired or unknown cursor emits akashi_resync. Refresh cached data
+        and continue consuming the stream from its new checkpoint.
+      parameters:
+        - name: Last-Event-ID
+          in: header
+          schema: { type: string, format: uuid }
       responses:
         "200":
           description: SSE stream opened.
@@ -3166,6 +3354,16 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/APIError"
+    ReviewConflict:
+      description: |
+        `CONFLICT` means the conflict, decision or impact changed. Reload before
+        confirming a fresh preview. `REVIEW_SCOPE_CONFLICT` means the requested
+        cascade or replacement cannot be applied to this set of decisions.
+        Review the pair directly or reconcile without replacing the originals.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/APIError"
     Conflict:
       description: Resource already exists.
       content:
@@ -3250,6 +3448,20 @@ components:
         total:
           type: integer
 
+    ScorerMetrics:
+      type: object
+      required: [precision, true_positives, false_positives, total_labeled]
+      properties:
+        precision:
+          type: number
+          format: double
+        true_positives:
+          type: integer
+        false_positives:
+          type: integer
+        total_labeled:
+          type: integer
+
     ScorerEvalResponse:
       type: object
       required: [precision, true_positives, false_positives, total_labeled]
@@ -3263,6 +3475,11 @@ components:
           type: integer
         total_labeled:
           type: integer
+        by_scoring_method:
+          type: object
+          description: Metrics keyed by scoring method for methods with at least one label.
+          additionalProperties:
+            $ref: "#/components/schemas/ScorerMetrics"
         message:
           type: string
 
@@ -3299,7 +3516,11 @@ components:
             - FORBIDDEN
             - NOT_FOUND
             - CONFLICT
+            - REVIEW_SCOPE_CONFLICT
             - COMPLETENESS_BELOW_THRESHOLD
+            - RATE_LIMITED
+            - NOT_IMPLEMENTED
+            - SERVICE_UNAVAILABLE
             - INTERNAL_ERROR
         message:
           type: string
@@ -4122,6 +4343,10 @@ components:
         - detected_at
         - status
       properties:
+        resolution_batch_id:
+          type: string
+          format: uuid
+          description: Receipt returned by a successful reviewed write.
         id:
           type: string
           format: uuid
@@ -4281,6 +4506,24 @@ components:
           properties:
             recommendation:
               $ref: "#/components/schemas/Recommendation"
+            reopens_resolution:
+              $ref: "#/components/schemas/PriorConflictResolution"
+
+    PriorConflictResolution:
+      type: object
+      description: Earlier resolution contradicted by this conflict, when both agents remain visible.
+      required: [id, decision_type, winning_decision_id, winning_agent, winning_outcome, losing_agent, losing_outcome, resolved_at]
+      properties:
+        id: { type: string, format: uuid }
+        decision_type: { type: string }
+        winning_decision_id: { type: string, format: uuid }
+        winning_agent: { type: string }
+        winning_outcome: { type: string }
+        losing_agent: { type: string }
+        losing_outcome: { type: string }
+        explanation: { type: string }
+        resolution_note: { type: string }
+        resolved_at: { type: string, format: date-time }
 
     Recommendation:
       type: object
@@ -4309,10 +4552,58 @@ components:
           maximum: 1
           description: Confidence in the recommendation (0.0–1.0).
 
+    ReviewInput:
+      type: object
+      description: |
+        Opt in to a reversible write for an open conflict. Existing independent
+        annotations are preserved. A cascade or replacement requires a matching
+        preview_token. Omitted cascade is disabled in reviewed writes.
+      properties:
+        active_ms:
+          type: integer
+          minimum: 0
+          maximum: 86400000
+        preview_token:
+          type: string
+    ReviewImpact:
+      type: object
+      required: [conflict_id, decision_a_id, decision_b_id, agent_a, agent_b, outcome_a, outcome_b]
+      properties:
+        conflict_id: { type: string, format: uuid }
+        decision_a_id: { type: string, format: uuid }
+        decision_b_id: { type: string, format: uuid }
+        agent_a: { type: string }
+        agent_b: { type: string }
+        outcome_a: { type: string }
+        outcome_b: { type: string }
+        question: { type: string }
+        winning_decision_id: { type: string, format: uuid }
+        similarity_a: { type: number }
+        similarity_b: { type: number }
+    ReviewRecord:
+      type: object
+      required: [id, conflict_id, mode, question, active_ms, resolution_ms, reviewed_at, count, changed, reopened, confirmed, synthesis]
+      properties:
+        id: { type: string, format: uuid }
+        conflict_id: { type: string, format: uuid }
+        mode: { type: string, enum: [single, cascade, replace, synthesis, dismiss] }
+        question: { type: string }
+        active_ms: { type: integer }
+        resolution_ms: { type: integer, format: int64 }
+        reviewed_at: { type: string, format: date-time }
+        undone_at: { type: string, format: date-time }
+        count: { type: integer }
+        changed: { type: integer }
+        reopened: { type: boolean }
+        confirmed: { type: boolean }
+        synthesis: { type: boolean }
+
     ConflictStatusUpdate:
       type: object
       required: [status]
       properties:
+        review:
+          $ref: "#/components/schemas/ReviewInput"
         status:
           type: string
           enum: [resolved, false_positive]
@@ -4324,6 +4615,14 @@ components:
             when status is false_positive.
         resolution_note:
           type: string
+        cascade:
+          type: boolean
+          default: true
+          description: |
+            For reviewed writes the default is false and true requires a preview token.
+            When a winner is declared, allow similar open conflicts in the same
+            group and project to inherit the result. Set false to skip similarity
+            matching. Explicit supersession still retires the selected decisions.
         winning_decision_id:
           type: string
           format: uuid
@@ -4386,6 +4685,8 @@ components:
       type: object
       required: [outcome]
       properties:
+        review:
+          $ref: "#/components/schemas/ReviewInput"
         outcome:
           type: string
           description: The adjudication outcome — what was decided to adjudicate the conflict.
@@ -4395,6 +4696,14 @@ components:
         decision_type:
           type: string
           description: Decision type for the adjudication trace. Defaults to "conflict_resolution", or "reconciliation" when multiple supersedes entries are supplied.
+        cascade:
+          type: boolean
+          default: true
+          description: |
+            For reviewed writes the default is false and true requires a preview token.
+            When a winner is declared, allow similar open conflicts in the same
+            group and project to inherit the result. Set false to skip similarity
+            matching. Explicit supersession still retires the selected decisions.
         winning_decision_id:
           type: string
           format: uuid
@@ -4788,6 +5097,11 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/DecisionConflict"
+        partial_match:
+          type: boolean
+          description: >
+            The search returned topical context only. Verify applicability
+            before acting. Concise checks omit citation hints for these rows.
         conflicts_unavailable:
           type: boolean
           description: >
@@ -4815,11 +5129,11 @@ components:
         superseding_id:
           type: string
           format: uuid
-          description: The newer decision the detector believes supersedes another.
+          description: The proposed replacement, which may have an earlier effective date.
         superseded_id:
           type: string
           format: uuid
-          description: The probable predecessor that the newer decision retires.
+          description: The active decision that would be retired on confirmation.
         suggested_by:
           type: string
           description: >
@@ -4842,7 +5156,7 @@ components:
           format: date-time
         superseding_outcome:
           type: string
-          description: Outcome text of the superseding decision (populated by org-wide pending list).
+          description: Proposed outcome. Compact checks include up to 180 characters before truncation.
         superseding_agent_id:
           type: string
           description: Agent ID of the superseding decision (populated by org-wide pending list).
@@ -4851,7 +5165,7 @@ components:
           description: Decision type of the superseding decision (populated by org-wide pending list).
         superseded_outcome:
           type: string
-          description: Outcome text of the superseded decision (populated by org-wide pending list).
+          description: Earlier outcome. Compact checks include up to 180 characters before truncation.
         superseded_agent_id:
           type: string
           description: Agent ID of the superseded decision (populated by org-wide pending list).
@@ -5352,6 +5666,62 @@ components:
       properties:
         data:
           $ref: "#/components/schemas/RecentDecisionsResponse"
+        meta:
+          $ref: "#/components/schemas/ResponseMeta"
+
+    ChangeSource:
+      type: object
+      required: [id, run_id, agent_id, decision_type, outcome, active]
+      properties:
+        id: { type: string, format: uuid }
+        run_id: { type: string, format: uuid }
+        agent_id: { type: string }
+        decision_type: { type: string }
+        project: { type: string }
+        outcome: { type: string }
+        active:
+          type: boolean
+          description: True when the decision is still current at read time.
+
+    DailyChange:
+      type: object
+      required: [kind, at, decision]
+      description: |
+        For replacement and reconciliation links, decision is the successor
+        and peer the predecessor. For conflict pairs the order is arbitrary.
+        Only a recorded item has no peer. A closure may have no winner.
+      properties:
+        kind:
+          type: string
+          enum: [recorded, supersedes, reconciles, suggested, conflict, resolved, false_positive]
+        at:
+          type: string
+          format: date-time
+          description: |
+            Recording, detection, suggestion or closure time. Confirmed
+            replacements use the retirement time of the predecessor,
+            no earlier than the recording time of its successor.
+        decision:
+          $ref: "#/components/schemas/ChangeSource"
+        peer:
+          $ref: "#/components/schemas/ChangeSource"
+        conflict_id: { type: string, format: uuid }
+        winning_decision_id: { type: string, format: uuid }
+
+    APIResponse_DailyChanges:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          required: [changes, truncated]
+          properties:
+            changes:
+              type: array
+              maxItems: 100
+              items:
+                $ref: "#/components/schemas/DailyChange"
+            truncated: { type: boolean }
         meta:
           $ref: "#/components/schemas/ResponseMeta"
 
@@ -6527,6 +6897,7 @@ components:
         retention_days:
           type: integer
           minimum: 1
+          nullable: true
           description: Number of days to retain decisions.
         retention_exclude_types:
           type: array
@@ -6541,7 +6912,7 @@ components:
         before:
           type: string
           format: date-time
-          description: Delete decisions with `valid_from` before this timestamp.
+          description: Delete decisions created before this timestamp.
         decision_type:
           type: string
           description: Optional filter by decision type.
@@ -6568,7 +6939,7 @@ components:
 
     PurgeCounts:
       type: object
-      required: [decisions, alternatives, evidence, claims, events]
+      required: [decisions, alternatives, evidence, claims, assessments, events]
       properties:
         decisions:
           type: integer
@@ -6577,6 +6948,8 @@ components:
         evidence:
           type: integer
         claims:
+          type: integer
+        assessments:
           type: integer
         events:
           type: integer

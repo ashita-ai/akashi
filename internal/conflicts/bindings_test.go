@@ -28,7 +28,7 @@ type mockBindingStore struct {
 	groupCalls     int
 	inserted       []model.DecisionConflict
 	insertErr      error
-	notifications  []struct{ channel, payload string }
+	existing       bool
 }
 
 func (m *mockBindingStore) GetBindingsByDecision(_ context.Context, _, _ uuid.UUID) ([]model.Binding, error) {
@@ -39,7 +39,7 @@ func (m *mockBindingStore) FindConflictingBindings(_ context.Context, _, _ uuid.
 	return m.conflicting, m.conflictingErr
 }
 
-func (m *mockBindingStore) FindOrCreateTopicGroup(_ context.Context, _ uuid.UUID, _, _ string, _ model.ConflictKind, _ string, _ pgvector.Vector, _ string, _ *time.Time) (uuid.UUID, error) {
+func (m *mockBindingStore) FindOrCreateTopicGroup(_ context.Context, _ uuid.UUID, _, _ string, _ model.ConflictKind, _ string, _ pgvector.Vector, _ *time.Time) (uuid.UUID, error) {
 	m.groupCalls++
 	if m.groupErr != nil {
 		return uuid.Nil, m.groupErr
@@ -47,17 +47,12 @@ func (m *mockBindingStore) FindOrCreateTopicGroup(_ context.Context, _ uuid.UUID
 	return m.groupID, nil
 }
 
-func (m *mockBindingStore) InsertScoredConflict(_ context.Context, c model.DecisionConflict) (uuid.UUID, error) {
+func (m *mockBindingStore) UpsertScoredConflict(_ context.Context, c model.DecisionConflict) (uuid.UUID, bool, error) {
 	if m.insertErr != nil {
-		return uuid.Nil, m.insertErr
+		return uuid.Nil, false, m.insertErr
 	}
 	m.inserted = append(m.inserted, c)
-	return uuid.New(), nil
-}
-
-func (m *mockBindingStore) Notify(_ context.Context, channel, payload string) error {
-	m.notifications = append(m.notifications, struct{ channel, payload string }{channel, payload})
-	return nil
+	return uuid.New(), !m.existing, nil
 }
 
 func mustCanonicalBinding(t *testing.T, param, val string) model.Binding {
@@ -130,6 +125,12 @@ func TestBuildBindingConflicts(t *testing.T) {
 				assert.Contains(t, *c.Explanation, "redis")
 				assert.Contains(t, *c.Explanation, "memcached")
 			},
+		},
+		{
+			name:      "numeric prefix survives a matching legacy key",
+			bindings:  []model.Binding{mustCanonicalBinding(t, "offset", "-1")},
+			raw:       []storage.ConflictingBinding{{Parameter: "offset", OtherDecisionID: decB, OtherValue: "1", OtherAgentID: "agent-b"}},
+			wantCount: 1,
 		},
 		{
 			name:     "same canonical key with same canonical value produces no conflict",
@@ -216,6 +217,9 @@ func TestBuildBindingConflicts(t *testing.T) {
 				assert.Equal(t, model.ConflictKindSelfContradiction, c.ConflictKind)
 				assert.Equal(t, "code_review", c.DecisionTypeB)
 				assert.Equal(t, "Bump retry_limit to 10", c.OutcomeB)
+				require.NotNil(t, c.Explanation)
+				assert.Contains(t, *c.Explanation, decA.String()+`) set retry_limit to "3"`)
+				assert.Contains(t, *c.Explanation, decC.String()+`) set the same parameter to "10"`)
 				require.NotNil(t, c.Severity)
 				assert.Equal(t, "high", *c.Severity)
 			},
@@ -404,7 +408,7 @@ func TestBuildBindingConflicts_ScoringMethodByProvenance(t *testing.T) {
 	}
 }
 
-func TestScoreBindingsWithStore_GroupsNotifiesAndSkipsInLLMScoring(t *testing.T) {
+func TestScoreBindingsWithStore_GroupsAndSkipsInLLMScoring(t *testing.T) {
 	ctx := context.Background()
 	orgID := uuid.New()
 	decA := uuid.New()
@@ -463,7 +467,8 @@ func TestScoreBindingsWithStore_GroupsNotifiesAndSkipsInLLMScoring(t *testing.T)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	scorer := NewScorer(nil, logger, 0.3, NoopValidator{}, 1, 0)
 
-	collided := scorer.scoreBindingsWithStore(ctx, store, d, orgID)
+	collided, complete := scorer.scoreBindingsWithStore(ctx, store, d, orgID)
+	require.True(t, complete)
 	require.Len(t, collided, 1)
 	_, ok := collided[decCollided]
 	assert.True(t, ok, "scoreBindings must return colliding OtherDecisionIDs")
@@ -478,9 +483,16 @@ func TestScoreBindingsWithStore_GroupsNotifiesAndSkipsInLLMScoring(t *testing.T)
 	require.NotNil(t, inserted.GroupID)
 	assert.Equal(t, groupID, *inserted.GroupID)
 	assert.Equal(t, 1, store.groupCalls)
-	require.Len(t, store.notifications, 1)
-	assert.Equal(t, storage.ChannelConflicts, store.notifications[0].channel)
-	assert.Contains(t, store.notifications[0].payload, `"source":"binding"`)
+
+	store.existing = true
+	replayed, complete := scorer.scoreBindingsWithStore(ctx, store, d, orgID)
+	require.True(t, complete)
+	assert.Equal(t, collided, replayed)
+
+	store.insertErr = context.DeadlineExceeded
+	failed, complete := scorer.scoreBindingsWithStore(ctx, store, d, orgID)
+	assert.False(t, complete)
+	assert.Equal(t, collided, failed, "don't send a known collision to the LLM on a database error")
 
 	// Verify binding-collided pairs are skipped in candidate ranking/LLM scoring
 	// while non-colliding candidates still proceed.

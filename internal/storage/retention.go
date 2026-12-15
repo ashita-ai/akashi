@@ -58,6 +58,18 @@ type PurgeCount struct {
 	Events       int64 `json:"events"`
 }
 
+// Counts returns the same fields for retention responses and deletion logs.
+func (c PurgeCount) Counts() map[string]any {
+	return map[string]any{
+		"decisions":    c.Decisions,
+		"alternatives": c.Alternatives,
+		"evidence":     c.Evidence,
+		"claims":       c.Claims,
+		"assessments":  c.Assessments,
+		"events":       c.Events,
+	}
+}
+
 // OrgRetentionConfig is returned by GetOrgsWithRetention for the background loop.
 type OrgRetentionConfig struct {
 	OrgID                 uuid.UUID
@@ -283,169 +295,178 @@ func (db *DB) CompleteDeletionLog(ctx context.Context, orgID, logID uuid.UUID, c
 	return nil
 }
 
-// CountEligibleDecisions returns how many decisions would be deleted by a purge
-// with the given criteria, without deleting anything.
+// CompletePurgeLog records committed work even if the purge request was canceled.
+func (db *DB) CompletePurgeLog(ctx context.Context, orgID, logID uuid.UUID, counts PurgeCount, partial bool) error {
+	m := counts.Counts()
+	if partial {
+		m["partial"] = true
+	}
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	return db.CompleteDeletionLog(cleanup, orgID, logID, m)
+}
+
+// Erasure records are append-only and reference the scrubbed decision by FK.
+// Leave both the tombstone and its proof in place, even after a hold expires.
+const purgeProtections = `
+ AND NOT EXISTS (
+     SELECT 1 FROM decision_erasures de
+     WHERE de.org_id = d.org_id AND de.decision_id = d.id
+ )
+ AND NOT EXISTS (
+     SELECT 1 FROM retention_holds rh
+     WHERE rh.org_id = d.org_id
+       AND rh.released_at IS NULL
+       AND d.created_at BETWEEN rh.hold_from AND rh.hold_to
+       AND (rh.decision_types IS NULL OR d.decision_type = ANY(rh.decision_types))
+       AND (rh.agent_ids IS NULL OR d.agent_id = ANY(rh.agent_ids))
+ )`
+
+// Manual previews and both purge paths use the same definition of eligibility.
+// Retention covers historical versions as well as current decisions.
+const purgeDecisions = `
+ FROM decisions d
+ WHERE d.org_id = $1 AND d.created_at < $2
+   AND ($3::text IS NULL OR d.agent_id = $3)
+   AND ($4::text IS NULL OR d.decision_type = $4)
+   AND ($5::text[] IS NULL OR d.decision_type <> ALL($5))` + purgeProtections
+
+// Event holds conservatively cover every event in the matching agent and
+// time window because agent_events has no reliable decision type.
+const purgeEvents = `
+ FROM agent_events ae
+ WHERE ae.org_id = $1 AND ae.created_at < $2
+   AND ($3::text IS NULL OR ae.agent_id = $3)
+   AND ae.event_type <> 'DecisionErased'
+   AND NOT EXISTS (
+       SELECT 1 FROM retention_holds rh
+       WHERE rh.org_id = ae.org_id
+         AND rh.released_at IS NULL
+         AND ae.created_at BETWEEN rh.hold_from AND rh.hold_to
+         AND (rh.agent_ids IS NULL OR ae.agent_id = ANY(rh.agent_ids))
+   )`
+
+// For type filters and policy exclusions only purge events for runs where
+// every remaining decision is eligible. A mixed or unclassified run stays
+// intact. For runs spanning batches, only the final batch removes events.
+const purgeEligibleRuns = `
+ AND ae.run_id IN (
+     SELECT d.run_id
+     FROM decisions d
+     LEFT JOIN eligible e ON e.id = d.id
+     WHERE d.org_id = $1 AND d.run_id IN (SELECT run_id FROM eligible)
+     GROUP BY d.run_id
+     HAVING count(*) = count(e.id)
+ )`
+
+// CountEligibleDecisions returns the manual purge preview from one snapshot.
+// Count each dependent table separately to avoid multiplying rows across joins.
 func (db *DB) CountEligibleDecisions(ctx context.Context, orgID uuid.UUID, before time.Time, decisionType *string, agentID *string) (PurgeCount, error) {
-	var c PurgeCount
-
-	q := `SELECT
-		COUNT(DISTINCT d.id),
-		COUNT(DISTINCT a.id),
-		COUNT(DISTINCT e.id),
-		COUNT(DISTINCT dc.id),
-		0
-	  FROM decisions d
-	  LEFT JOIN alternatives a ON a.decision_id = d.id
-	  LEFT JOIN evidence e ON e.decision_id = d.id
-	  LEFT JOIN decision_claims dc ON dc.decision_id = d.id
-	  WHERE d.org_id = $1
-	    AND d.created_at < $2`
-	args := []any{orgID, before}
-	n := 3
+	events := purgeEvents
 	if decisionType != nil {
-		q += fmt.Sprintf(" AND d.decision_type = $%d", n)
-		args = append(args, *decisionType)
-		n++
+		events += purgeEligibleRuns
 	}
-	if agentID != nil {
-		q += fmt.Sprintf(" AND d.agent_id = $%d", n)
-		args = append(args, *agentID)
-	}
-
-	if err := db.pool.QueryRow(ctx, q, args...).Scan(
-		&c.Decisions, &c.Alternatives, &c.Evidence, &c.Claims, &c.Events,
+	q := `WITH eligible AS (SELECT d.id, d.run_id` + purgeDecisions + `)
+	    SELECT
+	        (SELECT count(*) FROM eligible),
+	        (SELECT count(*) FROM alternatives WHERE decision_id IN (SELECT id FROM eligible)),
+	        (SELECT count(*) FROM evidence WHERE org_id = $1 AND decision_id IN (SELECT id FROM eligible)),
+	        (SELECT count(*) FROM decision_claims WHERE org_id = $1 AND decision_id IN (SELECT id FROM eligible)),
+	        (SELECT count(*) FROM decision_assessments WHERE org_id = $1 AND decision_id IN (SELECT id FROM eligible)),
+	        (SELECT count(*)` + events + `)`
+	var c PurgeCount
+	if err := db.pool.QueryRow(ctx, q, orgID, before, agentID, decisionType, nil).Scan(
+		&c.Decisions, &c.Alternatives, &c.Evidence, &c.Claims, &c.Assessments, &c.Events,
 	); err != nil {
-		return c, fmt.Errorf("storage: count eligible decisions: %w", err)
+		return PurgeCount{}, fmt.Errorf("storage: count eligible decisions: %w", err)
 	}
-
-	// Count eligible events separately (agent_events has no FK to decisions).
-	evtArgs := []any{orgID, before}
-	evtQ := `SELECT COUNT(*) FROM agent_events WHERE org_id = $1 AND created_at < $2`
-	if agentID != nil {
-		evtQ += " AND agent_id = $3"
-		evtArgs = append(evtArgs, *agentID)
-	}
-	if err := db.pool.QueryRow(ctx, evtQ, evtArgs...).Scan(&c.Events); err != nil {
-		return c, fmt.Errorf("storage: count eligible events: %w", err)
-	}
-
 	return c, nil
 }
 
-// BatchDeleteDecisions deletes decisions (and their dependents) created before
-// the cutoff, in batches of batchSize to avoid long-running transactions.
-// excludeTypes lists decision_types that must not be deleted.
-// activeHolds lists hold windows to skip.
-// Returns the total counts of deleted rows.
+// BatchDeleteDecisions deletes decisions and dependents in short transactions.
+// On failure the returned counts include only previously committed work.
 func (db *DB) BatchDeleteDecisions(ctx context.Context, orgID uuid.UUID, before time.Time, decisionType *string, agentID *string, excludeTypes []string, batchSize int) (PurgeCount, error) {
 	if batchSize <= 0 {
 		batchSize = 1000
 	}
 
+	filterTypes := decisionType != nil || len(excludeTypes) != 0
 	var total PurgeCount
-
 	for {
-		// Fetch one batch of eligible decision IDs, respecting holds and exclude list.
-		holdFilter := `
-		    AND NOT EXISTS (
-		        SELECT 1 FROM retention_holds rh
-		        WHERE rh.org_id = d.org_id
-		          AND rh.released_at IS NULL
-		          AND d.created_at BETWEEN rh.hold_from AND rh.hold_to
-		          AND (rh.decision_types IS NULL OR d.decision_type = ANY(rh.decision_types))
-		          AND (rh.agent_ids IS NULL OR d.agent_id = ANY(rh.agent_ids))
-		    )`
-
-		q := `SELECT id FROM decisions d
-		      WHERE d.org_id = $1
-		        AND d.created_at < $2` + holdFilter
-		args := []any{orgID, before}
-		n := 3
-
-		if len(excludeTypes) > 0 {
-			q += fmt.Sprintf(" AND d.decision_type != ALL($%d)", n)
-			args = append(args, excludeTypes)
-			n++
-		}
-		if decisionType != nil {
-			q += fmt.Sprintf(" AND d.decision_type = $%d", n)
-			args = append(args, *decisionType)
-			n++
-		}
-		if agentID != nil {
-			q += fmt.Sprintf(" AND d.agent_id = $%d", n)
-			args = append(args, *agentID)
-			n++
-		}
-		q += fmt.Sprintf(" LIMIT $%d", n)
-		args = append(args, batchSize)
-
-		rows, err := db.pool.Query(ctx, q, args...)
-		if err != nil {
-			return total, fmt.Errorf("storage: fetch deletion batch: %w", err)
-		}
-		var ids []uuid.UUID
-		for rows.Next() {
-			var id uuid.UUID
-			if err := rows.Scan(&id); err != nil {
-				rows.Close()
-				return total, fmt.Errorf("storage: scan deletion id: %w", err)
-			}
-			ids = append(ids, id)
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return total, fmt.Errorf("storage: deletion batch rows: %w", err)
-		}
-		if len(ids) == 0 {
-			break // done
-		}
-
-		cnt, err := db.deleteBatch(ctx, orgID, ids)
+		cnt, found, err := db.deleteBatch(ctx, orgID, before, decisionType, agentID, excludeTypes, batchSize)
 		if err != nil {
 			return total, err
+		}
+		if !found {
+			break
 		}
 		total.Evidence += cnt.Evidence
 		total.Alternatives += cnt.Alternatives
 		total.Claims += cnt.Claims
 		total.Assessments += cnt.Assessments
 		total.Decisions += cnt.Decisions
+		total.Events += cnt.Events
 	}
 
-	// Delete org-scoped agent_events older than cutoff, respecting agentID filter
-	// and active legal holds. NEVER call global DropEventChunks here, as dropping
-	// hypertable chunks destroys events belonging to other tenants.
-	evtQ := `DELETE FROM agent_events ae
-	         WHERE ae.org_id = $1
-	           AND ae.created_at < $2
-	           AND NOT EXISTS (
-	               SELECT 1 FROM retention_holds rh
-	               WHERE rh.org_id = ae.org_id
-	                 AND rh.released_at IS NULL
-	                 AND ae.created_at BETWEEN rh.hold_from AND rh.hold_to
-	                 AND (rh.agent_ids IS NULL OR ae.agent_id = ANY(rh.agent_ids))
-	           )`
-	evtArgs := []any{orgID, before}
-	if agentID != nil {
-		evtQ += " AND ae.agent_id = $3"
-		evtArgs = append(evtArgs, *agentID)
+	// Without a decision type constraint, event-only runs are eligible too.
+	// Never drop hypertable chunks here as they contain other tenants' data.
+	if !filterTypes {
+		tag, err := db.pool.Exec(ctx, "DELETE"+purgeEvents, orgID, before, agentID)
+		if err != nil {
+			return total, fmt.Errorf("storage: delete expired agent events: %w", err)
+		}
+		total.Events = tag.RowsAffected()
 	}
-	evtTag, err := db.pool.Exec(ctx, evtQ, evtArgs...)
-	if err != nil {
-		return total, fmt.Errorf("storage: delete expired agent events: %w", err)
-	}
-	total.Events = evtTag.RowsAffected()
-
 	return total, nil
 }
 
-// deleteBatch deletes a single batch of decisions (by ID) and their dependents
-// in a single transaction. Archives every row to deletion_audit_log before
-// deletion so the paper trail is preserved even for retention-based purges.
-// Respects FK cascade order.
-func (db *DB) deleteBatch(ctx context.Context, orgID uuid.UUID, ids []uuid.UUID) (PurgeCount, error) {
+// deleteBatch locks eligible decisions and archives them and their dependents
+// in a single transaction. The boolean reports whether the scan found any
+// candidates, including rows protected by a concurrent erasure while waiting.
+func (db *DB) deleteBatch(ctx context.Context, orgID uuid.UUID, before time.Time, decisionType, agentID *string, excludeTypes []string, batchSize int) (PurgeCount, bool, error) {
 	var cnt PurgeCount
+	var found bool
 	txErr := db.WithTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, "SELECT d.id"+purgeDecisions+" ORDER BY d.id LIMIT $6 FOR UPDATE OF d",
+			orgID, before, agentID, decisionType, excludeTypes, batchSize)
+		if err != nil {
+			return fmt.Errorf("storage: fetch deletion batch: %w", err)
+		}
+		ids, err := pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
+		if err != nil {
+			return fmt.Errorf("storage: scan deletion batch: %w", err)
+		}
+		if len(ids) == 0 {
+			return nil
+		}
+		found = true
+
+		// A concurrent erasure can commit while FOR UPDATE waits. Recheck
+		// protections on a fresh READ COMMITTED snapshot under the row locks
+		// before archiving or deleting any dependent rows.
+		rows, err = tx.Query(ctx, `SELECT d.id FROM decisions d
+			WHERE d.org_id = $1 AND d.id = ANY($2)`+purgeProtections, orgID, ids)
+		if err != nil {
+			return fmt.Errorf("storage: recheck deletion protections: %w", err)
+		}
+		ids, err = pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
+		if err != nil {
+			return fmt.Errorf("storage: scan protected deletion batch: %w", err)
+		}
+		if len(ids) == 0 {
+			return nil
+		}
+
+		if decisionType != nil || len(excludeTypes) != 0 {
+			// Resolve run membership while the parent decisions still exist.
+			tag, err := tx.Exec(ctx, `WITH eligible AS (
+				SELECT id, run_id FROM decisions WHERE org_id = $1 AND id = ANY($4)
+			) DELETE`+purgeEvents+purgeEligibleRuns, orgID, before, agentID, ids)
+			if err != nil {
+				return fmt.Errorf("storage: delete expired events for eligible runs: %w", err)
+			}
+			cnt.Events = tag.RowsAffected()
+		}
 
 		// 1. Archive and delete evidence (scoped by org_id for defense in depth).
 		if _, err := tx.Exec(ctx,
@@ -539,9 +560,7 @@ func (db *DB) deleteBatch(ctx context.Context, orgID uuid.UUID, ids []uuid.UUID)
 
 		// 6. Queue Qdrant deletions via search_outbox.
 		if _, err := tx.Exec(ctx,
-			`INSERT INTO search_outbox (decision_id, org_id, operation)
-		 SELECT id, $2, 'delete' FROM decisions WHERE id = ANY($1) AND org_id = $2
-		 ON CONFLICT (decision_id, operation) DO UPDATE SET created_at = now(), attempts = 0, locked_until = NULL`,
+			`WITH targets AS (SELECT id FROM decisions WHERE id = ANY($1) AND org_id = $2)`+replaceSearchDeletesSQL,
 			ids, orgID,
 		); err != nil {
 			return fmt.Errorf("storage: queue outbox deletes batch: %w", err)
@@ -620,9 +639,9 @@ func (db *DB) deleteBatch(ctx context.Context, orgID uuid.UUID, ids []uuid.UUID)
 		return nil
 	})
 	if txErr != nil {
-		return PurgeCount{}, txErr
+		return PurgeCount{}, false, txErr
 	}
-	return cnt, nil
+	return cnt, found, nil
 }
 
 // DropEventChunks drops TimescaleDB chunks from agent_events older than olderThan.

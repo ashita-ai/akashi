@@ -23,25 +23,25 @@ func TestConflictGroupWhere_SeverityAndCategory(t *testing.T) {
 	since := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
 
 	t.Run("severity only", func(t *testing.T) {
-		clause, args := conflictGroupWhere(ConflictGroupFilters{Severity: &sev}, 2)
-		assert.Contains(t, clause, "sc_s.group_id = cg.id")
-		assert.Contains(t, clause, "sc_s.org_id = cg.org_id")
-		assert.Contains(t, clause, "sc_s.severity = $2")
-		require.Len(t, args, 1)
-		assert.Equal(t, "critical", args[0])
+		clause, args := (ConflictGroupQuery{Filters: ConflictGroupFilters{Severity: &sev}}).Count()
+		assert.Contains(t, clause, "sc.group_id = cg.id")
+		assert.Contains(t, clause, "sc.org_id = cg.org_id")
+		assert.Contains(t, clause, "sc.severity = $2")
+		require.Len(t, args, 2)
+		assert.Equal(t, "critical", args[1])
 	})
 
 	t.Run("category only", func(t *testing.T) {
-		clause, args := conflictGroupWhere(ConflictGroupFilters{Category: &cat}, 3)
-		assert.Contains(t, clause, "sc_c.group_id = cg.id")
-		assert.Contains(t, clause, "sc_c.org_id = cg.org_id")
-		assert.Contains(t, clause, "sc_c.category = $3")
-		require.Len(t, args, 1)
-		assert.Equal(t, "factual", args[0])
+		clause, args := (ConflictGroupQuery{Filters: ConflictGroupFilters{Category: &cat}}).Count()
+		assert.Contains(t, clause, "sc.group_id = cg.id")
+		assert.Contains(t, clause, "sc.org_id = cg.org_id")
+		assert.Contains(t, clause, "sc.category = $2")
+		require.Len(t, args, 2)
+		assert.Equal(t, "factual", args[1])
 	})
 
 	t.Run("all filters combined with sequential placeholders", func(t *testing.T) {
-		clause, args := conflictGroupWhere(ConflictGroupFilters{
+		clause, args := (ConflictGroupQuery{Filters: ConflictGroupFilters{
 			DecisionType:  &dt,
 			AgentID:       &agent,
 			ConflictKind:  &kind,
@@ -49,17 +49,18 @@ func TestConflictGroupWhere_SeverityAndCategory(t *testing.T) {
 			Severity:      &sev,
 			Category:      &cat,
 			DetectedSince: &since,
-		}, 2)
+		}}).Count()
 
-		assert.Contains(t, clause, "cg.decision_type = $2")
-		assert.Contains(t, clause, "(cg.agent_a = $3 OR cg.agent_b = $3)")
-		assert.Contains(t, clause, "cg.conflict_kind = $4")
-		assert.Contains(t, clause, "sc_p.org_id = cg.org_id AND (sc_p.project_a = $5 OR sc_p.project_b = $5)")
-		assert.Contains(t, clause, "sc_s.org_id = cg.org_id AND sc_s.severity = $6")
-		assert.Contains(t, clause, "sc_c.org_id = cg.org_id AND sc_c.category = $7")
+		assert.Contains(t, clause, "(cg.agent_a = $2 OR cg.agent_b = $2)")
+		assert.Contains(t, clause, "cg.conflict_kind = $3")
+		assert.Contains(t, clause, "LOWER(TRIM(sc.decision_type_a)) = LOWER(TRIM($4))")
+		assert.Contains(t, clause, "OR LOWER(TRIM(sc.decision_type_b)) = LOWER(TRIM($4))")
+		assert.Contains(t, clause, "(sc.project_a = $5 OR sc.project_b = $5)")
+		assert.Contains(t, clause, "sc.severity = $6")
+		assert.Contains(t, clause, "sc.category = $7")
 		assert.Contains(t, clause, "cg.last_detected_at >= $8")
-		require.Len(t, args, 7)
-		assert.Equal(t, []any{dt, agent, kind, proj, sev, cat, since}, args)
+		require.Len(t, args, 8)
+		assert.Equal(t, []any{uuid.Nil, agent, kind, dt, proj, sev, cat, since}, args)
 	})
 }
 

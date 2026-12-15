@@ -97,6 +97,7 @@ export type {
   TimelineResponse,
   Traceable,
   TraceAlternative,
+  TraceBinding,
   TraceEvidence,
   TraceHealthResponse,
   TraceRequest,
@@ -116,5 +117,6 @@ export type {
   ConflictLabelCounts,
   ListConflictLabelsResponse,
   ScorerEvalResponse,
+  ScorerMetrics,
   SubscriptionEvent,
 } from "./types.js";

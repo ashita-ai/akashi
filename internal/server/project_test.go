@@ -216,3 +216,22 @@ func TestNormalizeTraceProject_RejectionIncludesSuggestion(t *testing.T) {
 	assert.Contains(t, errMsg, `"mono"`)
 	assert.Contains(t, errMsg, "Known projects")
 }
+
+func TestNormalizeTraceProject_FirstTraceForAnotherRepo(t *testing.T) {
+	for _, tc := range []struct{ name, project, server, repo, want string }{
+		{"matching canonical name", "billing", "", "https://example.org/team/billing.git", "billing"},
+		{"only remote", "", "", "git@example.org:team/payments.git", "payments"},
+		{"server agrees with project", "billing", "billing", "git@example.org:team/other.git", "billing"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := map[string]any{"repo_url": tc.repo}
+			if tc.project != "" {
+				ctx["project"] = tc.project
+			}
+			errMsg := normalizeTraceProject(ctx, tc.server, nil, func(string) bool { return false }, func() bool { return true }, nil, slog.Default())
+			assert.Empty(t, errMsg)
+			assert.Equal(t, tc.want, ctx["project"])
+			assert.NotContains(t, ctx, "project_submitted")
+		})
+	}
+}

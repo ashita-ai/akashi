@@ -1,3 +1,16 @@
+/** Tracks how a decision fared in resolved conflict pairs. */
+export interface ConflictFate {
+    won: number;
+    lost: number;
+    resolved_no_winner: number;
+}
+/** Precomputed count of assessments by outcome. */
+export interface AssessmentSummary {
+    total: number;
+    correct: number;
+    incorrect: number;
+    partially_correct: number;
+}
 /** A recorded decision with bi-temporal modeling. */
 export interface Decision {
     id: string;
@@ -10,27 +23,42 @@ export interface Decision {
     reasoning?: string;
     metadata: Record<string, unknown>;
     completeness_score: number;
+    outcome_score?: number | null;
     precedent_ref?: string;
+    precedent_reason?: string;
     supersedes_id?: string;
     content_hash?: string;
-    tags?: string[];
     /** Composite agent identity (spec 31). */
     session_id?: string;
     agent_context?: Record<string, unknown>;
+    /** First-class attribution columns. */
+    tool?: string;
+    model?: string;
+    project?: string;
+    api_key_id?: string;
     valid_from: string;
     valid_to?: string;
     transaction_time: string;
     created_at: string;
     alternatives?: Alternative[];
     evidence?: Evidence[];
+    /** Consensus scoring: computed at query time. */
+    agreement_count?: number;
+    conflict_count?: number;
+    /** Consensus weight [0.5, 1.0]: only on detail view. */
+    consensus_weight?: number | null;
+    /** Outcome signals: temporal, graph, and fate signals. */
+    supersession_velocity_hours?: number | null;
+    precedent_citation_count?: number;
+    conflict_fate?: ConflictFate;
+    /** Assessment summary: populated on single-decision GET. */
+    assessment_summary?: AssessmentSummary | null;
 }
 /** An option considered for a decision. */
 export interface Alternative {
     id: string;
     decision_id: string;
     label: string;
-    score?: number;
-    selected: boolean;
     rejection_reason?: string;
     metadata: Record<string, unknown>;
     created_at: string;
@@ -39,16 +67,19 @@ export interface Alternative {
 export interface Evidence {
     id: string;
     decision_id: string;
+    org_id: string;
     source_type: string;
     source_uri?: string;
     content: string;
     relevance_score?: number;
+    metrics?: Record<string, number>;
     metadata: Record<string, unknown>;
     created_at: string;
 }
 export type ConflictKind = "cross_agent" | "self_contradiction";
 /** A detected conflict between two decisions. */
 export interface DecisionConflict {
+    id: string;
     conflict_kind: ConflictKind;
     decision_a_id: string;
     decision_b_id: string;
@@ -73,6 +104,38 @@ export interface DecisionConflict {
     outcome_divergence?: number;
     significance?: number;
     scoring_method?: string;
+    explanation?: string;
+    /** Conflict lifecycle: category, severity, and resolution state. */
+    category?: string;
+    severity?: string;
+    status: string;
+    resolved_by?: string;
+    resolved_at?: string;
+    resolution_note?: string;
+    /** Precision fields. */
+    relationship?: string;
+    confidence_weight?: number;
+    temporal_decay?: number;
+    resolution_decision_id?: string;
+    /** Winner: which decision prevailed in resolution. */
+    winning_decision_id?: string;
+    /** Group: canonical conflict group this pair belongs to. */
+    group_id?: string;
+    /** Claim fragments from claim-level scoring. */
+    claim_text_a?: string;
+    claim_text_b?: string;
+    /**
+     * The single question both decisions answer differently, as named by the
+     * validator. Present only for contradictions: the judge must name the
+     * disputed question to return that verdict, so its presence means a dispute
+     * was identified rather than a pair merely scoring highly.
+     */
+    disputed_question?: string;
+    /** Links to prior resolved conflict this one contradicts. */
+    reopens_resolution_id?: string;
+    /** Denormalized project names. */
+    project_a?: string;
+    project_b?: string;
 }
 /** An agent run (a unit of work that can contain decisions and events). */
 export interface AgentRun {
@@ -96,8 +159,6 @@ export interface AgentEvent {
     sequence_num: number;
     occurred_at: string;
     agent_id: string;
-    trace_id?: string;
-    span_id?: string;
     payload: Record<string, unknown>;
     created_at: string;
 }
@@ -108,10 +169,12 @@ export interface Agent {
     org_id: string;
     name: string;
     role: string;
+    email?: string;
     tags: string[];
     metadata: Record<string, unknown>;
     created_at: string;
     updated_at: string;
+    last_seen?: string;
 }
 /** An access grant between agents. */
 export interface Grant {
@@ -136,6 +199,13 @@ export interface HealthResponse {
     sse_broker?: string;
     uptime_seconds: number;
 }
+/** A single event from the SSE subscribe stream. */
+export interface SubscriptionEvent {
+    /** SSE event name (e.g. "akashi_decisions" or "akashi_conflicts"). */
+    eventType: string;
+    /** Parsed JSON payload. */
+    data: Record<string, unknown>;
+}
 /** Request body for recording a decision. */
 export interface TraceRequest {
     decisionType: string;
@@ -144,13 +214,23 @@ export interface TraceRequest {
     reasoning?: string;
     alternatives?: TraceAlternative[];
     evidence?: TraceEvidence[];
+    bindings?: TraceBinding[];
+    precedentRef?: string;
+    precedentReason?: string;
+    supersedesId?: string;
+    traceId?: string;
     metadata?: Record<string, unknown>;
     context?: Record<string, unknown>;
+    /** Optional idempotency key for safe retries. Auto-generated if omitted. */
+    idempotencyKey?: string;
+}
+/** A declared parameter value for exact conflict detection. */
+export interface TraceBinding {
+    parameter: string;
+    value: string;
 }
 export interface TraceAlternative {
     label: string;
-    score?: number;
-    selected?: boolean;
     rejection_reason?: string;
 }
 export interface TraceEvidence {
@@ -158,12 +238,19 @@ export interface TraceEvidence {
     source_uri?: string;
     content: string;
     relevance_score?: number;
+    metrics?: Record<string, number>;
+}
+export interface TimeRange {
+    from?: string;
+    to?: string;
 }
 export interface QueryFilters {
     agent_id?: string[];
+    run_id?: string;
     decision_type?: string;
     confidence_min?: number;
     outcome?: string;
+    time_range?: TimeRange;
     /** Composite agent identity filters (spec 31). */
     session_id?: string;
     tool?: string;
@@ -193,6 +280,7 @@ export interface CreateAgentRequest {
     name: string;
     role: string;
     apiKey: string;
+    tags?: string[];
     metadata?: Record<string, unknown>;
 }
 /** Request body for creating an access grant. */
@@ -203,30 +291,85 @@ export interface CreateGrantRequest {
     permission: string;
     expiresAt?: string;
 }
+/** Response from GET /v1/runs/{run_id} — includes run, events, and decisions. */
+export interface GetRunResponse {
+    run: AgentRun;
+    events: AgentEvent[];
+    decisions: Decision[];
+}
+/** Response from GET /v1/verify/{decisionId} — integrity verification. */
+export interface VerifyResponse {
+    decision_id: string;
+    valid: boolean;
+    stored_hash: string;
+    computed_hash: string;
+}
+/** Response from GET /v1/decisions/{decisionId}/revisions — revision chain. */
+export interface RevisionsResponse {
+    decision_id: string;
+    revisions: Decision[];
+    count: number;
+}
 export interface TraceResponse {
     run_id: string;
     decision_id: string;
     event_count: number;
 }
+/** Summarises a resolved conflict: which approach prevailed and which was rejected. */
+export interface ConflictResolution {
+    id: string;
+    decision_type: string;
+    winning_decision_id: string;
+    winning_agent: string;
+    winning_outcome: string;
+    losing_agent: string;
+    losing_outcome: string;
+    explanation?: string;
+    resolution_note?: string;
+    resolved_at: string;
+}
+/**
+ * Detector-inferred latent supersedes_id link surfaced by `akashi_check`.
+ * To confirm, re-trace the superseding decision with supersedes_id set to
+ * the suggested superseded_id; the server records the confirmed link and
+ * retires the suggestion atomically. To dismiss, take no action — the
+ * retention loop prunes stale suggestions.
+ */
+export interface SupersedesSuggestion {
+    superseding_id: string;
+    superseded_id: string;
+    suggested_by: string;
+    confidence?: number;
+    reason?: string;
+    recorded_at: string;
+}
 export interface CheckResponse {
     has_precedent: boolean;
     decisions: Decision[];
     conflicts?: DecisionConflict[];
+    partial_match?: boolean;
+    conflicts_unavailable?: boolean;
+    prior_resolutions?: ConflictResolution[];
+    supersedes_suggestions?: SupersedesSuggestion[];
 }
 export interface QueryResponse {
     decisions: Decision[];
     total: number;
-    count: number;
+    has_more: boolean;
     limit: number;
     offset: number;
 }
 export interface SearchResult {
     decision: Decision;
     similarity_score: number;
+    qdrant_rank?: number;
 }
 export interface SearchResponse {
     results: SearchResult[];
     total: number;
+    has_more: boolean;
+    limit: number;
+    offset: number;
 }
 /** Result type that can be converted to a trace request. */
 export interface Traceable {
@@ -241,5 +384,465 @@ export interface AkashiConfig {
     timeoutMs?: number;
     /** Override the auto-generated session UUID. If omitted, one is generated. */
     sessionId?: string;
+    /** Maximum retries on transient errors (429, 5xx, network). Default: 3. */
+    maxRetries?: number;
+    /** Base delay for exponential backoff in ms. Default: 500. */
+    retryBaseDelayMs?: number;
+}
+export type AssessOutcome = "correct" | "incorrect" | "partially_correct";
+/** Request body for recording an outcome assessment. */
+export interface AssessRequest {
+    /** Must be "correct", "incorrect", or "partially_correct". */
+    outcome: AssessOutcome;
+    /** Optional free-text explanation. */
+    notes?: string;
+}
+/** Response from POST /v1/decisions/{id}/assess and element of GET /v1/decisions/{id}/assessments. */
+export interface AssessResponse {
+    id: string;
+    decision_id: string;
+    org_id: string;
+    assessor_agent_id: string;
+    outcome: AssessOutcome;
+    notes?: string;
+    source: string;
+    created_at: string;
+}
+export interface ConflictRecommendation {
+    suggested_winner: string;
+    reasons: string[];
+    confidence: number;
+}
+/** Extends DecisionConflict with detail-only fields. Server uses anonymous embed so all fields are at top level. */
+export interface ConflictDetail extends DecisionConflict {
+    recommendation?: ConflictRecommendation;
+    reopens_resolution?: ConflictResolution;
+}
+export interface LineageEntry {
+    id: string;
+    decision_type: string;
+    outcome: string;
+    confidence: number;
+    agent_id: string;
+    valid_from: string;
+    precedent_reason?: string;
+}
+export interface LineageResponse {
+    decision_id: string;
+    precedent_ref?: string;
+    precedent?: LineageEntry;
+    cites: LineageEntry[];
+}
+export interface TimelineDecisionSummary {
+    id: string;
+    agent_id: string;
+    decision_type: string;
+    outcome: string;
+    confidence: number;
+    project?: string;
+    created_at: string;
+}
+export interface TimelineBucket {
+    bucket: string;
+    decision_count: number;
+    avg_confidence: number;
+    decision_types: Record<string, number>;
+    agents: Record<string, number>;
+    conflict_count: number;
+    top_decisions?: TimelineDecisionSummary[];
+}
+export interface TimelineResponse {
+    granularity: string;
+    buckets: TimelineBucket[];
+    projects: string[];
+}
+export interface FacetsResponse {
+    types: string[];
+    projects: string[];
+}
+export interface EraseDecisionResponse {
+    decision_id: string;
+    erased_at: string;
+    original_hash: string;
+    erased_hash: string;
+    alternatives_erased: number;
+    evidence_erased: number;
+    claims_erased: number;
+}
+export interface AdjudicateConflictRequest {
+    outcome: string;
+    reasoning?: string;
+    decision_type?: string;
+    winning_decision_id?: string;
+    supersedes?: string[];
+    /** Set false to apply the winner only to this conflict. */
+    cascade?: boolean;
+}
+export interface ConflictStatusUpdate {
+    status: string;
+    resolution_note?: string;
+    winning_decision_id?: string;
+    false_positive_label?: string;
+    /** Set false to apply the winner only to this conflict. */
+    cascade?: boolean;
+}
+export interface ConflictResolutionNoteUpdate {
+    resolution_note: string;
+}
+export interface ResolveConflictGroupRequest {
+    status: string;
+    resolution_note?: string;
+    winning_agent?: string;
+    false_positive_label?: string;
+}
+export interface ResolveConflictGroupResponse {
+    group_id: string;
+    status: string;
+    resolved: number;
+}
+export interface ConflictGroup {
+    id: string;
+    org_id: string;
+    agent_a: string;
+    agent_b: string;
+    conflict_kind: ConflictKind;
+    decision_type: string;
+    group_topic?: string;
+    first_detected_at: string;
+    last_detected_at: string;
+    conflict_count: number;
+    open_count: number;
+    times_reopened: number;
+    representative?: DecisionConflict;
+    open_conflicts?: DecisionConflict[];
+}
+export interface TimePeriod {
+    start: string;
+    end: string;
+}
+export interface ConflictAnalyticsSummary {
+    total_detected: number;
+    total_resolved: number;
+    mean_time_to_resolution_hours?: number | null;
+    false_positive_rate: number;
+}
+export interface ConflictAgentPairStats {
+    agent_a: string;
+    agent_b: string;
+    count: number;
+    open: number;
+    resolved: number;
+}
+export interface ConflictTypeStats {
+    decision_type: string;
+    count: number;
+    avg_significance: number;
+}
+export interface ConflictSeverityStats {
+    severity: string;
+    count: number;
+}
+export interface ConflictTrendPoint {
+    date: string;
+    detected: number;
+    resolved: number;
+}
+export interface ConflictAnalyticsResponse {
+    period: TimePeriod;
+    summary: ConflictAnalyticsSummary;
+    by_agent_pair: ConflictAgentPairStats[];
+    by_decision_type: ConflictTypeStats[];
+    by_severity: ConflictSeverityStats[];
+    trend: ConflictTrendPoint[];
+}
+export interface APIKeyInfo {
+    id: string;
+    prefix: string;
+    agent_id: string;
+    org_id?: string;
+    label: string;
+    created_by?: string;
+    created_at: string;
+    last_used_at?: string;
+    expires_at?: string;
+    revoked_at?: string;
+}
+/** Flattened: server uses anonymous embed, so all APIKey fields are at top level alongside raw_key. */
+export interface APIKeyWithRawKey {
+    id: string;
+    prefix: string;
+    agent_id: string;
+    org_id?: string;
+    label: string;
+    created_by?: string;
+    created_at: string;
+    last_used_at?: string;
+    expires_at?: string;
+    revoked_at?: string;
+    raw_key: string;
+}
+export interface CreateKeyRequest {
+    agent_id: string;
+    label?: string;
+    expires_at?: string;
+}
+export interface RotateKeyResponse {
+    new_key: APIKeyWithRawKey;
+    revoked_key_id: string;
+}
+export type AutoResolveWinner = "recency" | "confidence" | "consensus";
+export type ReopenedPolicy = "escalate";
+export interface ConflictResolutionPolicy {
+    auto_resolve_after_days: number;
+    auto_resolve_winner: AutoResolveWinner;
+    auto_resolve_max_severity: string;
+    never_auto_resolve_severities: string[];
+    reopened_resolution_policy: ReopenedPolicy;
+}
+/** Response/request payload for org settings endpoints. */
+export interface OrgSettingsData {
+    conflict_resolution?: ConflictResolutionPolicy;
+}
+export interface RetentionHold {
+    id: string;
+    org_id: string;
+    reason: string;
+    from: string;
+    to: string;
+    decision_types?: string[];
+    agent_ids?: string[];
+    created_by: string;
+    created_at: string;
+    released_at?: string;
+}
+export interface RetentionPolicy {
+    retention_days: number | null;
+    retention_exclude_types: string[];
+    last_run?: string | null;
+    last_run_deleted: number | null;
+    next_run?: string | null;
+    holds: RetentionHold[];
+}
+export interface SetRetentionRequest {
+    retention_days: number;
+    retention_exclude_types?: string[];
+}
+export interface PurgeCounts {
+    decisions: number;
+    alternatives: number;
+    evidence: number;
+    claims: number;
+    assessments: number;
+    events: number;
+}
+export interface PurgeRequest {
+    before: string;
+    decision_type?: string;
+    agent_id?: string;
+    dry_run: boolean;
+}
+export type PurgeResponse = {
+    dry_run: true;
+    would_delete: PurgeCounts;
+    deleted?: never;
+} | {
+    dry_run: false;
+    deleted: PurgeCounts;
+    would_delete?: never;
+};
+export interface CreateHoldRequest {
+    reason: string;
+    from: string;
+    to: string;
+    decision_types?: string[];
+    agent_ids?: string[];
+}
+export interface ProjectLink {
+    id: string;
+    org_id: string;
+    project_a: string;
+    project_b: string;
+    link_type: string;
+    created_by: string;
+    created_at: string;
+}
+export interface CreateProjectLinkRequest {
+    project_a: string;
+    project_b: string;
+    link_type?: string;
+}
+export interface IntegrityViolation {
+    id: string;
+    decision_id: string;
+    org_id: string;
+    expected_hash: string;
+    actual_hash: string;
+    detected_at: string;
+}
+export interface IntegrityViolationsResponse {
+    violations: IntegrityViolation[];
+    count: number;
+}
+export interface TraceHealthResponse {
+    total_decisions: number;
+    total_assessments: number;
+    total_conflicts: number;
+    avg_completeness: number;
+    avg_confidence: number;
+    assessment_rate: number;
+    conflict_rate: number;
+    compliance_score: number;
+}
+export interface UsageByKey {
+    key_id: string;
+    prefix: string;
+    label: string;
+    agent_id: string;
+    decisions: number;
+}
+export interface UsageByAgent {
+    agent_id: string;
+    decisions: number;
+}
+export interface UsageResponse {
+    org_id: string;
+    period: string;
+    total_decisions: number;
+    by_key: UsageByKey[];
+    by_agent: UsageByAgent[];
+}
+export interface ScopedTokenRequest {
+    as_agent_id: string;
+    expires_in?: number;
+}
+export interface ScopedTokenResponse {
+    token: string;
+    expires_at: string;
+    as_agent_id: string;
+    scoped_by: string;
+}
+export interface SignupRequest {
+    org_name: string;
+    agent_id: string;
+    email: string;
+}
+export interface MCPConfigInfo {
+    url: string;
+    header: string;
+}
+export interface SignupResponse {
+    org_id: string;
+    org_slug: string;
+    agent_id: string;
+    api_key: string;
+    mcp_config?: MCPConfigInfo;
+}
+export interface ConfigResponse {
+    search_enabled: boolean;
+}
+export interface UpdateAgentRequest {
+    name?: string;
+    metadata?: Record<string, unknown>;
+}
+export interface AgentStatValues {
+    decision_count: number;
+    last_decision_at?: string;
+    avg_confidence: number;
+    conflict_rate: number;
+}
+export interface AgentStatsResponse {
+    agent_id: string;
+    stats: AgentStatValues;
+}
+export interface SessionSummary {
+    started_at?: string;
+    ended_at?: string;
+    duration_secs: number;
+    decision_types: Record<string, number>;
+    avg_confidence: number;
+}
+export interface SessionViewResponse {
+    session_id: string;
+    decisions: Decision[];
+    decision_count: number;
+    summary: SessionSummary;
+}
+export interface ValidatePairRequest {
+    outcome_a: string;
+    outcome_b: string;
+    type_a?: string;
+    type_b?: string;
+    agent_a?: string;
+    agent_b?: string;
+    reasoning_a?: string;
+    reasoning_b?: string;
+    project_a?: string;
+    project_b?: string;
+    topic_similarity?: number;
+}
+export interface ValidatePairResponse {
+    relationship: string;
+    category: string;
+    severity: string;
+    explanation: string;
+}
+export interface ConflictEvalMetrics {
+    total_pairs: number;
+    errors: number;
+    relationship_accuracy: number;
+    conflict_precision: number;
+    conflict_recall: number;
+    conflict_f1: number;
+    true_positives: number;
+    false_positives: number;
+    true_negatives: number;
+    false_negatives: number;
+    relationship_hits: number;
+}
+export interface ConflictEvalResult {
+    label: string;
+    expected_relationship: string;
+    actual_relationship: string;
+    correct: boolean;
+    conflict_expected: boolean;
+    conflict_actual: boolean;
+    explanation: string;
+    error?: string;
+}
+export interface ConflictEvalResponse {
+    metrics: ConflictEvalMetrics;
+    results: ConflictEvalResult[];
+}
+export interface UpsertConflictLabelRequest {
+    label: string;
+    notes?: string;
+}
+export interface ConflictLabelRecord {
+    scored_conflict_id: string;
+    org_id: string;
+    label: string;
+    labeled_by: string;
+    labeled_at: string;
+    notes?: string;
+}
+export interface ConflictLabelCounts {
+    genuine: number;
+    related_not_contradicting: number;
+    unrelated_false_positive: number;
+    total: number;
+}
+export interface ListConflictLabelsResponse {
+    labels: ConflictLabelRecord[];
+    counts: ConflictLabelCounts;
+}
+export interface ScorerMetrics {
+    precision: number;
+    true_positives: number;
+    false_positives: number;
+    total_labeled: number;
+}
+export interface ScorerEvalResponse extends ScorerMetrics {
+    by_scoring_method?: Record<string, ScorerMetrics>;
+    message?: string;
 }
 //# sourceMappingURL=types.d.ts.map

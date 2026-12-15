@@ -122,11 +122,11 @@ func TestFetchCandidatesWithStore_MergesAndDeduplicates60sHotZone(t *testing.T) 
 		candMap: map[uuid.UUID]model.Decision{
 			qdrantOnlyID: {
 				ID: qdrantOnlyID, AgentID: "agent-b", DecisionType: "architecture",
-				Outcome: "From Qdrant only", Confidence: 0.9, ValidFrom: now,
+				Project: &proj, Outcome: "From Qdrant only", Confidence: 0.9, ValidFrom: now,
 			},
 			overlapID: {
 				ID: overlapID, AgentID: "agent-b", DecisionType: "architecture",
-				Outcome: "From Qdrant version", Confidence: 0.9, ValidFrom: now,
+				Project: &proj, Outcome: "From Qdrant version", Confidence: 0.9, ValidFrom: now,
 			},
 		},
 		recentCands: []model.Decision{
@@ -368,9 +368,11 @@ func TestValidateCandidatesParallel_ConcurrentBoundedAndDeterministicOrder(t *te
 		assert.Equal(t, wantName, res.candidate.sc.cand.Outcome, "result %d must preserve original ranked order", i)
 		switch i {
 		case 2:
+			require.Error(t, res.err)
 			assert.False(t, res.isConflict, "transient validator error must skip only that pair")
 			assert.Nil(t, res.verdict.supersession)
 		case 4:
+			require.NoError(t, res.err)
 			assert.False(t, res.isConflict)
 			require.NotNil(t, res.verdict.supersession, "supersession verdict must be returned for sequential persistence")
 			assert.Equal(t, "supersession", res.verdict.supersession.Relationship)
@@ -382,4 +384,35 @@ func TestValidateCandidatesParallel_ConcurrentBoundedAndDeterministicOrder(t *te
 			assert.Equal(t, "which value for "+wantName, *res.verdict.disputedQuestion)
 		}
 	}
+}
+
+func TestFetchCandidatesRechecksProjectAfterANN(t *testing.T) {
+	own, linked, unrelated := "billing", "billing-worker", "analytics"
+	vec := pgvector.NewVector([]float32{1, 0})
+	store := &mockCandidateFetchStore{linkedProjects: []string{linked}, candMap: make(map[uuid.UUID]model.Decision), embMap: make(map[uuid.UUID][2]pgvector.Vector)}
+	finder := &mockCandidateFinder{}
+	for _, project := range []*string{&own, &linked, &unrelated, nil} {
+		id := uuid.New()
+		store.candMap[id] = model.Decision{ID: id, Project: project}
+		store.embMap[id] = [2]pgvector.Vector{vec, vec}
+		finder.results = append(finder.results, search.Result{DecisionID: id})
+	}
+	source := model.Decision{ID: uuid.New(), OrgID: uuid.New(), Project: &own, Embedding: &vec}
+	scorer := NewScorer(nil, slog.Default(), 0.3, NoopValidator{}, 1, 0).WithCandidateFinder(finder)
+	fetch := func() ([]model.Decision, bool) {
+		return scorer.fetchCandidatesWithStore(t.Context(), store, source, source.ID, source.OrgID, time.Now())
+	}
+	rows, ok := fetch()
+	require.True(t, ok)
+	require.Len(t, rows, 2)
+	assert.Equal(t, own, *rows[0].Project)
+	assert.Equal(t, linked, *rows[1].Project)
+	store.linkedErr = errors.New("transient scope failure")
+	_, ok = fetch()
+	assert.False(t, ok, "incomplete project discovery must be retried")
+	source.Project = nil
+	rows, ok = fetch()
+	require.True(t, ok)
+	require.Len(t, rows, 1)
+	assert.Nil(t, rows[0].Project)
 }

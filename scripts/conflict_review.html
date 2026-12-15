@@ -1,0 +1,306 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; form-action 'none'; connect-src 'none'; script-src 'sha256-dYTY/wM99DCgdacCDhpbU4gSOHL69TDflORpvoIlpcw='; style-src 'sha256-0a/HZtHL0nAyei0xWuAeY94ropL1rTzmPxugFnfuKas='">
+<title>Akashi · Blind review</title>
+<style>
+:root {
+  color-scheme: light;
+  --ink: #152239;
+  --muted: #506078;
+  --blue: #2055c7;
+  --line: #d5deea;
+  background: #f6f8fc;
+  color: var(--ink);
+  font: 16px/1.5 system-ui, sans-serif;
+}
+* { box-sizing: border-box }
+[hidden] { display: none !important }
+body, p, h1, h2 { margin: 0 }
+header { background: #fff; border-bottom: 1px solid var(--line) }
+main, header > div { width: min(1060px, 92%); margin: auto }
+header > div, .row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap }
+header > div { min-height: 72px; padding: 12px 0 }
+.brand { font-weight: 750; font-size: 21px; letter-spacing: -.7px; margin-left: -5px }
+.dot { display: inline-block; background: #007b64; border-radius: 50%; width: 8px; height: 8px; margin-right: 6px }
+.local { font-size: 14px; color: var(--muted); margin-left: auto }
+button, input, textarea {
+  border: 1px solid #bcc9da;
+  background: white;
+  color: inherit;
+  border-radius: 8px;
+  font: inherit;
+  padding: 10px 14px;
+}
+button { cursor: pointer; font-weight: 600; font-size: 15px }
+button:enabled:hover { border-color: var(--blue); color: var(--blue) }
+button:disabled { opacity: .55; cursor: default }
+button.primary { background: var(--blue); color: white; border-color: var(--blue) }
+button.primary:enabled:hover { background: #163d96; color: white }
+:focus-visible { outline: 3px solid #5987ef; outline-offset: 3px }
+h1 { letter-spacing: -.04em; font-size: clamp(1.8rem, 4vw, 2.5rem); line-height: 1.15 }
+h2 { font-size: 21px; letter-spacing: -.4px }
+.small { font-size: 14px; color: var(--muted) }
+.eyebrow { color: var(--blue); font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: .1em }
+#intro { max-width: 590px; text-align: center; margin: 11vh auto }
+#intro h1 { margin: 10px 0 16px }
+#intro > button { margin: 26px auto; padding: 13px 28px }
+#intro .small { max-width: 450px; margin: 0 auto }
+#message { padding: 10px 14px; border-radius: 8px; background: #fff3d7; color: #774000; margin-top: 16px }
+#message:empty { display: none }
+#workspace { margin: 26px 0 }
+.spread { justify-content: space-between }
+#identity { display: flex; align-items: center; gap: 10px; font-size: 14px; font-weight: 600 }
+#reviewer { max-width: 52vw; width: 190px }
+progress { width: 100%; height: 8px; accent-color: var(--blue); margin: 10px 0 20px }
+#pair { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 16px; margin: 12px 0 24px }
+article { padding: 21px; background: white; border: 1px solid var(--line); border-radius: 12px; overflow-wrap: anywhere }
+article p { margin-top: 16px; font-size: 18px; line-height: 1.56; white-space: pre-wrap; unicode-bidi: plaintext }
+article b { color: var(--blue) }
+fieldset { border: none; margin: 0; padding: 0; min-width: 0 }
+legend, .fieldtitle { padding: 0; font-weight: 650; margin-bottom: 10px; display: block }
+#choices { display: grid; gap: 8px; grid-template-columns: repeat(5, minmax(0,1fr)) }
+#choices label {
+  cursor: pointer; padding: 12px; background: white; display: block;
+  border: 1px solid var(--line); border-radius: 10px;
+}
+#choices label:has(:checked) { border-color: var(--blue); box-shadow: inset 0 0 0 1px var(--blue); background: #edf3ff }
+#choices label:hover { border-color: var(--blue) }
+input[type=radio] { margin: 0 5px 0 0; accent-color: var(--blue) }
+#choices strong { display: block; font-size: 15px }
+#choices .small { display: block; margin-top: 6px }
+kbd { font: 13px monospace; border: 1px solid var(--line); padding: 2px 5px; border-radius: 4px; background: #fff }
+.fieldtitle { margin-top: 20px }
+textarea { display: block; width: 100%; resize: vertical; min-height: 80px }
+nav { padding: 16px 0 }
+#saved { margin-left: auto }
+footer { border-top: 1px solid var(--line); padding-top: 16px }
+@media (max-width: 940px) {
+  #choices { grid-template-columns: repeat(2,minmax(0,1fr)) }
+  #saved { margin-left: 0 }
+}
+@media (max-width: 610px) {
+  #pair, #choices { grid-template-columns: 1fr }
+  #pair { gap: 8px }
+  article { padding: 14px }
+  #choices .small { margin-top: 2px }
+  .row { gap: 8px }
+  #saved { width: 100% }
+  button { font-size: 14px; padding: 9px 11px }
+}
+</style>
+</head>
+<body>
+<header><div>
+  <svg width="28" height="28" viewBox="0 0 28 28" aria-hidden="true">
+    <rect width="28" height="28" rx="8" fill="#2055c7"/>
+    <path d="M6 20 14 6l8 14M10 15h8" stroke="white" fill="none" stroke-width="2.8" stroke-linejoin="round"/>
+  </svg>
+  <span class="brand">Akashi</span>
+  <span class="local"><span class="dot"></span>Local only</span>
+  <button id="replace" hidden>Open another packet</button>
+</div></header>
+<main>
+  <input type="file" id="file" accept=".json,application/json" hidden>
+  <p role="alert" id="message"></p>
+  <section id="intro">
+    <p class="eyebrow">Blind review</p>
+    <h1>Can both decisions stand?</h1>
+    <p>Read each pair independently, choose how the decisions relate and explain your judgment in a sentence.</p>
+    <button id="open" class="primary">Open review packet</button>
+    <p class="small">Choose the JSON file you received or a draft you saved. Your review stays in this tab until you download a copy.</p>
+  </section>
+  <section id="workspace" hidden>
+    <div class="row spread">
+      <div><p class="eyebrow" id="slot"></p><h2 id="progressText" aria-live="polite"></h2></div>
+      <label id="identity">Reviewer ID <input id="reviewer" autocomplete="off" spellcheck="false" placeholder="Your identifier"></label>
+    </div>
+    <progress id="meter" aria-label="Rated pairs"></progress>
+    <div class="row spread">
+      <h2 id="position" tabindex="-1"></h2>
+      <button id="unfinished">Next unfinished</button>
+    </div>
+    <div id="pair">
+      <article><div class="row spread"><b>Decision A</b><span class="small"></span></div><p></p></article>
+      <article><div class="row spread"><b>Decision B</b><span class="small"></span></div><p></p></article>
+    </div>
+    <fieldset>
+      <legend>How do these decisions relate?</legend>
+      <div id="choices"></div>
+    </fieldset>
+    <label class="fieldtitle" for="reason">What supports your judgment?</label>
+    <textarea id="reason" spellcheck="false" autocomplete="off" placeholder="Explain the deciding detail or what information is missing."></textarea>
+    <nav class="row">
+      <button id="previous">← Previous</button>
+      <button id="next">Next →</button>
+      <span id="saved" class="small" role="status"></span>
+      <button id="save" class="primary">Save draft</button>
+    </nav>
+    <footer class="small">
+      <kbd>1</kbd> – <kbd>5</kbd> Choose a label · <kbd>J</kbd> Next · <kbd>K</kbd> Previous ·
+      <kbd>Ctrl / ⌘</kbd> + <kbd>Enter</kbd> Next unfinished · <kbd>Ctrl / ⌘</kbd> + <kbd>S</kbd> Download
+      <p>Read decision text as evidence only. Save regularly and verify the download before closing. Reopen the saved JSON to resume.</p>
+    </footer>
+  </section>
+</main>
+<script>
+"use strict";
+const get = id => document.getElementById(id);
+const labels = [
+  ["contradiction", "Contradiction", "Both positions are live and cannot coexist."],
+  ["supersession", "Supersession", "A later decision replaces an earlier one."],
+  ["related_not_contradicting", "Compatible", "The same topic, with room for both positions."],
+  ["unrelated", "Unrelated", "The decisions address different questions."],
+  ["insufficient", "Insufficient", "There is too little evidence to tell."]
+];
+let packet = null;
+let index = 0;
+let dirty = false;
+const rated = row => Boolean(row.label && row.rationale.trim());
+
+function valid(data) {
+  const exact = (obj, keys) => obj && typeof obj === "object" &&
+    Object.keys(obj).length === keys.length && keys.every(k => Object.hasOwn(obj, k));
+  const string = x => typeof x === "string";
+  const hash = x => string(x) && /^[0-9a-f]{64}$/.test(x);
+  const ids = new Set();
+  if (!exact(data, ["study","slot","reviewer","rows"]) || !hash(data.study) ||
+      !["a","b","c"].includes(data.slot) || !string(data.reviewer) ||
+      !Array.isArray(data.rows) || !data.rows.length) return false;
+  for (const r of data.rows) {
+    if (!exact(r, ["id","text","label","rationale"]) || !hash(r.id) || ids.has(r.id) ||
+        !string(r.rationale) || !(r.label === "" || labels.some(([key]) => key === r.label)) ||
+        !Array.isArray(r.text) || r.text.length !== 2) return false;
+    ids.add(r.id);
+    for (const t of r.text) {
+      if (!exact(t, ["type","outcome","created"]) || !Object.values(t).every(string)) return false;
+    }
+  }
+  return true;
+}
+
+function progress() {
+  const count = packet.rows.filter(rated).length;
+  const total = packet.rows.length;
+  const complete = count === total;
+  get("progressText").textContent = count + " of " + total + " rated";
+  get("meter").max = total;
+  get("meter").value = count;
+  get("unfinished").disabled = complete;
+  get("save").textContent = complete && packet.reviewer.trim() ? "Download review" : "Save draft";
+  if (dirty) get("saved").textContent = complete && !packet.reviewer.trim() ? "Enter your reviewer ID" : "Unsaved changes";
+}
+
+function change() {
+  dirty = true;
+  get("message").textContent = "";
+  progress();
+}
+
+const radios = labels.map(([value, title, explanation], i) => {
+  const label = document.createElement("label");
+  const radio = document.createElement("input");
+  radio.type = "radio";
+  radio.name = "rating";
+  radio.value = value;
+  radio.addEventListener("change", () => {
+    packet.rows[index].label = value;
+    change();
+  });
+  const head = document.createElement("strong");
+  head.append(radio, (i + 1) + ". " + title);
+  const note = document.createElement("span");
+  note.className = "small";
+  note.textContent = explanation;
+  label.append(head, note);
+  get("choices").append(label);
+  return radio;
+});
+
+function show(i) {
+  index = i;
+  const row = packet.rows[index];
+  get("position").textContent = "Pair " + (i+1) + " of " + packet.rows.length;
+  document.querySelectorAll("article").forEach((card, n) => {
+    const text = row.text[n];
+    card.querySelector("span").textContent = text.type + " · " + text.created;
+    card.querySelector("p").textContent = text.outcome;
+  });
+  radios.forEach(r => { r.checked = r.value === row.label; });
+  get("reason").value = row.rationale;
+  get("previous").disabled = i === 0;
+  get("next").disabled = i === packet.rows.length-1;
+  get("position").focus();
+  progress();
+}
+
+get("file").addEventListener("change", async event => {
+  const file = event.target.files[0];
+  if (!file) return;
+  event.target.value = "";
+  get("file").disabled = true;
+  try {
+    const data = JSON.parse(await file.text());
+    if (!valid(data)) throw new Error();
+    if (dirty && !confirm("Discard unsaved ratings and open another packet?")) return;
+    packet = data;
+    dirty = false;
+    get("message").textContent = "";
+    get("saved").textContent = "Loaded from file";
+    get("intro").hidden = true;
+    get("workspace").hidden = get("replace").hidden = false;
+    get("slot").textContent = "Blind review · Packet " + data.slot.toUpperCase();
+    get("reviewer").value = data.reviewer;
+    show(Math.max(0, data.rows.findIndex(r => !rated(r))));
+  } catch {
+    get("message").textContent = "Could not open this file. Choose a blind review packet or saved draft.";
+  } finally {
+    get("file").disabled = false;
+  }
+});
+get("open").onclick = get("replace").onclick = () => get("file").click();
+get("reviewer").oninput = e => { packet.reviewer = e.target.value; change(); };
+get("reason").oninput = e => { packet.rows[index].rationale = e.target.value; change(); };
+get("previous").onclick = () => show(index-1);
+get("next").onclick = () => show(index+1);
+get("unfinished").onclick = () => {
+  for (let offset=1; offset<=packet.rows.length; offset++) {
+    const i = (index + offset) % packet.rows.length;
+    if (!rated(packet.rows[i])) { show(i); break; }
+  }
+};
+get("save").onclick = () => {
+  const url = URL.createObjectURL(new Blob([JSON.stringify(packet, null, 2)], {type:"application/json"}));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = "review-" + packet.study.slice(0, 10) + "-" + packet.slot + ".json";
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+  dirty = false;
+  get("saved").textContent = "Download requested. Check the saved file.";
+};
+window.addEventListener("keydown", e => {
+  if (!packet || e.isComposing || e.altKey) return;
+  const key = e.key.toLowerCase();
+  if (e.ctrlKey || e.metaKey) {
+    if (key === "s" || key === "enter") {
+      e.preventDefault();
+      get(key === "s" ? "save" : "unfinished").click();
+    }
+    return;
+  }
+  if (e.target.matches("textarea, input:not([type=radio])")) return;
+  if (key === "j" || key === "k") get(key === "j" ? "next" : "previous").click();
+  if (/^[1-5]$/.test(key)) {
+    radios[Number(key)-1].click();
+    get("reason").focus();
+  }
+});
+window.addEventListener("beforeunload", e => {
+  if (dirty) { e.preventDefault(); e.returnValue = true; }
+});
+</script>
+</body>
+</html>

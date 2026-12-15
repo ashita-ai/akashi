@@ -463,10 +463,53 @@ func (w *OutboxWorker) processUpserts(ctx context.Context, entries []outboxEntry
 }
 
 func (w *OutboxWorker) processDeletes(ctx context.Context, entries []outboxEntry) {
-	ids := make([]uuid.UUID, len(entries))
+	// Undo may restore a decision between leasing and sending the delete.
+	// Check both the original work ID and the current decision state. Missing
+	// decisions and GDPR tombstones must still be removed from the index.
+	keys := make([]int64, len(entries))
+	orgs := make([]uuid.UUID, len(entries))
 	for i, e := range entries {
-		ids[i] = e.DecisionID
+		keys[i], orgs[i] = e.ID, e.OrgID
 	}
+	rows, err := w.pool.Query(ctx, `
+		SELECT o.id FROM search_outbox o
+		JOIN unnest($1::bigint[], $2::uuid[]) AS work(id,org_id)
+			ON work.id=o.id AND work.org_id=o.org_id
+		WHERE o.operation='delete' AND NOT EXISTS (
+			SELECT 1 FROM decisions d
+			WHERE d.org_id=o.org_id AND d.id=o.decision_id AND d.valid_to IS NULL
+			AND NOT EXISTS(SELECT 1 FROM decision_erasures e WHERE e.org_id=d.org_id AND e.decision_id=d.id)
+		)`, keys, orgs)
+	if err != nil {
+		w.failEntries(ctx, entries, err.Error())
+		return
+	}
+	active, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+	if err != nil {
+		w.failEntries(ctx, entries, err.Error())
+		return
+	}
+	wanted := make(map[int64]bool, len(active))
+	for _, id := range active {
+		wanted[id] = true
+	}
+	var ids []uuid.UUID
+	var pending, obsolete []outboxEntry
+	for _, e := range entries {
+		if wanted[e.ID] {
+			pending = append(pending, e)
+			ids = append(ids, e.DecisionID)
+		} else {
+			obsolete = append(obsolete, e)
+		}
+	}
+	if len(obsolete) > 0 {
+		w.succeedEntries(ctx, obsolete)
+	}
+	if len(pending) == 0 {
+		return
+	}
+	entries = pending
 
 	if err := w.index.DeleteByIDs(ctx, ids); err != nil {
 		w.logger.Error("search outbox: qdrant delete", "error", err, "count", len(ids))

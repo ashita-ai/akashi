@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // mockServer creates an httptest server that mimics the Akashi API.
@@ -147,6 +149,7 @@ func TestTraceRecordsDecision(t *testing.T) {
 		Outcome:      "chose GPT-4",
 		Confidence:   0.9,
 		Reasoning:    &reasoning,
+		Bindings:     []TraceBinding{{Parameter: "summary.model", Value: "gpt-4"}},
 	})
 	if err != nil {
 		t.Fatalf("Trace failed: %v", err)
@@ -169,6 +172,8 @@ func TestTraceRecordsDecision(t *testing.T) {
 		t.Errorf("expected decision_type 'model_selection', got %q", receivedBody.Decision.DecisionType)
 	}
 
+	assert.Equal(t, []TraceBinding{{Parameter: "summary.model", Value: "gpt-4"}}, receivedBody.Decision.Bindings)
+
 	// Verify User-Agent header.
 	if got := receivedHeaders.Get("User-Agent"); got != "akashi-go/0.2.0" {
 		t.Errorf("expected User-Agent 'akashi-go/0.2.0', got %q", got)
@@ -182,6 +187,30 @@ func TestTraceRecordsDecision(t *testing.T) {
 	if _, err := uuid.Parse(sessionStr); err != nil {
 		t.Errorf("X-Akashi-Session %q is not a valid UUID: %v", sessionStr, err)
 	}
+}
+
+func TestConflictCascadeOptOut(t *testing.T) {
+	disable := false
+	for _, req := range []any{
+		ConflictStatusUpdate{Status: "resolved", Cascade: &disable},
+		AdjudicateConflictRequest{Outcome: "approved", Cascade: &disable},
+	} {
+		raw, err := json.Marshal(req)
+		require.NoError(t, err)
+		assert.Contains(t, string(raw), `"cascade":false`)
+	}
+	raw, err := json.Marshal(ConflictStatusUpdate{Status: "resolved"})
+	require.NoError(t, err)
+	assert.NotContains(t, string(raw), "cascade")
+}
+
+func TestBuildTraceBodyDoesNotMutateCallerContext(t *testing.T) {
+	shared := map[string]any{"model": "gpt-4o"}
+	body := buildTraceBody("agent", TraceRequest{Context: shared})
+	assert.NotContains(t, shared, "project")
+	// Exercise isolation even when running outside a Git checkout.
+	body.Context["project"] = "other"
+	assert.Equal(t, map[string]any{"model": "gpt-4o"}, shared)
 }
 
 func TestTraceWithContext(t *testing.T) {
@@ -2054,9 +2083,9 @@ func TestConflictEval(t *testing.T) {
 							"expected_relationship": "contradiction",
 							"actual_relationship":   "contradiction",
 							"correct":               true,
-							"conflict_expected":      true,
-							"conflict_actual":        true,
-							"explanation":            "matched",
+							"conflict_expected":     true,
+							"conflict_actual":       true,
+							"explanation":           "matched",
 						},
 					},
 				},
@@ -2229,6 +2258,9 @@ func TestScorerEval(t *testing.T) {
 					"true_positives":  17,
 					"false_positives": 3,
 					"total_labeled":   20,
+					"by_scoring_method": map[string]any{"llm": map[string]any{
+						"precision": 0.85, "true_positives": 17, "false_positives": 3, "total_labeled": 20,
+					}},
 				},
 			})
 		},
@@ -2240,6 +2272,7 @@ func TestScorerEval(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ScorerEval failed: %v", err)
 	}
+	assert.Equal(t, ScorerMetrics{Precision: 0.85, TruePositives: 17, FalsePositives: 3, TotalLabeled: 20}, resp.ByScoringMethod["llm"])
 	if resp.Precision != 0.85 {
 		t.Errorf("expected precision 0.85, got %f", resp.Precision)
 	}
@@ -2409,5 +2442,77 @@ func TestSubscribeHandlesServerError(t *testing.T) {
 	}
 	if apiErr.StatusCode != http.StatusForbidden {
 		t.Errorf("expected status 403, got %d", apiErr.StatusCode)
+	}
+}
+
+func TestRetentionPolicyAndHolds(t *testing.T) {
+	from := time.Date(2025, 6, 1, 0, 0, 0, 0, time.UTC)
+	to := from.Add(24 * time.Hour)
+	hold := map[string]any{
+		"id": uuid.New(), "org_id": uuid.New(), "reason": "audit", "from": from, "to": to,
+		"created_at": from, "created_by": "admin",
+	}
+	srv := mockServer(t, map[string]http.HandlerFunc{
+		"GET /v1/retention": func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(w, http.StatusOK, map[string]any{"data": map[string]any{
+				"retention_days": nil, "retention_exclude_types": []string{},
+				"last_run": nil, "last_run_deleted": nil, "next_run": nil, "holds": []any{},
+			}})
+		},
+		"POST /v1/retention/hold": func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(w, http.StatusCreated, map[string]any{"data": hold})
+		},
+		"PUT /v1/retention": func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(w, http.StatusOK, map[string]any{"data": map[string]any{
+				"retention_days": 90, "retention_exclude_types": []string{}, "holds": []any{hold},
+			}})
+		},
+	})
+	defer srv.Close()
+	client := newTestClient(t, srv.URL)
+	ctx := context.Background()
+	policy, err := client.GetRetention(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, []RetentionHold{}, policy.Holds)
+	assert.Nil(t, policy.LastRun)
+	created, err := client.CreateHold(ctx, CreateHoldRequest{Reason: "audit", From: from, To: to})
+	require.NoError(t, err)
+	assert.Equal(t, from, created.HoldFrom)
+	assert.Equal(t, to, created.HoldTo)
+	updated, err := client.SetRetention(ctx, SetRetentionRequest{RetentionDays: 90})
+	require.NoError(t, err)
+	assert.Equal(t, []RetentionHold{*created}, updated.Holds)
+}
+
+func TestPurgeDecisionsCountBranches(t *testing.T) {
+	for _, dryRun := range []bool{true, false} {
+		field := "deleted"
+		if dryRun {
+			field = "would_delete"
+		}
+		t.Run(field, func(t *testing.T) {
+			before := time.Date(2025, 6, 1, 0, 0, 0, 0, time.UTC)
+			data := map[string]any{"dry_run": dryRun, field: map[string]int{
+				"decisions": 1, "alternatives": 2, "evidence": 3,
+				"claims": 4, "assessments": 5, "events": 6,
+			}}
+			srv := mockServer(t, map[string]http.HandlerFunc{
+				"POST /v1/retention/purge": func(w http.ResponseWriter, r *http.Request) {
+					var body map[string]any
+					assert.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+					assert.Equal(t, dryRun, body["dry_run"])
+					writeJSON(w, http.StatusOK, map[string]any{"data": data})
+				},
+			})
+			defer srv.Close()
+			client := newTestClient(t, srv.URL)
+			got, err := client.PurgeDecisions(context.Background(), PurgeRequest{Before: before, DryRun: dryRun})
+			require.NoError(t, err)
+			want, err := json.Marshal(data)
+			require.NoError(t, err)
+			payload, err := json.Marshal(got)
+			require.NoError(t, err)
+			assert.JSONEq(t, string(want), string(payload))
+		})
 	}
 }

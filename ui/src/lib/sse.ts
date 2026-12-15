@@ -22,6 +22,10 @@ export function useSSE(token: string | null, onAuthError?: () => void) {
 
   useEffect(() => {
     let cancelled = false;
+    // Scope cursors to this authenticated subscription. A server restart
+    // reconnects with the same identity, a new token starts at the live edge.
+    let lastEventId = "";
+    const seen = new Set<string>();
 
     const clearReconnectTimer = () => {
       if (reconnectTimerRef.current !== null) {
@@ -55,7 +59,10 @@ export function useSSE(token: string | null, onAuthError?: () => void) {
 
       try {
         const res = await fetch("/v1/subscribe", {
-          headers: { Authorization: `Bearer ${token}` },
+          headers: {
+            Authorization: `Bearer ${token}`,
+            ...(lastEventId && { "Last-Event-ID": lastEventId }),
+          },
           signal: controller.signal,
         });
 
@@ -80,21 +87,41 @@ export function useSSE(token: string | null, onAuthError?: () => void) {
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
         let buffer = "";
+        let channel = "";
+        let eventId = "";
+        const dataLines: string[] = [];
 
         while (true) {
           const { done, value } = await reader.read();
           if (done || cancelled || controller.signal.aborted) break;
 
           buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split("\n");
+          const lines = buffer.split(/\r?\n/);
           buffer = lines.pop() ?? "";
 
           for (const line of lines) {
-            if (line.startsWith("data:")) {
-              const data = line.slice(5).trim();
-              if (data) {
-                handleSSEEvent(data, queryClient);
+            // The broker encodes the channel in event: and may split one
+            // JSON payload over several data: lines and network chunks.
+            if (line === "") {
+              if (!eventId || !seen.has(eventId) || channel === "akashi_resync") {
+                if (dataLines.length > 0) {
+                  handleSSEEvent(dataLines.join("\n"), queryClient, channel);
+                }
+                if (eventId) {
+                  lastEventId = eventId;
+                  seen.add(eventId);
+                  if (seen.size > 512) seen.delete(seen.values().next().value!);
+                }
               }
+              eventId = "";
+              channel = "";
+              dataLines.length = 0;
+            } else if (line.startsWith("id:")) {
+              eventId = line.slice(3).trim();
+            } else if (line.startsWith("event:")) {
+              channel = line.slice(6).trim();
+            } else if (line.startsWith("data:")) {
+              dataLines.push(line.slice(5).replace(/^ /, ""));
             }
           }
         }
@@ -127,23 +154,36 @@ export function useSSE(token: string | null, onAuthError?: () => void) {
 export function handleSSEEvent(
   data: string,
   queryClient: ReturnType<typeof useQueryClient>,
+  channel = "",
 ) {
   try {
-    const event = JSON.parse(data) as { event: string };
-    // Invalidate only the queries that are most likely to be affected.
-    // Use exact:true where possible to avoid nuking paginated/filtered caches.
-    switch (event.event) {
+    const event = JSON.parse(data) as { event?: string; conflict_id?: string; id?: string };
+    switch (channel || event.event) {
+      case "akashi_resync":
+        queryClient.invalidateQueries();
+        break;
+      case "akashi_decisions":
       case "decision_made":
       case "decision_revised":
+        queryClient.invalidateQueries({ queryKey: ["decisions"] });
+        queryClient.invalidateQueries({ queryKey: ["decision-facets"] });
         queryClient.invalidateQueries({ queryKey: ["dashboard"] });
         queryClient.invalidateQueries({ queryKey: ["analytics"] });
         break;
-      case "conflict_detected":
+      case "akashi_conflicts":
+      case "conflict_reopened":
+      case "conflict_detected": {
+        const conflictId = event.conflict_id ?? event.id;
+        if (conflictId) {
+          queryClient.invalidateQueries({ queryKey: ["conflict-detail", conflictId] });
+        }
         queryClient.invalidateQueries({ queryKey: ["dashboard"] });
         queryClient.invalidateQueries({ queryKey: ["analytics"] });
+        queryClient.invalidateQueries({ queryKey: ["resolution-batches"] });
         queryClient.invalidateQueries({ queryKey: ["conflict-groups"] });
         queryClient.invalidateQueries({ queryKey: ["conflicts"] });
         break;
+      }
       default:
         queryClient.invalidateQueries({ queryKey: ["dashboard"] });
     }

@@ -444,3 +444,16 @@ func TestReScore_PreservesDecisionMetadata(t *testing.T) {
 	assert.Equal(t, "enabled TLS", scored[0].Decision.Outcome)
 	assert.InDelta(t, 0.95, float64(scored[0].Decision.Confidence), 0.001)
 }
+
+func TestCandidateProjectCondition(t *testing.T) {
+	t.Parallel()
+	for _, projects := range [][]string{nil, {}} {
+		assert.Equal(t, "project", candidateProjectCondition(projects).GetIsEmpty().GetKey(),
+			"untagged points have no project key")
+	}
+	own := candidateProjectCondition([]string{"one"}).GetField()
+	assert.Equal(t, "project", own.GetKey())
+	assert.Equal(t, "one", own.GetMatch().GetKeyword())
+	linked := []string{"one", "two"}
+	assert.Equal(t, linked, candidateProjectCondition(linked).GetField().GetMatch().GetKeywords().GetStrings())
+}

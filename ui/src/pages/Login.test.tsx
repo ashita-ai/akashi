@@ -55,6 +55,31 @@ describe("Login", () => {
     });
   });
 
+  it("keeps the sign-in form available when storage fails partway through login", async () => {
+    const user = userEvent.setup();
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({
+      data: { token: "test-token", expires_at: new Date(Date.now() + 60_000).toISOString() },
+    })));
+    const save = localStorage.setItem.bind(localStorage);
+    const stub = vi.spyOn(localStorage, "setItem").mockImplementation((key, value) => {
+      if (key === "akashi_token") throw new Error("Quota exceeded");
+      save(key, value);
+    });
+    try {
+      renderWithProviders(<Login />);
+      await user.type(screen.getByLabelText("Agent ID"), "admin");
+      await user.type(screen.getByLabelText("API Key"), "synthetic");
+      await user.click(screen.getByRole("button", { name: "Sign in" }));
+      expect(await screen.findByRole("alert")).toHaveTextContent("Enable site storage");
+      expect(screen.getByRole("button", { name: "Sign in" })).toBeEnabled();
+      expect(localStorage.getItem("akashi_agent_id")).toBeNull();
+      expect(localStorage.getItem("akashi_expires_at")).toBeNull();
+      expect(localStorage.getItem("akashi_token")).toBeNull();
+    } finally {
+      stub.mockRestore();
+    }
+  });
+
   it("disables button while loading", async () => {
     // Fetch that never resolves to keep loading state.
     vi.stubGlobal(

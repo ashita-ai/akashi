@@ -5,20 +5,21 @@
 
 BINARY := bin/akashi
 GO := go
-GOFLAGS := -race
+# Keep race instrumentation on test commands. GOFLAGS may be exported by
+# the caller and inherited by ordinary builds and their child processes.
+TEST_GOFLAGS := -race
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")
 LDFLAGS := -ldflags "-X main.version=$(VERSION)"
 
 all: fmt lint vet test build
 
-# The local gate, and the ONLY definition of it. Exactly ci.yml's build job
-# minus the test suite: no Docker, no database, no API keys, seconds to run.
+# Local commit gate. Runs without Docker, a database or credentials.
 #
 # AGENTS.md and CONTRIBUTING.md point here instead of restating the list.
 # Three hand-maintained copies is how the documented checklist came to omit
 # check-doc-consistency and the lite build while CI ran both on every push.
 #
-# The equivalent raw commands, in the order CI runs them, kept copy-pasteable:
+# The corresponding checks in .github/workflows/ci.yml:
 #   go mod tidy && git diff --exit-code go.mod go.sum
 #   python3 scripts/check_doc_config_consistency.py
 #   atlas migrate validate --dir file://migrations
@@ -29,10 +30,8 @@ all: fmt lint vet test build
 preflight: tidy check-doc-consistency migrate-validate build build-local lint vet
 	@echo "preflight passed"
 
-# Run the full CI pipeline locally (mirrors .github/workflows/ci.yml).
-# A strict superset of preflight, so the two cannot drift apart.
-# Deliberately NOT included, because they need Node or a live service:
-# build-with-ui, the three SDK test suites, and the coverage gate.
+# Local Go checks. See .github/workflows/ci.yml for additional jobs such as
+# browser tests, the SDK suites, coverage and release packaging.
 ci: preflight security test
 	@echo "CI passed"
 
@@ -58,17 +57,17 @@ dev-ui:
 	cd ui && npm run dev
 
 test: ## Run all tests (unit + integration)
-	$(GO) test $(GOFLAGS) -tags integration ./... -v
+	$(GO) test $(TEST_GOFLAGS) -tags integration ./... -v
 
 test-unit: ## Run unit tests only (no containers, fast)
-	$(GO) test $(GOFLAGS) ./... -v
+	$(GO) test $(TEST_GOFLAGS) ./... -v
 
 test-integration: ## Run integration tests only (requires Docker)
-	$(GO) test $(GOFLAGS) -tags integration -run 'Test' ./internal/storage/ ./internal/server/ ./internal/authz/ ./internal/conflicts/ ./internal/mcp/ ./internal/service/... ./internal/search/ -v
+	$(GO) test $(TEST_GOFLAGS) -tags integration -run 'Test' ./internal/storage/ ./internal/server/ ./internal/authz/ ./internal/conflicts/ ./internal/mcp/ ./internal/service/... ./internal/search/ -v
 
-coverage: ## Run all tests with coverage and enforce 50% threshold
-	$(GO) test $(GOFLAGS) -tags integration -coverprofile=coverage.out ./...
-	bash scripts/check_coverage.sh coverage.out 50
+coverage: ## Run all tests with coverage and enforce the repository threshold
+	$(GO) test $(TEST_GOFLAGS) -tags integration -coverpkg=./... -coverprofile=coverage.out ./...
+	bash scripts/check_coverage.sh coverage.out
 
 # NOTE: CI uses golangci-lint v2.11.0. Install locally with:
 #   go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.11.0
@@ -165,5 +164,5 @@ clean-hooks: ## Remove orphaned hook scripts from ~/.claude/hooks/
 		fi; \
 	done
 
-install-hooks: clean-hooks ## Install IDE hooks for Claude Code and Cursor
+install-hooks: ## Install Claude hooks and check the project's Cursor setup
 	@bash scripts/install-ide-hooks.sh

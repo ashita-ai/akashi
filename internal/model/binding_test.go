@@ -338,3 +338,22 @@ func TestMergeAndDeduplicateBindings(t *testing.T) {
 		assert.Contains(t, err.Error(), "exceeds the limit")
 	})
 }
+
+func TestBindingComparisonValueKey(t *testing.T) {
+	for _, tc := range []struct{ value, stored, compared string }{
+		{" -1 ", "1", "-1"}, {"1", "1", "1"}, {"-5", "5", "-5"},
+		{".5", "5", ".5"}, {"-.5", "5", "-.5"}, {"-.25%", "25%", "-.25%"},
+		{"-1s", "1s", "-1s"}, {"-1 S", "1.s", "-1.s"}, {"1.0", "1.0", "1.0"},
+		{".NET", "net", "net"}, {"PostgreSQL Only", "postgresql.only", "postgresql.only"},
+		{"postgresql-only", "postgresql.only", "postgresql.only"},
+	} {
+		t.Run(tc.value, func(t *testing.T) {
+			b := Binding{Parameter: "setting", Value: tc.value}
+			require.NoError(t, b.Canonicalize())
+			assert.Equal(t, tc.stored, b.ValueKey)
+			assert.Equal(t, tc.compared, b.ComparisonValueKey())
+			b.ValueKey = b.ComparisonValueKey()
+			assert.Equal(t, tc.compared, b.ComparisonValueKey())
+		})
+	}
+}

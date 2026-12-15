@@ -4,6 +4,8 @@ import (
 	"math"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestEnvIntValid(t *testing.T) {
@@ -804,6 +806,17 @@ func TestLoad_InvalidDurationEnvVar(t *testing.T) {
 	}
 	if !contains(err.Error(), "AKASHI_READ_TIMEOUT") {
 		t.Fatalf("error should mention the variable, got: %s", err.Error())
+	}
+}
+
+func TestLoadUnvalidated_RejectsNonFiniteConflictThreshold(t *testing.T) {
+	const key = "AKASHI_CONFLICT_SUPPRESSION_SAMPLE_RATE"
+	for _, value := range []string{"NaN", "+Inf", "-Inf"} {
+		t.Run(value, func(t *testing.T) {
+			t.Setenv(key, value)
+			_, err := LoadUnvalidated()
+			require.ErrorContains(t, err, key)
+		})
 	}
 }
 
@@ -1620,5 +1633,29 @@ func TestLoad_ConflictBindingExtraction_InvalidBool(t *testing.T) {
 	}
 	if !contains(err.Error(), "AKASHI_CONFLICT_BINDING_EXTRACTION") {
 		t.Fatalf("error should mention AKASHI_CONFLICT_BINDING_EXTRACTION, got: %s", err.Error())
+	}
+}
+
+func TestOllamaJudgeSettings(t *testing.T) {
+	t.Setenv("AKASHI_CONFLICT_OLLAMA_TIMEOUT", "")
+	t.Setenv("AKASHI_CONFLICT_OLLAMA_NO_THINK", "")
+	t.Setenv("AKASHI_CONFLICT_OLLAMA_STRUCTURED", "")
+	cfg, err := LoadUnvalidated()
+	require.NoError(t, err)
+	require.Equal(t, 90*time.Second, cfg.ConflictOllamaTimeout)
+	require.False(t, cfg.ConflictOllamaNoThink)
+	require.False(t, cfg.ConflictOllamaStructured)
+	t.Setenv("AKASHI_CONFLICT_OLLAMA_TIMEOUT", "120s")
+	t.Setenv("AKASHI_CONFLICT_OLLAMA_NO_THINK", "true")
+	t.Setenv("AKASHI_CONFLICT_OLLAMA_STRUCTURED", "true")
+	cfg, err = LoadUnvalidated()
+	require.NoError(t, err)
+	require.Equal(t, 2*time.Minute, cfg.ConflictOllamaTimeout)
+	require.True(t, cfg.ConflictOllamaNoThink)
+	require.True(t, cfg.ConflictOllamaStructured)
+	for _, bad := range []string{"-1s", "0", "invalid"} {
+		t.Setenv("AKASHI_CONFLICT_OLLAMA_TIMEOUT", bad)
+		_, err = LoadUnvalidated()
+		require.ErrorContains(t, err, "AKASHI_CONFLICT_OLLAMA_TIMEOUT")
 	}
 }

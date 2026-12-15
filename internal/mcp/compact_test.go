@@ -335,9 +335,9 @@ func TestBuildConsensusNote(t *testing.T) {
 			want:   `Decision B (chose Memcached) has 2 corroborating decision(s). Decision A (chose Redis) has 0.`,
 		},
 		{
-			name:   "missing IDs default to zero",
+			name:   "missing side has unknown support",
 			counts: map[[16]byte]int{[16]byte(idA): 3},
-			want:   `Decision A (chose Redis) has 3 corroborating decision(s). Decision B (chose Memcached) has 0.`,
+			want:   "",
 		},
 		{
 			name:   "empty map returns empty",

@@ -4,6 +4,7 @@ package storage_test
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/google/uuid"
@@ -289,4 +290,93 @@ func TestBindingConflict_CarriesDisputedQuestion(t *testing.T) {
 		}
 	}
 	t.Fatal("binding conflict not found")
+}
+
+func TestBindingLookupRequiresActiveSource(t *testing.T) {
+	ctx := t.Context()
+	param := "scoped." + uuid.NewString()
+	bindingDecision(t, ctx, "same-org", "old", nil, []model.Binding{bind(param, "old")})
+	source := bindingDecision(t, ctx, "source", "new", nil, []model.Binding{bind(param, "new")})
+	require.NoError(t, testDB.RetractDecision(ctx, uuid.Nil, source.ID, "retired", "reviewer", nil))
+	for _, id := range []uuid.UUID{uuid.New(), source.ID} {
+		got, err := testDB.FindConflictingBindings(ctx, id, uuid.Nil, source.Bindings)
+		require.NoError(t, err)
+		require.Empty(t, got, "a missing or retired source is not a null-project decision")
+	}
+}
+
+func TestBindingLookupKeepsWholePairs(t *testing.T) {
+	ctx := t.Context()
+	project := "binding-cap-" + uuid.NewString()
+	var mine, other []model.Binding
+	for i := range model.MaxBindingsPerDecision {
+		param := fmt.Sprintf("database.parameter.%d", i)
+		mine = append(mine, bind(param, "a"))
+		other = append(other, bind(param, "b"))
+	}
+	source := bindingDecision(t, ctx, "planner", "original", &project, mine)
+	// Seven complete matches exceed the old 100-row cap even though the
+	// number of distinct conflicting decisions is small.
+	for range 7 {
+		bindingDecision(t, ctx, "other", "opposite", &project, other)
+	}
+	got, err := testDB.FindConflictingBindings(ctx, source.ID, uuid.Nil, source.Bindings)
+	require.NoError(t, err)
+	counts := map[uuid.UUID]int{}
+	for _, match := range got {
+		counts[match.OtherDecisionID]++
+	}
+	require.Len(t, counts, 7)
+	for _, n := range counts {
+		require.Equal(t, model.MaxBindingsPerDecision, n)
+	}
+	again, err := testDB.FindConflictingBindings(ctx, source.ID, uuid.Nil, source.Bindings)
+	require.NoError(t, err)
+	require.Equal(t, got, again)
+}
+
+func TestCreateBindingsBatchRejectsWrongTenantAndErasure(t *testing.T) {
+	ctx := t.Context()
+	owner := bindingDecision(t, ctx, "planner", "source", nil, nil)
+	otherOrg := uuid.New()
+	_, err := testDB.Pool().Exec(ctx, "INSERT INTO organizations(id,name,slug) VALUES($1,$2,$2)", otherOrg, otherOrg.String())
+	require.NoError(t, err)
+	bs, err := model.CanonicalizeBindings([]model.Binding{bind("cache.ttl", "5s")})
+	require.NoError(t, err)
+	bs[0].DecisionID = owner.ID
+	bs[0].OrgID = otherOrg
+	require.ErrorIs(t, testDB.CreateBindingsBatch(ctx, bs), storage.ErrNotFound)
+	_, err = testDB.EraseDecision(ctx, uuid.Nil, owner.ID, "test", "reviewer", nil)
+	require.NoError(t, err)
+	bs[0].OrgID = uuid.Nil
+	require.ErrorIs(t, testDB.CreateBindingsBatch(ctx, bs), storage.ErrNotFound)
+}
+
+func TestFindConflictingBindingsNumericPrefixes(t *testing.T) {
+	ctx := t.Context()
+	project := "binding-sign-" + uuid.NewString()
+	a := bindingDecision(t, ctx, "planner", "first", &project, []model.Binding{
+		bind("offset", "-1"), bind("scale", ".5"), bind("rate", "-.5"),
+		bind("limit", "-1 S"), bind("driver", "PostgreSQL Only"), bind("runtime", ".NET"),
+	})
+	b := bindingDecision(t, ctx, "reviewer", "second", &project, []model.Binding{
+		bind("offset", "1"), bind("scale", "5"), bind("rate", "-5"),
+		bind("limit", "-1-s"), bind("driver", "postgresql-only"), bind("runtime", "net"),
+	})
+	for _, d := range []model.Decision{a, b} {
+		stored, err := testDB.GetBindingsByDecision(ctx, d.ID, d.OrgID)
+		require.NoError(t, err)
+		for _, row := range stored {
+			if row.Parameter == "offset" {
+				require.Equal(t, "1", row.ValueKey, "the persisted key is unchanged")
+			}
+		}
+		got, err := testDB.FindConflictingBindings(ctx, d.ID, d.OrgID, stored)
+		require.NoError(t, err)
+		var keys []string
+		for _, item := range got {
+			keys = append(keys, item.Parameter)
+		}
+		require.ElementsMatch(t, []string{"offset", "scale", "rate"}, keys)
+	}
 }

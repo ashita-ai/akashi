@@ -167,6 +167,9 @@ func (db *DB) SearchDecisionsByText(ctx context.Context, orgID uuid.UUID, query 
 	// On FTS failure (e.g. websearch_to_tsquery parse error from malformed query),
 	// fall back to ILIKE instead of returning 500.
 	results, err := db.searchByFTS(ctx, orgID, query, filters, limit)
+	if filters.FullTextOnly {
+		return results, err
+	}
 	if err != nil {
 		db.logger.Warn("storage: FTS search failed, falling back to ILIKE",
 			"org_id", orgID,
@@ -228,7 +231,7 @@ func (db *DB) searchByFTS(ctx context.Context, orgID uuid.UUID, query string, fi
 		 LIMIT $%d`, qp, where, limitIdx,
 	)
 
-	return db.execSearchQuery(ctx, sql, args)
+	return db.execSearchQuery(ctx, sql, args, true)
 }
 
 // searchByILIKE uses OR-any-term ILIKE matching as a fallback when FTS returns nothing.
@@ -272,11 +275,11 @@ func (db *DB) searchByILIKE(ctx context.Context, orgID uuid.UUID, query string, 
 		 LIMIT $%d`, where, limitIdx,
 	)
 
-	return db.execSearchQuery(ctx, sql, args)
+	return db.execSearchQuery(ctx, sql, args, false)
 }
 
 // execSearchQuery runs a search SQL and scans results into SearchResult structs.
-func (db *DB) execSearchQuery(ctx context.Context, sql string, args []any) ([]model.SearchResult, error) {
+func (db *DB) execSearchQuery(ctx context.Context, sql string, args []any, fullTextMatch bool) ([]model.SearchResult, error) {
 	rows, err := db.pool.Query(ctx, sql, args...)
 	if err != nil {
 		return nil, fmt.Errorf("storage: text search decisions: %w", err)
@@ -298,7 +301,7 @@ func (db *DB) execSearchQuery(ctx context.Context, sql string, args []any) ([]mo
 		); err != nil {
 			return nil, fmt.Errorf("storage: scan text search result: %w", err)
 		}
-		results = append(results, model.SearchResult{Decision: d, SimilarityScore: relevance})
+		results = append(results, model.SearchResult{Decision: d, SimilarityScore: relevance, FullTextMatch: fullTextMatch})
 	}
 	return results, rows.Err()
 }

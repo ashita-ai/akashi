@@ -31,6 +31,18 @@ func validatorSideDecision(side string, d, cand model.Decision) (superseding, su
 	}
 }
 
+// sameTicketDirection uses recorded order only for the structural hint.
+// Tied timestamps give no direction. Input order can flip on a rescore.
+func sameTicketDirection(d, cand model.Decision) (superseding, superseded model.Decision, ok bool) {
+	if d.ValidFrom.Equal(cand.ValidFrom) {
+		return model.Decision{}, model.Decision{}, false
+	}
+	if cand.ValidFrom.After(d.ValidFrom) {
+		return cand, d, true
+	}
+	return d, cand, true
+}
+
 // recordSupersedesSuggestion writes the detector-inferred supersedes link for a
 // suppressed same-agent same-ticket pair so akashi_check can surface it on the
 // agent's next call (PR-2 of #708, see issue #710).
@@ -40,11 +52,11 @@ func validatorSideDecision(side string, d, cand model.Decision) (superseding, su
 // reason string says so explicitly. Do not borrow the LLM path's language here
 // — the attribution has to stay honest about what produced it.
 func (s *Scorer) recordSupersedesSuggestion(ctx context.Context, d, cand model.Decision, topicSim float64, ticket string) {
-	superseding, superseded := d, cand
-	if cand.ValidFrom.After(d.ValidFrom) {
-		superseding, superseded = cand, d
+	superseding, superseded, ok := sameTicketDirection(d, cand)
+	if !ok {
+		return
 	}
-	s.insertSupersedesSuggestion(ctx, superseding, superseded, topicSim,
+	_ = s.insertSupersedesSuggestion(ctx, superseding, superseded, topicSim,
 		supersedesSourceSameTicket,
 		fmt.Sprintf("same agent %q, same ticket %q; direction from recorded order (no validator verdict on this path)",
 			d.AgentID, ticket))
@@ -66,7 +78,7 @@ func (s *Scorer) recordSupersedesSuggestion(ctx context.Context, d, cand model.D
 // disagree, that is signal about the trace, not an error to resolve in favour
 // of the clock: the row is written with the judge's direction under a distinct
 // suggested_by so the two populations stay separable.
-func (s *Scorer) recordSupersedesSuggestionFromValidator(ctx context.Context, d, cand model.Decision, topicSim float64, result ValidationResult) {
+func (s *Scorer) recordSupersedesSuggestionFromValidator(ctx context.Context, d, cand model.Decision, topicSim float64, result ValidationResult) error {
 	superseding, superseded, ok := validatorSideDecision(result.SupersedingSide, d, cand)
 	if !ok {
 		// ParseValidatorResponse guarantees a supersession verdict carries a
@@ -88,7 +100,7 @@ func (s *Scorer) recordSupersedesSuggestionFromValidator(ctx context.Context, d,
 			"decision_a", d.ID, "decision_b", cand.ID,
 			"side", result.SupersedingSide,
 			"validator", s.validatorLabel)
-		return
+		return nil
 	}
 
 	// The judge quoted replacement language when it could; its one-sentence
@@ -121,7 +133,7 @@ func (s *Scorer) recordSupersedesSuggestionFromValidator(ctx context.Context, d,
 			"validator", s.validatorLabel)
 	}
 
-	s.insertSupersedesSuggestion(ctx, superseding, superseded, topicSim, suggestedBy, reason)
+	return s.insertSupersedesSuggestion(ctx, superseding, superseded, topicSim, suggestedBy, reason)
 }
 
 // insertSupersedesSuggestion is the shared core behind the supersedes-suggestion
@@ -129,11 +141,9 @@ func (s *Scorer) recordSupersedesSuggestionFromValidator(ctx context.Context, d,
 // — because the two callers derive it from different evidence (the judge's
 // REPLACES line vs recorded order on a path with no judge). It clamps topicSim
 // into the [0,1] confidence contract (cosine similarity is mathematically in
-// [-1,1] but the API bounds confidence to [0,1]) and writes fire-and-forget: a
-// write failure is logged at warn and never blocks scoring, because the pair has
-// already been filtered or redirected away from the open queue by the time this
-// runs.
-func (s *Scorer) insertSupersedesSuggestion(ctx context.Context, superseding, superseded model.Decision, topicSim float64, suggestedBy, reason string) {
+// [-1,1] but the API bounds confidence to [0,1]) and logs write errors.
+// A structural hint is best effort. A paid verdict must be durably retried.
+func (s *Scorer) insertSupersedesSuggestion(ctx context.Context, superseding, superseded model.Decision, topicSim float64, suggestedBy, reason string) error {
 	switch {
 	case topicSim < 0:
 		topicSim = 0
@@ -153,7 +163,7 @@ func (s *Scorer) insertSupersedesSuggestion(ctx context.Context, superseding, su
 		s.logger.Warn("conflict scorer: insert supersedes suggestion failed",
 			"superseding_id", superseding.ID, "superseded_id", superseded.ID,
 			"suggested_by", suggestedBy, "error", err)
-		return
+		return err
 	}
 	if inverseExists {
 		// The opposite direction is already recorded for this pair. Since the
@@ -167,4 +177,5 @@ func (s *Scorer) insertSupersedesSuggestion(ctx context.Context, superseding, su
 			"superseding_id", superseding.ID, "superseded_id", superseded.ID,
 			"suggested_by", suggestedBy)
 	}
+	return nil
 }

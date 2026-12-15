@@ -39,6 +39,14 @@ func (db *DB) CreateTraceAndAdjudicateConflictTx(ctx context.Context, traceParam
 	var run model.AgentRun
 	var d model.Decision
 	supersedesIDs := uniqueUUIDs(conflictParams.SupersedesIDs)
+	// The undo batch records both originals for replacement and none for
+	// synthesis. Never commit a different set through a direct storage call.
+	if r := conflictParams.Review; r != nil {
+		if r.Replace && (len(supersedesIDs) != 2 || len(conflictParams.SupersedesIDs) != 2) ||
+			!r.Replace && (len(conflictParams.SupersedesIDs) != 0 || traceParams.Decision.SupersedesID != nil) {
+			return model.AgentRun{}, model.Decision{}, ErrSupersededDecisionNotInConflict
+		}
+	}
 	if len(supersedesIDs) > 0 {
 		if traceParams.Decision.SupersedesID == nil {
 			primary := supersedesIDs[0]
@@ -48,6 +56,14 @@ func (db *DB) CreateTraceAndAdjudicateConflictTx(ctx context.Context, traceParam
 		}
 	}
 	err := db.WithTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		plan, err := beginReview(ctx, tx, traceParams.OrgID, conflictParams.ConflictID, conflictParams.WinningDecisionID, conflictParams.Review)
+		if err != nil {
+			return err
+		}
+		if plan != nil {
+			plan.annotate(&conflictParams.Audit)
+			plan.applySynthesisProject(&traceParams)
+		}
 		if len(supersedesIDs) > 0 {
 			if err := validateAdjudicationSupersedes(ctx, tx, traceParams.OrgID, conflictParams.ConflictID, supersedesIDs); err != nil {
 				return err
@@ -105,6 +121,37 @@ func (db *DB) CreateTraceAndAdjudicateConflictTx(ctx context.Context, traceParam
 					return err
 				}
 			}
+		}
+		// Supersession also closes open conflicts that reference either
+		// original. Verify the exact rows changed in this transaction, even
+		// when callers use the legacy path without a review preview.
+		if conflictParams.Granted != nil || plan != nil && plan.review.Replace {
+			var expected []uuid.UUID
+			if plan != nil {
+				expected = plan.ids()
+			}
+			var unauthorized, unexpected bool
+			err := tx.QueryRow(ctx, `
+				SELECT coalesce(bool_or(da.id IS NULL OR db.id IS NULL OR
+					($3::text[] IS NOT NULL AND NOT (da.agent_id=ANY($3) AND db.agent_id=ANY($3)))),false),
+					coalesce(bool_or($4::uuid[] IS NOT NULL AND NOT sc.id=ANY($4)),false)
+				FROM scored_conflicts sc
+				LEFT JOIN decisions da ON da.id=sc.decision_a_id AND da.org_id=sc.org_id
+				LEFT JOIN decisions db ON db.id=sc.decision_b_id AND db.org_id=sc.org_id
+				WHERE sc.org_id=$1 AND sc.resolution_decision_id=$2 AND sc.resolved_at=now()`,
+				traceParams.OrgID, d.ID, grantedAgentIDs(conflictParams.Granted), expected).Scan(&unauthorized, &unexpected)
+			if err != nil {
+				return err
+			}
+			if unauthorized {
+				return ErrReviewAccess
+			}
+			if unexpected {
+				return ErrReviewChanged
+			}
+		}
+		if plan != nil {
+			return plan.finish(ctx, tx, conflictParams.ResolvedBy, "resolved", &d.ID)
 		}
 		return nil
 	})
@@ -411,59 +458,8 @@ func (db *DB) createTraceInTx(ctx context.Context, tx pgx.Tx, params CreateTrace
 		if err := insertDecisionSupersedesRowsTx(ctx, tx, params.OrgID, d.ID, []uuid.UUID{*d.SupersedesID}, d.SupersedesID, "supersedes"); err != nil {
 			return model.AgentRun{}, model.Decision{}, err
 		}
-		tag, err := tx.Exec(ctx,
-			`UPDATE decisions SET valid_to = $1 WHERE id = $2 AND org_id = $3 AND valid_to IS NULL`,
-			now, *d.SupersedesID, params.OrgID,
-		)
-		if err != nil {
-			return model.AgentRun{}, model.Decision{}, fmt.Errorf("storage: invalidate superseded decision: %w", err)
-		}
-		if tag.RowsAffected() == 0 {
-			return model.AgentRun{}, model.Decision{}, fmt.Errorf("storage: superseded decision %s not found (or already superseded): %w", *d.SupersedesID, ErrNotFound)
-		}
-		// Queue search index deletion for the superseded decision.
-		if err := queueSearchOutbox(ctx, tx, *d.SupersedesID, params.OrgID, "delete"); err != nil {
-			return model.AgentRun{}, model.Decision{}, fmt.Errorf("storage: queue search outbox delete for superseded: %w", err)
-		}
-		// Auto-resolve open conflicts involving the superseded decision.
-		if _, err := AutoResolveSupersededConflictsTx(ctx, tx, params.OrgID, *d.SupersedesID, d.ID); err != nil {
-			return model.AgentRun{}, model.Decision{}, fmt.Errorf("storage: auto-resolve superseded conflicts in trace: %w", err)
-		}
-		// Emit DecisionSuperseded event into the event stream (matching the
-		// retraction pattern) so SSE consumers and event queries see it.
-		var supersessionSeqNum int64
-		if err := tx.QueryRow(ctx, `SELECT nextval('event_sequence_num_seq')`).Scan(&supersessionSeqNum); err != nil {
-			return model.AgentRun{}, model.Decision{}, fmt.Errorf("storage: reserve sequence num for supersession event: %w", err)
-		}
-		if _, err := tx.Exec(ctx,
-			`INSERT INTO agent_events (id, run_id, org_id, event_type, sequence_num, occurred_at, agent_id, payload, created_at)
-			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-			uuid.New(), run.ID, params.OrgID, string(model.EventDecisionSuperseded), supersessionSeqNum,
-			now, params.AgentID, map[string]any{
-				"superseded_decision_id": d.SupersedesID.String(),
-				"new_decision_id":        d.ID.String(),
-			}, now,
-		); err != nil {
-			return model.AgentRun{}, model.Decision{}, fmt.Errorf("storage: insert supersession event: %w", err)
-		}
-		// Record supersession in the mutation audit log so the paper trail
-		// captures who replaced what, atomically with the invalidation.
-		if err := InsertMutationAuditTx(ctx, tx, MutationAuditEntry{
-			OrgID:        params.OrgID,
-			ActorAgentID: params.AgentID,
-			ActorRole:    "agent",
-			Operation:    "supersede_decision",
-			ResourceType: "decision",
-			ResourceID:   d.SupersedesID.String(),
-			BeforeData:   map[string]any{"valid_to": nil},
-			AfterData: map[string]any{
-				"valid_to":        now,
-				"superseded_by":   d.ID,
-				"new_decision_id": d.ID,
-				"superseded_id":   *d.SupersedesID,
-			},
-		}); err != nil {
-			return model.AgentRun{}, model.Decision{}, fmt.Errorf("storage: audit supersession in trace tx: %w", err)
+		if err := invalidateSupersededDecisionInTraceTx(ctx, tx, run.ID, params.OrgID, params.AgentID, *d.SupersedesID, d.ID, now); err != nil {
+			return model.AgentRun{}, model.Decision{}, err
 		}
 	}
 

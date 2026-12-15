@@ -19,6 +19,7 @@ import (
 
 	"github.com/ashita-ai/akashi/internal/auth"
 	"github.com/ashita-ai/akashi/internal/authz"
+	"github.com/ashita-ai/akashi/internal/compact"
 	"github.com/ashita-ai/akashi/internal/ctxutil"
 	"github.com/ashita-ai/akashi/internal/model"
 	"github.com/ashita-ai/akashi/internal/projectsuggest"
@@ -622,6 +623,12 @@ func (s *Server) handleCheck(ctx context.Context, request mcplib.CallToolRequest
 		return errorResult("authentication required"), nil
 	}
 
+	// Even a failed lookup invalidates a previous recommendation.
+	offeredHint := false
+	if session := mcpserver.ClientSessionFromContext(ctx); session != nil && session.SessionID() != "" {
+		defer func() { s.checkCache.Store(session.SessionID(), offeredHint) }()
+	}
+
 	// Notify the IDE hook gate that this agent called akashi_check.
 	if s.onCheck != nil {
 		s.onCheck(claims.AgentID)
@@ -633,7 +640,13 @@ func (s *Server) handleCheck(ctx context.Context, request mcplib.CallToolRequest
 	agentID := request.GetString("agent_id", "")
 	limit := request.GetInt("limit", 5)
 
+	granted, err := authz.LoadGrantedSet(ctx, s.db, claims, s.grantCache)
+	if err != nil {
+		return errorResult(fmt.Sprintf("authorization check failed: %v", err)), nil
+	}
+
 	checkInput := decisions.CheckInput{
+		Granted:      granted,
 		DecisionType: decisionType,
 		Query:        query,
 		AgentID:      agentID,
@@ -648,146 +661,20 @@ func (s *Server) handleCheck(ctx context.Context, request mcplib.CallToolRequest
 		return errorResult(fmt.Sprintf("check failed: %v", err)), nil
 	}
 
-	// Apply access filtering (same as HTTP handlers).
-	if claims != nil {
-		resp.Decisions, err = authz.FilterDecisions(ctx, s.db, claims, resp.Decisions, s.grantCache)
-		if err != nil {
-			return errorResult(fmt.Sprintf("authorization check failed: %v", err)), nil
-		}
-		resp.Conflicts, err = authz.FilterConflicts(ctx, s.db, claims, resp.Conflicts, s.grantCache)
-		if err != nil {
-			return errorResult(fmt.Sprintf("authorization check failed: %v", err)), nil
-		}
-		resp.HasPrecedent = len(resp.Decisions) > 0
-	}
+	authz.FilterCheckResponse(ctx, s.db, orgID, &resp, granted)
 
-	// Populate consensus scores, outcome signals, and assessment summaries for decisions.
-	if len(resp.Decisions) > 0 {
-		ids := make([]uuid.UUID, len(resp.Decisions))
-		for i := range resp.Decisions {
-			ids[i] = resp.Decisions[i].ID
-		}
-		if consensusMap, cErr := s.decisionSvc.ConsensusScoresBatch(ctx, ids, orgID); cErr == nil {
-			for i := range resp.Decisions {
-				if scores, ok := consensusMap[resp.Decisions[i].ID]; ok {
-					resp.Decisions[i].AgreementCount = scores[0]
-					resp.Decisions[i].ConflictCount = scores[1]
-				}
-			}
-		}
-		if signalsMap, sErr := s.db.GetDecisionOutcomeSignalsBatch(ctx, ids, orgID); sErr == nil {
-			for i := range resp.Decisions {
-				if sig, ok := signalsMap[resp.Decisions[i].ID]; ok {
-					resp.Decisions[i].SupersessionVelocityHours = sig.SupersessionVelocityHours
-					resp.Decisions[i].PrecedentCitationCount = sig.PrecedentCitationCount
-					resp.Decisions[i].ConflictFate = sig.ConflictFate
-				}
-			}
-		}
-		// Assessment summaries: explicit correctness feedback. Non-fatal on error.
-		if assessments, aErr := s.db.GetAssessmentSummaryBatch(ctx, orgID, ids); aErr == nil {
-			for i := range resp.Decisions {
-				if sum, ok := assessments[resp.Decisions[i].ID]; ok {
-					cp := sum
-					resp.Decisions[i].AssessmentSummary = &cp
-				}
-			}
-		}
-	}
+	s.decisionSvc.EnrichCheck(ctx, orgID, &resp, granted)
 
-	format := request.GetString("format", "concise")
-	if format == "full" {
-		resultData, _ := json.MarshalIndent(resp, "", "  ")
-		return &mcplib.CallToolResult{
-			Content: []mcplib.Content{
-				mcplib.TextContent{Type: "text", Text: string(resultData)},
-			},
-		}, nil
+	var result any = resp
+	if request.GetString("format", "concise") != "full" {
+		concise := compact.CheckResult(resp, model.RoleAtLeast(claims.Role, model.RoleAgent))
+		_, offeredHint = concise["precedent_ref_hint"]
+		result = concise
 	}
-
-	// Concise format: summary + action_needed + compact representations.
-	// Build agreement count lookup for consensus note generation.
-	agreementCounts := make(map[[16]byte]int, len(resp.Decisions))
-	for _, d := range resp.Decisions {
-		agreementCounts[[16]byte(d.ID)] = d.AgreementCount
-	}
-
-	compactDecs := make([]map[string]any, len(resp.Decisions))
-	for i, d := range resp.Decisions {
-		compactDecs[i] = compactDecision(d)
-	}
-	compactConfs := make([]map[string]any, len(resp.Conflicts))
-	for i, c := range resp.Conflicts {
-		note := buildConsensusNote(c, agreementCounts)
-		compactConfs[i] = compactConflict(c, note)
-	}
-	compactResolutions := make([]map[string]any, len(resp.PriorResolutions))
-	for i, r := range resp.PriorResolutions {
-		compactResolutions[i] = compactResolution(r)
-	}
-	compactSuggestions := make([]map[string]any, len(resp.SupersedesSuggestions))
-	for i, sug := range resp.SupersedesSuggestions {
-		entry := map[string]any{
-			"superseding_id": sug.SupersedingID.String(),
-			"superseded_id":  sug.SupersededID.String(),
-			"suggested_by":   sug.SuggestedBy,
-		}
-		if sug.Confidence != nil {
-			entry["confidence"] = *sug.Confidence
-		}
-		if sug.Reason != "" {
-			entry["reason"] = sug.Reason
-		}
-		compactSuggestions[i] = entry
-	}
-
-	summary := generateCheckSummary(resp.Decisions, resp.Conflicts)
-	if resp.ConflictsUnavailable {
-		summary += " ⚠ Conflict data unavailable due to a transient error — treat conflict list as incomplete."
-	}
-	if len(resp.PriorResolutions) > 0 {
-		summary += fmt.Sprintf(" %d prior conflict(s) for this decision type were formally resolved; winning approach(es) listed in prior_resolutions.", len(resp.PriorResolutions))
-	}
-	if len(resp.SupersedesSuggestions) > 0 {
-		summary += fmt.Sprintf(" %d supersedes_id suggestion(s) — re-trace with supersedes_id set to confirm, or ignore to dismiss.", len(resp.SupersedesSuggestions))
-	}
-
-	result := map[string]any{
-		"has_precedent":          resp.HasPrecedent,
-		"summary":                summary,
-		"action_needed":          actionNeeded(resp.Conflicts) || resp.ConflictsUnavailable,
-		"relevant_count":         len(resp.Decisions),
-		"decisions":              compactDecs,
-		"conflicts":              compactConfs,
-		"prior_resolutions":      compactResolutions,
-		"supersedes_suggestions": compactSuggestions,
-	}
-
-	if resp.ConflictsUnavailable {
-		result["conflicts_unavailable"] = true
-	}
-
-	// precedent_ref_hint: the UUID of the best candidate for precedent_ref in the
-	// subsequent akashi_trace call. Emitted as a bare UUID so agents can copy it
-	// directly without parsing. Only shown when decisions are returned and the caller
-	// has write access. We pick the least-cited decision to spread attribution.
-	if len(resp.Decisions) > 0 && claims != nil && model.RoleAtLeast(claims.Role, model.RoleAgent) {
-		for _, d := range resp.Decisions {
-			if d.PrecedentCitationCount < 5 {
-				result["precedent_ref_hint"] = d.ID.String()
-				break
-			}
-		}
-	}
-
-	resultData, _ := json.MarshalIndent(result, "", "  ")
-
-	// Cache whether the check returned results so handleTrace can nudge the
-	// agent to cite precedents. Both handlers share the same MCP session.
-	if session := mcpserver.ClientSessionFromContext(ctx); session != nil {
-		if sid := session.SessionID(); sid != "" {
-			s.checkCache.Store(sid, len(resp.Decisions) > 0)
-		}
+	resultData, err := json.Marshal(result)
+	if err != nil {
+		offeredHint = false
+		return errorResult("could not encode check results"), nil
 	}
 
 	return &mcplib.CallToolResult{
@@ -871,6 +758,20 @@ type parsedTraceArgs struct {
 	parseWarnings   []string
 }
 
+// traceDecision gives validation, persistence and completeness scoring the
+// same set of fields. The service can normalize the decision type further.
+func (a parsedTraceArgs) traceDecision() model.TraceDecision {
+	return model.TraceDecision{
+		DecisionType: a.decisionType,
+		Outcome:      a.outcome,
+		Confidence:   a.confidence,
+		Reasoning:    a.reasoningPtr,
+		Alternatives: a.alternatives,
+		Bindings:     a.bindings,
+		Evidence:     a.evidence,
+	}
+}
+
 func (s *Server) handleTrace(ctx context.Context, request mcplib.CallToolRequest) (toolResult *mcplib.CallToolResult, err error) {
 	orgID := ctxutil.OrgIDFromContext(ctx)
 	claims := ctxutil.ClaimsFromContext(ctx)
@@ -948,19 +849,11 @@ func (s *Server) handleTrace(ctx context.Context, request mcplib.CallToolRequest
 		PrecedentRef:    args.precedentRef,
 		PrecedentReason: args.precedentReason,
 		SupersedesID:    args.supersedesID,
-		Decision: model.TraceDecision{
-			DecisionType: args.decisionType,
-			Outcome:      args.outcome,
-			Confidence:   args.confidence,
-			Reasoning:    args.reasoningPtr,
-			Alternatives: args.alternatives,
-			Bindings:     args.bindings,
-			Evidence:     args.evidence,
-		},
+		Decision:        args.traceDecision(),
 	})
 	if err != nil {
 		if idemOwned {
-			_ = s.db.ClearInProgressIdempotency(ctx, orgID, args.agentID, "MCP:akashi_trace", args.idemKey)
+			s.clearTraceIdempotency(ctx, orgID, args.agentID, args.idemKey)
 		}
 		// Surface a structured message for completeness-gate rejections (#715)
 		// so the agent can fix the trace and retry rather than guessing at why
@@ -1019,22 +912,12 @@ func (s *Server) parseTraceArgs(ctx context.Context, claims *auth.Claims, reques
 		args.agentID, args.agentIDEnriched = deriveAgentID(args.agentID, toolName)
 	}
 
-	if args.decisionType == "" || args.outcome == "" {
+	if args.decisionType == "" || strings.TrimSpace(args.outcome) == "" {
 		return args, errorResult("decision_type and outcome are required")
 	}
 	if err := model.ValidateAgentID(args.agentID); err != nil {
 		return args, errorResult(fmt.Sprintf("invalid agent_id: %v", err))
 	}
-	if len(args.decisionType) > model.MaxDecisionTypeLen {
-		return args, errorResult(fmt.Sprintf("decision_type exceeds maximum length of %d characters", model.MaxDecisionTypeLen))
-	}
-	if len(args.outcome) > model.MaxOutcomeLen {
-		return args, errorResult(fmt.Sprintf("outcome exceeds maximum length of %d bytes", model.MaxOutcomeLen))
-	}
-	if len(args.reasoning) > model.MaxReasoningLen {
-		return args, errorResult(fmt.Sprintf("reasoning exceeds maximum length of %d bytes", model.MaxReasoningLen))
-	}
-
 	// Non-admin callers can only trace for their own agent_id.
 	if !model.RoleAtLeast(claims.Role, model.RoleAdmin) && args.agentID != claims.AgentID {
 		return args, errorResult("agents can only record decisions for their own agent_id")
@@ -1046,9 +929,7 @@ func (s *Server) parseTraceArgs(ctx context.Context, claims *auth.Claims, reques
 	}
 
 	// Parse evidence JSON + convenience parameters.
-	if errRes := s.parseTraceEvidence(request, &args); errRes != nil {
-		return args, errRes
-	}
+	s.parseTraceEvidence(request, &args)
 
 	// Parse alternatives JSON if provided. Malformed JSON produces a warning
 	// rather than failing the trace, so the caller sees what was dropped.
@@ -1063,11 +944,14 @@ func (s *Server) parseTraceArgs(ctx context.Context, claims *auth.Claims, reques
 	}
 
 	// Parse bindings. Malformed bindings are rejected rather than silently dropped.
-	if raw := request.GetString("bindings", ""); raw != "" {
-		if parseErr := json.Unmarshal([]byte(raw), &args.bindings); parseErr != nil {
-			return args, mcplib.NewToolResultError(fmt.Sprintf(
-				"bindings must be a JSON array of {\"parameter\":..., \"value\":...} objects: %v", parseErr))
+	if value, supplied := request.GetArguments()["bindings"]; supplied {
+		raw, ok := value.(string)
+		if !ok || json.Unmarshal([]byte(raw), &args.bindings) != nil || args.bindings == nil {
+			return args, errorResult(`bindings must be a JSON array of {"parameter":..., "value":...} objects encoded as a string`)
 		}
+	}
+	if err := model.ValidateTraceDecision(args.traceDecision()); err != nil {
+		return args, errorResult(err.Error())
 	}
 
 	// Parse precedent_ref, precedent_reason, and supersedes_id.
@@ -1078,9 +962,8 @@ func (s *Server) parseTraceArgs(ctx context.Context, claims *auth.Claims, reques
 	return args, nil
 }
 
-// parseTraceEvidence parses evidence JSON and convenience parameters, validates
-// source_uris, and enforces MaxEvidenceCount.
-func (s *Server) parseTraceEvidence(request mcplib.CallToolRequest, args *parsedTraceArgs) *mcplib.CallToolResult {
+// parseTraceEvidence combines the JSON and convenience inputs before validation.
+func (s *Server) parseTraceEvidence(request mcplib.CallToolRequest, args *parsedTraceArgs) {
 	if ev := request.GetString("evidence", ""); ev != "" {
 		if parseErr := json.Unmarshal([]byte(ev), &args.evidence); parseErr != nil {
 			s.logger.Warn("akashi_trace: ignoring unparseable evidence JSON",
@@ -1088,14 +971,6 @@ func (s *Server) parseTraceEvidence(request mcplib.CallToolRequest, args *parsed
 			args.evidence = nil
 			args.parseWarnings = append(args.parseWarnings,
 				fmt.Sprintf("ignored malformed evidence JSON (expected JSON array of {source_type, content}): %v", parseErr))
-		}
-	}
-
-	for i, ev := range args.evidence {
-		if ev.SourceURI != nil {
-			if err := model.ValidateSourceURI(*ev.SourceURI); err != nil {
-				return errorResult(fmt.Sprintf("evidence[%d].source_uri: %v", i, err))
-			}
 		}
 	}
 
@@ -1108,7 +983,6 @@ func (s *Server) parseTraceEvidence(request mcplib.CallToolRequest, args *parsed
 	if len(args.evidence) > model.MaxEvidenceCount {
 		args.evidence = args.evidence[:model.MaxEvidenceCount]
 	}
-	return nil
 }
 
 // parseTraceLinkage parses precedent_ref, precedent_reason, and supersedes_id.
@@ -1161,14 +1035,11 @@ func truncateRunes(s string, maxRunes int) string {
 // buildTraceContext assembles the server/client namespaced agent_context and
 // resolves/validates the canonical project name.
 func (s *Server) buildTraceContext(ctx context.Context, orgID uuid.UUID, claims *auth.Claims, request mcplib.CallToolRequest, args parsedTraceArgs) (*uuid.UUID, map[string]any, *mcplib.CallToolResult) {
-	var sessionID *uuid.UUID
+	sessionID, _ := decisionSession(ctx)
 	serverCtx := map[string]any{}
 	clientCtx := map[string]any{}
 
 	if session := mcpserver.ClientSessionFromContext(ctx); session != nil {
-		if sid, parseErr := uuid.Parse(session.SessionID()); parseErr == nil {
-			sessionID = &sid
-		}
 		if clientInfoSession, ok := session.(mcpserver.SessionWithClientInfo); ok {
 			info := clientInfoSession.GetClientInfo()
 			if info.Name != "" {
@@ -1374,10 +1245,13 @@ func (s *Server) resolveOrValidateClientProject(ctx context.Context, orgID uuid.
 	}
 
 	var suffix string
-	if distinct, kerr := s.db.DistinctProjects(ctx, orgID); kerr == nil {
-		suffix = projectsuggest.FormatRejectionSuffix(clientProject, distinct)
-	} else {
-		s.logger.Warn("distinct projects lookup failed (suggestions suppressed)", "error", kerr)
+	granted, grantErr := authz.LoadGrantedSet(ctx, s.db, ctxutil.ClaimsFromContext(ctx), nil)
+	if grantErr == nil {
+		if distinct, kerr := s.db.DistinctProjects(ctx, orgID, granted); kerr == nil {
+			suffix = projectsuggest.FormatRejectionSuffix(clientProject, distinct)
+		} else {
+			s.logger.Warn("distinct projects lookup failed (suggestions suppressed)", "error", kerr)
+		}
 	}
 	return errorResult(fmt.Sprintf(
 		"unknown project %q: no server-side git verification available and no alias mapping exists. "+
@@ -1388,6 +1262,8 @@ func (s *Server) resolveOrValidateClientProject(ctx context.Context, orgID uuid.
 		clientProject, suffix,
 	))
 }
+
+const traceIdempotencyEndpoint = "MCP:akashi_trace"
 
 // beginTraceIdempotency checks or reserves the optional idempotency_key.
 func (s *Server) beginTraceIdempotency(ctx context.Context, orgID uuid.UUID, args parsedTraceArgs, agentContext map[string]any) (*mcplib.CallToolResult, bool, *mcplib.CallToolResult) {
@@ -1414,7 +1290,7 @@ func (s *Server) beginTraceIdempotency(ctx context.Context, orgID uuid.UUID, arg
 	if hashErr != nil {
 		return nil, false, errorResult(fmt.Sprintf("failed to hash trace payload: %v", hashErr))
 	}
-	lookup, beginErr := s.db.BeginIdempotency(ctx, orgID, args.agentID, "MCP:akashi_trace", args.idemKey, payloadHash)
+	lookup, beginErr := s.db.BeginIdempotency(ctx, orgID, args.agentID, traceIdempotencyEndpoint, args.idemKey, payloadHash)
 	switch {
 	case beginErr == nil && lookup.Completed:
 		return &mcplib.CallToolResult{
@@ -1452,37 +1328,23 @@ func (s *Server) formatTraceResponse(ctx context.Context, args parsedTraceArgs, 
 	}
 
 	// Keep reported completeness_score consistent with the exact score stored in DB.
-	completenessScore := quality.Score(model.TraceDecision{
-		DecisionType: effectiveType,
-		Outcome:      args.outcome,
-		Confidence:   args.confidence,
-		Reasoning:    args.reasoningPtr,
-		Alternatives: args.alternatives,
-		Bindings:     args.bindings,
-		Evidence:     args.evidence,
-	}, args.precedentRef != nil)
+	decision := args.traceDecision()
+	decision.DecisionType = effectiveType
+	completenessScore := quality.Score(decision, args.precedentRef != nil)
 
-	// Precedent nudge: when the agent called akashi_check, got results, but
-	// didn't cite any precedent, flag the missed opportunity and add a tip
-	// without mutating completeness_score out of sync with the database.
-	checkHadResults := false
-	if args.precedentRef == nil {
-		if session := mcpserver.ClientSessionFromContext(ctx); session != nil {
-			if sid := session.SessionID(); sid != "" {
-				checkHadResults = s.checkCache.HadResults(sid)
-			}
-		}
+	// Consume the hint even on successful attribution. A later trace in the
+	// same session must not inherit a reminder from a completed decision.
+	missedHint := false
+	if session := mcpserver.ClientSessionFromContext(ctx); session != nil && session.SessionID() != "" {
+		missedHint = s.checkCache.TakeHint(session.SessionID()) && args.precedentRef == nil
 	}
 
 	hasModel := extractAgentContextString(agentContext, "model") != ""
 	missing := computeMissingFields(
 		effectiveType, args.outcome, args.confidence, args.reasoningPtr,
-		args.alternatives, args.evidence, args.precedentRef != nil,
+		args.alternatives, args.evidence, !missedHint,
 		hasModel, args.task != "", s.standardTypes, s.completenessProfiles,
 	)
-	if checkHadResults {
-		missing = append(missing, "akashi_check returned relevant precedents but you didn't cite any — pass precedent_ref to build the attribution graph")
-	}
 
 	responseMap := map[string]any{
 		"run_id":             result.RunID,
@@ -1508,7 +1370,7 @@ func (s *Server) formatTraceResponse(ctx context.Context, args parsedTraceArgs, 
 	if len(warnings) > 0 {
 		responseMap["warnings"] = warnings
 	}
-	if checkHadResults {
+	if missedHint {
 		responseMap["precedent_ref_missed"] = true
 	}
 
@@ -1516,8 +1378,8 @@ func (s *Server) formatTraceResponse(ctx context.Context, args parsedTraceArgs, 
 	confAdj := quality.AdjustConfidence(args.confidence, len(args.evidence), len(args.alternatives), reasoningLen)
 	if confAdj.WasAdjusted {
 		responseMap["confidence_adjusted"] = true
-		responseMap["original_confidence"] = fmt.Sprintf("%.2f", confAdj.Original)
-		responseMap["stored_confidence"] = fmt.Sprintf("%.2f", confAdj.Adjusted)
+		responseMap["original_confidence"] = formatTraceConfidence(confAdj.Original)
+		responseMap["stored_confidence"] = formatTraceConfidence(confAdj.Adjusted)
 		responseMap["confidence_reasons"] = confAdj.Reasons
 	}
 
@@ -1525,18 +1387,52 @@ func (s *Server) formatTraceResponse(ctx context.Context, args parsedTraceArgs, 
 	return resultData
 }
 
+// Keep the conventional two decimals on receipts without rounding a
+// finer score up to a threshold the decision would fail to meet.
+func formatTraceConfidence(score float32) string {
+	s := strconv.FormatFloat(float64(score), 'f', -1, 32)
+	if _, fraction, _ := strings.Cut(s, "."); len(fraction) < 2 {
+		return fmt.Sprintf("%.2f", score)
+	}
+	return s
+}
+
+// Once the transaction commits, a disconnect must not discard its replay
+// record. Match the bounded write and retry policy for HTTP mutations.
 func (s *Server) completeTraceIdempotency(ctx context.Context, orgID uuid.UUID, agentID, idemKey string, resultData []byte) {
-	if compErr := s.db.CompleteIdempotency(ctx, orgID, agentID, "MCP:akashi_trace", idemKey, 200, json.RawMessage(resultData)); compErr != nil {
-		s.logger.Error("failed to finalize MCP trace idempotency record — clearing key to unblock retries",
-			"error", compErr, "idempotency_key", idemKey, "agent_id", agentID)
-		// Clear the stuck key so retries don't get ErrIdempotencyInProgress
-		// for the duration of the abandoned TTL (#73).
-		clearCtx, clearCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		if clearErr := s.db.ClearInProgressIdempotency(clearCtx, orgID, agentID, "MCP:akashi_trace", idemKey); clearErr != nil {
-			s.logger.Error("failed to clear stuck MCP idempotency key",
-				"error", clearErr, "idempotency_key", idemKey)
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+
+	var err error
+retry:
+	for _, delay := range [...]time.Duration{0, 50 * time.Millisecond, 100 * time.Millisecond} {
+		if delay > 0 {
+			select {
+			case <-time.After(delay):
+			case <-writeCtx.Done():
+				break retry
+			}
 		}
-		clearCancel()
+		err = s.db.CompleteIdempotency(writeCtx, orgID, agentID, traceIdempotencyEndpoint, idemKey, 200, json.RawMessage(resultData))
+		if err == nil {
+			return
+		}
+	}
+
+	// Keep the existing fallback for persistent failures (#73). Completed
+	// records survive cleanup if the database wrote the response but lost the ACK.
+	s.logger.Error("failed to finalize MCP trace idempotency record — clearing key to unblock retries",
+		"error", err, "org_id", orgID, "agent_id", agentID)
+	s.clearTraceIdempotency(ctx, orgID, agentID, idemKey)
+}
+
+func (s *Server) clearTraceIdempotency(ctx context.Context, orgID uuid.UUID, agentID, idemKey string) {
+	// A canceled request can itself be the reason the trace failed.
+	clearCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := s.db.ClearInProgressIdempotency(clearCtx, orgID, agentID, traceIdempotencyEndpoint, idemKey); err != nil {
+		s.logger.Error("failed to clear stuck MCP idempotency key",
+			"error", err, "org_id", orgID, "agent_id", agentID)
 	}
 }
 
@@ -1552,7 +1448,7 @@ func pctGain(gain float32) int {
 // hasModel is true when the model field is either explicitly provided or
 // successfully inferred from session metadata / HTTP headers; tips are only
 // surfaced when neither source produced a value.
-func computeMissingFields(decisionType, outcome string, confidence float32, reasoning *string, alternatives []model.TraceAlternative, evidence []model.TraceEvidence, hasPrecedentRef, hasModel, hasTask bool, standardTypes map[string]bool, completenessProfiles map[string]quality.CompletenessProfile) []string {
+func computeMissingFields(decisionType, outcome string, confidence float32, reasoning *string, alternatives []model.TraceAlternative, evidence []model.TraceEvidence, skipPrecedentTip, hasModel, hasTask bool, standardTypes map[string]bool, completenessProfiles map[string]quality.CompletenessProfile) []string {
 	profile := quality.ProfileFor(decisionType, completenessProfiles)
 	var tips []string
 
@@ -1609,8 +1505,9 @@ func computeMissingFields(decisionType, outcome string, confidence float32, reas
 	}
 
 	// Precedent reference (0.10).
-	if gain := quality.PrecedentGain(hasPrecedentRef); gain > 0 {
-		tips = append(tips, fmt.Sprintf("Set precedent_ref to the precedent_ref_hint from akashi_check to build the attribution graph (+%d%%)", pctGain(gain)))
+	if !skipPrecedentTip {
+		gain := quality.PrecedentGain(false)
+		tips = append(tips, fmt.Sprintf("Set precedent_ref to the akashi_check hint only if this decision built on it (+%d%%)", pctGain(gain)))
 	}
 
 	// Model attribution (not scored, but critical for analysis).
@@ -1836,113 +1733,130 @@ func (s *Server) handleQuery(ctx context.Context, request mcplib.CallToolRequest
 
 	query := request.GetString("query", "")
 	limit := request.GetInt("limit", 10)
-	format := request.GetString("format", "concise")
-
-	// Build shared filters (applied to both modes; some are ignored in semantic mode).
-	filters := model.QueryFilters{}
+	full := request.GetString("format", "concise") == "full"
+	filters := model.QueryFilters{Project: s.resolveProjectFilter(ctx, request)}
 	if confMin := float32(request.GetFloat("confidence_min", 0)); confMin > 0 {
 		filters.ConfidenceMin = &confMin
 	}
-	filters.Project = s.resolveProjectFilter(ctx, request)
 
+	// Search only accepts confidence and project. Structured filters apply
+	// when retrieving recent decisions without a search string.
+	if query == "" {
+		if agentID := request.GetString("agent_id", ""); agentID != "" {
+			filters.AgentIDs = []string{agentID}
+		}
+		if dt := strings.ToLower(strings.TrimSpace(request.GetString("decision_type", ""))); dt != "" {
+			filters.DecisionType = &dt
+		}
+		if outcome := request.GetString("outcome", ""); outcome != "" {
+			filters.Outcome = &outcome
+		}
+		if _, supplied := request.GetArguments()["session_id"]; supplied {
+			sid, err := uuid.Parse(request.GetString("session_id", ""))
+			if err != nil {
+				return errorResult("session_id must be a valid UUID"), nil
+			}
+			filters.SessionID = &sid
+		}
+		if tool := request.GetString("tool", ""); tool != "" {
+			filters.Tool = &tool
+		}
+		if m := request.GetString("model", ""); m != "" {
+			filters.Model = &m
+		}
+	}
+
+	granted, err := authz.LoadGrantedSet(ctx, s.db, claims, s.grantCache)
+	if err != nil {
+		return errorResult(fmt.Sprintf("authorization check failed: %v", err)), nil
+	}
+	if !authz.ScopeAgents(&filters, granted) {
+		return queryResponse([]any{}, 0), nil
+	}
+
+	// Scope before ranking, counting and pagination. Also check each returned
+	// owner against the same grant set in case a search index is stale.
+	var rows []model.Decision
+	var hits []model.SearchResult
+	var total int
 	if query != "" {
-		// Semantic/text search path. Structured filters other than confidence_min
-		// and project are intentionally ignored — the query drives discovery.
-		results, err := s.decisionSvc.Search(ctx, orgID, query, true, filters, limit)
+		hits, err = s.decisionSvc.SearchScoped(ctx, orgID, query, true, filters, limit, granted)
 		if err != nil {
 			return errorResult(fmt.Sprintf("search failed: %v", err)), nil
 		}
-		if claims != nil {
-			results, err = authz.FilterSearchResults(ctx, s.db, claims, results, s.grantCache)
-			if err != nil {
-				return errorResult(fmt.Sprintf("authorization check failed: %v", err)), nil
-			}
-		}
-		var payload any
-		if format == "full" {
-			payload = map[string]any{"decisions": results, "total": len(results)}
-		} else {
-			compact := make([]map[string]any, len(results))
-			for i, r := range results {
-				compact[i] = compactSearchResult(r)
-			}
-			payload = map[string]any{"decisions": compact, "total": len(results)}
-		}
-		resultData, _ := json.MarshalIndent(payload, "", "  ")
-		return &mcplib.CallToolResult{
-			Content: []mcplib.Content{
-				mcplib.TextContent{Type: "text", Text: string(resultData)},
-			},
-		}, nil
-	}
-
-	// Structured filter path.
-	if agentID := request.GetString("agent_id", ""); agentID != "" {
-		filters.AgentIDs = []string{agentID}
-	}
-	if dt := strings.ToLower(strings.TrimSpace(request.GetString("decision_type", ""))); dt != "" {
-		filters.DecisionType = &dt
-	}
-	if outcome := request.GetString("outcome", ""); outcome != "" {
-		filters.Outcome = &outcome
-	}
-	if sidStr := request.GetString("session_id", ""); sidStr != "" {
-		if sid, parseErr := uuid.Parse(sidStr); parseErr == nil {
-			filters.SessionID = &sid
-		}
-	}
-	if tool := request.GetString("tool", ""); tool != "" {
-		filters.Tool = &tool
-	}
-	if m := request.GetString("model", ""); m != "" {
-		filters.Model = &m
-	}
-
-	offset := request.GetInt("offset", 0)
-
-	decs, total, err := s.decisionSvc.Query(ctx, orgID, model.QueryRequest{
-		Filters:  filters,
-		Include:  []string{"alternatives"},
-		OrderBy:  "valid_from",
-		OrderDir: "desc",
-		Limit:    limit,
-		Offset:   offset,
-	})
-	if err != nil {
-		return errorResult(fmt.Sprintf("query failed: %v", err)), nil
-	}
-
-	// Apply access filtering and adjust total to match filtered results.
-	// Without this adjustment, the unfiltered DB total leaks the count of
-	// decisions the caller cannot see (same fix as the HTTP handler).
-	if claims != nil {
-		preFilterCount := len(decs)
-		decs, err = authz.FilterDecisions(ctx, s.db, claims, decs, s.grantCache)
-		if err != nil {
-			return errorResult(fmt.Sprintf("authorization check failed: %v", err)), nil
-		}
-		if len(decs) < preFilterCount {
-			total = len(decs)
-		}
-	}
-
-	var payload any
-	if format == "full" {
-		payload = map[string]any{"decisions": decs, "total": total}
+		total = len(hits)
 	} else {
-		compact := make([]map[string]any, len(decs))
-		for i, d := range decs {
-			compact[i] = compactDecision(d)
+		req := model.QueryRequest{
+			Filters: filters, OrderBy: "valid_from", OrderDir: "desc",
+			Limit: limit, Offset: request.GetInt("offset", 0),
 		}
-		payload = map[string]any{"decisions": compact, "total": total}
+		if full {
+			req.Include = []string{"alternatives"}
+		}
+		rows, total, err = s.decisionSvc.Query(ctx, orgID, req)
+		if err != nil {
+			return errorResult(fmt.Sprintf("query failed: %v", err)), nil
+		}
 	}
 
-	resultData, _ := json.MarshalIndent(payload, "", "  ")
-	return &mcplib.CallToolResult{
-		Content: []mcplib.Content{
-			mcplib.TextContent{Type: "text", Text: string(resultData)},
-		},
-	}, nil
+	// Use a common page of decision pointers so full search results retain
+	// their scores and receive the same visible counts as structured rows.
+	page := make([]*model.Decision, 0, len(rows)+len(hits))
+	for i := range rows {
+		page = append(page, &rows[i])
+	}
+	for i := range hits {
+		page = append(page, &hits[i].Decision)
+	}
+	ids := make([]uuid.UUID, 0, len(page))
+	for _, d := range page {
+		if granted == nil || granted[d.AgentID] {
+			ids = append(ids, d.ID)
+		}
+	}
+	if len(ids) != len(page) {
+		total = len(ids)
+	}
+	if len(ids) == 0 {
+		return queryResponse([]any{}, total), nil
+	}
+	// Restricted vector hits already received scoped signals before ranking.
+	var signals map[uuid.UUID]storage.ConflictSignals
+	if len(hits) == 0 || hits[0].QdrantRank == 0 || granted == nil {
+		signals, err = s.db.GetConflictSignalsBatchScoped(ctx, ids, orgID, granted)
+		if err != nil {
+			return errorResult(fmt.Sprintf("conflict signals failed: %v", err)), nil
+		}
+	}
+	items := make([]any, 0, len(ids))
+	for i, d := range page {
+		if granted != nil && !granted[d.AgentID] {
+			continue
+		}
+		if signals != nil {
+			d.ConflictCount = signals[d.ID].Open
+			d.ConflictFate = signals[d.ID].Fate
+		}
+		switch {
+		case query != "" && full:
+			items = append(items, &hits[i])
+		case query != "":
+			items = append(items, compactSearchResult(hits[i]))
+		case full:
+			items = append(items, d)
+		default:
+			items = append(items, compactDecision(*d))
+		}
+	}
+	return queryResponse(items, total), nil
+}
+
+func queryResponse(items []any, total int) *mcplib.CallToolResult {
+	data, err := json.Marshal(map[string]any{"decisions": items, "total": total})
+	if err != nil {
+		return errorResult("could not encode query results")
+	}
+	return mcplib.NewToolResultText(string(data))
 }
 
 func (s *Server) handleConflicts(ctx context.Context, request mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
@@ -1984,6 +1898,11 @@ func (s *Server) handleConflicts(ctx context.Context, request mcplib.CallToolReq
 		groupFilters.Project = projectFilter
 	}
 
+	granted, err := authz.LoadGrantedSet(ctx, s.db, claims, nil)
+	if err != nil {
+		return errorResult(fmt.Sprintf("authorization check failed: %v", err)), nil
+	}
+	groupFilters.Granted = granted
 	groups, err := s.db.ListConflictGroups(ctx, orgID, groupFilters, limit, 0)
 	if err != nil {
 		return errorResult(fmt.Sprintf("list conflict groups failed: %v", err)), nil
@@ -1992,10 +1911,6 @@ func (s *Server) handleConflicts(ctx context.Context, request mcplib.CallToolReq
 	// Access filtering: when authz is active (granted != nil), keep only groups
 	// with a non-nil representative whose participating agents are all accessible.
 	if len(groups) > 0 {
-		granted, err := authz.LoadGrantedSet(ctx, s.db, claims, s.grantCache)
-		if err != nil {
-			return errorResult(fmt.Sprintf("authorization check failed: %v", err)), nil
-		}
 		if granted != nil {
 			accessible := make([]model.ConflictGroup, 0, len(groups))
 			for _, g := range groups {
@@ -2347,11 +2262,11 @@ func (s *Server) handleReconcile(ctx context.Context, request mcplib.CallToolReq
 		conflictID = conflict.ID
 	}
 
-	allowed, err := s.canAccessConflict(ctx, claims, conflict)
+	granted, err := authz.LoadGrantedSet(ctx, s.db, claims, nil)
 	if err != nil {
 		return errorResult(fmt.Sprintf("authorization check failed: %v", err)), nil
 	}
-	if !allowed {
+	if granted != nil && (!granted[conflict.AgentA] || !granted[conflict.AgentB]) {
 		return errorResult("insufficient permissions: no access to agents involved in this conflict"), nil
 	}
 
@@ -2419,6 +2334,7 @@ func (s *Server) handleReconcile(ctx context.Context, request mcplib.CallToolReq
 		AuditMeta:              auditMeta,
 		BypassCompletenessGate: true,
 	}, storage.AdjudicateConflictInTraceParams{
+		Granted:       granted,
 		ConflictID:    conflictID,
 		ResolvedBy:    resolvedBy,
 		ResNote:       &note,
@@ -2427,6 +2343,9 @@ func (s *Server) handleReconcile(ctx context.Context, request mcplib.CallToolReq
 		Relationship:  "reconciles",
 	})
 	if err != nil {
+		if errors.Is(err, storage.ErrReviewAccess) {
+			return errorResult("insufficient permissions: you need access to every affected conflict"), nil
+		}
 		if errors.Is(err, storage.ErrRevisedDecisions) ||
 			(errors.Is(err, storage.ErrNotFound) && strings.Contains(err.Error(), "superseded decision")) {
 			return errorResult("cannot reconcile conflict: one or both conflicting decisions have already been superseded"), nil
@@ -2440,7 +2359,7 @@ func (s *Server) handleReconcile(ctx context.Context, request mcplib.CallToolReq
 		return errorResult(fmt.Sprintf("failed to reconcile conflict: %v", err)), nil
 	}
 
-	resultData, _ := json.MarshalIndent(map[string]any{
+	receipt := map[string]any{
 		"conflict_id":       conflictID,
 		"decision_id":       result.DecisionID,
 		"decision_type":     decisionType,
@@ -2448,7 +2367,16 @@ func (s *Server) handleReconcile(ctx context.Context, request mcplib.CallToolReq
 		"resolved_by":       resolvedBy,
 		"supersedes":        supersedesIDs,
 		"embedding_skipped": result.EmbeddingSkipped,
-	}, "", "  ")
+	}
+	switch conflict.ScoringMethod {
+	case "binding_v1", "binding_extracted_v1":
+		receipt["warnings"] = []string{
+			"Both original decisions are retired. The synthesis does not copy their bindings. " +
+				"To check future decisions against the new settings, call akashi_trace in the same project " +
+				"with explicit bindings encoded as a JSON array string of parameter and value pairs.",
+		}
+	}
+	resultData, _ := json.MarshalIndent(receipt, "", "  ")
 	return &mcplib.CallToolResult{
 		Content: []mcplib.Content{
 			mcplib.TextContent{Type: "text", Text: string(resultData)},
@@ -2460,7 +2388,7 @@ func (s *Server) canAccessConflict(ctx context.Context, claims *auth.Claims, con
 	if conflict == nil {
 		return false, nil
 	}
-	allowed, err := authz.FilterConflicts(ctx, s.db, claims, []model.DecisionConflict{*conflict}, s.grantCache)
+	allowed, err := authz.FilterConflicts(ctx, s.db, claims, []model.DecisionConflict{*conflict}, nil)
 	if err != nil {
 		return false, err
 	}
@@ -2634,11 +2562,26 @@ func (s *Server) resolveGroup(
 			return errorResult("insufficient permissions: no access to agents involved in this conflict group"), nil
 		}
 	}
-	// Convert winning_decision_id → winning agent. The storage method resolves
-	// per-conflict winners atomically via SQL CASE on agent_a/agent_b, which is
-	// correct because a group is defined by a fixed (agent_a, agent_b) pair.
+	// A group winner propagates to every open pair. An unrelated decision
+	// by the same agent cannot justify resolving this group. Scope membership
+	// in storage so a later page is just as eligible as the representative.
 	var winningAgent *string
 	if winningDecisionID != nil {
+		open := "open"
+		members, err := s.db.ListConflicts(ctx, orgID, storage.ConflictFilters{
+			GroupID: &groupID, DecisionID: winningDecisionID, Status: &open,
+		}, 1, 0)
+		if err != nil {
+			return errorResult(fmt.Sprintf("failed to check winning decision membership: %v", err)), nil
+		}
+		if len(members) == 0 {
+			return errorResult("winning_decision_id not found in this group or not a participant in an open conflict"), nil
+		}
+		if members[0].AgentA == members[0].AgentB {
+			return errorResult("both decisions belong to the same agent. Resolve each conflict by its individual conflict ID to choose a winner"), nil
+		}
+		// Read ownership from the current decision. Older conflict rows
+		// may have sorted agent names independently of decision IDs.
 		decs, err := s.db.GetDecisionsByIDs(ctx, orgID, []uuid.UUID{*winningDecisionID})
 		if err != nil {
 			return errorResult(fmt.Sprintf("failed to look up winning decision: %v", err)), nil
@@ -2662,6 +2605,10 @@ func (s *Server) resolveGroup(
 		Metadata:     map[string]any{"new_status": status, "resolved_by": resolvedBy},
 	}
 
+	if winningDecisionID != nil {
+		audit.Metadata["winning_decision_id"] = winningDecisionID.String()
+	}
+
 	affected, err := s.db.ResolveConflictGroup(ctx, groupID, orgID, status, resolvedBy, resolutionNote, winningAgent, resolutionLabel, audit)
 	if err != nil {
 		if errors.Is(err, storage.ErrNotFound) {
@@ -2670,8 +2617,11 @@ func (s *Server) resolveGroup(
 		if errors.Is(err, storage.ErrWinningAgentNotInGroup) {
 			return errorResult("winning_decision_id belongs to an agent that is not a participant in this conflict group"), nil
 		}
+		if errors.Is(err, storage.ErrReviewScopeConflict) {
+			return errorResult("This group spans projects. Resolve each pair using its individual conflict ID."), nil
+		}
 		if errors.Is(err, storage.ErrRevisedDecisions) {
-			return errorResult(fmt.Sprintf("cannot resolve group with winner: %v", err)), nil
+			return errorResult(fmt.Sprintf("cannot resolve group: %v", err)), nil
 		}
 		return errorResult(fmt.Sprintf("failed to resolve conflict group: %v", err)), nil
 	}

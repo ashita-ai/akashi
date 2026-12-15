@@ -2,6 +2,7 @@ package server
 
 import (
 	"net/http"
+	"strings"
 
 	"github.com/google/uuid"
 
@@ -55,10 +56,16 @@ func (h *Handlers) HandleListSupersedesSuggestions(w http.ResponseWriter, r *htt
 	claims := ClaimsFromContext(r.Context())
 	limit := supersedesSuggestionsLimit(r)
 
-	suggestions, err := h.db.ListPendingSupersedesSuggestions(r.Context(), orgID, limit)
-	if err != nil {
-		h.writeInternalError(w, r, "failed to list supersedes suggestions", err)
-		return
+	var successor, predecessor uuid.UUID
+	if focus := r.URL.Query().Get("focus"); focus != "" {
+		a, b, _ := strings.Cut(focus, ",")
+		var aErr, bErr error
+		successor, aErr = uuid.Parse(a)
+		predecessor, bErr = uuid.Parse(b)
+		if aErr != nil || bErr != nil {
+			writeError(w, r, http.StatusBadRequest, model.ErrCodeInvalidInput, "focus must be a comma-separated superseding and superseded UUID pair")
+			return
+		}
 	}
 
 	granted, err := authz.LoadGrantedSet(r.Context(), h.db, claims, h.grantCache)
@@ -67,6 +74,11 @@ func (h *Handlers) HandleListSupersedesSuggestions(w http.ResponseWriter, r *htt
 		return
 	}
 
+	suggestions, err := h.db.ListPendingSupersedesSuggestionsScoped(r.Context(), orgID, limit, grantedAgentIDs(granted), successor, predecessor)
+	if err != nil {
+		h.writeInternalError(w, r, "failed to list supersedes suggestions", err)
+		return
+	}
 	writeJSON(w, r, http.StatusOK, filterSupersedesSuggestionsByGrants(suggestions, granted))
 }
 

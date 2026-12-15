@@ -320,7 +320,8 @@ func (db *DB) GetDecisionOutcomeSignalsBatch(ctx context.Context, ids []uuid.UUI
 		    target_id,
 		    COUNT(*) FILTER (WHERE winning_decision_id = target_id)::int,
 		    COUNT(*) FILTER (WHERE winning_decision_id IS NOT NULL AND winning_decision_id != target_id)::int,
-		    COUNT(*) FILTER (WHERE winning_decision_id IS NULL AND status = 'resolved')::int
+		    COUNT(*) FILTER (WHERE winning_decision_id IS NULL AND status = 'resolved')::int,
+		    MIN(winning_decision_id::text) FILTER (WHERE status = 'resolved' AND winning_decision_id <> target_id)
 		FROM sides
 		GROUP BY target_id`, ids, orgID)
 	if err != nil {
@@ -330,11 +331,15 @@ func (db *DB) GetDecisionOutcomeSignalsBatch(ctx context.Context, ids []uuid.UUI
 	for fateRows.Next() {
 		var id uuid.UUID
 		var won, lost, noWinner int
-		if err := fateRows.Scan(&id, &won, &lost, &noWinner); err != nil {
+		var winner uuid.NullUUID
+		if err := fateRows.Scan(&id, &won, &lost, &noWinner, &winner); err != nil {
 			return nil, fmt.Errorf("storage: scan batch conflict fate: %w", err)
 		}
 		s := result[id]
 		s.ConflictFate = model.ConflictFate{Won: won, Lost: lost, ResolvedNoWinner: noWinner}
+		if lost == 1 && winner.Valid {
+			s.ConflictFate.OverriddenBy = winner.UUID
+		}
 		result[id] = s
 	}
 	if err := fateRows.Err(); err != nil {

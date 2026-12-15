@@ -275,13 +275,21 @@ func TestParseExtractedBindings_DuplicateAndConflictingKeys(t *testing.T) {
 		{"parameter":"LLM-Timeout","value":"120s"},
 		{"parameter":"port","value":"5432"},
 		{"parameter":"PORT","value":"5433"},
-		{"parameter":"max_conns","value":"20"}
+		{"parameter":"offset","value":"-1"},
+		{"parameter":"offset","value":"1"},
+		{"parameter":"scale","value":".5"},
+		{"parameter":"scale","value":"5"},
+		{"parameter":"max_conns","value":"20"},
+		{"parameter":"min","value":"-.5"},
+		{"parameter":"MIN","value":"-.5"}
 	]}`
 	got, err := parseExtractedBindings(raw)
 	require.NoError(t, err)
-	require.Len(t, got, 2)
+	require.Len(t, got, 3)
 	assert.Equal(t, "llm.timeout", got[0].ParameterKey)
 	assert.Equal(t, "max.conns", got[1].ParameterKey)
+	assert.Equal(t, "min", got[2].ParameterKey)
+	assert.Equal(t, "-.5", got[2].Value)
 	for _, b := range got {
 		assert.Equal(t, model.BindingProvenanceExtracted, b.Provenance)
 	}

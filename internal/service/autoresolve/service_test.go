@@ -21,11 +21,8 @@ import (
 type updateCall struct {
 	id              uuid.UUID
 	orgID           uuid.UUID
-	status          string
-	resolvedBy      string
 	note            *string
 	winningDecision *uuid.UUID
-	groundTruth     *string
 	audit           storage.MutationAuditEntry
 }
 
@@ -55,21 +52,14 @@ func (m *mockAutoResolveStore) AutoResolvableConflicts(_ context.Context, orgID 
 	return m.conflictsByOrg[orgID], nil
 }
 
-func (m *mockAutoResolveStore) UpdateConflictStatusWithAudit(_ context.Context, id, orgID uuid.UUID, status, resolvedBy string, note *string, winningDecisionID *uuid.UUID, groundTruth *string, audit storage.MutationAuditEntry) (string, error) {
-	if err := m.updateErrByID[id]; err != nil {
-		return "", err
+func (m *mockAutoResolveStore) AutoResolveConflictWithAudit(_ context.Context, orgID uuid.UUID, c model.DecisionConflict, note string, winner *uuid.UUID, audit storage.MutationAuditEntry) (bool, error) {
+	if err := m.updateErrByID[c.ID]; err != nil {
+		return false, err
 	}
 	m.updates = append(m.updates, updateCall{
-		id:              id,
-		orgID:           orgID,
-		status:          status,
-		resolvedBy:      resolvedBy,
-		note:            note,
-		winningDecision: winningDecisionID,
-		groundTruth:     groundTruth,
-		audit:           audit,
+		id: c.ID, orgID: orgID, note: &note, winningDecision: winner, audit: audit,
 	})
-	return "open", nil
+	return true, nil
 }
 
 func (m *mockAutoResolveStore) GetAgentWinRates(_ context.Context, _ uuid.UUID, agentIDs []string, _ string) (map[string]storage.AgentWinRate, error) {
@@ -274,9 +264,6 @@ func TestService_RunOnce_ResolvesEligibleAndSkipsProtected(t *testing.T) {
 	u := store.updates[0]
 	assert.Equal(t, eligibleID, u.id)
 	assert.Equal(t, orgID, u.orgID)
-	assert.Equal(t, "resolved", u.status)
-	assert.Equal(t, "system:auto_resolve", u.resolvedBy)
-	assert.Nil(t, u.groundTruth, "auto-resolution must NOT write a ground-truth label")
 	require.NotNil(t, u.winningDecision)
 	assert.Equal(t, eligibleB, *u.winningDecision)
 	require.NotNil(t, u.note)

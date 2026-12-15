@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -72,37 +71,40 @@ func (l *LiteDB) InsertSupersedesSuggestion(ctx context.Context, s storage.Super
 // where the superseding decision is in the supplied set, mirroring the
 // Postgres ordering (superseding_id, recorded_at DESC).
 func (l *LiteDB) ListSupersedesSuggestionsForDecisions(ctx context.Context, orgID uuid.UUID, supersedingIDs []uuid.UUID) ([]model.SupersedesSuggestion, error) {
-	if len(supersedingIDs) == 0 {
+	return l.listSupersedesSuggestions(ctx, orgID, supersedingIDs, false)
+}
+
+// ListSupersedesSuggestionsForCheck includes incoming links for citation safety.
+// The check response still presents only suggestions from matching decisions.
+func (l *LiteDB) ListSupersedesSuggestionsForCheck(ctx context.Context, orgID uuid.UUID, ids []uuid.UUID) ([]model.SupersedesSuggestion, error) {
+	return l.listSupersedesSuggestions(ctx, orgID, ids, true)
+}
+
+func (l *LiteDB) listSupersedesSuggestions(ctx context.Context, orgID uuid.UUID, ids []uuid.UUID, includeIncoming bool) ([]model.SupersedesSuggestion, error) {
+	if len(ids) == 0 {
 		return nil, nil
 	}
 
-	placeholders := make([]string, len(supersedingIDs))
-	args := make([]any, 0, 1+len(supersedingIDs))
-	args = append(args, uuidStr(orgID))
-	for i, id := range supersedingIDs {
-		placeholders[i] = "?"
-		args = append(args, uuidStr(id))
-	}
-
-	// Placeholders are a fixed sequence of "?" tokens — no caller input is
-	// concatenated into the SQL. The args slice carries the actual values
-	// through QueryContext's parameter binding.
-	q := `SELECT superseding_id, superseded_id, suggested_by, ` + //nolint:gosec // G202: only "?" placeholders are concatenated
-		`             suggested_confidence, suggested_reason, recorded_at
+	// Look up both endpoints through their respective org/decision indexes.
+	// UNION returns a link once when both endpoints are on the same page.
+	const q = `WITH matched AS (SELECT value FROM json_each(?2))
+	      SELECT superseding_id, superseded_id, suggested_by,
+	             suggested_confidence, suggested_reason, recorded_at
 	      FROM decision_supersedes
-	      WHERE org_id = ?
-	        AND relationship = 'suggested'
-	        AND superseding_id IN (` + strings.Join(placeholders, ",") + `)
+	      WHERE relationship = 'suggested' AND rowid IN (
+	          SELECT rowid FROM decision_supersedes WHERE org_id = ?1 AND superseding_id IN matched
+	          UNION
+	          SELECT rowid FROM decision_supersedes WHERE ?3 AND org_id = ?1 AND superseded_id IN matched
+	      )
 	      ORDER BY superseding_id, recorded_at DESC`
-
-	rows, err := l.db.QueryContext(ctx, q, args...)
+	rows, err := l.db.QueryContext(ctx, q, uuidStr(orgID), uuidSliceToJSON(ids), includeIncoming)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: list supersedes suggestions: %w", err)
 	}
 	defer rows.Close() //nolint:errcheck
 
 	// No capacity hint: a single superseding decision can have multiple
-	// suggested predecessors, so len(supersedingIDs) is a poor lower bound.
+	// suggested predecessors, so len(ids) is a poor lower bound.
 	var out []model.SupersedesSuggestion
 	for rows.Next() {
 		var (
@@ -220,7 +222,11 @@ func (l *LiteDB) ConfirmSupersedesSuggestion(ctx context.Context, orgID, superse
 		 WHERE org_id = ?
 		   AND superseding_id = ?
 		   AND superseded_id = ?
-		   AND relationship = 'suggested'`,
+		   AND relationship = 'suggested'
+		   AND (SELECT count(*) FROM decisions d
+		        WHERE d.org_id = decision_supersedes.org_id
+		          AND d.id IN (decision_supersedes.superseding_id, decision_supersedes.superseded_id)
+		          AND d.valid_to IS NULL) = 2`,
 		uuidStr(orgID), uuidStr(supersedingID), uuidStr(supersededID),
 	)
 	if err != nil {
@@ -237,20 +243,14 @@ func (l *LiteDB) ConfirmSupersedesSuggestion(ctx context.Context, orgID, superse
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE decisions
 		 SET supersedes_id = ?
-		 WHERE id = ? AND org_id = ? AND supersedes_id IS NULL`,
+		 WHERE id = ? AND org_id = ? AND supersedes_id IS NULL AND valid_to IS NULL`,
 		uuidStr(supersededID), uuidStr(supersedingID), uuidStr(orgID),
 	); err != nil {
 		return fmt.Errorf("sqlite: set supersedes_id on confirm: %w", err)
 	}
 
-	now := timeStr(time.Now().UTC())
-	if _, err := tx.ExecContext(ctx,
-		`UPDATE decisions
-		 SET valid_to = ?
-		 WHERE id = ? AND org_id = ? AND valid_to IS NULL`,
-		now, uuidStr(supersededID), uuidStr(orgID),
-	); err != nil {
-		return fmt.Errorf("sqlite: invalidate superseded decision on confirm: %w", err)
+	if err := retireDecisionTx(ctx, tx, orgID, supersededID, supersedingID, time.Now().UTC()); err != nil {
+		return err
 	}
 
 	if err := tx.Commit(); err != nil {

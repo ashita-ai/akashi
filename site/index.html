@@ -24,8 +24,8 @@
       --border-hi:    rgba(59,130,246,0.35);
       --rule:         rgba(255,255,255,0.05);
       --text:         #dde4f8;
-      --text-dim:     #64738f;
-      --text-muted:   #39485e;
+      --text-dim:     #9caac4;
+      --text-muted:   #8393b1;
       --text-code:    #94afd4;
       --accent:       #3b82f6;
       --accent-hi:    #60a5fa;
@@ -42,7 +42,8 @@
       --r-lg:         10px;
     }
 
-    html { scroll-behavior: smooth; }
+    html { scroll-behavior: smooth; scroll-padding-top: 64px; }
+    :focus-visible { outline: 2px solid var(--accent-hi); outline-offset: 3px; }
 
     body {
       background-color: var(--bg);
@@ -298,7 +299,7 @@
       position: absolute;
       top: -80px;
       left: -100px;
-      width: 620px;
+      width: min(620px, 100% + 100px);
       height: 420px;
       background:
         radial-gradient(ellipse at 25% 35%, rgba(59,130,246,0.13) 0%, transparent 55%),
@@ -307,6 +308,8 @@
       z-index: 0;
     }
 
+    #hero .container { width: 100%; }
+    .hero-grid > div { min-width: 0; overflow-wrap: anywhere; }
     .hero-grid {
       display: grid;
       grid-template-columns: 1fr 1fr;
@@ -474,20 +477,15 @@
       to   { opacity: 1; transform: translateY(0); }
     }
 
-    [data-reveal] {
-      opacity: 0;
-      transform: translateY(20px);
-      transition: opacity 0.55s ease, transform 0.55s ease;
+    @media (prefers-reduced-motion: no-preference) {
+      [data-reveal].is-visible { animation: fadeUp 0.55s ease backwards; }
+      [data-reveal].is-visible:focus-within { animation: none; }
+      [data-reveal-delay="1"].is-visible { animation-delay: 0.1s; }
+      [data-reveal-delay="2"].is-visible { animation-delay: 0.2s; }
+      [data-reveal-delay="3"].is-visible { animation-delay: 0.3s; }
+      [data-reveal-delay="4"].is-visible { animation-delay: 0.4s; }
+      [data-reveal-delay="5"].is-visible { animation-delay: 0.5s; }
     }
-    [data-reveal].is-visible {
-      opacity: 1;
-      transform: translateY(0);
-    }
-    [data-reveal-delay="1"] { transition-delay: 0.1s; }
-    [data-reveal-delay="2"] { transition-delay: 0.2s; }
-    [data-reveal-delay="3"] { transition-delay: 0.3s; }
-    [data-reveal-delay="4"] { transition-delay: 0.4s; }
-    [data-reveal-delay="5"] { transition-delay: 0.5s; }
 
     /* ── PROBLEM ─────────────────────────────────────────────── */
     .problem-stack {
@@ -691,7 +689,7 @@
     .la { color: var(--text-muted); font-size: 0.8rem; font-family: var(--font-mono); }
 
     /* ── QUICK START ─────────────────────────────────────────── */
-    .qs-tabs {
+    .qs-tabs:not([hidden]) {
       display: flex;
       gap: 0;
       margin-top: 2.5rem;
@@ -712,26 +710,13 @@
       margin-bottom: -1px;
     }
     .qs-tab:hover { color: var(--text); }
-    .qs-tab.active { color: var(--accent-hi); border-bottom-color: var(--accent); }
-    .qs-tab.soon { opacity: 0.38; cursor: default; pointer-events: none; }
-
-    .soon-tag {
-      display: inline-block;
-      margin-left: 0.4rem;
-      padding: 0.08rem 0.38rem;
-      font-size: 0.62rem;
-      font-weight: 600;
-      letter-spacing: 0.08em;
-      text-transform: uppercase;
-      border: 1px solid var(--border);
-      border-radius: 999px;
-      color: var(--text-muted);
-      vertical-align: middle;
-      font-family: var(--font-mono);
-    }
-
-    .qs-pane { display: none; padding-top: 1.5rem; }
-    .qs-pane.active { display: block; }
+    .qs-tab[aria-selected="true"] { color: var(--accent-hi); border-bottom-color: var(--accent); }
+    .qs-pane { padding-top: 1.5rem; }
+    .qs-pane h3 { margin-bottom: 0.8rem; }
+    .qs-pane[role="tabpanel"] h3 { display: none; }
+    .qs-pane .intro-para { margin: 0 0 1rem; max-width: 70ch; }
+    .qs-pane pre + pre { margin-top: 1rem; }
+    .tab-note code { color: var(--text-code); }
 
     /* ── CODE BLOCKS ─────────────────────────────────────────── */
     pre {
@@ -907,7 +892,7 @@
       font-family: var(--font-mono);
       font-size: 0.75rem;
       color: var(--text-code);
-      word-break: break-all;
+      overflow-wrap: anywhere;
       line-height: 1.6;
     }
 
@@ -1125,6 +1110,20 @@
       .mcp-grid    { grid-template-columns: 1fr; }
       .fields-grid { grid-template-columns: 1fr; }
       h1 { font-size: 2.2rem; }
+      .hero-badge { font-size: 0.65rem; }
+      .qs-tab { flex: 1; min-height: 44px; padding: 0.6rem 0.25rem; }
+      .formula-panel, .terminal-body, .ba-pane, pre { padding: 1rem; }
+      .fd { flex-direction: column; gap: 0.1rem; }
+      .fd + .fd { margin-top: 0.4rem; }
+      pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+      .pipeline { flex-direction: column; }
+      .pipeline .pa { transform: rotate(90deg); }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      html { scroll-behavior: auto; }
+      *, *::before, *::after { animation: none !important; transition: none !important; }
+      .tl { opacity: 1; transform: none; }
     }
   </style>
 </head>
@@ -1163,7 +1162,7 @@
       <div>
         <div class="hero-badge">
           <span class="live-dot"></span>
-          Open source &nbsp;·&nbsp; Apache 2.0 &nbsp;·&nbsp; Go + PostgreSQL
+          Open source · Apache 2.0 · Go
         </div>
         <h1 class="hero-h1">Version control<br/><span class="h1-accent">for AI decisions.</span></h1>
         <p class="hero-sub">
@@ -1206,6 +1205,7 @@
             <span class="tb"></span>
             <span class="tl tl-c7 tc"># Align with precedent and record</span>
             <span class="tl tl-c8"><span class="tf">akashi_trace</span><span class="to">(</span></span>
+            <span class="tl tl-c9 to">&nbsp;&nbsp;<span class="tk">decision_type</span>=<span class="ts">"architecture"</span>,</span>
             <span class="tl tl-c9 to">&nbsp;&nbsp;<span class="tk">outcome</span>=<span class="ts">"use Redis, consistent with planner"</span>,</span>
             <span class="tl tl-c10 to">&nbsp;&nbsp;<span class="tk">confidence</span>=<span class="tn">0.9</span>, <span class="tk">reasoning</span>=<span class="ts">"..."</span></span>
             <span class="tl tl-c11 to">)</span>
@@ -1372,7 +1372,7 @@
     </div>
 
     <p style="font-size:0.875rem;color:var(--text-dim);margin-bottom:1.25rem;" data-reveal data-reveal-delay="3">
-      Pairs above the significance threshold are validated by an LLM, which classifies the relationship as <em>contradiction</em>, <em>supersession</em>, <em>complementary</em>, <em>refinement</em>, or <em>unrelated</em>. Only genuine conflicts are stored.
+      An optional LLM checks whether decisions contradict, supersede, or complement each other. Review each flagged pair alongside the original evidence and record a resolution or mark it as a false positive.
     </p>
 
     <div class="lifecycle" data-reveal data-reveal-delay="4">
@@ -1392,41 +1392,49 @@
   <div class="container" style="position:relative;">
     <span class="sec-num">04</span>
     <div class="eyebrow" data-reveal>Quick start</div>
-    <h2 data-reveal data-reveal-delay="1">Get running in minutes.</h2>
+    <h2>Get running in minutes.</h2>
+    <p class="intro-para">Run these commands from a checkout of the <a href="https://github.com/ashita-ai/akashi">Akashi repository</a>. Choose one setup for your agent.</p>
 
-    <div class="qs-tabs" data-reveal data-reveal-delay="2">
-      <button class="qs-tab active" onclick="switchTab(this,'qs-complete')">Complete stack</button>
-      <button class="qs-tab" onclick="switchTab(this,'qs-cloud')">Self-hosted cloud</button>
+    <div class="qs-tabs" hidden role="tablist" aria-label="Setup options">
+      <button class="qs-tab" role="tab" id="tab-local" aria-controls="qs-local">Local MCP</button>
+      <button class="qs-tab" role="tab" id="tab-complete" aria-controls="qs-complete">Complete stack</button>
+      <button class="qs-tab" role="tab" id="tab-cloud" aria-controls="qs-cloud">Self-hosted</button>
     </div>
 
-    <div id="qs-complete" class="qs-pane active" data-reveal data-reveal-delay="3">
-      <pre><span class="c"># Everything in Docker: TimescaleDB, Qdrant, Ollama, Akashi server</span>
+    <div id="qs-local" class="qs-pane">
+      <h3>Local MCP</h3>
+      <pre><span class="c"># Build with Go and Make</span>
+<span class="hl">make build-local</span>
+
+<span class="c"># Connect Claude Code over stdio</span>
+claude mcp add akashi -- "$PWD/bin/akashi-local"</pre>
+      <p class="tab-note">Other MCP clients can launch <code>bin/akashi-local</code> directly. Decisions stay in SQLite at <code>~/.akashi/local.db</code>. This mode uses text-based conflict detection. Choose the complete stack for the dashboard and semantic search.</p>
+    </div>
+
+    <div id="qs-complete" class="qs-pane">
+      <h3>Complete stack</h3>
+      <pre><span class="c"># Start PostgreSQL, Qdrant, Ollama and Akashi in Docker</span>
 <span class="hl">docker compose -f docker-compose.complete.yml up -d</span>
 
-<span class="c"># First run downloads two Ollama models (~7GB). Watch progress:</span>
-docker compose -f docker-compose.complete.yml logs -f ollama-init
-
-<span class="c"># Server ready when you see a "listening" log line</span>
-curl http://localhost:8080/health
-<span class="c"># Open http://localhost:8080 for the audit dashboard</span></pre>
-      <p class="tab-note">Full feature set out of the box: LLM conflict validation, vector search, real-time SSE, multi-tenancy, audit dashboard. No API keys or external accounts needed.</p>
+<span class="c"># Check readiness once the server has started</span>
+curl -fsS --retry 10 --retry-connrefused --retry-delay 3 http://localhost:8080/readyz</pre>
+      <p class="tab-note">Open <code>http://localhost:8080</code> for the dashboard. The first run downloads about 7 GB of models in the background. Track progress with <code>docker compose -f docker-compose.complete.yml logs -f ollama-init</code>.</p>
     </div>
 
-    <div id="qs-cloud" class="qs-pane" data-reveal data-reveal-delay="3">
-      <pre><span class="c"># Bring your own cloud: TimescaleDB + Qdrant (Postgres-only also works)</span>
-cp docker/env.example .env
-<span class="c"># Edit .env — minimum required:</span>
-<span class="k">DATABASE_URL</span>=<span class="s">postgres://user:pass@host:5432/akashi</span>
-<span class="k">AKASHI_ADMIN_API_KEY</span>=<span class="s">your-api-key</span>
-
-docker compose up -d
-
-<span class="c"># Generate persistent JWT signing keys (run once)</span>
-go run ./scripts/genkey -out data/
-<span class="c"># Add to .env:</span>
+    <div id="qs-cloud" class="qs-pane">
+      <h3>Self-hosted</h3>
+      <p class="intro-para">Use Docker Compose 2.24+ and PostgreSQL 18+ with pgvector and TimescaleDB. Set the following values in <code>.env</code>. Replace the connection string and admin key with your own.</p>
+      <pre><span class="k">DATABASE_URL</span>=<span class="s">postgres://user:password@host:5432/akashi?sslmode=require</span>
+<span class="k">AKASHI_ADMIN_API_KEY</span>=<span class="s">replace-with-a-random-secret</span>
 <span class="k">AKASHI_JWT_PRIVATE_KEY</span>=<span class="s">/data/jwt_private.pem</span>
 <span class="k">AKASHI_JWT_PUBLIC_KEY</span>=<span class="s">/data/jwt_public.pem</span></pre>
-      <p class="tab-note">Run Akashi on any cloud that can serve a Docker container and a Postgres database. Qdrant and Ollama are optional — the server falls back to text search without them. See the <a href="https://github.com/ashita-ai/akashi/blob/main/docs/self-hosting.md">self-hosting guide</a>.</p>
+      <pre><span class="c"># Prepare the signing keys and writable data directory</span>
+docker compose -f docker-compose.complete.yml run --rm keygen
+
+<span class="c"># Build and start Akashi against your database</span>
+<span class="hl">docker compose up -d --build akashi</span>
+curl -fsS --retry 10 --retry-connrefused --retry-delay 3 http://localhost:8080/readyz</pre>
+      <p class="tab-note">Run <code>docker compose up -d akashi</code> again after editing <code>.env</code>. For embeddings, vector search and deployment options, see the <a href="https://github.com/ashita-ai/akashi/blob/main/docs/self-hosting.md">self-hosting guide</a>.</p>
     </div>
   </div>
 </section>
@@ -1441,9 +1449,9 @@ go run ./scripts/genkey -out data/
     <h2 data-reveal data-reveal-delay="1">One line to wire any<br/>MCP-compatible agent.</h2>
 
     <div class="mcp-command" data-reveal data-reveal-delay="2">
-      <pre><span class="c"># Claude Code — never expires, survives server restarts</span>
+      <pre><span class="c"># Claude Code with the local Docker stack</span>
 <span class="hl">claude mcp add --transport http --scope user akashi http://localhost:8080/mcp \
-  --header "Authorization: ApiKey admin:$AKASHI_ADMIN_API_KEY"</span></pre>
+  --header "Authorization: ApiKey admin:${AKASHI_ADMIN_API_KEY:-admin}"</span></pre>
     </div>
 
     <div class="mcp-grid" data-reveal data-reveal-delay="3">
@@ -1548,7 +1556,7 @@ go run ./scripts/genkey -out data/
       </div>
       <div class="sdk-card" data-reveal data-reveal-delay="3">
         <div class="sdk-header"><span class="lang-badge lb-py">Py</span> Python SDK</div>
-        <div class="sdk-install">pip install git+https://github.com/ashita-ai/akashi.git<br/>#subdirectory=sdk/python</div>
+        <div class="sdk-install">pip install git+https://github.com/ashita-ai/akashi.git#subdirectory=sdk/python</div>
         <p>Sync and async clients. Includes <code style="font-family:var(--font-mono);font-size:0.85em;">AkashiCallbackHandler</code> for LangChain and a CrewAI hooks adapter.</p>
         <a href="https://github.com/ashita-ai/akashi/tree/main/sdk/python">View source →</a>
       </div>
@@ -1593,26 +1601,50 @@ go run ./scripts/genkey -out data/
 </footer>
 
 <script>
-  // Tab switching
-  function switchTab(btn, paneId) {
-    if (btn.classList.contains('soon')) return;
-    document.querySelectorAll('.qs-tab:not(.soon)').forEach(b => b.classList.remove('active'));
-    document.querySelectorAll('.qs-pane').forEach(p => p.classList.remove('active'));
-    btn.classList.add('active');
-    document.getElementById(paneId).classList.add('active');
+  // Without JavaScript every setup is a readable section with its own heading.
+  const tabs = Array.from(document.querySelectorAll('.qs-tab'));
+  function selectSetup(selected) {
+    for (const tab of tabs) {
+      const active = tab === selected;
+      tab.setAttribute('aria-selected', String(active));
+      tab.tabIndex = active ? 0 : -1;
+      document.getElementById(tab.getAttribute('aria-controls')).hidden = !active;
+    }
   }
+  tabs.forEach((tab, index) => {
+    const panel = document.getElementById(tab.getAttribute('aria-controls'));
+    panel.setAttribute('role', 'tabpanel');
+    panel.setAttribute('aria-labelledby', tab.id);
+    panel.tabIndex = 0;
+    tab.addEventListener('click', () => selectSetup(tab));
+    tab.addEventListener('keydown', event => {
+      let next;
+      switch (event.key) {
+        case 'Home': next = 0; break;
+        case 'End': next = tabs.length - 1; break;
+        case 'ArrowLeft': next = (index + tabs.length - 1) % tabs.length; break;
+        case 'ArrowRight': next = (index + 1) % tabs.length; break;
+        default: return;
+      }
+      event.preventDefault();
+      selectSetup(tabs[next]);
+      tabs[next].focus();
+    });
+  });
+  selectSetup(tabs[0]);
+  document.querySelector('.qs-tabs').hidden = false;
 
-  // Scroll reveal
-  const observer = new IntersectionObserver((entries) => {
-    entries.forEach(e => {
-      if (e.isIntersecting) {
-        e.target.classList.add('is-visible');
-        observer.unobserve(e.target);
+  if (typeof IntersectionObserver === 'function' && matchMedia('(prefers-reduced-motion: no-preference)').matches) {
+    const observer = new IntersectionObserver(entries => {
+      for (const entry of entries) {
+        if (entry.isIntersecting) {
+          entry.target.classList.add('is-visible');
+          observer.unobserve(entry.target);
+        }
       }
     });
-  }, { threshold: 0.12 });
-
-  document.querySelectorAll('[data-reveal]').forEach(el => observer.observe(el));
+    document.querySelectorAll('[data-reveal]').forEach(el => observer.observe(el));
+  }
 </script>
 
 </body>

@@ -1,13 +1,13 @@
 # Self-Hosting Guide
 
-Four deployment tiers, from minimal to full-featured. Each section adds one component. See [configuration.md](configuration.md) for the complete env var reference.
+Use PostgreSQL for a minimal server. Add Qdrant and either Ollama or OpenAI for semantic search. See [configuration.md](configuration.md) for the complete env var reference.
 
 ## Prerequisites
 
-- **Docker and Docker Compose** (v2+)
+- **Docker and Docker Compose** (v2.24+ for optional env files)
 - **PostgreSQL 18+** with the [pgvector](https://github.com/pgvector/pgvector) and [TimescaleDB](https://www.timescale.com/) extensions
 
-If you use the provided `docker-compose` files, the database is included. If you bring your own Postgres, install both extensions before starting Akashi — the server checks for them at startup.
+The complete Compose file includes PostgreSQL. The default Compose file runs only Akashi. Run the commands below from the same repository directory so the services share a Compose network. If you bring your own Postgres, install both extensions before starting Akashi — the server checks for them at startup.
 
 The init script that the Docker images use is at [`docker/init.sql`](../docker/init.sql):
 
@@ -18,45 +18,48 @@ CREATE EXTENSION IF NOT EXISTS timescaledb;
 
 ## 1. Minimal setup (Postgres only)
 
-This is the simplest deployment. Search uses PostgreSQL full-text search (tsvector/tsquery). Semantic search, embeddings, and conflict detection are disabled.
+Search uses PostgreSQL full-text search. Explicit parameter bindings can still flag collisions between current decisions. Similarity-based conflict detection requires embeddings.
 
-Create a `.env` file:
+For a local test, create a `.env` file with the values below. Replace the example credentials before deployment.
 
 ```bash
-DATABASE_URL=postgres://akashi:akashi@localhost:5432/akashi?sslmode=disable
+DATABASE_URL=postgres://akashi:akashi@postgres:5432/akashi?sslmode=disable
 AKASHI_ADMIN_API_KEY=changeme
 AKASHI_EMBEDDING_PROVIDER=noop
+AKASHI_JWT_PRIVATE_KEY=/data/jwt_private.pem
+AKASHI_JWT_PUBLIC_KEY=/data/jwt_public.pem
 ```
 
-Start the database and server:
+Start the database, initialize the keys and writable WAL directory, then build the server.
 
 ```bash
-# Start TimescaleDB
-docker run -d --name akashi-pg \
-  -e POSTGRES_USER=akashi -e POSTGRES_PASSWORD=akashi -e POSTGRES_DB=akashi \
-  -v "$(pwd)/docker/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro" \
-  -p 5432:5432 timescale/timescaledb-ha:pg18
-
-# Build and start Akashi (from the repo root)
-docker compose up -d
+docker compose -f docker-compose.complete.yml up -d --wait postgres
+docker compose -f docker-compose.complete.yml run --rm keygen
+docker compose up -d --build akashi
 ```
 
-Setting `AKASHI_EMBEDDING_PROVIDER=noop` explicitly disables embeddings. Without it, the default `auto` mode probes for Ollama and OpenAI on every request.
+Compose may report services from the other file as orphans. Keep them running. Run `docker compose up -d akashi` after each change to `.env` to apply it.
+
+Setting `AKASHI_EMBEDDING_PROVIDER=noop` explicitly disables embeddings. The default `auto` mode checks for Ollama, then an OpenAI key, at startup.
 
 ## 2. With Qdrant (vector search)
 
 Adding [Qdrant](https://qdrant.tech/) enables semantic vector search. You also need an embedding provider (see sections 3 and 4).
 
+For a fresh volume, set `QDRANT_IMAGE=qdrant/qdrant:v1.16.2` in `.env` to match
+the Go client and the end-to-end integration test. The complete Compose file
+keeps the existing v1.13.6 pin by default to avoid upgrading persistent volumes
+on restart. Check the upgrade path and back up existing data before changing
+the image for a populated volume.
+
 ```bash
-# Start Qdrant
-docker run -d --name akashi-qdrant \
-  -p 6333:6333 qdrant/qdrant:v1.13.6
+docker compose -f docker-compose.complete.yml up -d --wait qdrant
 ```
 
-Add to `.env`:
+Add the service address to `.env`. The server connects to Qdrant over gRPC on the internal port 6334.
 
 ```bash
-QDRANT_URL=http://localhost:6333
+QDRANT_URL=http://qdrant:6334
 # QDRANT_COLLECTION=akashi_decisions    # default, change if running multiple instances
 ```
 
@@ -67,27 +70,23 @@ When `QDRANT_URL` is set, Akashi syncs decision embeddings via an outbox worker.
 [Ollama](https://ollama.com/) provides local embedding generation — no API keys or external network calls.
 
 ```bash
-# Start Ollama
-docker run -d --name akashi-ollama \
-  -p 11434:11434 ollama/ollama
-
-# Pull the default embedding model (~670MB)
-docker exec akashi-ollama ollama pull mxbai-embed-large
+docker compose -f docker-compose.complete.yml up -d --wait ollama
+docker compose -f docker-compose.complete.yml exec ollama ollama pull mxbai-embed-large
 ```
 
-Add to `.env`:
+Set the following in `.env`, replacing the previous provider.
 
 ```bash
-OLLAMA_URL=http://localhost:11434
+OLLAMA_URL=http://ollama:11434
 OLLAMA_MODEL=mxbai-embed-large
 AKASHI_EMBEDDING_PROVIDER=ollama
 AKASHI_EMBEDDING_DIMENSIONS=1024
 ```
 
-For LLM-based conflict validation (reduces false positives by ~93%), also pull an instruction-following model:
+For LLM-based conflict validation, also pull an instruction-following model.
 
 ```bash
-docker exec akashi-ollama ollama pull qwen3.5:9b
+docker compose -f docker-compose.complete.yml exec ollama ollama pull qwen3.5:9b
 ```
 
 And add:
@@ -113,19 +112,20 @@ AKASHI_EMBEDDING_MODEL=text-embedding-3-small
 AKASHI_EMBEDDING_DIMENSIONS=1024
 ```
 
-When `OPENAI_API_KEY` is set, LLM conflict validation uses `gpt-4o-mini` automatically — no additional configuration needed.
+Unset `AKASHI_CONFLICT_LLM_MODEL` to use OpenAI for validation. An explicit Ollama judge takes precedence over the OpenAI key. The default OpenAI judge is `gpt-4o-mini`.
 
 ## 5. Persistent JWT signing keys
 
 Without persistent keys, Akashi generates an ephemeral Ed25519 key pair on every startup. This invalidates all existing JWT tokens and browser sessions on each restart.
 
-Generate persistent keys once:
+The keygen command in section 1 generates persistent keys and prepares `data/wal` automatically. For manual setup on Linux, ensure the server user (UID 10001) can read the keys and write WAL segments.
 
 ```bash
-mkdir -p data
+mkdir -p data/wal
 openssl genpkey -algorithm ed25519 -out data/jwt_private.pem
 openssl pkey -in data/jwt_private.pem -pubout -out data/jwt_public.pem
 chmod 600 data/jwt_private.pem data/jwt_public.pem
+sudo chown 10001:10001 data/wal data/jwt_private.pem data/jwt_public.pem
 ```
 
 Add to `.env`:
@@ -201,7 +201,7 @@ Open `http://localhost:8080` in a browser to see the audit dashboard.
 
 ### `connection refused` or `FATAL: role "akashi" does not exist`
 
-The `DATABASE_URL` is wrong or Postgres is not running. Verify:
+Verify the connection from the same network as the server. The name `postgres` resolves inside Compose. For a database address reachable from your host, you can use `psql` directly.
 
 ```bash
 psql "$DATABASE_URL" -c "SELECT 1"
@@ -210,7 +210,7 @@ psql "$DATABASE_URL" -c "SELECT 1"
 If using Docker, check the container is healthy:
 
 ```bash
-docker inspect --format='{{.State.Health.Status}}' akashi-pg
+docker compose -f docker-compose.complete.yml ps postgres
 ```
 
 ### `extension "vector" is not available` or `extension "timescaledb" is not available`

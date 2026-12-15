@@ -128,7 +128,7 @@ guide to what Akashi values in a decision trace, not as a precise quality metric
 
 Completeness is not the only thing computed at write time. The `confidence` you send is
 **adjusted before it is stored**, because agents systematically over-report it (mean 0.867
-across the 824 decisions the rule was fit on). Three rules apply independently and stack:
+across the 824 decisions the rule was fit on). The rules run in order. Each uses the score left by the previous rule.
 
 | Condition | Adjustment |
 |---|---|
@@ -136,7 +136,14 @@ across the 824 decisions the rule was fit on). Three rules apply independently a
 | `confidence ≥ 0.85` and zero alternatives | −0.10 |
 | `confidence ≥ 0.80` and reasoning under 50 chars | −0.10 |
 
-The result is floored at 0.30, so a sparse trace lands at 0.30 rather than 0.00. Values
+For example, 0.90 with evidence, no alternatives and sufficient reasoning
+becomes 0.80. A query with `confidence_min=0.8` includes that trace. If the
+reasoning is short, the last rule applies as well and the score becomes
+0.70. A more precise input such as 0.899 with the same evidence and no
+alternatives becomes 0.799 and stays below the cutoff. MCP receipts show
+extra decimal places when necessary. Existing scores remain unchanged.
+
+The result is floored at 0.30. Values
 outside `[0, 1]` pass through untouched so the database CHECK constraint catches them.
 
 Nothing is lost: the submitted value is preserved on the decision as

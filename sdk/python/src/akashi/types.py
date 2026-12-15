@@ -7,7 +7,7 @@ from enum import Enum
 from typing import Any
 from uuid import UUID
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class ConflictFate(BaseModel):
@@ -232,6 +232,13 @@ class SubscriptionEvent(BaseModel):
 # --- Request types ---
 
 
+class TraceBinding(BaseModel):
+    """A declared parameter value for exact conflict detection."""
+
+    parameter: str
+    value: str
+
+
 class TraceRequest(BaseModel):
     """Request body for recording a decision."""
 
@@ -241,6 +248,7 @@ class TraceRequest(BaseModel):
     reasoning: str | None = None
     alternatives: list[TraceAlternative] = Field(default_factory=list)
     evidence: list[TraceEvidence] = Field(default_factory=list)
+    bindings: list[TraceBinding] = Field(default_factory=list)
     precedent_ref: UUID | None = None
     precedent_reason: str | None = None
     supersedes_id: UUID | None = None
@@ -283,6 +291,8 @@ class TraceEvidence(BaseModel):
 
 class TimeRange(BaseModel):
     """Time range for query filters."""
+
+    model_config = {"populate_by_name": True}
 
     from_: datetime | None = Field(default=None, alias="from")
     to: datetime | None = None
@@ -414,6 +424,7 @@ class CheckResponse(BaseModel):
     has_precedent: bool
     decisions: list[Decision]
     conflicts: list[DecisionConflict] = Field(default_factory=list)
+    partial_match: bool = False
     conflicts_unavailable: bool = False
     prior_resolutions: list[ConflictResolution] = Field(default_factory=list)
     supersedes_suggestions: list[SupersedesSuggestion] = Field(default_factory=list)
@@ -579,6 +590,7 @@ class ConflictStatusUpdate(BaseModel):
     resolution_note: str | None = None
     winning_decision_id: UUID | None = None
     false_positive_label: str | None = None
+    cascade: bool | None = None  # False applies the winner only to this conflict.
 
 
 class ConflictResolutionNoteUpdate(BaseModel):
@@ -591,6 +603,7 @@ class AdjudicateConflictRequest(BaseModel):
     decision_type: str | None = None
     winning_decision_id: UUID | None = None
     supersedes: list[UUID] = Field(default_factory=list)
+    cascade: bool | None = None  # False applies the winner only to this conflict.
 
 
 class ResolveConflictGroupRequest(BaseModel):
@@ -731,11 +744,13 @@ class OrgSettingsData(BaseModel):
 
 
 class RetentionHold(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
     id: UUID
     org_id: UUID
     reason: str
-    hold_from: datetime
-    hold_to: datetime
+    hold_from: datetime = Field(alias="from")
+    hold_to: datetime = Field(alias="to")
     decision_types: list[str] = Field(default_factory=list)
     agent_ids: list[str] = Field(default_factory=list)
     created_by: str = ""
@@ -744,10 +759,10 @@ class RetentionHold(BaseModel):
 
 
 class RetentionPolicy(BaseModel):
-    retention_days: int = 0
+    retention_days: int | None = None
     retention_exclude_types: list[str] = Field(default_factory=list)
     last_run: datetime | None = None
-    last_run_deleted: int = 0
+    last_run_deleted: int | None = None
     next_run: datetime | None = None
     holds: list[RetentionHold] = Field(default_factory=list)
 
@@ -762,6 +777,7 @@ class PurgeCounts(BaseModel):
     alternatives: int = 0
     evidence: int = 0
     claims: int = 0
+    assessments: int = 0
     events: int = 0
 
 
@@ -774,11 +790,13 @@ class PurgeRequest(BaseModel):
 
 class PurgeResponse(BaseModel):
     dry_run: bool
-    would_delete: PurgeCounts = Field(default_factory=PurgeCounts)
-    deleted: PurgeCounts = Field(default_factory=PurgeCounts)
+    would_delete: PurgeCounts | None = None
+    deleted: PurgeCounts | None = None
 
 
 class CreateHoldRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
     reason: str
     from_time: datetime = Field(alias="from")
     to_time: datetime = Field(alias="to")
@@ -998,9 +1016,13 @@ class ListConflictLabelsResponse(BaseModel):
     counts: ConflictLabelCounts = Field(default_factory=ConflictLabelCounts)
 
 
-class ScorerEvalResponse(BaseModel):
+class ScorerMetrics(BaseModel):
     precision: float = 0.0
     true_positives: int = 0
     false_positives: int = 0
     total_labeled: int = 0
+
+
+class ScorerEvalResponse(ScorerMetrics):
+    by_scoring_method: dict[str, ScorerMetrics] = Field(default_factory=dict)
     message: str = ""

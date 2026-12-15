@@ -90,11 +90,46 @@ describe("useSSE", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it("invalidates conflict-groups and conflicts on conflict_detected SSE events", async () => {
+  it("resumes at a complete frame and ignores duplicate IDs after reconnect", async () => {
     const encoder = new TextEncoder();
-    const chunks = [
-      encoder.encode('data: {"event":"conflict_detected","id":"c1"}\n\n'),
-    ];
+    const frame = (id: string) =>
+      `id: ${id}\nevent: akashi_conflicts\ndata: {"conflict_id":"c1"}\n\n`;
+    const response = (text: string) => new Response(encoder.encode(text), { status: 200 });
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(response(frame("first") + "id: partial\n"))
+      .mockResolvedValueOnce(response(frame("first") + frame("reopened") + frame("first")))
+      .mockResolvedValueOnce(response("event: akashi_resync\ndata: {}\n\n"));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new QueryClient();
+    const spy = vi.spyOn(client, "invalidateQueries");
+    const { unmount } = render(
+      <QueryClientProvider client={client}>
+        <TestSSEHarness token="live-token" />
+      </QueryClientProvider>,
+    );
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    await act(async () => { await vi.advanceTimersToNextTimerAsync(); });
+    expect(fetchMock.mock.calls[1][1].headers["Last-Event-ID"]).toBe("first");
+    expect(spy.mock.calls.filter(([opts]) => opts?.queryKey?.[0] === "conflicts")).toHaveLength(2);
+    await act(async () => { await vi.advanceTimersToNextTimerAsync(); });
+    expect(fetchMock.mock.calls[2][1].headers["Last-Event-ID"]).toBe("reopened");
+    expect(spy).toHaveBeenCalledWith();
+    unmount();
+  });
+
+  it.each([
+    ["legacy payload", ['data: {"event":"conflict_detected","id":"c1"}\n\n']],
+    ["broker frame", [
+      "event: akashi_con",
+      'flicts\r\ndata: {"source":"binding",\r\ndata: "conflict_id":"c1"}\r\n',
+      "\r\n:keepalive\n\n",
+    ]],
+    ["reopened conflict", [
+      'event: akashi_conflicts\ndata: {"event":"conflict_reopened","conflict_id":"c1"}\n\n',
+    ]],
+  ] as const)("invalidates conflict queries from a %s", async (_, frames) => {
+    const encoder = new TextEncoder();
+    const chunks = frames.map((frame) => encoder.encode(frame));
     let idx = 0;
 
     const fetchMock = vi.fn().mockResolvedValue({
@@ -136,6 +171,8 @@ describe("useSSE", () => {
     expect(invalidatedKeys).toContainEqual(["analytics"]);
     expect(invalidatedKeys).toContainEqual(["conflict-groups"]);
     expect(invalidatedKeys).toContainEqual(["conflicts"]);
+    expect(invalidatedKeys).toContainEqual(["conflict-detail", "c1"]);
+    expect(invalidatedKeys.filter((key) => key?.[0] === "dashboard")).toHaveLength(1);
 
     unmount();
   });
@@ -154,6 +191,7 @@ describe("handleSSEEvent", () => {
     expect(invalidatedKeys).toEqual([
       ["dashboard"],
       ["analytics"],
+      ["resolution-batches"],
       ["conflict-groups"],
       ["conflicts"],
     ]);

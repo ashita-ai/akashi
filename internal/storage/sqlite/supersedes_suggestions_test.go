@@ -128,6 +128,18 @@ func TestListSupersedesSuggestionsForDecisions_FiltersByOrgAndIDs(t *testing.T) 
 	require.NoError(t, err)
 	require.Len(t, out, 2)
 
+	// Check also needs incoming links. Both endpoints in the input still
+	// produce just one copy of a given link.
+	incoming, err := db.ListSupersedesSuggestionsForCheck(ctx, orgID, []uuid.UUID{a.ID})
+	require.NoError(t, err)
+	require.Equal(t, out, incoming)
+	both, err := db.ListSupersedesSuggestionsForCheck(ctx, orgID, []uuid.UUID{a.ID, b.ID})
+	require.NoError(t, err)
+	require.Equal(t, out, both)
+	otherOrg, err := db.ListSupersedesSuggestionsForCheck(ctx, uuid.New(), []uuid.UUID{a.ID, b.ID})
+	require.NoError(t, err)
+	require.Empty(t, otherOrg)
+
 	// Unknown ID returns no results without error.
 	out, err = db.ListSupersedesSuggestionsForDecisions(ctx, orgID, []uuid.UUID{uuid.New()})
 	require.NoError(t, err)
@@ -450,4 +462,120 @@ func TestConfirmAndDismissSupersedesSuggestion(t *testing.T) {
 	).Scan(&supersedesID))
 	assert.True(t, supersedesID.Valid)
 	assert.Equal(t, a.ID.String(), supersedesID.String)
+}
+
+func TestConfirmSupersedesSuggestion_RequiresTwoCurrentDecisions(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	require.NoError(t, db.EnsureDefaultOrg(ctx))
+	org := uuid.Nil
+	for _, stale := range []string{"successor", "predecessor"} {
+		t.Run(stale, func(t *testing.T) {
+			old := createTestDecision(t, db, org, "owner", "v1")
+			next := createTestDecision(t, db, org, "reviewer", "v2")
+			mustInsertSuggestion(t, db, ctx, storage.SupersedesSuggestionInsert{
+				OrgID: org, SupersedingID: next.ID, SupersededID: old.ID, SuggestedBy: "detector:llm_supersession",
+			})
+			retire, active := next.ID, old.ID
+			if stale == "predecessor" {
+				retire, active = old.ID, next.ID
+			}
+			_, err := db.RawDB().ExecContext(ctx, "UPDATE decisions SET valid_to = datetime('now') WHERE id = ? AND org_id = ? AND valid_to IS NULL", retire.String(), org.String())
+			require.NoError(t, err)
+			require.ErrorIs(t, db.ConfirmSupersedesSuggestion(ctx, org, next.ID, old.ID), storage.ErrNotFound)
+			d, err := db.GetDecisionForScoring(ctx, active, org)
+			require.NoError(t, err)
+			assert.Nil(t, d.SupersedesID)
+			require.NoError(t, db.DismissSupersedesSuggestion(ctx, org, next.ID, old.ID))
+		})
+	}
+}
+
+func TestSupersessionClosesOnlyOpenConflicts(t *testing.T) {
+	for _, flow := range []string{"trace", "confirm", "reconcile"} {
+		t.Run(flow, func(t *testing.T) {
+			db := newTestDB(t)
+			ctx := context.Background()
+			require.NoError(t, db.EnsureDefaultOrg(ctx))
+			org := uuid.Nil
+			a := createTestDecision(t, db, org, "agent-a", "v1")
+			b := createTestDecision(t, db, org, "agent-b", "v2")
+			c := createTestDecision(t, db, org, "agent-c", "v3")
+			open := insertConflict(t, db, org, c.ID, a.ID, nil)
+			closed := insertConflict(t, db, org, a.ID, b.ID, map[string]string{"status": "false_positive"})
+			params := storage.CreateTraceParams{OrgID: org, AgentID: "reviewer",
+				Decision: model.Decision{DecisionType: "implementation", Outcome: "replacement", Confidence: 0.9, SupersedesID: &a.ID},
+			}
+			var replacement model.Decision
+			var err error
+			switch flow {
+			case "trace":
+				_, replacement, err = db.CreateTraceTx(ctx, params)
+			case "confirm":
+				mustInsertSuggestion(t, db, ctx, storage.SupersedesSuggestionInsert{
+					OrgID: org, SupersedingID: b.ID, SupersededID: a.ID, SuggestedBy: "detector:llm_supersession",
+				})
+				err = db.ConfirmSupersedesSuggestion(ctx, org, b.ID, a.ID)
+				replacement = b
+			case "reconcile":
+				target := insertConflict(t, db, org, b.ID, c.ID, nil)
+				params.Decision.SupersedesID = &b.ID
+				_, replacement, err = db.CreateTraceAndAdjudicateConflictTx(ctx, params,
+					storage.AdjudicateConflictInTraceParams{
+						ConflictID: target, ResolvedBy: "reviewer", SupersedesIDs: []uuid.UUID{b.ID, c.ID}, Relationship: "reconciles",
+						Audit: storage.MutationAuditEntry{OrgID: org, ActorAgentID: "reviewer", ActorRole: "agent", Operation: "adjudicate", ResourceType: "conflict"},
+					})
+				require.NoError(t, err)
+				direct, getErr := db.GetConflict(ctx, target, org)
+				require.NoError(t, getErr)
+				require.NotNil(t, direct)
+				assert.Equal(t, strPtr("reviewer"), direct.ResolvedBy)
+				params.Decision.SupersedesID = &c.ID
+			}
+			require.NoError(t, err)
+			got, err := db.GetConflict(ctx, open, org)
+			require.NoError(t, err)
+			require.NotNil(t, got)
+			require.Equal(t, "resolved", got.Status)
+			assert.Equal(t, &replacement.ID, got.ResolutionDecisionID)
+			assert.Nil(t, got.WinningDecisionID)
+			assert.Equal(t, strPtr("system:revision"), got.ResolvedBy)
+			before, err := db.GetConflict(ctx, closed, org)
+			require.NoError(t, err)
+			require.NotNil(t, before)
+			assert.Equal(t, "false_positive", before.Status)
+
+			// A second attempt to retire the same decision must roll back the trace.
+			_, _, err = db.CreateTraceTx(ctx, params)
+			assert.ErrorIs(t, err, storage.ErrNotFound)
+		})
+	}
+}
+
+func TestAdjudicationRequiresAccessToEveryRetiredPair(t *testing.T) {
+	db := newTestDB(t)
+	ctx := t.Context()
+	require.NoError(t, db.EnsureDefaultOrg(ctx))
+	org := uuid.Nil
+	a := createTestDecision(t, db, org, "app", "Use a queue")
+	b := createTestDecision(t, db, org, "infra", "Use a cron job")
+	c := createTestDecision(t, db, org, "platform", "Schedule jobs directly")
+	root := insertConflict(t, db, org, a.ID, b.ID, nil)
+	other := insertConflict(t, db, org, b.ID, c.ID, nil)
+	params := storage.CreateTraceParams{OrgID: org, AgentID: "reviewer", Decision: model.Decision{DecisionType: "implementation", Outcome: "Schedule the queue", Confidence: 0.95}}
+	req := storage.AdjudicateConflictInTraceParams{
+		Granted:    map[string]bool{"app": true, "infra": true},
+		ConflictID: root, ResolvedBy: "reviewer", SupersedesIDs: []uuid.UUID{a.ID, b.ID}, Relationship: "reconciles",
+		Audit: storage.MutationAuditEntry{OrgID: org, ActorAgentID: "reviewer", ActorRole: "agent", Operation: "adjudicate", ResourceType: "conflict"},
+	}
+	_, _, err := db.CreateTraceAndAdjudicateConflictTx(ctx, params, req)
+	require.ErrorIs(t, err, storage.ErrReviewAccess)
+	for _, id := range []uuid.UUID{root, other} {
+		pair, err := db.GetConflict(ctx, id, org)
+		require.NoError(t, err)
+		require.Equal(t, "open", pair.Status)
+	}
+	req.Granted["platform"] = true
+	_, _, err = db.CreateTraceAndAdjudicateConflictTx(ctx, params, req)
+	require.NoError(t, err)
 }

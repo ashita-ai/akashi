@@ -8,6 +8,8 @@ import (
 
 // QueryFilters defines the filter parameters for structured decision queries.
 type QueryFilters struct {
+	// FullTextOnly disables loose substring fallback for internal task lookups.
+	FullTextOnly  bool       `json:"-"`
 	AgentIDs      []string   `json:"agent_id,omitempty"`
 	RunID         *uuid.UUID `json:"run_id,omitempty"`
 	DecisionType  *string    `json:"decision_type,omitempty"`
@@ -57,6 +59,10 @@ type SearchResult struct {
 	Decision        Decision `json:"decision"`
 	SimilarityScore float32  `json:"similarity_score"`
 	QdrantRank      int      `json:"qdrant_rank,omitempty"` // 1-based position in Qdrant's ANN results; 0 for text-fallback results.
+
+	// FullTextMatch marks results satisfying a database full-text predicate.
+	// ts_rank and BM25 are relative ranks with no semantic similarity floor.
+	FullTextMatch bool `json:"-"`
 }
 
 // TimelineBucket represents a single time period in the decision timeline summary.
@@ -152,6 +158,10 @@ type SupersedesSuggestion struct {
 
 // CheckResponse is the response for POST /v1/check.
 type CheckResponse struct {
+	// BrowseOnly marks a recency-ordered page without a topic to match.
+	BrowseOnly bool `json:"-"`
+	// PartialMatch identifies topical context that needs verification before reuse.
+	PartialMatch bool               `json:"partial_match,omitempty"`
 	HasPrecedent bool               `json:"has_precedent"`
 	Decisions    []Decision         `json:"decisions"`
 	Conflicts    []DecisionConflict `json:"conflicts,omitempty"`
@@ -159,6 +169,9 @@ type CheckResponse struct {
 	// a transient error. Callers should treat the conflicts slice as incomplete
 	// and exercise extra caution before proceeding.
 	ConflictsUnavailable bool `json:"conflicts_unavailable,omitempty"`
+	// PrecedentSignalsUnavailable suppresses citation advice when assessment
+	// or replacement checks failed. The search results are still usable.
+	PrecedentSignalsUnavailable bool `json:"-"`
 	// PriorResolutions contains recently resolved conflicts for the requested
 	// decision type. Each entry shows which approach was formally chosen
 	// (winning_outcome / winning_agent) and which was rejected

@@ -1,155 +1,92 @@
-# IDE Hook Endpoints
+# IDE hooks for Claude Code and Cursor
 
-Akashi provides HTTP hook endpoints that integrate with Claude Code and Cursor to enforce
-decision hygiene during development. Hooks inject recent decision context on session start,
-gate file edits until `akashi_check` is called, and optionally auto-trace git commits.
+Use hooks with the Akashi HTTP server to see recent decisions, check for
+precedents before editing and record commits. The standalone SQLite MCP
+binary uses stdio and has no HTTP hook endpoints.
 
-## Quick setup
+## Choose a setup
 
-```bash
-# Install hooks into Claude Code (idempotent, safe to re-run)
-./scripts/install-ide-hooks.sh
+The [hook script](../.claude/hooks/akashi-hook.sh) uses Bash, Python 3, Git
+and curl. The default server is `http://localhost:8080`. If you set
+`AKASHI_URL` in the IDE environment, use a trusted server. Hooks send
+repository metadata and may record commit subjects there.
+
+- **Claude Code, all projects** — run `make install-hooks` from this checkout.
+  The installer copies the script to `~/.claude/hooks/`, merges registrations
+  into `~/.claude/settings.json` and removes obsolete Akashi registrations
+  and scripts. It creates or reuses `~/.akashi/hooks.key` and syncs the key
+  into this checkout's `.env` if that file exists. Reinstall after updating
+  the hook script.
+- **Claude Code, just this checkout** — merge the `hooks` section from
+  [the settings example](../.claude/settings.json.example) into project settings.
+  Choose one registration method to avoid duplicate events.
+- **Cursor** — this checkout includes [event registrations](../.cursor/hooks.json),
+  a link to the same script and [the workflow rule](../.cursor/rules/akashi.md).
+  Cursor setup does not require installing global Claude hooks.
+
+Open a new IDE session after changing registrations. Keep the hook key and
+`.env` out of source control.
+
+## Connect the server
+
+Loopback requests can use the endpoints without a key. Docker may present
+the host as a bridge address. For non-loopback requests, the server requires
+`X-Akashi-Hook-Key` matching its `AKASHI_HOOKS_API_KEY`. The client reads
+the environment variable first, then `~/.akashi/hooks.key`. This key is
+separate from the agent's `AKASHI_API_KEY`.
+
+For a complete Docker stack with an existing `.env`, the global installer
+syncs the key. If you prefer project settings, configure the same secret on
+the client and server yourself. Apply changes to an already running stack
+by recreating the Akashi service from the same checkout.
+
+```sh
+docker compose -f docker-compose.complete.yml up -d --no-deps --force-recreate akashi
 ```
 
-This copies the unified hook script to `~/.claude/hooks/akashi-hook.sh` and registers
-three hook events in `~/.claude/settings.json`.
+For the binary-only stack, use `docker-compose.yml` in that command.
+For a server run directly on the host, restart the process with the new
+environment. A 403 means the endpoint rejected the request. Verify the
+destination, key and running service. The hook denies edits on this error.
 
-## How it works
+| Server setting | Default | Effect |
+| --- | --- | --- |
+| `AKASHI_HOOKS_ENABLED` | `true` | Register the HTTP hook routes. Remove client registrations too if you want to stop local reminders. |
+| `AKASHI_HOOKS_API_KEY` | Empty | Allow callers outside loopback with the matching shared key. |
+| `AKASHI_AUTO_TRACE` | `true` | Queue an implementation trace on commit. Set to `false` for a reminder instead. |
 
-### Session start
+## Verify the workflow
 
-When an IDE session begins, Akashi returns the 5 most recent decisions and any open
-conflicts for the current project (inferred from git remote or directory name). This
-context appears in the IDE sidebar so the agent starts with awareness of prior work.
+| IDE event | HTTP POST | What to check |
+| --- | --- | --- |
+| `SessionStart` | `/hooks/session-start` | Up to five recent decisions and five open conflict groups from the past seven days. Older conflicts remain in the dashboard. |
+| `PreToolUse` | `/hooks/pre-tool-use` | In a project with history, try an edit before checking. `Edit`, `Write` and `MultiEdit` can be denied. Call `akashi_check` and try again. |
+| `PostToolUse` | `/hooks/post-tool-use` | Akashi tool calls refresh the ten-minute check window. Commit events trigger a trace or reminder. |
 
-### Edit gate
+The check window is per agent when an agent ID is available. Older clients
+without an ID share a recent-check fallback. A project seen as empty at
+session start can skip the edit gate. The hook is a workflow reminder.
+Use server roles and grants to control access.
 
-Before any `Edit`, `Write`, or `MultiEdit` tool call, the hook checks whether
-`akashi_check` has been called in the current session (within the last 10 minutes).
-If not, the edit is **blocked** with a message asking the agent to call `akashi_check`
-first. Once checked, edits proceed normally until the 10-minute TTL expires.
+The script sends the tool name, agent ID and relevant project metadata.
+It omits file contents, MCP arguments, tool results and unrelated shell
+commands. It derives the repository name from Git origin. A local server
+can use the working directory to read the latest commit subject, body,
+branch and changed paths. A container can use the repository name and
+subject supplied by the hook. Keep sensitive information out of commit
+messages. Automatic traces use the default organization, the `admin` agent
+and confidence 0.5. Check the decision history to verify persistence.
 
-### Commit tracing
+If the service is unavailable, session start and commit events emit local
+reminders. The edit gate falls back to a per-user marker under `~/.akashi/`,
+scoped to the agent when known. The server maintains its own check window
+when connectivity returns. Call `akashi_check` again if prompted.
 
-After a `git commit`, the hook either:
+## Test changes locally
 
-- **Auto-traces** the commit as a decision (`decision_type: "implementation"`,
-  `confidence: 0.5`) when `AKASHI_AUTO_TRACE=true` (the default), or
-- **Suggests** running `akashi_trace` manually when auto-trace is disabled.
-
-## Endpoints
-
-All endpoints are `POST`, unauthenticated, and localhost-restricted by default.
-
-| Endpoint | IDE Event | Purpose |
-|----------|-----------|---------|
-| `/hooks/session-start` | `SessionStart` | Inject recent decisions and open conflicts |
-| `/hooks/pre-tool-use` | `PreToolUse` | Gate edits until `akashi_check` is called |
-| `/hooks/post-tool-use` | `PostToolUse` | Record check markers; auto-trace commits |
-
-### Request format
-
-All endpoints accept the same JSON envelope from the IDE:
-
-```json
-{
-  "session_id": "unique-session-uuid",
-  "tool_name": "Edit",
-  "tool_input": { "command": "git commit -m 'fix: typo'" },
-  "hook_event_name": "PreToolUse",
-  "cwd": "/path/to/workspace"
-}
+```sh
+python3 -m unittest discover -s scripts -p 'test_*hook*.py'
 ```
 
-### Response format
-
-```json
-{
-  "continue": true,
-  "suppressOutput": false,
-  "hookSpecificOutput": {
-    "hookEventName": "PreToolUse",
-    "additionalContext": "...",
-    "permissionDecision": "deny",
-    "permissionDecisionReason": "Call akashi_check before making changes.",
-    "message": "[akashi] auto-traced commit: fix: typo"
-  }
-}
-```
-
-Key fields:
-
-- **`continue`**: `false` blocks the tool call (used by the edit gate).
-- **`permissionDecision`**: `"deny"` tells the IDE to reject the tool call.
-- **`additionalContext`**: Rich text injected into the IDE context window.
-- **`message`**: User-visible suggestion or confirmation.
-
-## Configuration
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `AKASHI_HOOKS_ENABLED` | `true` | Register `/hooks/*` routes. Set `false` to disable entirely. |
-| `AKASHI_HOOKS_API_KEY` | _(empty)_ | Shared secret for non-localhost access. Clients send `X-Akashi-Hook-Key` header. |
-| `AKASHI_AUTO_TRACE` | `true` | Auto-trace git commits as decisions. Set `false` for manual-only tracing. |
-
-## Security model
-
-**Localhost-only by default.** Requests from `127.0.0.1` or `::1` are always allowed
-without credentials. Non-loopback requests require a matching `X-Akashi-Hook-Key` header.
-
-This is intentional: hooks fire from the developer's machine during IDE sessions. JWT
-authentication would be overkill for a localhost-to-localhost call.
-
-| Scenario | Configuration |
-|----------|---------------|
-| Local dev (recommended) | `AKASHI_HOOKS_API_KEY=""` — localhost access only, no secret needed |
-| Remote IDE (SSH, Codespaces) | Set `AKASHI_HOOKS_API_KEY=<secret>` on both server and client |
-| CI/automation | `AKASHI_HOOKS_ENABLED=false` — hooks are not needed |
-
-## Cursor setup
-
-The install script also checks for Cursor configuration. For Cursor, create:
-
-**`.cursor/hooks.json`:**
-```json
-{
-  "hooks": {
-    "beforeShellExecution": "~/.claude/hooks/akashi-hook.sh",
-    "afterShellExecution": "~/.claude/hooks/akashi-hook.sh",
-    "beforeMCPExecution": "~/.claude/hooks/akashi-hook.sh",
-    "afterMCPExecution": "~/.claude/hooks/akashi-hook.sh",
-    "afterFileEdit": "~/.claude/hooks/akashi-hook.sh"
-  }
-}
-```
-
-The hook script normalizes Cursor event names (`beforeShellExecution` → `PreToolUse`, etc.)
-so both IDEs use the same server endpoints.
-
-## Graceful degradation
-
-If the Akashi server is unreachable (curl timeout: 3 seconds):
-
-1. **Session start**: Prints a reminder to stderr, continues normally.
-2. **Edit gate**: Falls back to an agent-scoped marker file (`/tmp/akashi-checked-{agent_id}`)
-   with the same 10-minute TTL. Edits are still gated, just enforced locally.
-3. **Commit trace**: Prints a reminder to call `akashi_trace` manually.
-
-When the server comes back, the in-memory session tracking takes over seamlessly.
-
-## Verifying hooks are working
-
-After installation, start a new IDE session and check:
-
-1. **Session start context** appears with recent decisions and conflict counts.
-2. **Attempting an edit** before calling `akashi_check` is blocked with a clear message.
-3. **After calling `akashi_check`**, edits proceed normally.
-4. **After a `git commit`**, you see either an auto-trace confirmation or a trace reminder.
-
-To test the server endpoint directly:
-
-```bash
-curl -s -X POST http://localhost:8080/hooks/session-start \
-  -H 'Content-Type: application/json' \
-  -d '{"session_id":"test","cwd":"/tmp"}' | jq .
-```
+The tests use disposable settings and synthetic events. They leave the
+developer's IDE configuration alone.

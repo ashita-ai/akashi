@@ -38,6 +38,9 @@ type ConflictScorer interface {
 // Failures are logged but do not fail the originating request.
 type EventHook interface {
 	OnDecisionTraced(ctx context.Context, decision Decision) error
+	// OnConflictDetected can run again if any registered callback fails
+	// or the worker cannot acknowledge delivery. Use ConflictEventID(ctx)
+	// to deduplicate side effects for each opening.
 	OnConflictDetected(ctx context.Context, conflict Conflict) error
 }
 

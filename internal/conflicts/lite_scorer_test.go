@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"io"
 	"log/slog"
+	"sync"
 	"testing"
 	"time"
 
@@ -43,7 +44,14 @@ func openTestDB(t *testing.T) *sql.DB {
 			project TEXT,
 			transaction_time TEXT NOT NULL DEFAULT (datetime('now'))
 		);
-		CREATE TABLE scored_conflicts (
+		CREATE TABLE decision_bindings (
+            org_id TEXT NOT NULL, decision_id TEXT NOT NULL,
+            parameter TEXT NOT NULL, parameter_key TEXT NOT NULL,
+            value TEXT NOT NULL, value_key TEXT NOT NULL,
+            provenance TEXT NOT NULL DEFAULT 'declared',
+            UNIQUE(decision_id,parameter_key)
+        );
+        CREATE TABLE scored_conflicts (
 			id TEXT PRIMARY KEY,
 			conflict_kind TEXT NOT NULL DEFAULT 'cross_agent',
 			decision_a_id TEXT NOT NULL,
@@ -60,6 +68,7 @@ func openTestDB(t *testing.T) *sql.DB {
 			significance REAL,
 			scoring_method TEXT NOT NULL DEFAULT '',
 			explanation TEXT,
+            category TEXT,
 			detected_at TEXT NOT NULL DEFAULT (datetime('now')),
 			severity TEXT,
 			status TEXT NOT NULL DEFAULT 'open',
@@ -84,6 +93,7 @@ func openTestDB(t *testing.T) *sql.DB {
 			conflict_kind TEXT NOT NULL DEFAULT 'cross_agent',
 			decision_type TEXT NOT NULL DEFAULT '',
 			group_topic TEXT,
+            scope_key TEXT NOT NULL DEFAULT '',
 			first_detected_at TEXT NOT NULL DEFAULT (datetime('now')),
 			last_detected_at TEXT NOT NULL DEFAULT (datetime('now'))
 		);
@@ -143,6 +153,11 @@ func insertSupersedesEdge(t *testing.T, db *sql.DB, supersedingID, supersededID,
 	require.NoError(t, err)
 }
 
+func scoreClaimOverlap(claimsA, claimsB []string, outcomeA, outcomeB string) (float32, float32, string) {
+	e := scoreLiteOutcomes(prepareLiteOutcome(claimsA, outcomeA), prepareLiteOutcome(claimsB, outcomeB))
+	return e.topic, e.divergence, e.explanation
+}
+
 func TestLiteScorer_NoConflictDifferentTypes(t *testing.T) {
 	db := openTestDB(t)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -194,6 +209,24 @@ func TestLiteScorer_DetectsContradiction(t *testing.T) {
 	assert.Equal(t, "text_claims", scoringMethod)
 }
 
+func TestLiteAlertExplainsItsEvidence(t *testing.T) {
+	for _, tc := range []struct{ a, b, want string }{
+		{"Enable TLS.", "Disable TLS.", "opposite instructions"},
+		{"MAX_WORKERS=42", "MAX_WORKERS=3", "incompatible values"},
+		{"Use Redis for the invoice session cache to reduce database load.", "Use Memcached for the invoice session cache to simplify operations.", "wording alone"},
+	} {
+		db := openTestDB(t)
+		scorer := NewLiteScorer(db, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		org, a, b := uuid.New(), uuid.New(), uuid.New()
+		insertTestDecision(t, db, a, org, "reviewer", "policy", tc.a)
+		insertTestDecision(t, db, b, org, "reviewer", "policy", tc.b)
+		scorer.ScoreForDecision(t.Context(), b, org)
+		var explanation string
+		require.NoError(t, db.QueryRow("SELECT explanation FROM scored_conflicts WHERE org_id = ?", org.String()).Scan(&explanation))
+		assert.Contains(t, explanation, tc.want)
+	}
+}
+
 func TestLiteScorer_NoDuplicateConflicts(t *testing.T) {
 	db := openTestDB(t)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -209,13 +242,20 @@ func TestLiteScorer_NoDuplicateConflicts(t *testing.T) {
 	insertTestDecision(t, db, d2, orgID, "agent-b", "architecture",
 		"Use MongoDB for the primary database with sharding and replica sets for horizontal scalability")
 
-	// Score twice — should not create duplicate conflicts.
-	scorer.ScoreForDecision(ctx, d2, orgID)
-	scorer.ScoreForDecision(ctx, d2, orgID)
+	// SQLite in-memory tables are connection-local. Race both orientations
+	// through the same single-connection pool used by Lite.
+	db.SetMaxOpenConns(1)
+	var wg sync.WaitGroup
+	for _, id := range []uuid.UUID{d1, d2, d1, d2} {
+		wg.Go(func() { scorer.ScoreForDecision(ctx, id, orgID) })
+	}
+	wg.Wait()
 
 	var count int
 	require.NoError(t, db.QueryRow("SELECT COUNT(*) FROM scored_conflicts").Scan(&count))
-	assert.LessOrEqual(t, count, 1, "should not create duplicate conflicts")
+	assert.Equal(t, 1, count)
+	require.NoError(t, db.QueryRow("SELECT COUNT(*) FROM conflict_groups").Scan(&count))
+	assert.Equal(t, 1, count)
 }
 
 func TestLiteScorer_SelfContradiction(t *testing.T) {
@@ -956,4 +996,32 @@ func TestLiteScorer_SuggestedSupersedesEdgeNotExcluded(t *testing.T) {
 	var count int
 	require.NoError(t, db.QueryRow("SELECT COUNT(*) FROM scored_conflicts").Scan(&count))
 	assert.Equal(t, 1, count, "unconfirmed 'suggested' decision_supersedes edge must not suppress conflict detection")
+}
+
+func TestLiteScorer_ClaimAgreementAndNegation(t *testing.T) {
+	const primary = "Use PostgreSQL for the primary database."
+	const sessions = "Use Redis for the session database."
+	for _, tc := range []struct {
+		name, a, b string
+		expected   int
+	}{
+		{"reordered agreement", primary + " " + sessions, sessions + " " + primary, 0},
+		{"imperative", primary, "Do not use PostgreSQL for the primary database.", 1},
+		{"policy", "Workers must log request bodies.", "Workers must not log request bodies.", 1},
+		{"same negation", "Workers must not log request bodies.", "Workers must not log request bodies.", 0},
+		{"different scopes", "Workers must log request bodies in staging.", "Workers must not log request bodies in production.", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := openTestDB(t)
+			org, a, b := uuid.New(), uuid.New(), uuid.New()
+			insertTestDecision(t, db, a, org, "a", "policy", tc.a)
+			insertTestDecision(t, db, b, org, "b", "policy", tc.b)
+			scorer := NewLiteScorer(db, slog.New(slog.NewTextHandler(io.Discard, nil)))
+			scorer.ScoreForDecision(t.Context(), a, org)
+			scorer.ScoreForDecision(t.Context(), b, org)
+			var n int
+			require.NoError(t, db.QueryRow("SELECT COUNT(*) FROM scored_conflicts WHERE org_id = ?", org.String()).Scan(&n))
+			assert.Equal(t, tc.expected, n)
+		})
+	}
 }

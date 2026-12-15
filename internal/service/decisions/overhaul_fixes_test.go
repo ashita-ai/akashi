@@ -52,7 +52,7 @@ func TestCheck_QueryScopedConflicts_ZeroMatchedDecisionsReturnsNoUnrelatedConfli
 	assert.Empty(t, resp.Conflicts, "query with no matched decisions must not surface unrelated project conflicts")
 }
 
-func TestCheck_QueryScopedConflicts_FallbackStoreFiltersByDecisionID(t *testing.T) {
+func TestCheck_QueryScopedConflicts_FiltersByDecisionID(t *testing.T) {
 	t.Parallel()
 	matchedID := uuid.New()
 	peerID := uuid.New()
@@ -74,7 +74,6 @@ func TestCheck_QueryScopedConflicts_FallbackStoreFiltersByDecisionID(t *testing.
 		DetectedAt:  time.Now().Add(time.Minute),
 	}
 
-	// checkStore does NOT implement decisionConflictsBatchLister, exercising the fallback path.
 	ms := &checkStore{
 		searchResults: []model.SearchResult{
 			{Decision: model.Decision{ID: matchedID, Outcome: "use Redis"}, SimilarityScore: 0.85},

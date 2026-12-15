@@ -18,7 +18,7 @@ pip install -e sdk/python
 
 ```python
 import asyncio
-from akashi import AkashiClient, TraceRequest
+from akashi import AkashiClient, TraceBinding, TraceRequest
 
 async def main():
     client = AkashiClient(
@@ -38,6 +38,7 @@ async def main():
         outcome="chose gpt-4o for summarization",
         confidence=0.85,
         reasoning="Best quality-to-cost ratio",
+        bindings=[TraceBinding(parameter="summary.model", value="gpt-4o")],
     ))
     print(f"Recorded decision {resp.decision_id}")
 
@@ -134,7 +135,7 @@ All request and response types are Pydantic v2 models. Import them from `akashi`
 ```python
 from akashi import (
     Decision, Alternative, Evidence, DecisionConflict,
-    TraceRequest, TraceAlternative, TraceEvidence,
+    TraceRequest, TraceAlternative, TraceBinding, TraceEvidence,
     TraceResponse, CheckResponse, QueryResponse,
     SearchResult, SearchResponse, QueryFilters,
 )

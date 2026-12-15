@@ -6,10 +6,6 @@
 --   vector → BLOB
 --   TIMESTAMPTZ → TEXT (RFC 3339)
 
-PRAGMA journal_mode = WAL;
-PRAGMA busy_timeout = 5000;
-PRAGMA foreign_keys = ON;
-
 CREATE TABLE IF NOT EXISTS organizations (
     id         TEXT PRIMARY KEY,
     name       TEXT NOT NULL,
@@ -85,6 +81,9 @@ CREATE INDEX IF NOT EXISTS idx_decisions_agent
     ON decisions(org_id, agent_id, valid_from DESC);
 CREATE INDEX IF NOT EXISTS idx_decisions_type
     ON decisions(org_id, decision_type);
+-- Return same-scope live candidates in recency order without sorting the project.
+CREATE INDEX IF NOT EXISTS idx_decisions_lite_candidates
+    ON decisions(org_id, decision_type, project, valid_from DESC, id) WHERE valid_to IS NULL;
 CREATE INDEX IF NOT EXISTS idx_decisions_supersedes
     ON decisions(supersedes_id) WHERE supersedes_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_decisions_precedent_ref
@@ -92,9 +91,26 @@ CREATE INDEX IF NOT EXISTS idx_decisions_precedent_ref
 CREATE INDEX IF NOT EXISTS idx_decisions_project
     ON decisions(org_id, project) WHERE project IS NOT NULL;
 
--- Note: schema evolution in lite-mode is fresh-install only — see ADR-009.
--- Existing local SQLite databases predating columns suggested_by, suggested_confidence,
--- suggested_reason will need to be deleted and re-created to pick up the new columns.
+-- SQLite needs an exact unique parent key for the composite foreign key.
+-- Two independent references would allow a binding to name another org's decision.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_decisions_org_id ON decisions(org_id, id);
+
+CREATE TABLE IF NOT EXISTS decision_bindings (
+    id            TEXT PRIMARY KEY NOT NULL,
+    decision_id   TEXT NOT NULL,
+    org_id        TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    parameter     TEXT NOT NULL CHECK (length(trim(parameter)) > 0),
+    parameter_key TEXT NOT NULL CHECK (length(trim(parameter_key)) > 0),
+    value         TEXT NOT NULL CHECK (length(trim(value)) > 0),
+    value_key     TEXT NOT NULL CHECK (length(trim(value_key)) > 0),
+    provenance    TEXT NOT NULL DEFAULT 'declared' CHECK (provenance IN ('declared', 'extracted')),
+    created_at    TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(decision_id, parameter_key),
+    FOREIGN KEY(org_id, decision_id) REFERENCES decisions(org_id, id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_decision_bindings_lookup
+    ON decision_bindings(org_id, parameter_key, value_key);
+
 CREATE TABLE IF NOT EXISTS decision_supersedes (
     superseding_id        TEXT NOT NULL REFERENCES decisions(id) ON DELETE CASCADE,
     superseded_id         TEXT NOT NULL REFERENCES decisions(id) ON DELETE CASCADE,
@@ -128,11 +144,6 @@ CREATE INDEX IF NOT EXISTS idx_decision_supersedes_suggested
 CREATE INDEX IF NOT EXISTS idx_decision_supersedes_suggested_recorded_at
     ON decision_supersedes(recorded_at)
     WHERE relationship = 'suggested';
-INSERT OR IGNORE INTO decision_supersedes (superseding_id, superseded_id, org_id, relationship, is_primary)
-SELECT id, supersedes_id, org_id, 'supersedes', 1
-FROM decisions
-WHERE supersedes_id IS NOT NULL;
-
 -- The retire-suggestion DELETE inside these triggers mirrors PG migration 106:
 -- when an agent confirms a supersedes_id link, drop any latent suggestion
 -- from the same agent that proposed the same predecessor. Without this the
@@ -300,7 +311,8 @@ CREATE TABLE IF NOT EXISTS conflict_groups (
     group_topic       TEXT,
     first_detected_at TEXT NOT NULL DEFAULT (datetime('now')),
     last_detected_at  TEXT NOT NULL DEFAULT (datetime('now')),
-    UNIQUE(org_id, agent_a, agent_b, conflict_kind, decision_type)
+    scope_key         TEXT NOT NULL DEFAULT '',
+    UNIQUE(org_id, agent_a, agent_b, conflict_kind, decision_type, scope_key)
 );
 
 CREATE TABLE IF NOT EXISTS decision_assessments (

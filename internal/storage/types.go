@@ -59,6 +59,9 @@ type CreateTraceParams struct {
 // AdjudicateConflictInTraceParams holds data needed for the conflict adjudication
 // that should be committed atomically with the trace.
 type AdjudicateConflictInTraceParams struct {
+	// Granted is the caller's fresh grant set. Nil means unrestricted.
+	Granted           map[string]bool
+	Review            *ResolutionReview
 	ConflictID        uuid.UUID
 	ResolvedBy        string
 	ResNote           *string
@@ -94,6 +97,10 @@ type MutationAuditEntry struct {
 
 // ConflictFilters holds optional filters for conflict queries.
 type ConflictFilters struct {
+	// Check scopes apply before pagination. Nil is unrestricted. An empty
+	// allowlist or an empty non-nil set of matched decisions denies all.
+	Granted      map[string]bool `json:"-"`
+	DecisionIDs  []uuid.UUID     `json:"-"`
 	DecisionType *string
 	AgentID      *string
 	ConflictKind *string    // "cross_agent" or "self_contradiction"
@@ -130,6 +137,9 @@ type FalsePositiveRate struct {
 
 // ConflictGroupFilters holds optional filters for conflict group queries.
 type ConflictGroupFilters struct {
+	// Granted is supplied by the caller after authorization. An empty set
+	// denies all groups. Nil is unrestricted within the organization.
+	Granted      map[string]bool `json:"-"`
 	DecisionType *string
 	AgentID      *string
 	ConflictKind *string
@@ -142,9 +152,9 @@ type ConflictGroupFilters struct {
 	// Category restricts results to groups that have at least one member
 	// conflict matching the given category (e.g. "factual", "assessment", "strategic", "temporal").
 	Category *string
-	// Status restricts results to groups that have at least one member
-	// conflict matching this exact status (e.g. "open", "resolved",
-	// "false_positive"). When nil, all groups are returned.
+	// Status is evaluated over the members matching all the above filters.
+	// Open requires an open pair. Resolved requires all closed. False
+	// positive additionally requires at least one dismissed pair.
 	Status *string
 	// DetectedSince restricts results to groups whose last_detected_at is
 	// at or after this timestamp. Used by the SessionStart hook to keep old,
@@ -394,6 +404,9 @@ type DecisionLineage struct {
 // Utility functions (shared between full and lite builds)
 // ---------------------------------------------------------------------------
 
+// ErasedSentinel is the placeholder text that replaces PII fields during GDPR erasure.
+const ErasedSentinel = model.ErasedSentinel
+
 // TruncateOutcome returns the first maxLen characters of s, or s if shorter.
 // Used to derive human-readable group_topic labels from outcome text.
 func TruncateOutcome(s string, maxLen int) string {
@@ -511,4 +524,30 @@ type SupersedesSuggestionInsert struct {
 	SuggestedBy   string
 	Confidence    *float32
 	Reason        string
+}
+
+// ResolutionReview is populated by the server for reviewed writes only.
+// Grants and batch identity are never accepted from the request body.
+type ResolutionReview struct {
+	ID       uuid.UUID
+	ActiveMS int
+	Token    string
+	Cascade  bool
+	Replace  bool
+	Granted  map[string]bool
+}
+
+// grantedAgentIDs preserves the difference between unrestricted (nil) and
+// no access (empty array) when binding agent IDs as a query parameter.
+func grantedAgentIDs(granted map[string]bool) []string {
+	var agents []string
+	if granted != nil {
+		agents = []string{}
+		for a, allowed := range granted {
+			if allowed {
+				agents = append(agents, a)
+			}
+		}
+	}
+	return agents
 }

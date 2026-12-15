@@ -43,6 +43,17 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
+// Use a dedicated organization for tests that assert a whole history or
+// depend on the latest record. TestMain shares the database across tests.
+func isolatedTestOrg(t *testing.T) uuid.UUID {
+	t.Helper()
+	id := uuid.New()
+	_, err := testDB.Pool().Exec(t.Context(),
+		`INSERT INTO organizations (id, name, slug) VALUES ($1, $2, $2)`, id, "isolated-"+id.String())
+	require.NoError(t, err)
+	return id
+}
+
 func TestCreateAndGetRun(t *testing.T) {
 	ctx := context.Background()
 
@@ -417,12 +428,10 @@ func TestTemporalQuery(t *testing.T) {
 func TestAgentCRUD(t *testing.T) {
 	ctx := context.Background()
 
-	hash := "hashed_key_123"
 	agent, err := testDB.CreateAgent(ctx, model.Agent{
-		AgentID:    "crud-agent",
-		Name:       "CRUD Test Agent",
-		Role:       model.RoleAgent,
-		APIKeyHash: &hash,
+		AgentID: "crud-agent",
+		Name:    "CRUD Test Agent",
+		Role:    model.RoleAgent,
 	})
 	require.NoError(t, err)
 	assert.Equal(t, "crud-agent", agent.AgentID)
@@ -534,13 +543,11 @@ func TestNotify(t *testing.T) {
 func TestAgentTagsPersistence(t *testing.T) {
 	ctx := context.Background()
 
-	hash := "hashed_tag_test"
 	agent, err := testDB.CreateAgent(ctx, model.Agent{
-		AgentID:    "tag-agent-" + uuid.New().String()[:8],
-		Name:       "Tag Test Agent",
-		Role:       model.RoleAgent,
-		APIKeyHash: &hash,
-		Tags:       []string{"finance", "compliance"},
+		AgentID: "tag-agent-" + uuid.New().String()[:8],
+		Name:    "Tag Test Agent",
+		Role:    model.RoleAgent,
+		Tags:    []string{"finance", "compliance"},
 	})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"finance", "compliance"}, agent.Tags)
@@ -559,12 +566,10 @@ func TestAgentTagsPersistence(t *testing.T) {
 func TestAgentTagsDefaultEmpty(t *testing.T) {
 	ctx := context.Background()
 
-	hash := "hashed_default_tag"
 	agent, err := testDB.CreateAgent(ctx, model.Agent{
-		AgentID:    "no-tag-agent-" + uuid.New().String()[:8],
-		Name:       "No Tag Agent",
-		Role:       model.RoleAgent,
-		APIKeyHash: &hash,
+		AgentID: "no-tag-agent-" + uuid.New().String()[:8],
+		Name:    "No Tag Agent",
+		Role:    model.RoleAgent,
 	})
 	require.NoError(t, err)
 	assert.Equal(t, []string{}, agent.Tags)
@@ -579,31 +584,27 @@ func TestListAgentIDsBySharedTags(t *testing.T) {
 	suffix := uuid.New().String()[:8]
 
 	// Create three agents: two share "finance", one has only "legal".
-	hash := "hashed_shared_tags"
 	a1, err := testDB.CreateAgent(ctx, model.Agent{
-		AgentID:    "finance-1-" + suffix,
-		Name:       "Finance Agent 1",
-		Role:       model.RoleAgent,
-		APIKeyHash: &hash,
-		Tags:       []string{"finance", "compliance"},
+		AgentID: "finance-1-" + suffix,
+		Name:    "Finance Agent 1",
+		Role:    model.RoleAgent,
+		Tags:    []string{"finance", "compliance"},
 	})
 	require.NoError(t, err)
 
 	a2, err := testDB.CreateAgent(ctx, model.Agent{
-		AgentID:    "finance-2-" + suffix,
-		Name:       "Finance Agent 2",
-		Role:       model.RoleAgent,
-		APIKeyHash: &hash,
-		Tags:       []string{"finance"},
+		AgentID: "finance-2-" + suffix,
+		Name:    "Finance Agent 2",
+		Role:    model.RoleAgent,
+		Tags:    []string{"finance"},
 	})
 	require.NoError(t, err)
 
 	a3, err := testDB.CreateAgent(ctx, model.Agent{
-		AgentID:    "legal-1-" + suffix,
-		Name:       "Legal Agent",
-		Role:       model.RoleAgent,
-		APIKeyHash: &hash,
-		Tags:       []string{"legal"},
+		AgentID: "legal-1-" + suffix,
+		Name:    "Legal Agent",
+		Role:    model.RoleAgent,
+		Tags:    []string{"legal"},
 	})
 	require.NoError(t, err)
 
@@ -646,13 +647,11 @@ func TestListAgentIDsBySharedTags(t *testing.T) {
 func TestUpdateAgentTags(t *testing.T) {
 	ctx := context.Background()
 
-	hash := "hashed_update_tags"
 	agent, err := testDB.CreateAgent(ctx, model.Agent{
-		AgentID:    "update-tag-" + uuid.New().String()[:8],
-		Name:       "Update Tag Agent",
-		Role:       model.RoleAgent,
-		APIKeyHash: &hash,
-		Tags:       []string{"original"},
+		AgentID: "update-tag-" + uuid.New().String()[:8],
+		Name:    "Update Tag Agent",
+		Role:    model.RoleAgent,
+		Tags:    []string{"original"},
 	})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"original"}, agent.Tags)
@@ -681,22 +680,19 @@ func TestListAgentsIncludesTags(t *testing.T) {
 	ctx := context.Background()
 	suffix := uuid.New().String()[:8]
 
-	hash := "hashed_list_tags"
 	a1, err := testDB.CreateAgent(ctx, model.Agent{
-		AgentID:    "list-tag-1-" + suffix,
-		Name:       "List Tag Agent 1",
-		Role:       model.RoleAgent,
-		APIKeyHash: &hash,
-		Tags:       []string{"team-a"},
+		AgentID: "list-tag-1-" + suffix,
+		Name:    "List Tag Agent 1",
+		Role:    model.RoleAgent,
+		Tags:    []string{"team-a"},
 	})
 	require.NoError(t, err)
 
 	a2, err := testDB.CreateAgent(ctx, model.Agent{
-		AgentID:    "list-tag-2-" + suffix,
-		Name:       "List Tag Agent 2",
-		Role:       model.RoleAgent,
-		APIKeyHash: &hash,
-		Tags:       []string{"team-b", "team-c"},
+		AgentID: "list-tag-2-" + suffix,
+		Name:    "List Tag Agent 2",
+		Role:    model.RoleAgent,
+		Tags:    []string{"team-b", "team-c"},
 	})
 	require.NoError(t, err)
 
@@ -2057,13 +2053,14 @@ func TestGetSessionDecisions(t *testing.T) {
 
 func TestCreateIntegrityProof_And_GetLatest(t *testing.T) {
 	ctx := context.Background()
+	orgID := isolatedTestOrg(t)
 
 	now := time.Now().UTC()
 	batchStart := now.Add(-1 * time.Hour)
 	batchEnd := now
 
 	proof1 := storage.IntegrityProof{
-		OrgID:         uuid.Nil,
+		OrgID:         orgID,
 		BatchStart:    batchStart,
 		BatchEnd:      batchEnd,
 		DecisionCount: 10,
@@ -2075,7 +2072,7 @@ func TestCreateIntegrityProof_And_GetLatest(t *testing.T) {
 
 	prevRoot := "abc123hash_first"
 	proof2 := storage.IntegrityProof{
-		OrgID:         uuid.Nil,
+		OrgID:         orgID,
 		BatchStart:    batchEnd,
 		BatchEnd:      now.Add(1 * time.Hour),
 		DecisionCount: 5,
@@ -2087,7 +2084,7 @@ func TestCreateIntegrityProof_And_GetLatest(t *testing.T) {
 	require.NoError(t, err)
 
 	// GetLatestIntegrityProof should return the most recent one.
-	latest, err := testDB.GetLatestIntegrityProof(ctx, uuid.Nil)
+	latest, err := testDB.GetLatestIntegrityProof(ctx, orgID)
 	require.NoError(t, err)
 	require.NotNil(t, latest)
 	assert.Equal(t, "def456hash_second", latest.RootHash)
@@ -2693,15 +2690,30 @@ func TestFindEmbeddedDecisionIDs(t *testing.T) {
 
 func TestFindEmbeddedDecisionIDs_DefaultLimit(t *testing.T) {
 	ctx := context.Background()
-
-	// Passing 0 or negative limit should default to 1000 and not error.
-	refs, err := testDB.FindEmbeddedDecisionIDs(ctx, 0)
+	run, err := testDB.CreateRun(ctx, model.CreateRunRequest{AgentID: "embedded-limit-" + uuid.NewString()})
 	require.NoError(t, err)
-	assert.NotNil(t, refs) // May be empty or populated from other tests; either is fine.
-
-	refs, err = testDB.FindEmbeddedDecisionIDs(ctx, -1)
+	t.Cleanup(func() {
+		_, err := testDB.Pool().Exec(ctx, `DELETE FROM decisions WHERE org_id = $1 AND run_id = $2`, run.OrgID, run.ID)
+		assert.NoError(t, err)
+		_, err = testDB.Pool().Exec(ctx, `DELETE FROM agent_runs WHERE org_id = $1 AND id = $2`, run.OrgID, run.ID)
+		assert.NoError(t, err)
+	})
+	// Make the limit observable even when this test is the first to run.
+	_, err = testDB.Pool().Exec(ctx, `
+		INSERT INTO decisions (org_id, run_id, agent_id, decision_type, outcome, confidence, embedding, outcome_embedding)
+		SELECT $1, $2, $3, 'embed_limit', 'candidate ' || n, 0.7, $4, $4
+		FROM generate_series(1, 1001) AS n`,
+		run.OrgID, run.ID, run.AgentID, pgvector.NewVector(make([]float32, 1024)))
 	require.NoError(t, err)
-	assert.NotNil(t, refs)
+	for _, limit := range []int{0, -1, 1001} {
+		refs, err := testDB.FindEmbeddedDecisionIDs(ctx, limit)
+		require.NoError(t, err)
+		want := 1000
+		if limit > 0 {
+			want = limit
+		}
+		require.Len(t, refs, want, "limit %d", limit)
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -4009,6 +4021,22 @@ func TestGetConflictCountsBatch(t *testing.T) {
 	assert.GreaterOrEqual(t, counts[dB.ID], 1)
 	assert.Equal(t, 0, counts[dC.ID]) // no conflict
 
+	// Visibility of one decision must not disclose a hidden peer. A page
+	// containing only one side still counts the pair if both are visible.
+	grants := map[string]bool{agentA: true}
+	scoped, err := testDB.GetConflictSignalsBatchScoped(ctx, []uuid.UUID{dA.ID}, uuid.Nil, grants)
+	require.NoError(t, err)
+	assert.Zero(t, scoped[dA.ID].Open)
+	assert.True(t, scoped[dA.ID].BlockCitation)
+	grants[agentB] = true
+	scoped, err = testDB.GetConflictSignalsBatchScoped(ctx, []uuid.UUID{dA.ID}, uuid.Nil, grants)
+	require.NoError(t, err)
+	assert.Equal(t, 1, scoped[dA.ID].Open)
+	assert.False(t, scoped[dA.ID].BlockCitation)
+	scoped, err = testDB.GetConflictSignalsBatchScoped(ctx, []uuid.UUID{dA.ID}, uuid.New(), grants)
+	require.NoError(t, err)
+	assert.Empty(t, scoped)
+
 	// Empty batch.
 	emptyCounts, err := testDB.GetConflictCountsBatch(ctx, []uuid.UUID{}, uuid.Nil)
 	require.NoError(t, err)
@@ -4216,7 +4244,7 @@ func TestUpdateConflictResolutionNoteWithAudit(t *testing.T) {
 // Tests: Conflict upsert no-resurrection (#759) & binding_v1 protection
 // ---------------------------------------------------------------------------
 
-func TestInsertScoredConflict_ReopenArchivesResolution(t *testing.T) {
+func TestInsertScoredConflict_PreservesResolution(t *testing.T) {
 	ctx := context.Background()
 	suffix := uuid.New().String()[:8]
 
@@ -4286,7 +4314,7 @@ func TestInsertScoredConflict_ReopenArchivesResolution(t *testing.T) {
 
 	// Step 3: Re-insert the same conflict pair (simulating scorer re-detection).
 	newSig := 0.95
-	conflictID2, err := testDB.InsertScoredConflict(ctx, model.DecisionConflict{
+	conflictID2, inserted, err := testDB.UpsertScoredConflict(ctx, model.DecisionConflict{
 		ConflictKind: model.ConflictKindCrossAgent, DecisionAID: dA.ID, DecisionBID: dB.ID,
 		OrgID: uuid.Nil, AgentA: agentA, AgentB: agentB,
 		DecisionTypeA: "reopen_test", DecisionTypeB: "reopen_test",
@@ -4295,6 +4323,7 @@ func TestInsertScoredConflict_ReopenArchivesResolution(t *testing.T) {
 		Significance: &newSig, ScoringMethod: "llm_v2",
 	})
 	require.NoError(t, err)
+	assert.False(t, inserted)
 	assert.Equal(t, conflictID, conflictID2, "skipped upsert should return the existing conflict ID")
 
 	// Step 4: Verify the conflict was NOT resurrected (#759) — resolution metadata preserved.
@@ -4311,7 +4340,7 @@ func TestInsertScoredConflict_ReopenArchivesResolution(t *testing.T) {
 	assert.Equal(t, "text", after.ScoringMethod, "resolved conflict scoring_method must not be overwritten")
 }
 
-func TestInsertScoredConflict_ReopenWithGroupIDArchivesResolution(t *testing.T) {
+func TestInsertScoredConflict_PreservesResolutionWithGroupID(t *testing.T) {
 	ctx := context.Background()
 	suffix := uuid.New().String()[:8]
 
@@ -4386,8 +4415,8 @@ func TestInsertScoredConflict_ReopenWithGroupIDArchivesResolution(t *testing.T) 
 		})
 	require.NoError(t, err)
 
-	// Re-insert with the same GroupID (triggers insertScoredConflictWithGroup path).
-	conflictID2, err := testDB.InsertScoredConflict(ctx, model.DecisionConflict{
+	// Re-insert with the same GroupID.
+	conflictID2, inserted, err := testDB.UpsertScoredConflict(ctx, model.DecisionConflict{
 		ConflictKind: model.ConflictKindCrossAgent, DecisionAID: dA.ID, DecisionBID: dB.ID,
 		OrgID: uuid.Nil, AgentA: agentA, AgentB: agentB,
 		DecisionTypeA: "reopen_grp_test", DecisionTypeB: "reopen_grp_test",
@@ -4397,6 +4426,7 @@ func TestInsertScoredConflict_ReopenWithGroupIDArchivesResolution(t *testing.T) 
 		GroupID: &groupID,
 	})
 	require.NoError(t, err)
+	assert.False(t, inserted)
 	assert.Equal(t, conflictID, conflictID2)
 
 	// Verify NOT reopened (#759).
@@ -4578,46 +4608,46 @@ func TestClaimEmbeddingFailureLifecycle(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestListGrants(t *testing.T) {
-	ctx := context.Background()
-	suffix := uuid.New().String()[:8]
-
+	ctx := t.Context()
+	orgID := isolatedTestOrg(t)
 	grantor, err := testDB.CreateAgent(ctx, model.Agent{
-		AgentID: "lg-grantor-" + suffix, Name: "Grantor", Role: model.RoleAdmin,
+		OrgID: orgID, AgentID: "lg-grantor", Name: "Grantor", Role: model.RoleAdmin,
 	})
 	require.NoError(t, err)
-
 	grantee, err := testDB.CreateAgent(ctx, model.Agent{
-		AgentID: "lg-grantee-" + suffix, Name: "Grantee", Role: model.RoleReader,
+		OrgID: orgID, AgentID: "lg-grantee", Name: "Grantee", Role: model.RoleReader,
 	})
 	require.NoError(t, err)
 
-	for i := range 3 {
-		resID := fmt.Sprintf("lg-resource-%d-%s", i, suffix)
+	// Three equal timestamps straddle a page boundary. Insert in a
+	// different order from both the timestamps and the ID tie-breaker.
+	now := time.Now().UTC().Truncate(time.Second)
+	for i, offset := range []int{0, 1, 0, -1, 0} {
+		resID := fmt.Sprintf("lg-resource-%d", i)
+		id := orgID
+		id[15] = byte(i)
 		_, err = testDB.CreateGrant(ctx, model.AccessGrant{
-			GrantorID:    grantor.ID,
-			GranteeID:    grantee.ID,
-			ResourceType: "agent_traces",
-			ResourceID:   &resID,
-			Permission:   "read",
+			ID: id, OrgID: orgID, GrantorID: grantor.ID, GranteeID: grantee.ID,
+			ResourceType: "agent_traces", ResourceID: &resID, Permission: "read",
+			GrantedAt: now.Add(time.Duration(offset) * time.Second),
 		})
 		require.NoError(t, err)
 	}
 
-	grants, total, err := testDB.ListGrants(ctx, uuid.Nil, 50, 0)
+	want := []string{"lg-resource-1", "lg-resource-4", "lg-resource-2", "lg-resource-0", "lg-resource-3"}
+	all, total, err := testDB.ListGrants(ctx, orgID, 50, 0)
 	require.NoError(t, err)
-	assert.GreaterOrEqual(t, total, 3)
-	assert.GreaterOrEqual(t, len(grants), 3)
-
-	// Verify pagination.
-	page1, _, err := testDB.ListGrants(ctx, uuid.Nil, 2, 0)
-	require.NoError(t, err)
-	assert.Len(t, page1, 2)
-
-	page2, _, err := testDB.ListGrants(ctx, uuid.Nil, 2, 2)
-	require.NoError(t, err)
-	assert.Len(t, page2, 2)
-	if len(page1) > 0 && len(page2) > 0 {
-		assert.NotEqual(t, page1[0].ID, page2[0].ID, "pages should not overlap")
+	require.Equal(t, len(want), total)
+	require.Len(t, all, len(want))
+	for i, grant := range all {
+		require.NotNil(t, grant.ResourceID)
+		assert.Equal(t, want[i], *grant.ResourceID)
+	}
+	for offset := 0; offset < total; offset += 2 {
+		page, count, err := testDB.ListGrants(ctx, orgID, 2, offset)
+		require.NoError(t, err)
+		assert.Equal(t, total, count)
+		assert.Equal(t, all[offset:min(offset+2, total)], page)
 	}
 }
 
@@ -4876,10 +4906,29 @@ func TestRotateAPIKeyWithAudit(t *testing.T) {
 func TestMigrateAgentKeysToAPIKeys(t *testing.T) {
 	ctx := context.Background()
 
-	// Should be idempotent and succeed (even with no agents to migrate).
+	// The startup migration scans all organizations. Only this test should
+	// create a legacy key in the shared database.
+	hash := "legacy-hash-" + uuid.NewString()
+	agent, err := testDB.CreateAgent(ctx, model.Agent{
+		AgentID: "legacy-" + uuid.NewString(), Name: "Legacy agent",
+		Role: model.RoleAgent, APIKeyHash: &hash,
+	})
+	require.NoError(t, err)
 	migrated, err := testDB.MigrateAgentKeysToAPIKeys(ctx)
 	require.NoError(t, err)
-	assert.GreaterOrEqual(t, migrated, 0)
+	require.Equal(t, 1, migrated)
+
+	got, err := testDB.GetAgentByID(ctx, agent.ID, agent.OrgID)
+	require.NoError(t, err)
+	assert.Nil(t, got.APIKeyHash)
+	keys, err := testDB.GetAPIKeysByPrefixAndAgent(ctx, agent.AgentID, "legacy__", &agent.OrgID)
+	require.NoError(t, err)
+	require.Len(t, keys, 1)
+	assert.Equal(t, hash, keys[0].KeyHash)
+
+	migrated, err = testDB.MigrateAgentKeysToAPIKeys(ctx)
+	require.NoError(t, err)
+	assert.Zero(t, migrated, "a second startup must not migrate the same key again")
 }
 
 // ---------------------------------------------------------------------------
@@ -5400,11 +5449,11 @@ func TestGetFalsePositiveRate(t *testing.T) {
 	ctx := context.Background()
 
 	// With no resolved/false_positive conflicts, rate should be 0.
-	rate, err := testDB.GetFalsePositiveRate(ctx, uuid.Nil)
+	rate, err := testDB.GetFalsePositiveRate(ctx, uuid.New())
 	require.NoError(t, err)
 	assert.Equal(t, 0.0, rate.Rate)
-	assert.GreaterOrEqual(t, rate.Resolved, 0)
-	assert.GreaterOrEqual(t, rate.FalsePositive, 0)
+	assert.Zero(t, rate.Resolved)
+	assert.Zero(t, rate.FalsePositive)
 }
 
 func TestGetGlobalFalsePositiveRate(t *testing.T) {
@@ -5991,12 +6040,13 @@ func TestGetResolvedConflictsByType(t *testing.T) {
 
 	dB, err := testDB.CreateDecision(ctx, model.Decision{
 		RunID: runB.ID, AgentID: agentB,
-		DecisionType: decisionType, Outcome: "approach_beta",
+		DecisionType: decisionType + "_other", Outcome: "approach_beta",
 		Confidence: 0.90, Metadata: map[string]any{},
 	})
 	require.NoError(t, err)
 
 	// Insert a conflict.
+	project := "scope-" + suffix
 	topicSim := 0.92
 	outcomeDiv := 0.88
 	sig := topicSim * outcomeDiv
@@ -6008,13 +6058,14 @@ func TestGetResolvedConflictsByType(t *testing.T) {
 		AgentA:            agentA,
 		AgentB:            agentB,
 		DecisionTypeA:     decisionType,
-		DecisionTypeB:     decisionType,
+		DecisionTypeB:     decisionType + "_other",
 		OutcomeA:          "approach_alpha",
 		OutcomeB:          "approach_beta",
 		TopicSimilarity:   &topicSim,
 		OutcomeDivergence: &outcomeDiv,
 		Significance:      &sig,
 		ScoringMethod:     "text",
+		ProjectB:          &project,
 	})
 	require.NoError(t, err)
 
@@ -6034,8 +6085,16 @@ func TestGetResolvedConflictsByType(t *testing.T) {
 		})
 	require.NoError(t, err)
 
+	// Older pairs could store the two owners in the opposite order.
+	_, err = testDB.Pool().Exec(ctx, "UPDATE scored_conflicts SET agent_a=agent_b, agent_b=agent_a WHERE org_id=$1 AND id=$2", uuid.Nil, conflictID)
+	require.NoError(t, err)
+	pair, err := testDB.GetConflict(ctx, conflictID, uuid.Nil)
+	require.NoError(t, err)
+	owners := map[uuid.UUID]string{dA.ID: agentA, dB.ID: agentB}
+	assert.Equal(t, owners[pair.DecisionAID], pair.AgentA)
+	assert.Equal(t, owners[pair.DecisionBID], pair.AgentB)
 	// Query resolved conflicts by type.
-	results, err := testDB.GetResolvedConflictsByType(ctx, uuid.Nil, decisionType, 10)
+	results, err := testDB.GetResolvedConflictsByType(ctx, uuid.Nil, decisionType, "", 10)
 	require.NoError(t, err)
 	require.NotEmpty(t, results, "should find at least one resolved conflict")
 
@@ -6047,18 +6106,51 @@ func TestGetResolvedConflictsByType(t *testing.T) {
 			assert.Equal(t, dA.ID, r.WinningDecisionID)
 			assert.Equal(t, "approach_alpha", r.WinningOutcome)
 			assert.Equal(t, "approach_beta", r.LosingOutcome)
+			assert.Equal(t, agentA, r.WinningAgent)
+			assert.Equal(t, agentB, r.LosingAgent)
 			assert.NotZero(t, r.ResolvedAt)
 			break
 		}
 	}
 	assert.True(t, found, "resolved conflict should appear in results")
+
+	scope := storage.ResolutionScope{DecisionType: decisionType, Project: project, Granted: map[string]bool{agentA: true, agentB: true}, DecisionIDs: []uuid.UUID{dB.ID}}
+	scoped, err := testDB.ListCheckResolutions(ctx, uuid.Nil, scope, 1)
+	require.NoError(t, err)
+	require.Len(t, scoped, 1)
+	assert.Equal(t, conflictID, scoped[0].ID)
+	scope.Granted[agentA] = false
+	scoped, err = testDB.ListCheckResolutions(ctx, uuid.Nil, scope, 1)
+	require.NoError(t, err)
+	assert.Empty(t, scoped)
+	scope.Granted = nil
+	scope.DecisionIDs = []uuid.UUID{uuid.New()}
+	scoped, err = testDB.ListCheckResolutions(ctx, uuid.Nil, scope, 1)
+	require.NoError(t, err)
+	assert.Empty(t, scoped)
+
+	other, err := testDB.GetResolvedConflictsByType(ctx, uuid.Nil, " "+decisionType+"_OTHER ", project, 10)
+	require.NoError(t, err)
+	require.Len(t, other, 1)
+	assert.Equal(t, decisionType+"_other", other[0].DecisionType)
+	assert.Equal(t, dA.ID, other[0].WinningDecisionID)
+
+	unrelated, err := testDB.GetResolvedConflictsByType(ctx, uuid.Nil, decisionType, "unrelated", 10)
+	require.NoError(t, err)
+	assert.Empty(t, unrelated)
+
+	_, err = testDB.Pool().Exec(ctx, `UPDATE decisions SET valid_to = now() WHERE id = $1 AND org_id = $2`, dA.ID, uuid.Nil)
+	require.NoError(t, err)
+	retired, err := testDB.GetResolvedConflictsByType(ctx, uuid.Nil, decisionType, "", 10)
+	require.NoError(t, err)
+	assert.Empty(t, retired, "retired winners must not be suggested as current precedent")
 }
 
 func TestGetResolvedConflictsByType_DefaultLimit(t *testing.T) {
 	ctx := context.Background()
 
 	// With limit 0, the function should default to 5 (not error).
-	results, err := testDB.GetResolvedConflictsByType(ctx, uuid.Nil, "nonexistent_type", 0)
+	results, err := testDB.GetResolvedConflictsByType(ctx, uuid.Nil, "nonexistent_type", "", 0)
 	require.NoError(t, err)
 	assert.Empty(t, results, "nonexistent type should return empty")
 }
@@ -6066,7 +6158,7 @@ func TestGetResolvedConflictsByType_DefaultLimit(t *testing.T) {
 func TestGetResolvedConflictsByType_NoResults(t *testing.T) {
 	ctx := context.Background()
 
-	results, err := testDB.GetResolvedConflictsByType(ctx, uuid.New(), "anything", 5)
+	results, err := testDB.GetResolvedConflictsByType(ctx, uuid.New(), "anything", "", 5)
 	require.NoError(t, err)
 	assert.Empty(t, results)
 }
@@ -6409,6 +6501,44 @@ func TestCascadeResolveByOutcome(t *testing.T) {
 	require.NotNil(t, c3.GroupID)
 	assert.Equal(t, groupID, *c3.GroupID, "all conflicts should share a group")
 
+	// A missing comparison is not evidence against a decision. Likewise
+	// a prior ruling or a parameter mismatch needs its own review.
+	held := make(map[string]uuid.UUID)
+	for _, tc := range []struct {
+		name      string
+		method    string
+		embedding *pgvector.Vector
+		reopens   *uuid.UUID
+		project   string
+	}{
+		{"missing outcome", "text", nil, nil, ""},
+		{"zero vector", "text", ptrVec(make([]float32, 1024)), nil, ""},
+		{"reopened", "text", ptrVec(loseEmb), &conflict1ID, ""},
+		{"declared binding", "binding_v1", ptrVec(loseEmb), nil, ""},
+		{"extracted binding", "binding_extracted_v1", ptrVec(loseEmb), nil, ""},
+		{"different project", "text", ptrVec(loseEmb), nil, "other"},
+	} {
+		agentContext := map[string]any{}
+		if tc.project != "" {
+			agentContext["project"] = tc.project
+		}
+		other, err := testDB.CreateDecision(ctx, model.Decision{
+			RunID: runB.ID, AgentID: agentB, DecisionType: decisionType,
+			Outcome: tc.name, Confidence: 0.75, OutcomeEmbedding: tc.embedding,
+			AgentContext: agentContext,
+		})
+		require.NoError(t, err)
+		id, err := testDB.InsertScoredConflict(ctx, model.DecisionConflict{
+			GroupID: &groupID, ConflictKind: model.ConflictKindCrossAgent, OrgID: uuid.Nil,
+			DecisionAID: dA2.ID, DecisionBID: other.ID, AgentA: agentA, AgentB: agentB,
+			DecisionTypeA: decisionType, DecisionTypeB: decisionType,
+			OutcomeA: dA2.Outcome, OutcomeB: other.Outcome,
+			ScoringMethod: tc.method, ReopensResolutionID: tc.reopens,
+		})
+		require.NoError(t, err)
+		held[tc.name] = id
+	}
+
 	// Now cascade from conflict1 with dA1 as winner (winEmb direction).
 	cascaded, err := testDB.CascadeResolveByOutcome(ctx,
 		uuid.Nil, groupID, dA1.ID, conflict1ID,
@@ -6425,6 +6555,13 @@ func TestCascadeResolveByOutcome(t *testing.T) {
 			ResourceID:   conflict1ID.String(),
 		})
 	require.NoError(t, err)
+
+	for name, id := range held {
+		got, err := testDB.GetConflict(ctx, id, uuid.Nil)
+		require.NoError(t, err)
+		assert.Equal(t, "open", got.Status, name)
+		assert.Nil(t, got.WinningDecisionID, name)
+	}
 
 	// Conflict2 should be cascade-resolved: dA2 has alignedEmb which is similar
 	// to winEmb (cosine sim ~0.998), while dB2 has loseEmb (cosine sim = -1.0).
@@ -6987,6 +7124,8 @@ func TestGetDecisionOutcomeSignalsBatch_WithConflictFate(t *testing.T) {
 	assert.Equal(t, 0, signals[dA.ID].ConflictFate.Lost, "dA should have 0 conflict losses")
 	assert.Equal(t, 0, signals[dB.ID].ConflictFate.Won, "dB should have 0 conflict wins")
 	assert.Equal(t, 1, signals[dB.ID].ConflictFate.Lost, "dB should have 1 conflict loss")
+	assert.Equal(t, dA.ID, signals[dB.ID].ConflictFate.OverriddenBy)
+	assert.Equal(t, uuid.Nil, signals[dA.ID].ConflictFate.OverriddenBy)
 }
 
 // ---------------------------------------------------------------------------
@@ -7427,10 +7566,30 @@ func TestFindRetriableClaimFailures_NoFailures(t *testing.T) {
 
 func TestFindRetriableClaimFailures_DefaultLimit(t *testing.T) {
 	ctx := context.Background()
-	// With limit=0, should default to 50. Just verify no error.
+	run, err := testDB.CreateRun(ctx, model.CreateRunRequest{AgentID: "retry-limit-" + uuid.NewString()})
+	require.NoError(t, err)
+	// The retry queue spans all organizations in TestMain's shared database.
+	// Remove only this run's fixtures, even if an assertion fails.
+	t.Cleanup(func() {
+		_, err := testDB.Pool().Exec(ctx, `DELETE FROM decisions WHERE org_id = $1 AND run_id = $2`, run.OrgID, run.ID)
+		assert.NoError(t, err)
+		_, err = testDB.Pool().Exec(ctx, `DELETE FROM agent_runs WHERE org_id = $1 AND id = $2`, run.OrgID, run.ID)
+		assert.NoError(t, err)
+	})
+
+	_, err = testDB.Pool().Exec(ctx, `
+		INSERT INTO decisions (org_id, run_id, agent_id, decision_type, outcome, confidence,
+			embedding, claim_embedding_attempts, claim_embeddings_failed_at)
+		SELECT $1, $2, $3, 'retry_limit', 'failed claims', 0.7, $4, 1, now() - n * interval '1 hour'
+		FROM generate_series(1, 51) AS n`,
+		run.OrgID, run.ID, run.AgentID, pgvector.NewVector(make([]float32, 1024)))
+	require.NoError(t, err)
+	all, err := testDB.FindRetriableClaimFailures(ctx, 3, 51)
+	require.NoError(t, err)
+	require.Len(t, all, 51)
 	refs, err := testDB.FindRetriableClaimFailures(ctx, 3, 0)
 	require.NoError(t, err)
-	assert.Empty(t, refs)
+	assert.Equal(t, all[:50], refs, "the default batch contains the 50 oldest failures")
 }
 
 // ---------------------------------------------------------------------------
@@ -8290,6 +8449,11 @@ func TestFindRetriableClaimFailures_WithData(t *testing.T) {
 	err = testDB.BackfillEmbedding(ctx, dec.ID, dec.OrgID, emb)
 	require.NoError(t, err)
 
+	// FindRetriableClaimFailures scans all orgs. Do not leave an eligible
+	// retry in the shared database for other tests to pick up.
+	t.Cleanup(func() {
+		assert.NoError(t, testDB.ClearClaimEmbeddingFailure(ctx, dec.ID, dec.OrgID))
+	})
 	err = testDB.MarkClaimEmbeddingFailed(ctx, dec.ID, dec.OrgID)
 	require.NoError(t, err)
 
@@ -8319,7 +8483,7 @@ func TestFindRetriableClaimFailures_WithData(t *testing.T) {
 
 func TestGetConflictAnalytics_StructureValidation(t *testing.T) {
 	ctx := context.Background()
-	now := time.Now().UTC()
+	now := time.Date(2026, time.January, 9, 0, 0, 0, 0, time.UTC)
 	analytics, err := testDB.GetConflictAnalytics(ctx, uuid.Nil, storage.ConflictAnalyticsFilters{
 		From: now.Add(-7 * 24 * time.Hour),
 		To:   now,
@@ -8329,7 +8493,7 @@ func TestGetConflictAnalytics_StructureValidation(t *testing.T) {
 	assert.NotNil(t, analytics.ByDecisionType)
 	assert.NotNil(t, analytics.BySeverity)
 	assert.NotNil(t, analytics.Trend)
-	assert.Len(t, analytics.Trend, 7, "should have one trend point per day")
+	assert.Len(t, analytics.Trend, 7, "should have one trend point per day ending at exclusive midnight")
 }
 
 // ---------------------------------------------------------------------------
@@ -8820,7 +8984,7 @@ func TestNewConflictsSinceByOrg_DefaultLimit(t *testing.T) {
 
 func TestGetResolvedConflictsByType_DefaultLimitBranch(t *testing.T) {
 	ctx := context.Background()
-	results, err := testDB.GetResolvedConflictsByType(ctx, uuid.Nil, "test_type", 0)
+	results, err := testDB.GetResolvedConflictsByType(ctx, uuid.Nil, "test_type", "", 0)
 	require.NoError(t, err)
 	_ = results
 }
@@ -10637,7 +10801,7 @@ func TestGetDecisionsByAgent_WithTimeRange(t *testing.T) {
 
 func TestMigrateAgentKeysToAPIKeys_NoLegacyKeys(t *testing.T) {
 	ctx := context.Background()
-	// All agents in tests use managed API keys, so migration should find nothing.
+	// A clean startup without legacy keys should leave managed keys alone.
 	migrated, err := testDB.MigrateAgentKeysToAPIKeys(ctx)
 	require.NoError(t, err)
 	assert.Equal(t, 0, migrated, "no agents should have legacy keys to migrate")
@@ -10844,7 +11008,7 @@ func TestGetConflictAnalytics_WithScoredConflict(t *testing.T) {
 	sig := 0.70
 	sev := "high"
 	cat := "factual"
-	_, err = testDB.InsertScoredConflict(ctx, model.DecisionConflict{
+	conflictID, err := testDB.InsertScoredConflict(ctx, model.DecisionConflict{
 		ConflictKind:      model.ConflictKindCrossAgent,
 		DecisionAID:       dA.ID,
 		DecisionBID:       dB.ID,
@@ -10864,15 +11028,31 @@ func TestGetConflictAnalytics_WithScoredConflict(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	// Query analytics for the org with a time range that includes now.
-	// The trend query uses generate_series(from::date, (to::date - '1 day')::date, '1 day'),
-	// so from and to must span at least 2 calendar days to produce rows.
-	now := time.Now().UTC()
+	// A conflict detected immediately before UTC midnight and resolved
+	// just after it belongs on different dates, even for offset inputs.
+	midnight := time.Date(2026, time.January, 2, 0, 0, 0, 0, time.UTC)
+	_, err = testDB.Pool().Exec(ctx, `UPDATE scored_conflicts
+		SET detected_at=$3, resolved_at=$4, status='resolved', resolved_by='reviewer'
+		WHERE org_id=$1 AND id=$2`, uuid.Nil, conflictID, midnight.Add(-time.Minute), midnight.Add(time.Minute))
+	require.NoError(t, err)
+	start := midnight.Add(-time.Hour).In(time.FixedZone("offset", 3*3600))
 	analytics, err := testDB.GetConflictAnalytics(ctx, uuid.Nil, storage.ConflictAnalyticsFilters{
-		From: now.Add(-24 * time.Hour),
-		To:   now.Add(24 * time.Hour),
+		From: start, To: midnight.Add(time.Hour), DecisionType: &decType,
 	})
 	require.NoError(t, err)
+	assert.Equal(t, []model.ConflictTrendPoint{
+		{Date: "2026-01-01", Detected: 1}, {Date: "2026-01-02", Resolved: 1},
+	}, analytics.Trend)
+	sameDay, err := testDB.GetConflictAnalytics(ctx, uuid.Nil, storage.ConflictAnalyticsFilters{
+		From: midnight.Add(time.Second), To: midnight.Add(2 * time.Minute), DecisionType: &decType,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []model.ConflictTrendPoint{{Date: "2026-01-02", Resolved: 1}}, sameDay.Trend)
+	untilMidnight, err := testDB.GetConflictAnalytics(ctx, uuid.Nil, storage.ConflictAnalyticsFilters{
+		From: start, To: midnight, DecisionType: &decType,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []model.ConflictTrendPoint{{Date: "2026-01-01", Detected: 1}}, untilMidnight.Trend)
 
 	// Summary should reflect at least the one conflict we inserted.
 	assert.GreaterOrEqual(t, analytics.Summary.TotalDetected, 1)
@@ -11102,8 +11282,7 @@ func strPtr(s string) *string {
 func TestCreateIntegrityViolation_And_GetViolations(t *testing.T) {
 	ctx := context.Background()
 
-	// Use the default test org (uuid.Nil).
-	orgID := uuid.Nil
+	orgID := isolatedTestOrg(t)
 
 	// We need a proof to reference.
 	proof := storage.IntegrityProof{
@@ -11240,7 +11419,7 @@ func TestVerifyBatchProof_DetectsTamperingIntegration(t *testing.T) {
 
 func TestIntegrityViolation_ChainLinkageDetection(t *testing.T) {
 	ctx := context.Background()
-	orgID := uuid.Nil
+	orgID := isolatedTestOrg(t)
 	now := time.Now().UTC()
 
 	// Create two proofs with correct chain linkage.
@@ -11269,20 +11448,10 @@ func TestIntegrityViolation_ChainLinkageDetection(t *testing.T) {
 	// Fetch recent proofs (newest-first).
 	proofs, err := testDB.GetRecentIntegrityProofs(ctx, orgID, 10)
 	require.NoError(t, err)
-	require.GreaterOrEqual(t, len(proofs), 2)
-
-	// Find our two proofs in the result (may have other proofs from other tests).
-	var newest, older *storage.IntegrityProof
-	for i := range proofs {
-		if proofs[i].RootHash == proof2.RootHash {
-			newest = &proofs[i]
-		}
-		if proofs[i].RootHash == proof1.RootHash {
-			older = &proofs[i]
-		}
-	}
-	require.NotNil(t, newest, "should find proof2 in recent proofs")
-	require.NotNil(t, older, "should find proof1 in recent proofs")
+	require.Len(t, proofs, 2)
+	newest, older := proofs[0], proofs[1]
+	require.Equal(t, proof2.RootHash, newest.RootHash)
+	require.Equal(t, proof1.RootHash, older.RootHash)
 
 	// Chain linkage should be valid.
 	require.NotNil(t, newest.PreviousRoot)
@@ -11305,14 +11474,9 @@ func TestIntegrityViolation_ChainLinkageDetection(t *testing.T) {
 	proofs, err = testDB.GetRecentIntegrityProofs(ctx, orgID, 10)
 	require.NoError(t, err)
 
-	var broken *storage.IntegrityProof
-	for i := range proofs {
-		if proofs[i].RootHash == proof3.RootHash {
-			broken = &proofs[i]
-			break
-		}
-	}
-	require.NotNil(t, broken)
+	require.Len(t, proofs, 3)
+	broken := proofs[0]
+	require.Equal(t, proof3.RootHash, broken.RootHash)
 	require.NotNil(t, broken.PreviousRoot)
 	// The broken proof's previous_root should NOT match proof2's root.
 	assert.NotEqual(t, proof2.RootHash, *broken.PreviousRoot,
@@ -12431,13 +12595,35 @@ func TestFindReopenedResolution_MatchFound(t *testing.T) {
 
 	assert.Equal(t, conflictID, match.ResolutionID)
 	assert.Equal(t, "use Redis", match.WinningOutcome)
-	// WinningAgent may not match the decision's original agent due to
-	// independent string normalization of agent slots in InsertScoredConflict.
-	assert.Contains(t, []string{agentA, agentB}, match.WinningAgent,
-		"winning agent should be one of the original agents")
+	assert.Equal(t, agentA, match.WinningAgent)
 	require.NotNil(t, match.ResolutionNote)
 	assert.Equal(t, "Redis wins", *match.ResolutionNote)
 	assert.Greater(t, match.OutcomeSimilarity, 0.80)
+
+	// pgvector reports NaN for cosine distance to a zero vector. PostgreSQL
+	// sorts NaN above real values, so an unguarded threshold can accept it.
+	match, err = testDB.FindReopenedResolution(ctx, uuid.Nil,
+		dC.ID, dD.ID, makeEmbeddingAtDim(10, 0), newEmbB, 0.80)
+	require.NoError(t, err)
+	assert.Nil(t, match, "zero vectors cannot establish a match")
+
+	tagged, err := testDB.CreateDecision(ctx, model.Decision{
+		RunID: runC.ID, AgentID: agentC, DecisionType: "frr_test",
+		Outcome: "use Redis in another project", Confidence: 0.9,
+		AgentContext: map[string]any{"project": "other-" + suffix},
+	})
+	require.NoError(t, err)
+	match, err = testDB.FindReopenedResolution(ctx, uuid.Nil,
+		tagged.ID, dD.ID, newEmbA, newEmbB, 0.80)
+	require.NoError(t, err)
+	assert.Nil(t, match, "a mixed project pair must not inherit a resolution")
+
+	_, err = testDB.Pool().Exec(ctx, "UPDATE decisions SET valid_to = now() WHERE id = $1 AND org_id = $2", dA.ID, uuid.Nil)
+	require.NoError(t, err)
+	match, err = testDB.FindReopenedResolution(ctx, uuid.Nil,
+		dC.ID, dD.ID, newEmbA, newEmbB, 0.80)
+	require.NoError(t, err)
+	assert.Nil(t, match, "a retired winner is no longer authoritative")
 }
 
 func TestFindReopenedResolution_NoMatch_BelowThreshold(t *testing.T) {

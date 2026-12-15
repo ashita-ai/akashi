@@ -188,6 +188,8 @@ def _build_trace_body(agent_id: str, request: TraceRequest) -> dict[str, Any]:
         decision["reasoning"] = request.reasoning
     if request.alternatives:
         decision["alternatives"] = [a.model_dump(exclude_none=True) for a in request.alternatives]
+    if request.bindings:
+        decision["bindings"] = [binding.model_dump() for binding in request.bindings]
     if request.evidence:
         decision["evidence"] = [e.model_dump(exclude_none=True) for e in request.evidence]
 
@@ -221,7 +223,7 @@ def _build_query_body(
     order_dir: str,
 ) -> dict[str, Any]:
     return {
-        "filters": filters.model_dump(exclude_none=True) if filters else {},
+        "filters": filters.model_dump(mode="json", by_alias=True, exclude_none=True) if filters else {},
         "limit": limit,
         "offset": offset,
         "order_by": order_by,
@@ -285,7 +287,7 @@ def _build_temporal_query_body(
     """Build the wire-format body for POST /v1/query/temporal."""
     return {
         "as_of": as_of.isoformat(),
-        "filters": filters.model_dump(exclude_none=True) if filters else {},
+        "filters": filters.model_dump(mode="json", by_alias=True, exclude_none=True) if filters else {},
     }
 
 
@@ -793,7 +795,7 @@ class AkashiClient:
         """Adjudicate a conflict by recording a resolution decision."""
         data = await self._post(
             f"/v1/conflicts/{conflict_id}/adjudicate",
-            req.model_dump(exclude_none=True),
+            req.model_dump(mode="json", exclude_none=True),
         )
         return ConflictDetail.model_validate(data)
 
@@ -801,7 +803,7 @@ class AkashiClient:
         """Update a conflict's status (resolve or mark false positive)."""
         data = await self._patch(
             f"/v1/conflicts/{conflict_id}",
-            req.model_dump(exclude_none=True),
+            req.model_dump(mode="json", exclude_none=True),
         )
         return DecisionConflict.model_validate(data)
 
@@ -926,14 +928,14 @@ class AkashiClient:
 
     async def purge_decisions(self, req: PurgeRequest) -> PurgeResponse:
         """Purge decisions matching criteria (supports dry_run)."""
-        data = await self._post("/v1/retention/purge", req.model_dump(exclude_none=True))
+        data = await self._post("/v1/retention/purge", req.model_dump(mode="json", exclude_none=True))
         return PurgeResponse.model_validate(data)
 
     async def create_hold(self, req: CreateHoldRequest) -> RetentionHold:
         """Create a retention hold to prevent purging."""
         data = await self._post(
             "/v1/retention/hold",
-            req.model_dump(by_alias=True, exclude_none=True),
+            req.model_dump(mode="json", by_alias=True, exclude_none=True),
         )
         return RetentionHold.model_validate(data)
 
@@ -1802,7 +1804,7 @@ class AkashiSyncClient:
         """Adjudicate a conflict by recording a resolution decision."""
         data = self._post(
             f"/v1/conflicts/{conflict_id}/adjudicate",
-            req.model_dump(exclude_none=True),
+            req.model_dump(mode="json", exclude_none=True),
         )
         return ConflictDetail.model_validate(data)
 
@@ -1810,7 +1812,7 @@ class AkashiSyncClient:
         """Update a conflict's status (resolve or mark false positive)."""
         data = self._patch(
             f"/v1/conflicts/{conflict_id}",
-            req.model_dump(exclude_none=True),
+            req.model_dump(mode="json", exclude_none=True),
         )
         return DecisionConflict.model_validate(data)
 
@@ -1935,14 +1937,14 @@ class AkashiSyncClient:
 
     def purge_decisions(self, req: PurgeRequest) -> PurgeResponse:
         """Purge decisions matching criteria (supports dry_run)."""
-        data = self._post("/v1/retention/purge", req.model_dump(exclude_none=True))
+        data = self._post("/v1/retention/purge", req.model_dump(mode="json", exclude_none=True))
         return PurgeResponse.model_validate(data)
 
     def create_hold(self, req: CreateHoldRequest) -> RetentionHold:
         """Create a retention hold to prevent purging."""
         data = self._post(
             "/v1/retention/hold",
-            req.model_dump(by_alias=True, exclude_none=True),
+            req.model_dump(mode="json", by_alias=True, exclude_none=True),
         )
         return RetentionHold.model_validate(data)
 

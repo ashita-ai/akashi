@@ -69,6 +69,13 @@ func (h *Handlers) HandleListConflictGroups(w http.ResponseWriter, r *http.Reque
 	limit := queryLimit(r, 25)
 	offset := queryOffset(r)
 
+	// Filter before counting or applying the offset. Post-filtering a limited
+	// page could hide reachable results and expose the unfiltered total.
+	filters.Granted, err = authz.LoadGrantedSet(r.Context(), h.db, claims, nil)
+	if err != nil {
+		h.writeInternalError(w, r, "authorization check failed", err)
+		return
+	}
 	total, err := h.db.CountConflictGroups(r.Context(), orgID, filters)
 	if err != nil {
 		h.writeInternalError(w, r, "failed to count conflict groups", err)
@@ -81,22 +88,14 @@ func (h *Handlers) HandleListConflictGroups(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	preFilterCount := len(groups)
-	groups, err = filterConflictGroupsByAccess(r.Context(), h.db, claims, groups, h.grantCache)
-	if err != nil {
-		h.writeInternalError(w, r, "authorization check failed", err)
-		return
-	}
-
-	ptotal, hasMore := computePagination(len(groups), preFilterCount, limit, offset, total)
-	writeListJSON(w, r, groups, ptotal, hasMore, limit, offset)
+	writeListJSON(w, r, groups, &total, offset+len(groups) < total, limit, offset)
 }
 
 // cascadeSimilarityThreshold is the minimum cosine similarity between a
 // winning decision's outcome_embedding and a candidate conflict's side for
 // the cascade to auto-resolve that conflict. 0.80 is conservative enough to
 // avoid false matches while catching genuine variants of the same disagreement.
-const cascadeSimilarityThreshold = 0.80
+const cascadeSimilarityThreshold = storage.CascadeThreshold
 
 // validResolutionStatuses defines the allowed values for conflict status transitions.
 // Used by both individual conflict patches and batch group resolution.
@@ -152,12 +151,11 @@ func (h *Handlers) HandlePatchConflict(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	filteredExisting, authErr := filterConflictsByAccess(r.Context(), h.db, claims, []model.DecisionConflict{*existing}, h.grantCache)
-	if authErr != nil {
-		h.writeInternalError(w, r, "authorization check failed", authErr)
+	granted, ok := h.resolutionGrants(w, r)
+	if !ok {
 		return
 	}
-	if len(filteredExisting) == 0 {
+	if granted != nil && (!granted[existing.AgentA] || !granted[existing.AgentB]) {
 		writeError(w, r, http.StatusNotFound, model.ErrCodeNotFound, "conflict not found")
 		return
 	}
@@ -181,7 +179,16 @@ func (h *Handlers) HandlePatchConflict(w http.ResponseWriter, r *http.Request) {
 		nil, nil,
 		map[string]any{"new_status": req.Status, "resolved_by": resolvedBy},
 	)
-	if _, err := h.db.UpdateConflictStatusWithAudit(r.Context(), id, orgID, req.Status, resolvedBy, req.ResolutionNote, req.WinningDecisionID, resolutionLabel, audit); err != nil {
+	review, ok := reviewOptions(w, r, granted, req.Review, req.Cascade, req.WinningDecisionID, false)
+	if !ok {
+		return
+	}
+	if review != nil {
+		if err := h.db.UpdateReviewedConflict(r.Context(), id, orgID, req, resolvedBy, audit, review); err != nil {
+			h.reviewError(w, r, err)
+			return
+		}
+	} else if _, err := h.db.UpdateConflictStatusWithAudit(r.Context(), id, orgID, req.Status, resolvedBy, req.ResolutionNote, req.WinningDecisionID, resolutionLabel, audit); err != nil {
 		if isNotFoundError(err) {
 			writeError(w, r, http.StatusNotFound, model.ErrCodeNotFound, "conflict not found")
 			return
@@ -197,7 +204,11 @@ func (h *Handlers) HandlePatchConflict(w http.ResponseWriter, r *http.Request) {
 
 	conflict, err := h.db.GetConflict(r.Context(), id, orgID)
 	if err != nil || conflict == nil {
-		// Update succeeded but re-fetch failed — return 204 rather than error.
+		// Preserve the receipt even if we cannot reload the whole conflict.
+		if review != nil {
+			writeJSON(w, r, http.StatusOK, map[string]any{"id": id, "status": req.Status, "resolution_batch_id": review.ID})
+			return
+		}
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -209,7 +220,9 @@ func (h *Handlers) HandlePatchConflict(w http.ResponseWriter, r *http.Request) {
 	// Resolution cascade: when a conflict is resolved with a winner and belongs
 	// to a group, auto-resolve other open conflicts in the same group whose
 	// outcome embeddings align with the winning decision.
-	if req.Status == "resolved" && req.WinningDecisionID != nil {
+	if review != nil {
+		conflict.ResolutionBatchID = &review.ID
+	} else if req.Status == "resolved" && req.WinningDecisionID != nil && (req.Cascade == nil || *req.Cascade) {
 		h.executeCascadeResolution(r, orgID, *conflict, *req.WinningDecisionID)
 	}
 
@@ -310,7 +323,7 @@ func (h *Handlers) HandleResolveConflictGroup(w http.ResponseWriter, r *http.Req
 			writeError(w, r, http.StatusNotFound, model.ErrCodeNotFound, "conflict group not found")
 			return
 		}
-		allowed, authErr := filterConflictsByAccess(r.Context(), h.db, claims, members, h.grantCache)
+		allowed, authErr := filterConflictsByAccess(r.Context(), h.db, claims, members, nil)
 		if authErr != nil {
 			h.writeInternalError(w, r, "authorization check failed", authErr)
 			return
@@ -335,6 +348,11 @@ func (h *Handlers) HandleResolveConflictGroup(w http.ResponseWriter, r *http.Req
 	if err != nil {
 		if isNotFoundError(err) {
 			writeError(w, r, http.StatusNotFound, model.ErrCodeNotFound, "conflict group not found")
+			return
+		}
+		if errors.Is(err, storage.ErrAmbiguousWinningAgent) {
+			writeError(w, r, http.StatusBadRequest, model.ErrCodeInvalidInput,
+				"both sides belong to the same agent. Resolve each conflict individually to select a winning decision")
 			return
 		}
 		if errors.Is(err, storage.ErrWinningAgentNotInGroup) {
@@ -378,11 +396,13 @@ func (h *Handlers) HandleAdjudicateConflict(w http.ResponseWriter, r *http.Reque
 	}
 
 	var req struct {
-		Outcome           string      `json:"outcome"`
-		Reasoning         *string     `json:"reasoning,omitempty"`
-		DecisionType      string      `json:"decision_type,omitempty"`
-		WinningDecisionID *uuid.UUID  `json:"winning_decision_id,omitempty"`
-		Supersedes        []uuid.UUID `json:"supersedes,omitempty"`
+		Outcome           string             `json:"outcome"`
+		Reasoning         *string            `json:"reasoning,omitempty"`
+		DecisionType      string             `json:"decision_type,omitempty"`
+		WinningDecisionID *uuid.UUID         `json:"winning_decision_id,omitempty"`
+		Cascade           *bool              `json:"cascade,omitempty"`
+		Supersedes        []uuid.UUID        `json:"supersedes,omitempty"`
+		Review            *model.ReviewInput `json:"review,omitempty"`
 	}
 	if err := decodeJSON(w, r, &req, h.maxRequestBodyBytes); err != nil {
 		handleDecodeError(w, r, err)
@@ -414,12 +434,11 @@ func (h *Handlers) HandleAdjudicateConflict(w http.ResponseWriter, r *http.Reque
 		writeError(w, r, http.StatusNotFound, model.ErrCodeNotFound, "conflict not found")
 		return
 	}
-	allowedConflict, authErr := filterConflictsByAccess(r.Context(), h.db, claims, []model.DecisionConflict{*conflict}, h.grantCache)
-	if authErr != nil {
-		h.writeInternalError(w, r, "authorization check failed", authErr)
+	granted, ok := h.resolutionGrants(w, r)
+	if !ok {
 		return
 	}
-	if len(allowedConflict) == 0 {
+	if granted != nil && (!granted[conflict.AgentA] || !granted[conflict.AgentB]) {
 		writeError(w, r, http.StatusNotFound, model.ErrCodeNotFound, "conflict not found")
 		return
 	}
@@ -440,6 +459,14 @@ func (h *Handlers) HandleAdjudicateConflict(w http.ResponseWriter, r *http.Reque
 		}
 	}
 
+	if req.Review != nil && len(req.Supersedes) > 0 && (len(req.Supersedes) != 2 || req.Supersedes[0] == req.Supersedes[1]) {
+		writeError(w, r, http.StatusBadRequest, model.ErrCodeInvalidInput, "Reviewed replacement requires both original decisions.")
+		return
+	}
+	review, ok := reviewOptions(w, r, granted, req.Review, req.Cascade, req.WinningDecisionID, len(req.Supersedes) > 0)
+	if !ok {
+		return
+	}
 	resolverAgent := claims.ActorID()
 
 	// Ensure the resolver agent exists (auto-create if admin+).
@@ -486,6 +513,8 @@ func (h *Handlers) HandleAdjudicateConflict(w http.ResponseWriter, r *http.Reque
 		APIKeyID:      claims.APIKeyID,
 		AuditMeta:     h.buildAuditMeta(r, orgID),
 	}, storage.AdjudicateConflictInTraceParams{
+		Granted:           granted,
+		Review:            review,
 		ConflictID:        id,
 		ResolvedBy:        resolverAgent,
 		ResNote:           &note,
@@ -495,6 +524,10 @@ func (h *Handlers) HandleAdjudicateConflict(w http.ResponseWriter, r *http.Reque
 		Relationship:      "reconciles",
 	})
 	if err != nil {
+		if errors.Is(err, storage.ErrReviewChanged) || errors.Is(err, storage.ErrReviewAccess) {
+			h.reviewError(w, r, err)
+			return
+		}
 		if rej := decisions.AsCompletenessRejection(err); rej != nil {
 			writeErrorWithDetails(w, r, http.StatusUnprocessableEntity, model.ErrCodeCompletenessBelowThreshold,
 				rej.Error(),
@@ -524,7 +557,7 @@ func (h *Handlers) HandleAdjudicateConflict(w http.ResponseWriter, r *http.Reque
 	}
 
 	// Auto-assess winner/loser when a winning decision was declared.
-	if req.WinningDecisionID != nil {
+	if review == nil && req.WinningDecisionID != nil {
 		loserID := conflict.DecisionBID
 		if *req.WinningDecisionID == conflict.DecisionBID {
 			loserID = conflict.DecisionAID
@@ -533,7 +566,7 @@ func (h *Handlers) HandleAdjudicateConflict(w http.ResponseWriter, r *http.Reque
 	}
 
 	// Resolution cascade: auto-resolve related conflicts in the same group.
-	if req.WinningDecisionID != nil {
+	if review == nil && req.WinningDecisionID != nil && (req.Cascade == nil || *req.Cascade) {
 		h.executeCascadeResolution(r, orgID, *conflict, *req.WinningDecisionID)
 	}
 
@@ -541,14 +574,17 @@ func (h *Handlers) HandleAdjudicateConflict(w http.ResponseWriter, r *http.Reque
 	updated, err := h.db.GetConflict(r.Context(), id, orgID)
 	if err != nil || updated == nil {
 		// Resolution succeeded but re-fetch failed — return decision info.
-		writeJSON(w, r, http.StatusOK, map[string]any{
-			"conflict_id": id,
-			"decision_id": result.DecisionID,
-			"status":      "resolved",
-		})
+		receipt := map[string]any{"conflict_id": id, "decision_id": result.DecisionID, "status": "resolved"}
+		if review != nil {
+			receipt["resolution_batch_id"] = review.ID
+		}
+		writeJSON(w, r, http.StatusOK, receipt)
 		return
 	}
 
+	if review != nil {
+		updated.ResolutionBatchID = &review.ID
+	}
 	writeJSON(w, r, http.StatusOK, updated)
 }
 
@@ -599,7 +635,15 @@ func (h *Handlers) HandleGetConflict(w http.ResponseWriter, r *http.Request) {
 			h.logger.Warn("failed to hydrate reopens_resolution", "error", resErr,
 				"conflict_id", id, "reopens_resolution_id", conflict.ReopensResolutionID)
 		} else if res != nil {
-			detail.ReopensResolution = res
+			// The previous review may involve different agents. Visibility
+			// of today's pair does not grant access to yesterday's evidence.
+			grants, grantErr := authz.LoadGrantedSet(r.Context(), h.db, claims, nil)
+			if grantErr == nil && (grants == nil || grants[res.WinningAgent] && grants[res.LosingAgent]) {
+				detail.ReopensResolution = res
+			}
+		}
+		if detail.ReopensResolution == nil {
+			detail.ReopensResolutionID = nil
 		}
 	}
 

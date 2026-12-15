@@ -250,7 +250,7 @@ func (db *DB) ListGrantedAgentIDs(ctx context.Context, orgID uuid.UUID, granteeI
 	return granted, rows.Err()
 }
 
-// ListGrants returns all grants within an org, ordered by granted_at descending.
+// ListGrants returns all grants within an org, ordered by granted_at and ID descending.
 // Includes both active and expired grants so admins have full visibility.
 func (db *DB) ListGrants(ctx context.Context, orgID uuid.UUID, limit, offset int) ([]model.AccessGrant, int, error) {
 	var total int
@@ -265,7 +265,7 @@ func (db *DB) ListGrants(ctx context.Context, orgID uuid.UUID, limit, offset int
 		`SELECT `+grantCols+`
 		 FROM access_grants
 		 WHERE org_id = $1
-		 ORDER BY granted_at DESC
+		 ORDER BY granted_at DESC, id DESC
 		 LIMIT $2 OFFSET $3`, orgID, limit, offset,
 	)
 	if err != nil {
@@ -286,7 +286,7 @@ func (db *DB) ListGrantsByGrantee(ctx context.Context, orgID uuid.UUID, granteeI
 		`SELECT `+grantCols+`
 		 FROM access_grants
 		 WHERE org_id = $1 AND grantee_id = $2 AND (expires_at IS NULL OR expires_at > now())
-		 ORDER BY granted_at DESC`, orgID, granteeID,
+		 ORDER BY granted_at DESC, id DESC`, orgID, granteeID,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("storage: list grants: %w", err)

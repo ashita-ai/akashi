@@ -29,12 +29,11 @@ import (
 // links with no reconciliation path. Reports inverseExists so the caller can
 // surface the disagreement rather than silently resolve it.
 //
-// Residual race: the existence check and the insert share one statement and so
-// one snapshot, but under READ COMMITTED a concurrent transaction can still
-// commit the inverse between them. Closing that fully needs a unique index on
-// the unordered pair (LEAST/GREATEST) for suggested rows; this narrows the
-// window to concurrent inserts of the same pair rather than any two runs.
+// Lock both decisions in canonical order before checking the inverse. Taking
+// the locks in a separate statement lets READ COMMITTED see a concurrent
+// worker's committed suggestion, even if we started while it was inserting.
 //
+// Stale results (retired or erased decisions) are silently discarded.
 // SuggestedBy must be non-empty (enforced by migration 105's CHECK constraint).
 // SupersedingID and SupersededID must be distinct (enforced by table CHECK).
 func (db *DB) InsertSupersedesSuggestion(ctx context.Context, s SupersedesSuggestionInsert) (inverseExists bool, err error) {
@@ -44,8 +43,13 @@ func (db *DB) InsertSupersedesSuggestion(ctx context.Context, s SupersedesSugges
 	if s.SupersedingID == s.SupersededID {
 		return false, errors.New("storage: superseding_id and superseded_id must differ")
 	}
-	err = db.pool.QueryRow(ctx,
-		`WITH inverse AS (
+	err = db.WithTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		current, err := scoringPairCurrent(ctx, tx, s.OrgID, s.SupersedingID, s.SupersededID)
+		if err != nil || !current {
+			return err
+		}
+		return tx.QueryRow(ctx,
+			`WITH inverse AS (
 		     SELECT 1 FROM decision_supersedes
 		      WHERE superseding_id = $2 AND superseded_id = $1 AND org_id = $3
 		 ), ins AS (
@@ -58,9 +62,10 @@ func (db *DB) InsertSupersedesSuggestion(ctx context.Context, s SupersedesSugges
 		     RETURNING 1
 		 )
 		 SELECT EXISTS (SELECT 1 FROM inverse)`,
-		s.SupersedingID, s.SupersededID, s.OrgID,
-		s.SuggestedBy, s.Confidence, nullableString(s.Reason),
-	).Scan(&inverseExists)
+			s.SupersedingID, s.SupersededID, s.OrgID,
+			s.SuggestedBy, s.Confidence, nullableString(s.Reason),
+		).Scan(&inverseExists)
+	})
 	if err != nil {
 		return false, fmt.Errorf("storage: insert supersedes suggestion: %w", err)
 	}
@@ -74,25 +79,37 @@ func (db *DB) InsertSupersedesSuggestion(ctx context.Context, s SupersedesSugges
 //
 // Returns an empty slice when supersedingIDs is empty.
 func (db *DB) ListSupersedesSuggestionsForDecisions(ctx context.Context, orgID uuid.UUID, supersedingIDs []uuid.UUID) ([]model.SupersedesSuggestion, error) {
-	if len(supersedingIDs) == 0 {
+	return db.listSupersedesSuggestions(ctx, orgID, supersedingIDs, false)
+}
+
+// ListSupersedesSuggestionsForCheck includes incoming links for citation safety.
+// The check response still presents only suggestions from matching decisions.
+func (db *DB) ListSupersedesSuggestionsForCheck(ctx context.Context, orgID uuid.UUID, ids []uuid.UUID) ([]model.SupersedesSuggestion, error) {
+	return db.listSupersedesSuggestions(ctx, orgID, ids, true)
+}
+
+func (db *DB) listSupersedesSuggestions(ctx context.Context, orgID uuid.UUID, ids []uuid.UUID, includeIncoming bool) ([]model.SupersedesSuggestion, error) {
+	if len(ids) == 0 {
 		return nil, nil
 	}
 	rows, err := db.pool.Query(ctx,
 		`SELECT superseding_id, superseded_id, suggested_by,
 		        suggested_confidence, suggested_reason, recorded_at
-		 FROM decision_supersedes
+		 FROM decision_supersedes ds
 		 WHERE org_id = $1
 		   AND relationship = 'suggested'
-		   AND superseding_id = ANY($2)
+		   AND (superseding_id = ANY($2) OR ($3 AND superseded_id = ANY($2)))
+		   AND NOT EXISTS (SELECT 1 FROM decision_erasures e
+		                   WHERE e.org_id=ds.org_id AND e.decision_id IN (ds.superseding_id, ds.superseded_id))
 		 ORDER BY superseding_id, recorded_at DESC`,
-		orgID, supersedingIDs)
+		orgID, ids, includeIncoming)
 	if err != nil {
 		return nil, fmt.Errorf("storage: list supersedes suggestions: %w", err)
 	}
 	defer rows.Close()
 
 	// No capacity hint: a single superseding decision can have multiple
-	// suggested predecessors, so len(supersedingIDs) is a poor lower bound.
+	// suggested predecessors, so len(ids) is a poor lower bound.
 	var out []model.SupersedesSuggestion
 	for rows.Next() {
 		var s model.SupersedesSuggestion
@@ -117,6 +134,13 @@ func (db *DB) ListSupersedesSuggestionsForDecisions(ctx context.Context, orgID u
 // decisions (both active: valid_to IS NULL) so callers get full display
 // metadata in a single query. Ordered newest-first by recorded_at.
 func (db *DB) ListPendingSupersedesSuggestions(ctx context.Context, orgID uuid.UUID, limit int) ([]model.SupersedesSuggestion, error) {
+	return db.ListPendingSupersedesSuggestionsScoped(ctx, orgID, limit, nil, uuid.Nil, uuid.Nil)
+}
+
+// ListPendingSupersedesSuggestionsScoped applies both grants before paging.
+// A link from a previous day's changes can put a visible older pair first.
+// A missing, closed or inaccessible pair leaves the normal order unchanged.
+func (db *DB) ListPendingSupersedesSuggestionsScoped(ctx context.Context, orgID uuid.UUID, limit int, allowed []string, successor, predecessor uuid.UUID) ([]model.SupersedesSuggestion, error) {
 	limit, _ = clampPagination(limit, 0, 50, 500)
 
 	rows, err := db.pool.Query(ctx,
@@ -131,9 +155,13 @@ func (db *DB) ListPendingSupersedesSuggestions(ctx context.Context, orgID uuid.U
 		   AND ds.relationship = 'suggested'
 		   AND d_new.valid_to IS NULL
 		   AND d_old.valid_to IS NULL
-		 ORDER BY ds.recorded_at DESC
+		   AND NOT EXISTS (SELECT 1 FROM decision_erasures e
+		                   WHERE e.org_id=ds.org_id AND e.decision_id IN (ds.superseding_id, ds.superseded_id))
+		   AND ($3::text[] IS NULL OR (d_new.agent_id=ANY($3) AND d_old.agent_id=ANY($3)))
+		 ORDER BY (ds.superseding_id=$4 AND ds.superseded_id=$5) DESC,
+		          ds.recorded_at DESC, ds.superseding_id, ds.superseded_id
 		 LIMIT $2`,
-		orgID, limit,
+		orgID, limit, allowed, successor, predecessor,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("storage: list pending supersedes suggestions: %w", err)
@@ -173,9 +201,20 @@ func (db *DB) ListPendingSupersedesSuggestions(ctx context.Context, orgID uuid.U
 //   - soft-invalidates the superseded decision if still active (valid_to IS NULL),
 //   - queues a search_outbox delete and auto-resolves open conflicts on it.
 //
-// Returns ErrNotFound if no matching pending suggestion exists in orgID.
+// Returns ErrNotFound if no matching pending suggestion exists in orgID or
+// either decision is no longer current.
 func (db *DB) ConfirmSupersedesSuggestion(ctx context.Context, orgID, supersedingID, supersededID uuid.UUID) error {
 	return db.WithTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		// A suggestion may go stale between listing and confirmation. Lock both
+		// current decisions in a consistent order before promoting the link so
+		// a concurrent retraction cannot leave us retiring the only live side.
+		current, err := scoringPairCurrent(ctx, tx, orgID, supersedingID, supersededID)
+		if err != nil {
+			return err
+		}
+		if !current {
+			return ErrNotFound
+		}
 		tag, err := tx.Exec(ctx,
 			`UPDATE decision_supersedes
 			 SET relationship = 'supersedes',
@@ -199,7 +238,7 @@ func (db *DB) ConfirmSupersedesSuggestion(ctx context.Context, orgID, supersedin
 		if _, err := tx.Exec(ctx,
 			`UPDATE decisions
 			 SET supersedes_id = $1
-			 WHERE id = $2 AND org_id = $3 AND supersedes_id IS NULL`,
+			 WHERE id = $2 AND org_id = $3 AND supersedes_id IS NULL AND valid_to IS NULL`,
 			supersededID, supersedingID, orgID,
 		); err != nil {
 			return fmt.Errorf("storage: set supersedes_id on confirm: %w", err)

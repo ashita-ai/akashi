@@ -12,11 +12,13 @@ Everything numeric here was measured on the akashi production corpus: 4,389 deci
 (4,127 with a project set), 44 projects, 70 agents, 2026-02-14 to 2026-08-10. Where a
 number is a projection rather than a direct count, it says so.
 
-**The one-paragraph summary.** Contradictions are rare — 3.35% of scored pairs. At that
-base rate, precision is governed almost entirely by the judge's false-positive rate on the
-majority class, not by its recall and not by any threshold you can tune. The shipped
-default (`gpt-4o-mini`) runs at roughly 8% queue precision. A stronger judge gets you to
-~41%. Nothing else measured on this corpus moved the number.
+**How to read the results.** The historical labels marked 3.35% of scored
+pairs as contradictions. The true prevalence remains uncertain. At 50.5% recall
+and a 2.00% majority-class false-positive rate, assumed prevalence of 0.50% to
+3.35% gives modeled queue precision of **11.3% to 46.7%**. This range describes
+scenarios. It does not estimate a confidence interval or current production quality.
+See [ADR-019](../adrs/ADR-019-label-noise-floor-and-prefilter-routing.md) for the
+calibration design and [the quality plan](quality-plan.md) for rollout criteria.
 
 ---
 
@@ -162,7 +164,7 @@ Auto-resolution policy lives in `internal/conflicts/autoresolve.go` (`ClassifyTi
 **Judge capability dominates precision.** This is the finding, and it is not close.
 Measured on the blind gold set and projected onto the full corpus:
 
-| Judge | Corpus-projected precision | Recall | Projected queue size |
+| Judge | Projected precision at 3.35% prevalence | Recall | Projected queue size |
 |---|---|---|---|
 | `gpt-4o-mini` (shipped default) | 8.1% | 63% | 726 pairs |
 | `gpt-4o` | 26.9% | 33% | 115 pairs |
@@ -177,7 +179,7 @@ screen is cheap insurance rather than a recall cliff.
 `gpt-5`'s majority-class false-positive rate, measured on 300 pairs, is **2.00%** (6/300,
 95% CI 0.74%–4.30%). Weighted FPR across all non-contradiction classes is 2.44%;
 specificity 97.56%. An earlier 47-pair sample suggested 0% FPR and 65.2% precision — that
-was small-sample noise and was corrected by the 300-pair run. **Quote 41.5%.**
+was small-sample noise and was corrected by the 300-pair run. Report the class weights and prevalence assumption with any projection.
 
 ### Do not rank judges by F1
 
@@ -195,11 +197,12 @@ AKASHI_CONFLICT_LLM_TIMEOUT=120s       # default: 15s  <-- RAISE THIS FOR REASON
 
 **Timeout warning — read this before switching to a reasoning model.** The default
 `AKASHI_CONFLICT_LLM_TIMEOUT` is 15s. A `gpt-5` run at 15s failed **159 of 200 calls**. A
-validation error is fail-safe: the candidate is skipped, not flagged. So a timeout that is
-too low does not error, does not alert, and does not appear in the conflict queue — it
-presents as a **silent drop in detections**, which looks exactly like "the new model is
-more precise". If you change the judge model and detections fall, check
-`akashi.conflicts.llm_calls{result="timeout"}` before you conclude anything about quality.
+failed pair stays eligible for up to four more attempts under the same scorer
+version. Those retries run independently of the discovery window and reuse
+completed sibling results. Check `akashi.conflicts.llm_calls{result="timeout"}`
+and the [pending and exhausted pair ledger](scoring-retries.md) before
+interpreting a smaller queue. The `akashi.conflicts.backfill_remaining` gauge
+can reach zero while validation failures remain.
 
 Related knobs: `AKASHI_CONFLICT_LLM_MODEL` (Ollama text model), `AKASHI_CONFLICT_LLM_THREADS`
 (default `floor(NumCPU/3)`), `AKASHI_CONFLICT_PROFILE` (`balanced` | `high_precision` |
@@ -243,6 +246,131 @@ Related knobs: `AKASHI_CONFLICT_LLM_MODEL` (Ollama text model), `AKASHI_CONFLICT
 > the prompt it was written alongside, and §5 records the alternatives already rejected with
 > their numbers. Read both before proposing one.
 
+### Quick local check for Lite
+
+Run `go run ./cmd/eval-conflicts --mode=lite` from the repository root.
+This uses the built-in labeled pairs without a database, model or API key.
+Only a standing contradiction counts as positive. A revision that supersedes
+an earlier decision should stay out of the open queue. The check includes
+project and decision type filtering and assumes each pair is in the recent
+window. Use `--save` to inspect individual predictions and explanations.
+
+To evaluate your own labeled outcomes offline, put one JSON object per
+line in a UTF-8 file such as `pairs.jsonl`.
+
+```jsonl
+{"a":"Enable daily digests.","b":"Disable daily digests.","conflict":true,"family":"preferences"}
+{"a":"Keep invoices for at least 30 days.","b":"Keep invoices for 45 days.","conflict":false,"why":"The minimum is satisfied."}
+```
+
+```sh
+go run ./cmd/eval-conflicts --mode=lite --pairs pairs.jsonl --check-order
+```
+
+Use `true` for incompatible standing decisions and `false` for decisions
+that can coexist. Each row represents two distinct active decisions in
+the same project, of the same type, with no revision link. Both outcomes
+must be nonblank strings of at most 32 KiB each. The boolean `conflict`
+is required. Optional `family` and `why` strings are ignored. Keep each
+line below 1 MiB. Empty files, blank lines and invalid rows fail the run
+without printing decision text or reporting partial metrics.
+
+Only Lite accepts `--pairs`. No decisions go to a server or model.
+The report counts TP, FP, TN and FN and shows precision, recall and F1.
+It breaks down true and false alerts by the evidence that triggered them.
+`pattern` covers opposing instructions, incompatible settings and conflicting
+review findings. `word_overlap` flags similar wording with different details.
+Lite discounts a repeated event such as “during regional recovery” when
+two short instructions ask for independent checks on different objects.
+Explicit opposition and conflicting bindings still take precedence.
+Check whether the decisions actually exclude each other. For example, a
+default page size and a maximum page size can coexist. Each alert gets
+one `alert_basis` in saved results. Misses stay in the overall counts.
+
+With `--check-order` it scores both directions separately and exits
+nonzero if swapping the outcomes changes any alert. For custom pairs,
+`--save` identifies predictions by line number and omits the supplied
+text, notes and scorer explanations.
+
+To reproduce the second regression set, run
+
+```sh
+go run ./cmd/eval-conflicts --mode=lite --pairs cmd/eval-conflicts/testdata/policy-pairs.jsonl --check-order
+```
+
+These 120 synthetic pairs cover ten topics with equal numbers of conflicts
+and compatible policies. They were generated separately from the built-in
+examples. Both sets have informed development. They test regressions and
+do not estimate performance on a real review queue. In particular, Lite
+misses many paraphrases that require interpreting intent.
+
+Lite compares explicit values and bounds, including strict inequalities,
+duration units and per-account limits. It can also recognize opposing access
+rules and some conflicting review findings for the same subject. Different
+rubrics, qualified verdicts and unrelated environments can change the result.
+For long lists it indexes shared words without truncating the claim set.
+
+For the SQLite retrieval path, run the following tests.
+
+```sh
+go test -count=1 -run 'TestLite(Retrieval|SemanticRegression)' ./internal/conflicts
+```
+
+Measure older decisions separately. A pair that scores highly on text
+overlap can disappear when 50 newer eligible decisions intervene. The
+older window admits only explicit opposites. Test the [Lite study](conflict-study.md#lite)
+on an authorized snapshot to see what the queue missed. Synthetic precision
+and recall cannot predict production performance.
+
+### Test the Ollama judge directly
+
+A slow local model can outlive an HTTP evaluation request. Run the judge
+directly from a terminal to check the built-in pairs one request at a time.
+The only model endpoint used is `OLLAMA_URL`. No database or Akashi API
+credentials are needed. Use a model already available to that Ollama server.
+
+```sh
+export OLLAMA_URL=http://localhost:11434
+export AKASHI_CONFLICT_LLM_MODEL=qwen3.5:9b
+export AKASHI_CONFLICT_OLLAMA_TIMEOUT=90s
+export AKASHI_CONFLICT_OLLAMA_STRUCTURED=false
+AKASHI_CONFLICT_OLLAMA_NO_THINK=false go run ./cmd/eval-conflicts --mode=ollama --check-order --save
+AKASHI_CONFLICT_OLLAMA_NO_THINK=true go run ./cmd/eval-conflicts --mode=ollama --check-order --save
+AKASHI_CONFLICT_OLLAMA_STRUCTURED=true AKASHI_CONFLICT_OLLAMA_NO_THINK=true go run ./cmd/eval-conflicts --mode=ollama --check-order --save
+```
+
+Each command with `--check-order` makes two passes, swapping the decisions
+and their context in the second pass. At 122 pairs that means 244 calls per
+command. Omit the flag for a single pass. The second command requests direct
+answers with `think: false`. The third also sends a JSON schema to constrain
+the response. The settings are independent. Both default to off.
+
+The report counts changed alerts, changed relationships and changed
+replacement directions separately. For example, returning A in both orders
+names two different successors. The denominator for changed direction is
+`comparable_supersessions`, pairs classified as supersession with a named
+side in both passes. Inspect this count alongside `changed_directions`.
+Agreement on direction alone cannot establish that either choice was right.
+
+Structured output can prevent unreadable verdicts, but it changes the model's
+choices. Check false alarms as well as misses on your own reviewed cases. The
+same evidence rules apply to both formats. A contradiction requires a shared
+question, and a supersession requires the replacing side. A server that ignores
+the schema and returns plain text produces a failed call. The judge does not
+silently retry with a different prompt. A change to the format creates a new
+scorer version, so results cached in text mode cannot mask the effect.
+
+As in Lite mode, only contradictions count as positive for the open queue.
+The server's validator benchmark also counts supersessions as actionable.
+Compare equivalent targets. The CLI displays precision, recall and the number
+of paired successful calls whose alert or relationship changed. Sampling
+variation can also cause differences between calls. Failed calls are excluded
+from the denominators and give the command a nonzero exit. With `--save`, the
+private report in `eval-results/` includes the model, settings, verdicts and
+per-call milliseconds in dataset order. Inspect timeouts and invalid responses
+before interpreting partial results. Interrupting a run stops further requests
+and saves available results when requested.
+
 ### 3.1 Run the gold eval
 
 ```bash
@@ -258,7 +386,7 @@ go run ./cmd/eval-conflicts --mode=gold \
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--mode` | `validator` | `validator`, `scorer`, `benchmark`, `gold` |
+| `--mode` | `validator` | `validator`, `scorer`, `lite`, `ollama`, `benchmark`, `gold` |
 | `--gold-limit` | `200` | Max labeled pairs; `0` = all |
 | `--gold-conc` | `8` | Concurrent validator calls |
 | `--gold-model` | `gpt-4o-mini` | OpenAI model under test |
@@ -268,6 +396,11 @@ go run ./cmd/eval-conflicts --mode=gold \
 
 Gold mode talks to Postgres directly (`AKASHI_DB_DSN`, `AKASHI_ORG_ID`, `OPENAI_API_KEY`),
 not to a running server.
+
+A positive `--gold-limit` caps sampled pairs across classes. Incomplete validator
+runs return exit code 1 after reporting the partial results. A label-noise correction
+that cannot establish a base rate returns 2. A class-restricted run can be useful
+for diagnosis, but a corpus projection requires coverage of the relevant classes.
 
 ### 3.2 What `conflict_gold_labels` is, and why the hand-written eval set was useless
 
@@ -373,7 +506,7 @@ Three things this does **not** mean:
   prevalence this low, so the base rate is not established.
 - It is not a bug in the run, and it is not fixed by supplying different constants. Only a better
   reference labeller moves `Sp`.
-- It does not invalidate the operating point. gpt-5 at 41.5% is still the default.
+- The historical 41.5% projection assumes 3.35% prevalence and a weighted false-positive rate of 2.44%.
 
 **What to do with it.** Report precision as a band over prevalence rather than a point. At the gpt-5
 operating point (s = 0.505, f = 2.00%):
@@ -383,8 +516,9 @@ operating point (s = 0.505, f = 2.00%):
 | 3.35% | 46.7% | 1.14 : 1 |
 | 2.00% | 34.0% | 1.94 : 1 |
 | 1.00% | 20.3% | 3.92 : 1 |
+| 0.50% | 11.3% | 7.88 : 1 |
 
-The 46.7% top row and the 41.5% default above are the same operating point at the same 3.35%
+The 46.7% top row and the 41.5% projection above are the same operating point at the same 3.35%
 prevalence, differing only in the false-positive rate: this table uses the majority-class f = 2.00%
 measured on 300 pairs, while 41.5% comes from ADR-017's class-weighted f = 2.44% across all
 non-contradiction classes.

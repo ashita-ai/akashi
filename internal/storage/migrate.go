@@ -4,11 +4,12 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
-
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -19,31 +20,43 @@ const migrationAdvisoryLockKey int64 = 9021001
 // It tracks applied migrations in a schema_migrations table to ensure each file runs at most once.
 // This is a simple forward-only migration runner for development and testing.
 // Production should use Atlas for proper migration management.
-func (db *DB) RunMigrations(ctx context.Context, migrationsFS fs.FS) error {
-	// Pin a dedicated connection for the session-scoped advisory lock so
-	// pg_try_advisory_lock and pg_advisory_unlock always run on the same session.
-	lockConn, err := db.pool.Acquire(ctx)
+func (db *DB) RunMigrations(ctx context.Context, migrationsFS fs.FS) (runErr error) {
+	// Keep the SQL and the session lock on the same connection. A second
+	// checkout deadlocks a one-connection pool and could let SQL continue
+	// after losing the lock session. This requires a direct or session-pooled DSN.
+	lease, err := db.pool.Acquire(ctx)
 	if err != nil {
 		return fmt.Errorf("storage: acquire connection for migration advisory lock: %w", err)
 	}
-	defer lockConn.Release()
+	defer lease.Release()
+	conn := lease.Conn()
 
-	// Ensure only one process runs migrations at a time.
 	var gotLock bool
-	if err := lockConn.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, migrationAdvisoryLockKey).Scan(&gotLock); err != nil {
+	if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, migrationAdvisoryLockKey).Scan(&gotLock); err != nil {
+		// A canceled request may already have acquired the session lock.
+		// Close the connection before Release so the pool cannot reuse it.
+		_ = conn.Close(ctx)
 		return fmt.Errorf("storage: acquire migration advisory lock: %w", err)
 	}
 	if !gotLock {
 		return fmt.Errorf("storage: migrations already running in another process")
 	}
 	defer func() {
-		if _, err := lockConn.Exec(context.Background(), `SELECT pg_advisory_unlock($1)`, migrationAdvisoryLockKey); err != nil {
-			db.logger.Warn("migration advisory unlock failed", "error", err)
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		var released bool
+		err := conn.QueryRow(cleanup, `SELECT pg_advisory_unlock($1)`, migrationAdvisoryLockKey).Scan(&released)
+		if err == nil && !released {
+			err = errors.New("session no longer owns the lock")
+		}
+		if err != nil {
+			_ = conn.Close(cleanup)
+			runErr = errors.Join(runErr, fmt.Errorf("storage: release migration advisory lock: %w", err))
 		}
 	}()
 
 	// Ensure the tracking table exists. This is idempotent.
-	if _, err := db.pool.Exec(ctx, `
+	if _, err := conn.Exec(ctx, `
 		CREATE TABLE IF NOT EXISTS schema_migrations (
 			version TEXT PRIMARY KEY,
 			applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -53,7 +66,7 @@ func (db *DB) RunMigrations(ctx context.Context, migrationsFS fs.FS) error {
 	}
 
 	// Load the set of already-applied migrations.
-	applied, err := db.loadAppliedMigrations(ctx)
+	applied, err := loadAppliedMigrations(ctx, conn)
 	if err != nil {
 		return fmt.Errorf("storage: load applied migrations: %w", err)
 	}
@@ -83,6 +96,11 @@ func (db *DB) RunMigrations(ctx context.Context, migrationsFS fs.FS) error {
 			return fmt.Errorf("storage: read migration %s: %w", name, err)
 		}
 
+		// Starting a transaction with a canceled context causes pgx to
+		// discard the session before we can release its lock.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		db.logger.Info("running migration", "file", name)
 
 		sql := string(content)
@@ -90,14 +108,14 @@ func (db *DB) RunMigrations(ctx context.Context, migrationsFS fs.FS) error {
 			// Migrations with "-- atlas:txmode none" contain statements like
 			// CREATE INDEX CONCURRENTLY that cannot run inside a transaction.
 			// Execute them directly, then record separately.
-			if err := db.runMigrationNoTx(ctx, name, sql); err != nil {
+			if err := db.runMigrationNoTx(ctx, conn, name, sql); err != nil {
 				return err
 			}
 		} else {
 			// Execute and record the migration within a single transaction so a
 			// failure between execution and recording can't leave an applied-but-
 			// unrecorded migration.
-			if err := db.runMigrationTx(ctx, name, sql); err != nil {
+			if err := runMigrationTx(ctx, conn, name, sql); err != nil {
 				return err
 			}
 		}
@@ -135,15 +153,15 @@ func isTxModeNone(sql string) bool {
 // The recording step retries up to 3 times to reduce the probability of this
 // window, but it cannot be eliminated without a transaction (which is
 // incompatible with statements like CREATE INDEX CONCURRENTLY).
-func (db *DB) runMigrationNoTx(ctx context.Context, name, sql string) error {
-	if _, err := db.pool.Exec(ctx, sql); err != nil {
+func (db *DB) runMigrationNoTx(ctx context.Context, conn *pgx.Conn, name, sql string) error {
+	if _, err := conn.Exec(ctx, sql); err != nil {
 		return fmt.Errorf("storage: execute migration %s (no-tx): %w", name, err)
 	}
 
 	// Retry the recording INSERT to minimize the applied-but-unrecorded window.
 	var lastErr error
 	for attempt := 1; attempt <= 3; attempt++ {
-		if _, err := db.pool.Exec(ctx,
+		if _, err := conn.Exec(ctx,
 			`INSERT INTO schema_migrations (version) VALUES ($1) ON CONFLICT DO NOTHING`, name,
 		); err != nil {
 			lastErr = err
@@ -161,8 +179,8 @@ func (db *DB) runMigrationNoTx(ctx context.Context, name, sql string) error {
 
 // runMigrationTx executes a migration and records it in schema_migrations within
 // a single transaction. If either step fails, both are rolled back.
-func (db *DB) runMigrationTx(ctx context.Context, name, sql string) error {
-	return db.WithTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+func runMigrationTx(ctx context.Context, conn *pgx.Conn, name, sql string) error {
+	return pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, sql); err != nil {
 			return fmt.Errorf("storage: execute migration %s: %w", name, err)
 		}
@@ -178,8 +196,8 @@ func (db *DB) runMigrationTx(ctx context.Context, name, sql string) error {
 
 // loadAppliedMigrations returns the set of migration filenames already recorded
 // in the schema_migrations table.
-func (db *DB) loadAppliedMigrations(ctx context.Context) (map[string]bool, error) {
-	rows, err := db.pool.Query(ctx, `SELECT version FROM schema_migrations`)
+func loadAppliedMigrations(ctx context.Context, conn *pgx.Conn) (map[string]bool, error) {
+	rows, err := conn.Query(ctx, `SELECT version FROM schema_migrations`)
 	if err != nil {
 		return nil, err
 	}

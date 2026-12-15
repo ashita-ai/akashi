@@ -272,6 +272,12 @@ func (p *OpenAIProvider) embedBatchChunk(ctx context.Context, texts []string) ([
 		if d.Index < 0 || d.Index >= len(texts) {
 			return nil, fmt.Errorf("embedding: invalid index %d in response", d.Index)
 		}
+		if len(d.Embedding) == 0 {
+			return nil, fmt.Errorf("embedding: empty embedding at index %d", d.Index)
+		}
+		if len(vecs[d.Index].Slice()) != 0 {
+			return nil, fmt.Errorf("embedding: duplicate index %d in response", d.Index)
+		}
 		vecs[d.Index] = pgvector.NewVector(d.Embedding)
 	}
 

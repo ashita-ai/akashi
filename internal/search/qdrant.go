@@ -170,6 +170,19 @@ func (q *QdrantIndex) EnsureCollection(ctx context.Context) error {
 	return nil
 }
 
+func candidateProjectCondition(projects []string) *qdrant.Condition {
+	switch len(projects) {
+	case 0:
+		// Upsert omits project for untagged decisions. An is_null condition
+		// only matches explicit nulls and silently excludes missing fields.
+		return qdrant.NewIsEmpty("project")
+	case 1:
+		return qdrant.NewMatch("project", projects[0])
+	default:
+		return qdrant.NewMatchKeywords("project", projects...)
+	}
+}
+
 // FindSimilar returns decision IDs with embeddings similar to the given embedding
 // within an org. Used internally for conflict detection and consensus scoring.
 // excludeID is stripped from results in Go (simpler than a Qdrant filter for one ID).
@@ -183,18 +196,7 @@ func (q *QdrantIndex) FindSimilar(ctx context.Context, orgID uuid.UUID, embeddin
 
 	must := []*qdrant.Condition{
 		qdrant.NewMatch("org_id", orgID.String()),
-	}
-	switch len(projects) {
-	case 0:
-		// No project set: only match other untagged decisions. Without this,
-		// nil-project decisions would match the entire org corpus and generate
-		// spurious cross-project conflicts.
-		must = append(must, qdrant.NewIsNull("project"))
-	case 1:
-		must = append(must, qdrant.NewMatch("project", projects[0]))
-	default:
-		// Cross-project conflict detection: match any of the linked projects.
-		must = append(must, qdrant.NewMatchKeywords("project", projects...))
+		candidateProjectCondition(projects),
 	}
 
 	// Over-fetch by 1 to absorb the excludeID removal.

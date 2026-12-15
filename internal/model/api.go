@@ -75,6 +75,21 @@ func ValidateTraceDecision(d TraceDecision) error {
 		return fmt.Errorf("evidence count %d exceeds maximum of %d", len(d.Evidence), MaxEvidenceCount)
 	}
 
+	// Validate declarations before idempotency, registration, embedding and
+	// extraction. The service also canonicalizes the merged set for storage.
+	if len(d.Bindings) > MaxBindingsPerDecision {
+		return fmt.Errorf("bindings count %d exceeds maximum of %d", len(d.Bindings), MaxBindingsPerDecision)
+	}
+	if len(d.Bindings) > 0 {
+		declared := make([]Binding, len(d.Bindings))
+		for i, b := range d.Bindings {
+			declared[i] = Binding{Parameter: b.Parameter, Value: b.Value}
+		}
+		if _, err := CanonicalizeBindings(declared); err != nil {
+			return err
+		}
+	}
+
 	// Per-alternative field limits.
 	for i, alt := range d.Alternatives {
 		if len(alt.Label) > MaxAlternativeLabelLen {
@@ -223,6 +238,7 @@ const (
 	ErrCodeForbidden                  = "FORBIDDEN"
 	ErrCodeNotFound                   = "NOT_FOUND"
 	ErrCodeConflict                   = "CONFLICT"
+	ErrCodeReviewScopeConflict        = "REVIEW_SCOPE_CONFLICT"
 	ErrCodeInternalError              = "INTERNAL_ERROR"
 	ErrCodeRateLimited                = "RATE_LIMITED"
 	ErrCodeNotImplemented             = "NOT_IMPLEMENTED"

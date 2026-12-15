@@ -2619,35 +2619,43 @@ func TestHandleTrace_WithNoReasoning(t *testing.T) {
 }
 
 func TestHandleTrace_IdempotencyKey_ClearOnFailure(t *testing.T) {
-	// Verify that a trace failure with an owned idempotency key clears it
-	// so retries aren't blocked by ErrIdempotencyInProgress.
 	ctx := adminCtx()
 	agentID := "idem-clear-" + uuid.New().String()[:8]
-	_, _ = testSvc.ResolveOrCreateAgent(ctx, uuid.Nil, agentID, model.RoleAdmin, nil)
-
-	idemKey := "idem-clear-" + uuid.New().String()
-
-	// First, a successful trace with the key to mark it complete.
-	result, err := testServer.handleTrace(ctx, traceRequest(map[string]any{
+	_, err := testSvc.ResolveOrCreateAgent(ctx, uuid.Nil, agentID, model.RoleAdmin, nil)
+	require.NoError(t, err)
+	req := traceRequest(map[string]any{
 		"agent_id":        agentID,
 		"decision_type":   "architecture",
 		"outcome":         "clear test",
 		"confidence":      0.8,
-		"idempotency_key": idemKey,
-	}))
-	require.NoError(t, err)
-	require.False(t, result.IsError)
+		"idempotency_key": "idem-clear-" + uuid.NewString(),
+	})
 
-	// Attempting with same key and same payload should replay, not error.
-	result2, err := testServer.handleTrace(ctx, traceRequest(map[string]any{
-		"agent_id":        agentID,
-		"decision_type":   "architecture",
-		"outcome":         "clear test",
-		"confidence":      0.8,
-		"idempotency_key": idemKey,
-	}))
+	interrupt := func(beforeCommit bool) *mcplib.CallToolResult {
+		t.Helper()
+		reqCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		db := &interruptedTraceStore{Store: testDB, cancel: cancel, beforeCommit: beforeCommit}
+		logger := testutil.TestLogger()
+		svc := decisions.New(db, embedding.NewNoopProvider(1024), nil, logger, nil)
+		srv := New(db, svc, nil, logger, "test", 0.85, nil)
+		res, err := srv.handleTrace(reqCtx, req)
+		require.NoError(t, svc.DrainAsync(ctx))
+		require.NoError(t, err)
+		require.ErrorIs(t, reqCtx.Err(), context.Canceled)
+		return res
+	}
+
+	// The failed transaction must release its reservation. The next request
+	// commits but disconnects, so a third request should replay that response.
+	failed := interrupt(true)
+	require.True(t, failed.IsError)
+	recorded := interrupt(false)
+	require.False(t, recorded.IsError, firstTextContent(recorded))
+	replay, err := testServer.handleTrace(ctx, req)
 	require.NoError(t, err)
-	require.False(t, result2.IsError, "replay should succeed")
+	require.False(t, replay.IsError, firstTextContent(replay))
+	require.JSONEq(t, firstTextContent(recorded), firstTextContent(replay))
 }
 
 // ---------- handleAgentHistory access denied path ----------
@@ -2840,8 +2848,11 @@ func TestHandleCheck_WithPriorResolutions(t *testing.T) {
 		})
 	require.NoError(t, err)
 
-	// Now call handleCheck with this decision_type. The PriorResolutions
-	// branch (lines 473-475, 478-480) should fire.
+	_, err = testDB.InsertSupersedesSuggestion(ctx, storage.SupersedesSuggestionInsert{
+		OrgID: uuid.Nil, SupersedingID: decAID, SupersededID: decBID, SuggestedBy: "test",
+	})
+	require.NoError(t, err)
+
 	result, err := testServer.handleCheck(ctx, mcplib.CallToolRequest{
 		Params: mcplib.CallToolParams{
 			Name: "akashi_check",
@@ -2867,6 +2878,45 @@ func TestHandleCheck_WithPriorResolutions(t *testing.T) {
 	// Verify the summary mentions prior resolutions.
 	summary, _ := checkResp["summary"].(string)
 	assert.Contains(t, summary, "prior conflict")
+	assert.NotEmpty(t, checkResp["supersedes_suggestions"])
+
+	// A prior verdict in the same type should only influence related work.
+	for query, want := range map[string]int{"beta": 1, "unrelatedtoken": 0} {
+		result, err := testServer.handleCheck(ctx, mcplib.CallToolRequest{Params: mcplib.CallToolParams{
+			Name: "akashi_check", Arguments: map[string]any{"decision_type": decType, "project": "*", "query": query},
+		}})
+		require.NoError(t, err)
+		require.False(t, result.IsError, parseToolText(t, result))
+		var scoped map[string]any
+		require.NoError(t, json.Unmarshal([]byte(parseToolText(t, result)), &scoped))
+		assert.Len(t, scoped["prior_resolutions"], want, query)
+	}
+
+	// A caller who can see only one side must not see the other agent's
+	// decisions via the resolution, suggestion, or generated summary.
+	caller, err := testDB.GetAgentByAgentID(ctx, uuid.Nil, agentA)
+	require.NoError(t, err)
+	claims := &auth.Claims{AgentID: agentA, OrgID: uuid.Nil, Role: model.RoleAgent}
+	claims.Subject = caller.ID.String()
+	restricted := ctxutil.WithClaims(ctx, claims)
+	for _, format := range []string{"concise", "full"} {
+		result, err := testServer.handleCheck(restricted, mcplib.CallToolRequest{Params: mcplib.CallToolParams{
+			Name: "akashi_check", Arguments: map[string]any{"decision_type": decType, "project": "*", "format": format, "limit": 1},
+		}})
+		require.NoError(t, err)
+		require.False(t, result.IsError, parseToolText(t, result))
+		var filtered map[string]any
+		require.NoError(t, json.Unmarshal([]byte(parseToolText(t, result)), &filtered))
+		assert.Len(t, filtered["decisions"], 1)
+		assert.Empty(t, filtered["prior_resolutions"])
+		assert.Empty(t, filtered["supersedes_suggestions"])
+		assert.NotContains(t, parseToolText(t, result), decBIDStr)
+		if format == "concise" {
+			assert.NotContains(t, filtered["summary"], "prior conflict")
+			assert.NotContains(t, filtered["summary"], "supersedes_id suggestion")
+		}
+	}
+
 }
 
 // ---------- handleResolve tests ----------
@@ -3835,6 +3885,13 @@ func TestHandleResolve_GroupID_ResolvedWithWinner(t *testing.T) {
 	assert.Equal(t, groupID.String(), resp.GroupID)
 	assert.Equal(t, "resolved", resp.NewStatus)
 	assert.Equal(t, 2, resp.ResolvedCount)
+
+	var auditedWinner string
+	require.NoError(t, testDB.Pool().QueryRow(ctx,
+		`SELECT metadata->>'winning_decision_id' FROM mutation_audit_log
+         WHERE org_id = $1 AND resource_id = $2 AND operation = 'conflict_group_resolved'`,
+		uuid.Nil, groupID.String()).Scan(&auditedWinner))
+	assert.Equal(t, decAID1, auditedWinner)
 
 	// Verify both conflicts resolved with agentA's decision as winner.
 	// InsertScoredConflict canonicalizes pair ordering by UUID bytes, so we

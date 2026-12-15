@@ -229,6 +229,7 @@ export interface TraceRequest {
   reasoning?: string;
   alternatives?: TraceAlternative[];
   evidence?: TraceEvidence[];
+  bindings?: TraceBinding[];
   precedentRef?: string;
   precedentReason?: string;
   supersedesId?: string;
@@ -237,6 +238,12 @@ export interface TraceRequest {
   context?: Record<string, unknown>;
   /** Optional idempotency key for safe retries. Auto-generated if omitted. */
   idempotencyKey?: string;
+}
+
+/** A declared parameter value for exact conflict detection. */
+export interface TraceBinding {
+  parameter: string;
+  value: string;
 }
 
 export interface TraceAlternative {
@@ -374,6 +381,7 @@ export interface CheckResponse {
   has_precedent: boolean;
   decisions: Decision[];
   conflicts?: DecisionConflict[];
+  partial_match?: boolean;
   conflicts_unavailable?: boolean;
   prior_resolutions?: ConflictResolution[];
   supersedes_suggestions?: SupersedesSuggestion[];
@@ -523,6 +531,8 @@ export interface AdjudicateConflictRequest {
   decision_type?: string;
   winning_decision_id?: string;
   supersedes?: string[];
+  /** Set false to apply the winner only to this conflict. */
+  cascade?: boolean;
 }
 
 export interface ConflictStatusUpdate {
@@ -530,6 +540,8 @@ export interface ConflictStatusUpdate {
   resolution_note?: string;
   winning_decision_id?: string;
   false_positive_label?: string;
+  /** Set false to apply the winner only to this conflict. */
+  cascade?: boolean;
 }
 
 export interface ConflictResolutionNoteUpdate {
@@ -673,8 +685,8 @@ export interface RetentionHold {
   id: string;
   org_id: string;
   reason: string;
-  hold_from: string;
-  hold_to: string;
+  from: string;
+  to: string;
   decision_types?: string[];
   agent_ids?: string[];
   created_by: string;
@@ -683,11 +695,11 @@ export interface RetentionHold {
 }
 
 export interface RetentionPolicy {
-  retention_days: number;
+  retention_days: number | null;
   retention_exclude_types: string[];
-  last_run?: string;
-  last_run_deleted: number;
-  next_run?: string;
+  last_run?: string | null;
+  last_run_deleted: number | null;
+  next_run?: string | null;
   holds: RetentionHold[];
 }
 
@@ -701,6 +713,7 @@ export interface PurgeCounts {
   alternatives: number;
   evidence: number;
   claims: number;
+  assessments: number;
   events: number;
 }
 
@@ -711,11 +724,9 @@ export interface PurgeRequest {
   dry_run: boolean;
 }
 
-export interface PurgeResponse {
-  dry_run: boolean;
-  would_delete: PurgeCounts;
-  deleted: PurgeCounts;
-}
+export type PurgeResponse =
+  | { dry_run: true; would_delete: PurgeCounts; deleted?: never }
+  | { dry_run: false; deleted: PurgeCounts; would_delete?: never };
 
 export interface CreateHoldRequest {
   reason: string;
@@ -935,10 +946,14 @@ export interface ListConflictLabelsResponse {
   counts: ConflictLabelCounts;
 }
 
-export interface ScorerEvalResponse {
+export interface ScorerMetrics {
   precision: number;
   true_positives: number;
   false_positives: number;
   total_labeled: number;
+}
+
+export interface ScorerEvalResponse extends ScorerMetrics {
+  by_scoring_method?: Record<string, ScorerMetrics>;
   message?: string;
 }

@@ -66,8 +66,8 @@ func New(ctx context.Context, path string, logger *slog.Logger) (*LiteDB, error)
 		}
 	}
 
-	// Apply schema (all CREATE IF NOT EXISTS, idempotent).
-	if _, err := db.ExecContext(ctx, schemaSQL); err != nil {
+	// Upgrade existing databases and initialize new ones atomically.
+	if err := applySchema(ctx, db); err != nil {
 		db.Close() //nolint:errcheck,gosec // best-effort cleanup on error path
 		return nil, fmt.Errorf("sqlite: apply schema: %w", err)
 	}

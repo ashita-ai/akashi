@@ -2,7 +2,7 @@ import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import path from "path";
 
-export default defineConfig({
+export default defineConfig(({ mode }) => ({
   plugins: [react()],
   resolve: {
     alias: {
@@ -13,6 +13,9 @@ export default defineConfig({
     outDir: "dist",
     sourcemap: false,
   },
+  // Vite preview inherits server.proxy by default. Browser fixtures must
+  // never send unmocked API requests to a developer's running instance.
+  preview: mode === "playwright" ? { proxy: {} } : undefined,
   server: {
     port: 5173,
     proxy: {
@@ -22,4 +25,4 @@ export default defineConfig({
       "/mcp": "http://localhost:8080",
     },
   },
-});
+}));

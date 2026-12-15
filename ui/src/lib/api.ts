@@ -79,8 +79,8 @@ async function throwOnError(res: Response): Promise<void> {
   }
   throw new ApiError(
     res.status,
-    apiError?.error.code ?? "UNKNOWN",
-    apiError?.error.message ?? `Request failed with status ${res.status}`,
+    apiError?.error?.code ?? "UNKNOWN",
+    apiError?.error?.message ?? `Request failed with status ${res.status}`,
   );
 }
 
@@ -142,11 +142,37 @@ export async function queryDecisions(
   });
   return {
     decisions: env.data,
+    has_more: env.has_more,
     total: env.total,
     count: env.data.length,
     limit: env.limit,
     offset: env.offset,
   };
+}
+
+export interface ChangeSource {
+  id: string;
+  run_id: string;
+  agent_id: string;
+  outcome: string;
+  decision_type: string;
+  project?: string;
+  active: boolean;
+}
+
+export interface Change {
+  kind: "recorded" | "supersedes" | "reconciles" | "suggested" | "conflict" | "resolved" | "false_positive";
+  at: string;
+  decision: ChangeSource;
+  peer?: ChangeSource;
+  conflict_id?: string;
+  winning_decision_id?: string;
+}
+
+export function listChanges(from: string, to: string, project: string, signal?: AbortSignal) {
+  const params = new URLSearchParams({ from, to });
+  if (project) params.set("project", project);
+  return request<{ changes: Change[]; truncated: boolean }>(`/v1/changes?${params}`, { signal });
 }
 
 export async function listDecisionFacets(): Promise<DecisionFacets> {
@@ -169,6 +195,7 @@ export async function getRecentDecisions(params?: {
   );
   return {
     decisions: env.data,
+    has_more: env.has_more,
     total: env.total,
     count: env.data.length,
     limit: env.limit,
@@ -279,6 +306,8 @@ export async function listConflicts(params?: {
 
 // Conflict groups
 export async function listConflictGroups(params?: {
+  project?: string;
+  severity?: string;
   decision_type?: string;
   agent_id?: string;
   conflict_kind?: "cross_agent" | "self_contradiction";
@@ -289,6 +318,8 @@ export async function listConflictGroups(params?: {
   const searchParams = new URLSearchParams();
   if (params?.limit) searchParams.set("limit", String(params.limit));
   if (params?.offset) searchParams.set("offset", String(params.offset));
+  if (params?.project) searchParams.set("project", params.project);
+  if (params?.severity) searchParams.set("severity", params.severity);
   if (params?.decision_type)
     searchParams.set("decision_type", params.decision_type);
   if (params?.agent_id) searchParams.set("agent_id", params.agent_id);
@@ -301,6 +332,7 @@ export async function listConflictGroups(params?: {
   );
   return {
     conflict_groups: env.data,
+    has_more: env.has_more,
     total: env.total,
     limit: env.limit,
     offset: env.offset,
@@ -383,9 +415,11 @@ export async function getConflictDetail(id: string): Promise<ConflictDetail> {
 export async function patchConflict(
   id: string,
   body: {
+    review?: ReviewInput;
     status: string;
     resolution_note?: string;
     winning_decision_id?: string;
+    cascade?: boolean;
     false_positive_label?: FalsePositiveLabel;
   },
 ): Promise<DecisionConflict> {
@@ -418,10 +452,12 @@ export async function resolveConflictGroup(
 export async function adjudicateConflict(
   id: string,
   body: {
+    review?: ReviewInput;
     outcome: string;
     reasoning?: string;
     decision_type?: string;
     winning_decision_id?: string;
+    cascade?: boolean;
     supersedes?: string[];
   },
 ): Promise<DecisionConflict> {
@@ -432,8 +468,9 @@ export async function adjudicateConflict(
 }
 
 // Supersedes suggestions
-export async function listSupersedesSuggestions(): Promise<SupersedesSuggestion[]> {
-  const res = await fetch("/v1/supersedes-suggestions", {
+export async function listSupersedesSuggestions(focus?: string): Promise<SupersedesSuggestion[]> {
+  const query = focus ? `?focus=${encodeURIComponent(focus)}` : "";
+  const res = await fetch(`/v1/supersedes-suggestions${query}`, {
     headers: buildRequestHeaders(),
   });
   if (res.status === 404) {
@@ -549,3 +586,58 @@ export { ApiError };
 // setTokenProvider kept for compatibility but is no longer used — token is
 // read directly from localStorage in request().
 export function setTokenProvider(_provider: () => string | null): void {}
+
+export interface ReviewInput {
+  active_ms: number;
+  preview_token?: string;
+}
+
+export interface ResolutionPreview {
+  token: string;
+  related: Array<{
+    conflict_id: string;
+    decision_a_id: string;
+    decision_b_id: string;
+    agent_a: string;
+    agent_b: string;
+    outcome_a: string;
+    outcome_b: string;
+    question?: string;
+    winning_decision_id?: string;
+    similarity_a?: number;
+    similarity_b?: number;
+  }>;
+}
+
+export interface ReviewRecord {
+  question: string;
+  resolution_ms: number;
+  id: string;
+  mode: "single" | "cascade" | "replace" | "synthesis" | "dismiss";
+  conflict_id: string;
+  active_ms: number;
+  reviewed_at: string;
+  undone_at?: string;
+  count: number;
+  changed: number;
+  reopened: boolean;
+  confirmed: boolean;
+  synthesis: boolean;
+}
+
+export function previewResolution(id: string, winner?: string) {
+  return request<ResolutionPreview>(`/v1/conflicts/${id}/preview`, {
+    method: "POST",
+    body: JSON.stringify(winner ? { winning_decision_id: winner } : { replace_both: true }),
+  });
+}
+
+export function reviewHistory() {
+  return request<ReviewRecord[]>("/v1/resolution-batches");
+}
+
+export function undoReview(batch: string) {
+  return request<{ reopened: number; skipped: number }>(`/v1/resolution-batches/${batch}/undo`, {
+    method: "POST",
+  });
+}

@@ -1,18 +1,13 @@
 #!/usr/bin/env python3
 """Conflict detection by exact join — no language model in the loop.
 
-Two agents set the same named parameter to different values. That is not a
-language problem, it is a lookup: same org, same project, both decisions
-current, different value. 27% of the real contradictions in our corpus have
-this shape, and the join finds them at zero LLM cost with no false-positive
-rate at all.
-
-Contrast with prose conflict detection, which at a 3.35% base rate tops out
-around 41% precision even with a strong judge (see base_rate.py).
+Two agents set the same named parameter to different values. Akashi joins
+current decisions in the same organization and project on their declared
+parameter keys. Check that this exact pair was flagged by the binding rule.
 
 Prerequisites:
     docker compose -f docker-compose.complete.yml up -d
-    export AKASHI_TOKEN=<a JWT for your instance>
+    export AKASHI_TOKEN=<an admin JWT for your local test instance>
 
 Run:
     python examples/python/binding_collision.py
@@ -27,7 +22,7 @@ import time
 import urllib.error
 import urllib.request
 
-BASE = os.environ.get("AKASHI_URL", "http://localhost:8081")
+BASE = os.environ.get("AKASHI_URL", "http://localhost:8080")
 TOKEN = os.environ.get("AKASHI_TOKEN", "")
 PARAM = "conflict_llm_timeout"
 
@@ -65,7 +60,7 @@ def trace(agent: str, outcome: str, value: str) -> str:
 
 def main() -> None:
     if not TOKEN:
-        sys.exit("Set AKASHI_TOKEN to a JWT for your instance.")
+        sys.exit("Set AKASHI_TOKEN to an admin JWT for your local test instance.")
 
     print(f"akashi at {BASE}\n")
 
@@ -83,28 +78,25 @@ def main() -> None:
     )
     print(f"  agent-b  {PARAM} = 120s  ({b[:8]})")
 
-    # Scoring runs inline on trace; the join needs no model call, so this is fast.
+    # Scoring runs asynchronously after trace, potentially after claim generation.
     print("\nlooking for the collision...")
-    for _ in range(20):
+    for _ in range(75):
         found = [
             c
-            for c in call("GET", "/v1/conflicts?status=open&limit=50")["data"]
-            if b in (c.get("decision_a_id"), c.get("decision_b_id"))
+            for c in call("GET", f"/v1/decisions/{b}/conflicts?status=open&limit=50")["data"]
+            if c.get("scoring_method") == "binding_v1"
+            and {c.get("decision_a_id"), c.get("decision_b_id")} == {a, b}
         ]
         if found:
             c = found[0]
             print("\nCONFLICT")
             print(f"  method:      {c.get('scoring_method', '(n/a)')}")
             print(f"  explanation: {c.get('explanation', '')}")
-            print(
-                "\nThat sentence was generated from a join, not a judge.\n"
-                "No tokens were spent deciding it, and it cannot be a false positive:\n"
-                "the two values are either equal or they are not."
-            )
+            print("The declared values differ. The binding rule found the collision without an LLM.")
             return
         time.sleep(1)
 
-    print("No collision found. Is conflict scoring enabled on this instance?")
+    sys.exit("Timed out waiting for a binding collision. Check the server logs for scoring errors.")
 
 
 if __name__ == "__main__":

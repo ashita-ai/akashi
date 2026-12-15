@@ -13,8 +13,16 @@ spec:
   minReplicas: {{ .Values.autoscaling.minReplicas }}
   maxReplicas: {{ .Values.autoscaling.maxReplicas }}
   metrics:
+    {{- if semverCompare ">=1.30-0" .Capabilities.KubeVersion.Version }}
+    # The immutable legacy Deployment selector also matches dependency pods.
+    # Only scale on demand for the server container when supported.
+    - type: ContainerResource
+      containerResource:
+        container: akashi
+    {{- else }}
     - type: Resource
       resource:
+    {{- end }}
         name: cpu
         target:
           type: Utilization

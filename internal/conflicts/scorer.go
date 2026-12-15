@@ -6,12 +6,12 @@ package conflicts
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/fnv"
 	"log/slog"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -73,7 +73,7 @@ func uuidString(id *uuid.UUID) string {
 // ScorePair returns (score, explanation, error):
 //   - score: 0.0 = no conflict, positive value = conflict detected.
 //   - explanation: human-readable reason for the classification.
-//   - error: only for transient failures; the caller skips the pair on error.
+//   - error: a transient failure that the scorer schedules for bounded retry.
 type PairwiseScorer interface {
 	ScorePair(ctx context.Context, a, b model.Decision) (score float32, explanation string, err error)
 }
@@ -155,7 +155,7 @@ func (s *Scorer) WithBackfillWindow(d time.Duration) *Scorer {
 }
 
 // WithCandidateLimit overrides the maximum number of candidates retrieved from
-// Qdrant per decision (default: 50). Lower values reduce LLM cost when an
+// Qdrant per decision (default: 20). Lower values reduce LLM cost when an
 // expensive validator is configured; higher values improve recall when using
 // embedding-only scoring.
 func (s *Scorer) WithCandidateLimit(n int) *Scorer {
@@ -488,9 +488,11 @@ type candidateToValidate struct {
 }
 
 type validatedCandidate struct {
+	attempt    *storage.ScoringAttempt
 	candidate  candidateToValidate
 	verdict    validationVerdict
 	isConflict bool
+	err        error
 }
 
 // candidateFetchStore is the minimal storage surface needed by fetchCandidates,
@@ -506,7 +508,7 @@ type candidateFetchStore interface {
 // scoreForDecision is the internal implementation. The optional pairCache
 // prevents duplicate LLM calls during backfill when multiple goroutines
 // process different decisions that find each other as candidates.
-func (s *Scorer) scoreForDecision(ctx context.Context, decisionID, orgID uuid.UUID, cache *pairCache) {
+func (s *Scorer) scoreForDecision(ctx context.Context, decisionID, orgID uuid.UUID, cache *pairCache) bool {
 	start := time.Now()
 	defer func() {
 		s.metrics.scoringDuration.Record(ctx, float64(time.Since(start).Milliseconds()))
@@ -515,7 +517,7 @@ func (s *Scorer) scoreForDecision(ctx context.Context, decisionID, orgID uuid.UU
 	d, err := s.db.GetDecisionForScoring(ctx, decisionID, orgID)
 	if err != nil {
 		s.logger.Debug("conflict scorer: skip decision", "decision_id", decisionID, "error", err)
-		return
+		return false
 	}
 
 	// Bindings are joined before any text scoring. A declared parameter
@@ -523,34 +525,36 @@ func (s *Scorer) scoreForDecision(ctx context.Context, decisionID, orgID uuid.UU
 	// alike, so it must not be gated behind embedding retrieval. Any pair
 	// that collides on a declared binding is recorded as binding_v1 and
 	// skipped by the Qdrant/LLM loop below.
-	bindingCollided := s.scoreBindings(ctx, d, orgID)
+	bindingCollided, bindingsOK := s.scoreBindings(ctx, d, orgID)
 	if d.Embedding == nil || d.OutcomeEmbedding == nil {
 		s.logger.Debug("conflict scorer: decision lacks embeddings", "decision_id", decisionID)
-		return
+		return false
 	}
 	if s.finder == nil {
 		s.logger.Debug("conflict scorer: no candidate finder configured, skipping", "decision_id", decisionID)
-		return
+		return false
 	}
 
 	candidates, ok := s.fetchCandidates(ctx, d, decisionID, orgID)
 	if !ok {
-		return // transient lookup/hydration failure — leave unscored so backfill retries
+		return false // transient lookup/hydration failure — leave unscored so backfill retries
 	}
 	if len(candidates) == 0 {
 		// Clean 0-candidate result: mark scored so backfill stops re-fetching
 		// this decision on every tick.
-		s.markDecisionScored(ctx, decisionID, orgID)
-		return
+		return bindingsOK && s.markDecisionScored(ctx, decisionID, orgID)
 	}
 
 	// Build a set of revision chain IDs to exclude. Intentional revisions
 	// (via supersedes_id) are corrections, not conflicts.
-	revisionChain := make(map[uuid.UUID]bool)
-	if chainIDs, err := s.db.GetRevisionChainIDs(ctx, decisionID, orgID); err == nil {
-		for _, id := range chainIDs {
-			revisionChain[id] = true
-		}
+	chainIDs, err := s.db.GetRevisionChainIDs(ctx, decisionID, orgID)
+	if err != nil {
+		s.logger.Warn("conflict scorer: revision chain lookup failed", "decision_id", decisionID, "error", err)
+		return false // Let backfill retry rather than judge an intentional revision.
+	}
+	revisionChain := make(map[uuid.UUID]bool, len(chainIDs))
+	for _, id := range chainIDs {
+		revisionChain[id] = true
 	}
 
 	_, isNoop := s.validator.(NoopValidator)
@@ -567,7 +571,10 @@ func (s *Scorer) scoreForDecision(ctx context.Context, decisionID, orgID uuid.UU
 	examined := 0
 	survivors := make([]candidateToValidate, 0, len(scored))
 	for _, sc := range scored {
-		directToScorer := hasScorer && sc.topicSim >= s.decisionTopicSimFloor
+		// Embeddings can miss a flipped polarity or a changed literal.
+		// Send exact opposites to the judge without declaring a conflict.
+		directToScorer := hasScorer && (sc.topicSim >= s.decisionTopicSimFloor ||
+			d.DecisionType == sc.cand.DecisionType && explicitlyOppose(d.Outcome, sc.cand.Outcome))
 
 		// Early exit: if significance is below the early-exit floor AND this
 		// candidate does not qualify for the directToScorer bypass, skip it.
@@ -623,21 +630,23 @@ func (s *Scorer) scoreForDecision(ctx context.Context, decisionID, orgID uuid.UU
 	// verdicts sequentially in original ranked order so topic-group creation,
 	// HasGroupParticipation transitive dedup, and supersedes suggestions stay
 	// deterministic and race-free.
-	validated := s.validateCandidatesParallel(ctx, d, survivors, ticketRefsA, isNoop, cache)
+	// Commit each bounded wave before starting another. A slow tail must not
+	// leave an earlier paid result waiting behind the entire candidate list.
 	inserted := 0
-	for _, res := range validated {
-		if res.verdict.supersession != nil {
-			s.recordSupersedesSuggestionFromValidator(
-				ctx, d, res.candidate.sc.cand, res.candidate.sc.topicSim, *res.verdict.supersession,
-			)
-			continue
+	complete := bindingsOK
+	for len(survivors) > 0 {
+		n := min(len(survivors), maxConcurrentValidations)
+		validated := s.validateCandidatesParallel(ctx, d, survivors[:n], ticketRefsA, isNoop, cache)
+		for _, res := range validated {
+			saved, err := s.commitValidation(ctx, d, ticketRefsA, res)
+			if err != nil {
+				complete = false
+				s.logger.Warn("conflict scorer: validation not recorded", "decision_id", decisionID, "error", err)
+			} else if saved {
+				inserted++
+			}
 		}
-		if !res.isConflict {
-			continue
-		}
-		if s.persistConflictVerdict(ctx, d, res.candidate.sc, res.verdict, ticketRefsA, res.candidate.ticketRefsB, orgID) {
-			inserted++
-		}
+		survivors = survivors[n:]
 	}
 
 	s.flushSuppressionSamples(ctx, orgID, suppressionSamples)
@@ -645,7 +654,7 @@ func (s *Scorer) scoreForDecision(ctx context.Context, decisionID, orgID uuid.UU
 	if inserted > 0 {
 		s.logger.Info("conflict scorer: scored conflicts", "decision_id", decisionID, "inserted", inserted)
 	}
-	s.markDecisionScored(ctx, decisionID, orgID)
+	return complete && s.markDecisionScored(ctx, decisionID, orgID)
 }
 
 // validateCandidatesParallel runs validateCandidatePair concurrently across
@@ -665,22 +674,35 @@ func (s *Scorer) validateCandidatesParallel(
 		return results
 	}
 
+	version := s.scoringVersion()
 	var g errgroup.Group
 	g.SetLimit(maxConcurrentValidations)
 
 	for i, item := range survivors {
 		g.Go(func() error {
-			if ctx.Err() != nil {
+			if err := ctx.Err(); err != nil {
+				results[i] = validatedCandidate{candidate: item, err: err}
 				return nil
 			}
-			verdict, isConflict := s.validateCandidatePair(
-				ctx, d, item.sc, ticketRefsA, item.ticketRefsB, isNoop, cache,
-			)
-			results[i] = validatedCandidate{
-				candidate:  item,
-				verdict:    verdict,
-				isConflict: isConflict,
+			res := validatedCandidate{candidate: item}
+			if s.pairwiseScorer != nil || !isNoop {
+				if cache != nil && cache.checkAndMark(d.ID, item.sc.cand.ID) {
+					return nil
+				}
+				if s.db != nil {
+					res.attempt, res.err = s.db.BeginScoringPair(ctx, storage.ScoringPair{
+						OrgID: d.OrgID, SourceID: d.ID, CandidateID: item.sc.cand.ID, Version: version,
+					}, false, s.validationBudget())
+					if res.err != nil || res.attempt == nil {
+						results[i] = res
+						return nil
+					}
+				}
 			}
+			res.verdict, res.isConflict, res.err = s.validateCandidatePair(
+				ctx, d, item.sc, ticketRefsA, item.ticketRefsB, isNoop,
+			)
+			results[i] = res
 			return nil
 		})
 	}
@@ -688,10 +710,12 @@ func (s *Scorer) validateCandidatesParallel(
 	return results
 }
 
-func (s *Scorer) markDecisionScored(ctx context.Context, decisionID, orgID uuid.UUID) {
+func (s *Scorer) markDecisionScored(ctx context.Context, decisionID, orgID uuid.UUID) bool {
 	if err := s.db.MarkDecisionConflictScored(ctx, decisionID, orgID); err != nil {
 		s.logger.Warn("conflict scorer: mark scored failed", "decision_id", decisionID, "error", err)
+		return false
 	}
+	return true
 }
 
 // fetchCandidates queries Qdrant for similar decisions, hydrates them from
@@ -716,9 +740,9 @@ func (s *Scorer) fetchCandidatesWithStore(
 		linked, err := store.LinkedProjects(ctx, orgID, *d.Project, "conflict_scope")
 		if err != nil {
 			s.logger.Warn("conflict scorer: linked projects lookup failed", "decision_id", decisionID, "error", err)
-		} else {
-			projects = append(projects, linked...)
+			return nil, false // Let the sweep retry discovery with complete scope.
 		}
+		projects = append(projects, linked...)
 	}
 
 	qdrantResults, err := s.finder.FindSimilar(ctx, orgID, d.Embedding.Slice(), decisionID, projects, s.candidateLimit)
@@ -782,6 +806,12 @@ func (s *Scorer) fetchCandidatesWithStore(
 		}
 		cand, ok := candidateMap[r.DecisionID]
 		if !ok {
+			continue
+		}
+		// ANN payloads may still name the old project after reassignment.
+		// Recheck the current SQL row before exposing it to a judge.
+		project := derefString(cand.Project)
+		if len(projects) == 0 && project != "" || len(projects) > 0 && !slices.Contains(projects, project) {
 			continue
 		}
 		cand.Embedding = &embs[0]
@@ -1125,18 +1155,15 @@ func (s *Scorer) validateCandidatePair(
 	sc candidateScore,
 	ticketRefsA, ticketRefsB []string,
 	isNoop bool,
-	cache *pairCache,
-) (validationVerdict, bool) {
+) (validationVerdict, bool, error) {
 	cand := sc.cand
 	decisionID := d.ID
+	// Keep even an external scorer within the lease, with time left for writes.
+	ctx, cancel := context.WithTimeout(ctx, s.validationBudget())
+	defer cancel()
 
 	switch {
 	case s.pairwiseScorer != nil:
-		if cache != nil && cache.checkAndMark(decisionID, cand.ID) {
-			s.logger.Debug("conflict scorer: pair already evaluated, skipping external scorer call",
-				"decision_a", decisionID, "decision_b", cand.ID)
-			return validationVerdict{}, false
-		}
 		llmStart := time.Now()
 		extScore, extExpl, err := s.pairwiseScorer.ScorePair(ctx, d, cand)
 		s.metrics.llmCallDuration.Record(ctx, float64(time.Since(llmStart).Milliseconds()))
@@ -1151,7 +1178,7 @@ func (s *Scorer) validateCandidatePair(
 			))
 			s.logger.Warn("conflict scorer: external pairwise scorer failed, skipping candidate",
 				"error", err, "decision_a", decisionID, "decision_b", cand.ID)
-			return validationVerdict{}, false
+			return validationVerdict{}, false, err
 		}
 		s.metrics.llmCalls.Add(ctx, 1, metric.WithAttributes(
 			attribute.String("result", "success"),
@@ -1160,21 +1187,15 @@ func (s *Scorer) validateCandidatePair(
 		if extScore <= 0 {
 			s.logger.Debug("conflict scorer: external scorer classified as non-conflict",
 				"decision_a", decisionID, "decision_b", cand.ID)
-			return validationVerdict{}, false
+			return validationVerdict{}, false, nil
 		}
 		v := validationVerdict{method: "external"}
 		if extExpl != "" {
 			v.explanation = &extExpl
 		}
-		return v, true
+		return v, true, nil
 
 	case !isNoop:
-		if cache != nil && cache.checkAndMark(decisionID, cand.ID) {
-			s.logger.Debug("conflict scorer: pair already evaluated, skipping LLM call",
-				"decision_a", decisionID, "decision_b", cand.ID)
-			return validationVerdict{}, false
-		}
-
 		llmStart := time.Now()
 		// A is always d and B is always cand. validatorSideDecision maps the
 		// judge's REPLACES token back through this correspondence — keep them in sync.
@@ -1217,7 +1238,7 @@ func (s *Scorer) validateCandidatePair(
 			))
 			s.logger.Warn("conflict scorer: LLM validation failed, skipping candidate",
 				"error", err, "decision_a", decisionID, "decision_b", cand.ID)
-			return validationVerdict{}, false
+			return validationVerdict{}, false, err
 		}
 		s.metrics.llmCalls.Add(ctx, 1, metric.WithAttributes(
 			attribute.String("result", "success"),
@@ -1229,7 +1250,7 @@ func (s *Scorer) validateCandidatePair(
 				"decision_a", decisionID, "decision_b", cand.ID,
 				"explanation", result.Explanation)
 			r := result
-			return validationVerdict{supersession: &r}, false
+			return validationVerdict{supersession: &r}, false, nil
 		}
 		if !result.IsConflict() {
 			if result.DowngradedBy != "" {
@@ -1242,7 +1263,7 @@ func (s *Scorer) validateCandidatePair(
 			s.logger.Debug("conflict scorer: LLM classified as non-conflict",
 				"decision_a", decisionID, "decision_b", cand.ID,
 				"relationship", result.Relationship, "explanation", result.Explanation)
-			return validationVerdict{}, false
+			return validationVerdict{}, false, nil
 		}
 
 		v := validationVerdict{
@@ -1262,7 +1283,7 @@ func (s *Scorer) validateCandidatePair(
 		if result.Severity != "" {
 			v.severity = &result.Severity
 		}
-		return v, true
+		return v, true, nil
 
 	default:
 		if sc.bestMethod != "claim" {
@@ -1270,9 +1291,9 @@ func (s *Scorer) validateCandidatePair(
 			s.logger.Debug("conflict scorer: noop claim gate filtered pair",
 				"decision_a", decisionID, "decision_b", cand.ID,
 				"method", sc.bestMethod, "significance", sc.bestSig)
-			return validationVerdict{}, false
+			return validationVerdict{}, false, nil
 		}
-		return validationVerdict{method: sc.bestMethod}, true
+		return validationVerdict{method: sc.bestMethod}, true, nil
 	}
 }
 
@@ -1285,7 +1306,7 @@ func (s *Scorer) persistConflictVerdict(
 	verdict validationVerdict,
 	ticketRefsA, ticketRefsB []string,
 	orgID uuid.UUID,
-) bool {
+) (bool, error) {
 	cand := sc.cand
 	decisionID := d.ID
 
@@ -1353,10 +1374,9 @@ func (s *Scorer) persistConflictVerdict(
 	}
 
 	if d.Embedding != nil {
-		topicLabel := storage.TruncateOutcome(d.Outcome, 120)
 		groupID, grpErr := s.db.FindOrCreateTopicGroup(ctx,
 			orgID, d.AgentID, cand.AgentID, kind,
-			d.DecisionType, *d.Embedding, topicLabel,
+			d.DecisionType, *d.Embedding,
 			c.EarliestPossibleAt,
 		)
 		if grpErr != nil {
@@ -1377,7 +1397,7 @@ func (s *Scorer) persistConflictVerdict(
 			s.logger.Debug("conflict scorer: transitive group dedup suppressed pair",
 				"decision_a", decisionID, "decision_b", cand.ID,
 				"group_id", c.GroupID)
-			return false
+			return false, nil
 		}
 	}
 
@@ -1385,10 +1405,13 @@ func (s *Scorer) persistConflictVerdict(
 		s.checkAndEscalateReopenedResolution(ctx, &c, d, cand, orgID)
 	}
 
-	conflictID, err := s.db.InsertScoredConflict(ctx, c)
+	_, inserted, err := s.db.UpsertScoredConflict(ctx, c)
 	if err != nil {
 		s.logger.Warn("conflict scorer: insert failed", "decision_a", decisionID, "decision_b", cand.ID, "error", err)
-		return false
+		return false, err
+	}
+	if !inserted {
+		return false, nil
 	}
 	s.metrics.detected.Add(ctx, 1, metric.WithAttributes(
 		attribute.String("scoring_method", verdict.method),
@@ -1398,23 +1421,12 @@ func (s *Scorer) persistConflictVerdict(
 	))
 	s.metrics.significanceDist.Record(ctx, sc.bestSig)
 
-	notifyFields := map[string]string{
-		"source":      "scorer",
-		"org_id":      orgID.String(),
-		"conflict_id": conflictID.String(),
-		"agent_a":     c.AgentA,
-		"agent_b":     c.AgentB,
-	}
+	// The conflict_notifications trigger journals and publishes the insert.
 	if c.ReopensResolutionID != nil {
-		notifyFields["event"] = "conflict_reopened"
-		notifyFields["reopens_resolution_id"] = c.ReopensResolutionID.String()
+		s.logger.Warn("conflict scorer: precedent reopened", "decision_a", decisionID,
+			"decision_b", cand.ID, "prior_resolution", *c.ReopensResolutionID)
 	}
-	if payloadBytes, err := json.Marshal(notifyFields); err == nil {
-		if err := s.db.Notify(ctx, storage.ChannelConflicts, string(payloadBytes)); err != nil {
-			s.logger.Debug("conflict scorer: notify failed", "error", err)
-		}
-	}
-	return true
+	return true, nil
 }
 
 func appendConflictExplanation(c *model.DecisionConflict, note string) {
@@ -1453,18 +1465,6 @@ func (s *Scorer) checkAndEscalateReopenedResolution(ctx context.Context, c *mode
 		c.Explanation = &priorNote
 	}
 
-	if c.GroupID != nil {
-		if incErr := s.db.IncrementGroupTimesReopened(ctx, *c.GroupID, orgID); incErr != nil {
-			s.logger.Warn("conflict scorer: increment times_reopened failed",
-				"error", incErr, "group_id", c.GroupID)
-		}
-	}
-
-	s.logger.Warn("conflict scorer: precedent reopened",
-		"decision_a", d.ID, "decision_b", cand.ID,
-		"prior_resolution", match.ResolutionID,
-		"winning_agent", match.WinningAgent,
-	)
 }
 
 // bestClaimConflict finds the most significant claim-level conflict between
@@ -1514,27 +1514,32 @@ func (s *Scorer) bestClaimConflict(ctx context.Context, decisionAID, decisionBID
 	return bestSig, bestDiv, bestClaimA, bestClaimB
 }
 
-// BackfillScoring runs conflict scoring for decisions that have embeddings but
-// have not yet been scored for conflicts (conflict_scored_at IS NULL). Uses
-// parallel workers to reduce wall-clock time when LLM validation is active.
-// An in-memory pair cache prevents duplicate LLM calls when both sides of a
-// pair are processed concurrently.
-//
-// Safe to call multiple times — InsertScoredConflict uses ON CONFLICT DO UPDATE,
-// and decisions are marked scored after processing.
-//
-// Returns the number of decisions processed.
+// BackfillScoring processes at most batchSize work items. Due retries are
+// independent of discovery, the current ANN ranking and the backfill window.
+// A failed call durably queued for retry does not halt successful siblings.
+// Failure to record work still stops the sweep after all workers finish.
 func (s *Scorer) BackfillScoring(ctx context.Context, batchSize int) (int, error) {
+	if batchSize <= 0 {
+		batchSize = 1000
+	}
 	var since time.Time
 	if s.backfillWindow > 0 {
 		since = time.Now().Add(-s.backfillWindow)
 	}
-	refs, err := s.db.FindEmbeddedDecisionIDsSince(ctx, batchSize, since)
-	if err != nil {
-		return 0, err
+	var retries []storage.ScoringPair
+	var refs []storage.DecisionRef
+	var err error
+	if s.HasLLMValidator() || s.pairwiseScorer != nil {
+		retries, err = s.db.DueScoringPairs(ctx, s.scoringVersion(), batchSize)
+		if err != nil {
+			return 0, err
+		}
 	}
-	if len(refs) == 0 {
-		return 0, nil
+	if remaining := batchSize - len(retries); remaining > 0 {
+		refs, err = s.db.FindEmbeddedDecisionIDsSince(ctx, remaining, since)
+		if err != nil {
+			return 0, err
+		}
 	}
 
 	cache := &pairCache{seen: make(map[[2]uuid.UUID]bool)}
@@ -1543,6 +1548,17 @@ func (s *Scorer) BackfillScoring(ctx context.Context, batchSize int) (int, error
 	g, gCtx := errgroup.WithContext(ctx)
 	g.SetLimit(s.backfillWorkers)
 
+	for _, pair := range retries {
+		g.Go(func() error {
+			if err := s.retryPair(gCtx, pair); err != nil {
+				s.logger.Warn("conflict scorer: retry not recorded", "decision_a", pair.SourceID, "decision_b", pair.CandidateID, "error", err)
+			} else {
+				processed.Add(1)
+			}
+			return nil
+		})
+	}
+
 	for _, ref := range refs {
 		g.Go(func() error {
 			select {
@@ -1550,8 +1566,9 @@ func (s *Scorer) BackfillScoring(ctx context.Context, batchSize int) (int, error
 				return gCtx.Err()
 			default:
 			}
-			s.scoreForDecision(gCtx, ref.ID, ref.OrgID, cache)
-			processed.Add(1)
+			if s.scoreForDecision(gCtx, ref.ID, ref.OrgID, cache) {
+				processed.Add(1)
+			}
 			return nil
 		})
 	}
@@ -1559,7 +1576,14 @@ func (s *Scorer) BackfillScoring(ctx context.Context, batchSize int) (int, error
 	if err := g.Wait(); err != nil {
 		return int(processed.Load()), err
 	}
-	return int(processed.Load()), nil
+	n := int(processed.Load())
+	if err := ctx.Err(); err != nil {
+		return n, err
+	}
+	if total := len(refs) + len(retries); n != total {
+		return n, fmt.Errorf("conflict scoring incomplete for %d of %d work items", total-n, total)
+	}
+	return n, nil
 }
 
 // HasLLMValidator returns true if the scorer has a non-noop validator configured.
@@ -1589,37 +1613,11 @@ func (s *Scorer) ClearUnvalidatedConflicts(ctx context.Context) (int, error) {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	// Exclude current scoring methods (llm_v2, binding_v1, binding_extracted_v1,
-	// external) so exact/extracted binding conflicts and external enterprise
-	// detections are never wiped on restart. Also exclude gold-labelled rows and
-	// rows referenced by conflict_resolutions (whose RESTRICT FK raises SQLSTATE
-	// 23001 on delete).
-	tag, err := tx.Exec(ctx,
-		`DELETE FROM scored_conflicts
-		 WHERE scoring_method NOT IN ('llm_v2', 'binding_v1', 'binding_extracted_v1', 'external')
-		   AND status = 'open'
-		   AND NOT EXISTS (
-		       SELECT 1 FROM conflict_gold_labels g
-		       WHERE g.scored_conflict_id = scored_conflicts.id
-		   )
-		   AND NOT EXISTS (
-		       SELECT 1 FROM conflict_resolutions cr
-		       WHERE cr.conflict_id = scored_conflicts.id
-		   )`)
+	n, err := storage.ClearScoringConflictsTx(ctx, tx, false)
 	if err != nil {
-		return 0, fmt.Errorf("conflicts: clear unvalidated: %w", err)
+		return 0, err
 	}
-	n := int(tag.RowsAffected())
-
 	if n > 0 {
-		if _, err := tx.Exec(ctx,
-			`DELETE FROM conflict_groups cg
-			 WHERE NOT EXISTS (
-			     SELECT 1 FROM scored_conflicts sc
-			     WHERE sc.group_id = cg.id
-			 )`); err != nil {
-			return 0, fmt.Errorf("conflicts: prune orphaned groups after clear unvalidated: %w", err)
-		}
 		if err := storage.InsertMutationAuditTx(ctx, tx, storage.MutationAuditEntry{
 			ActorAgentID: "system",
 			ActorRole:    "platform_admin",
@@ -1663,10 +1661,8 @@ func cosineSimilarity(a, b []float32) float64 {
 	return dot / (math.Sqrt(normA) * math.Sqrt(normB))
 }
 
-// ClearAllConflicts deletes open scored_conflicts regardless
-// of scoring method, forcing re-evaluation of all pending decision pairs.
-// Conflicts with status 'resolved' or 'false_positive' represent explicit human
-// decisions and are preserved — they are never wiped by this operation.
+// ClearAllConflicts resets semantic discovery and validation across all
+// organizations. Binding evidence, labels and prior resolutions survive.
 // Returns the number of rows deleted.
 // SECURITY: Intentionally global — one-time startup operation across all orgs.
 // Set AKASHI_FORCE_CONFLICT_RESCORE=true to trigger.
@@ -1677,42 +1673,27 @@ func (s *Scorer) ClearAllConflicts(ctx context.Context) (int, error) {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	// Same exclusion as ClearUnvalidatedConflicts: a rescore must never cost us
-	// the labelled corpus. Both clear paths are siblings; guarding one is how
-	// the other silently becomes the data-loss path.
-	tag, err := tx.Exec(ctx,
-		`DELETE FROM scored_conflicts
-		 WHERE status = 'open'
-		   AND NOT EXISTS (
-		       SELECT 1 FROM conflict_gold_labels g
-		       WHERE g.scored_conflict_id = scored_conflicts.id
-		   )
-		   AND NOT EXISTS (
-		       SELECT 1 FROM conflict_resolutions cr
-		       WHERE cr.conflict_id = scored_conflicts.id
-		   )`)
+	// A forced rescore is an explicit request to pay for fresh validations.
+	// Keep other scorer versions' history and pending work intact.
+	version := s.scoringVersion()
+	decisions, pairs, err := storage.ResetConflictScoringTx(ctx, tx, version)
 	if err != nil {
-		return 0, fmt.Errorf("conflicts: clear all: %w", err)
+		return 0, err
 	}
-	n := int(tag.RowsAffected())
 
-	if n > 0 {
-		if _, err := tx.Exec(ctx,
-			`DELETE FROM conflict_groups cg
-			 WHERE NOT EXISTS (
-			     SELECT 1 FROM scored_conflicts sc
-			     WHERE sc.group_id = cg.id
-			 )`); err != nil {
-			return 0, fmt.Errorf("conflicts: prune orphaned groups after clear all: %w", err)
-		}
+	n, err := storage.ClearScoringConflictsTx(ctx, tx, true)
+	if err != nil {
+		return 0, err
+	}
+	if n > 0 || decisions > 0 || pairs > 0 {
 		if err := storage.InsertMutationAuditTx(ctx, tx, storage.MutationAuditEntry{
 			ActorAgentID: "system",
 			ActorRole:    "platform_admin",
 			Operation:    "clear_all_conflicts",
 			ResourceType: "scored_conflicts",
 			BeforeData:   map[string]any{"count": n},
-			AfterData:    map[string]any{"deleted": n},
-			Metadata:     map[string]any{"reason": "AKASHI_FORCE_CONFLICT_RESCORE"},
+			AfterData:    map[string]any{"deleted": n, "decisions_reset": decisions, "pairs_reset": pairs},
+			Metadata:     map[string]any{"reason": "AKASHI_FORCE_CONFLICT_RESCORE", "scorer_version": version},
 		}); err != nil {
 			return 0, fmt.Errorf("conflicts: audit clear all: %w", err)
 		}
@@ -1721,7 +1702,7 @@ func (s *Scorer) ClearAllConflicts(ctx context.Context) (int, error) {
 	if err := tx.Commit(ctx); err != nil {
 		return 0, fmt.Errorf("conflicts: commit clear all: %w", err)
 	}
-	s.logger.Warn("startup: cleared all open conflicts", "deleted", n, "reason", "AKASHI_FORCE_CONFLICT_RESCORE")
+	s.logger.Warn("startup: forced conflict rescore", "deleted", n, "decisions_reset", decisions, "pairs_reset", pairs, "scorer_version", version)
 	return n, nil
 }
 

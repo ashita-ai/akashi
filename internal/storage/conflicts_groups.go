@@ -33,7 +33,6 @@ func (db *DB) FindOrCreateTopicGroup(
 	conflictKind model.ConflictKind,
 	decisionType string,
 	topicEmbedding pgvector.Vector,
-	topicLabel string,
 	earliestPossibleAt *time.Time,
 ) (uuid.UUID, error) {
 	// Normalize agent pair ordering.
@@ -89,13 +88,7 @@ func (db *DB) FindOrCreateTopicGroup(
 		).Scan(&id)
 
 		if err == nil {
-			// Found a matching group — update its timestamp.
-			if _, err := tx.Exec(ctx,
-				`UPDATE conflict_groups SET last_detected_at = now() WHERE id = $1 AND org_id = $2`,
-				id, orgID,
-			); err != nil {
-				return fmt.Errorf("storage: update topic group timestamp: %w", err)
-			}
+			// UpsertScoredConflict advances the clock only for a new pair.
 			if err := tx.Commit(ctx); err != nil {
 				return fmt.Errorf("storage: commit topic group tx: %w", err)
 			}
@@ -115,10 +108,10 @@ func (db *DB) FindOrCreateTopicGroup(
 		}
 		err = tx.QueryRow(ctx,
 			`INSERT INTO conflict_groups
-			     (org_id, agent_a, agent_b, conflict_kind, decision_type, group_topic, first_detected_at)
-			 VALUES ($1, $2, $3, $4, $5, $6, $7)
+			     (org_id, agent_a, agent_b, conflict_kind, decision_type, first_detected_at)
+			 VALUES ($1, $2, $3, $4, $5, $6)
 			 RETURNING id`,
-			orgID, agentA, agentB, string(conflictKind), decisionType, topicLabel, firstDetected,
+			orgID, agentA, agentB, string(conflictKind), decisionType, firstDetected,
 		).Scan(&id)
 		if err != nil {
 			return fmt.Errorf("storage: create topic group: %w", err)
@@ -135,123 +128,9 @@ func (db *DB) FindOrCreateTopicGroup(
 	return groupID, nil
 }
 
-// listOpenConflictsByGroupIDs batch-fetches all open conflicts
-// for the given set of conflict_group IDs within an org. Returns conflicts ordered
-// by group_id then significance DESC so callers can attach them in display order
-// without additional sorting.
-func (db *DB) listOpenConflictsByGroupIDs(ctx context.Context, orgID uuid.UUID, groupIDs []uuid.UUID) ([]model.DecisionConflict, error) {
-	if len(groupIDs) == 0 {
-		return nil, nil
-	}
-	rows, err := db.pool.Query(ctx,
-		conflictSelectBase+`
-		 WHERE sc.group_id = ANY($1) AND sc.org_id = $2
-		   AND sc.status = 'open'
-		 ORDER BY sc.group_id, sc.significance DESC NULLS LAST, sc.detected_at DESC`,
-		groupIDs, orgID,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("storage: list open conflicts by group: %w", err)
-	}
-	defer rows.Close()
-	return scanConflictRows(rows)
-}
-
-// conflictGroupWhere builds the WHERE clause suffix and args for ConflictGroupFilters.
-// argOffset is the next positional parameter index.
-func conflictGroupWhere(f ConflictGroupFilters, argOffset int) (string, []any) {
-	var clause string
-	var args []any
-	if f.DecisionType != nil {
-		clause += fmt.Sprintf(" AND cg.decision_type = $%d", argOffset)
-		args = append(args, *f.DecisionType)
-		argOffset++
-	}
-	if f.AgentID != nil {
-		clause += fmt.Sprintf(" AND (cg.agent_a = $%d OR cg.agent_b = $%d)", argOffset, argOffset)
-		args = append(args, *f.AgentID)
-		argOffset++
-	}
-	if f.ConflictKind != nil {
-		clause += fmt.Sprintf(" AND cg.conflict_kind = $%d", argOffset)
-		args = append(args, *f.ConflictKind)
-		argOffset++
-	}
-	if f.Project != nil {
-		clause += fmt.Sprintf(" AND EXISTS (SELECT 1 FROM scored_conflicts sc_p WHERE sc_p.group_id = cg.id AND sc_p.org_id = cg.org_id AND (sc_p.project_a = $%d OR sc_p.project_b = $%d))", argOffset, argOffset)
-		args = append(args, *f.Project)
-		argOffset++
-	}
-	if f.Severity != nil {
-		clause += fmt.Sprintf(" AND EXISTS (SELECT 1 FROM scored_conflicts sc_s WHERE sc_s.group_id = cg.id AND sc_s.org_id = cg.org_id AND sc_s.severity = $%d)", argOffset)
-		args = append(args, *f.Severity)
-		argOffset++
-	}
-	if f.Category != nil {
-		clause += fmt.Sprintf(" AND EXISTS (SELECT 1 FROM scored_conflicts sc_c WHERE sc_c.group_id = cg.id AND sc_c.org_id = cg.org_id AND sc_c.category = $%d)", argOffset)
-		args = append(args, *f.Category)
-		argOffset++
-	}
-	if f.DetectedSince != nil {
-		clause += fmt.Sprintf(" AND cg.last_detected_at >= $%d", argOffset)
-		args = append(args, *f.DetectedSince)
-		argOffset++ //nolint:ineffassign
-	}
-	return clause, args
-}
-
-// CountConflictGroups returns the total number of conflict groups matching the filters.
-//
-// Status filter semantics:
-//   - "open": groups with at least one open conflict
-//   - "resolved": groups with no open conflicts (fully closed)
-//   - "false_positive": groups with no open conflicts and at least one false_positive
+// CountConflictGroups uses the same member and lifecycle predicates as the page.
 func (db *DB) CountConflictGroups(ctx context.Context, orgID uuid.UUID, f ConflictGroupFilters) (int, error) {
-	args := []any{orgID}
-
-	if f.Status == nil {
-		query := `SELECT COUNT(*) FROM conflict_groups cg WHERE cg.org_id = $1`
-		suffix, extra := conflictGroupWhere(f, 2)
-		query += suffix
-		args = append(args, extra...)
-		var count int
-		if err := db.pool.QueryRow(ctx, query, args...).Scan(&count); err != nil {
-			return 0, fmt.Errorf("storage: count conflict groups: %w", err)
-		}
-		return count, nil
-	}
-
-	// Status filter requires aggregation over member conflicts.
-	var havingClause string
-	switch *f.Status {
-	case "open":
-		havingClause = fmt.Sprintf(
-			"HAVING COUNT(CASE WHEN sc.status = $%d THEN 1 END) > 0", len(args)+1)
-		args = append(args, *f.Status)
-	case "resolved":
-		havingClause = "HAVING COUNT(CASE WHEN sc.status = 'open' THEN 1 END) = 0 AND COUNT(sc.id) > 0"
-	case "false_positive":
-		havingClause = "HAVING COUNT(CASE WHEN sc.status = 'open' THEN 1 END) = 0" +
-			" AND COUNT(CASE WHEN sc.status = 'false_positive' THEN 1 END) > 0"
-	default:
-		havingClause = fmt.Sprintf(
-			"HAVING COUNT(CASE WHEN sc.status = $%d THEN 1 END) > 0", len(args)+1)
-		args = append(args, *f.Status)
-	}
-
-	suffix, extra := conflictGroupWhere(f, len(args)+1)
-	args = append(args, extra...)
-
-	query := fmt.Sprintf(`
-		SELECT COUNT(*) FROM (
-			SELECT cg.id
-			FROM conflict_groups cg
-			LEFT JOIN scored_conflicts sc ON sc.group_id = cg.id
-			WHERE cg.org_id = $1%s
-			GROUP BY cg.id
-			%s
-		) sub`, suffix, havingClause)
-
+	query, args := (ConflictGroupQuery{OrgID: orgID, Filters: f}).Count()
 	var count int
 	if err := db.pool.QueryRow(ctx, query, args...).Scan(&count); err != nil {
 		return 0, fmt.Errorf("storage: count conflict groups: %w", err)
@@ -259,295 +138,50 @@ func (db *DB) CountConflictGroups(ctx context.Context, orgID uuid.UUID, f Confli
 	return count, nil
 }
 
-// ListConflictGroups returns conflict groups with counts and a representative
-// conflict per group. Uses a LATERAL JOIN to pick the representative in a single
-// query — no N+1.
-//
-// The representative is the highest-significance open conflict in the
-// group, falling back to the highest-significance conflict overall when all are
-// closed. This ensures expanding a group shows the conflict that needs attention.
+// ListConflictGroups reads the page and its member evidence from a single
+// snapshot. The page query only sorts group metadata, never decision text.
 func (db *DB) ListConflictGroups(ctx context.Context, orgID uuid.UUID, f ConflictGroupFilters, limit, offset int) ([]model.ConflictGroup, error) {
 	limit, offset = clampPagination(limit, offset, 50, 1000)
-
-	// Build the optional status HAVING clause. Uses the existing sc_all join
-	// rather than adding a separate join, so conflict_count/open_count
-	// aggregations remain correct.
-	statusHaving := ""
-	statusArgs := []any{}
-	if f.Status != nil {
-		switch *f.Status {
-		case "open":
-			// Groups with at least one open conflict.
-			statusHaving = " HAVING COUNT(DISTINCT sc_all.id) FILTER (WHERE sc_all.status = $2) > 0"
-			statusArgs = append(statusArgs, *f.Status)
-		case "resolved":
-			// Groups with no open conflicts remaining (fully closed).
-			statusHaving = " HAVING COUNT(DISTINCT sc_all.id) FILTER (" +
-				"WHERE sc_all.status = 'open')::int = 0" +
-				" AND COUNT(DISTINCT sc_all.id)::int > 0"
-		case "false_positive":
-			// Groups with no open conflicts and at least one false_positive.
-			statusHaving = " HAVING COUNT(DISTINCT sc_all.id) FILTER (" +
-				"WHERE sc_all.status = 'open')::int = 0" +
-				" AND COUNT(DISTINCT sc_all.id) FILTER (WHERE sc_all.status = 'false_positive') > 0"
-		default:
-			statusHaving = " HAVING COUNT(DISTINCT sc_all.id) FILTER (WHERE sc_all.status = $2) > 0"
-			statusArgs = append(statusArgs, *f.Status)
-		}
+	tx, err := db.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return nil, fmt.Errorf("storage: read conflict groups: %w", err)
 	}
-
-	query := `
-		SELECT
-		    cg.id, cg.org_id, cg.agent_a, cg.agent_b, cg.conflict_kind, cg.decision_type,
-		    cg.group_topic,
-		    cg.first_detected_at, cg.last_detected_at,
-		    cg.times_reopened,
-		    COUNT(DISTINCT sc_all.id)::int                                                AS conflict_count,
-		    COUNT(DISTINCT sc_all.id) FILTER (
-		        WHERE sc_all.status = 'open')::int                     AS open_count,
-		    -- Representative: the highest-significance open conflict, or highest-significance overall.
-		    rep.id, rep.conflict_kind, rep.decision_a_id, rep.decision_b_id,
-		    rep.agent_a, rep.agent_b,
-		    rep.decision_type_a, rep.decision_type_b, rep.outcome_a, rep.outcome_b,
-		    rep.topic_similarity, rep.outcome_divergence, rep.significance, rep.scoring_method,
-		    rep.explanation, rep.detected_at,
-		    rep.category, rep.severity, rep.status,
-		    rep.resolved_by, rep.resolved_at, rep.resolution_note,
-		    rep.relationship, rep.confidence_weight, rep.temporal_decay,
-		    rep.resolution_decision_id, rep.winning_decision_id, rep.group_id,
-		    rep.claim_text_a, rep.claim_text_b, rep.disputed_question,
-		    rep.reopens_resolution_id,
-		    rep.project_a, rep.project_b,
-		    rep_da.run_id, rep_db.run_id,
-		    rep_da.confidence, rep_db.confidence,
-		    rep_da.reasoning, rep_db.reasoning,
-		    rep_da.valid_from, rep_db.valid_from
-		FROM conflict_groups cg
-		LEFT JOIN scored_conflicts sc_all ON sc_all.group_id = cg.id
-		LEFT JOIN LATERAL (
-		    SELECT sc2.*
-		    FROM scored_conflicts sc2
-		    WHERE sc2.group_id = cg.id
-		    ORDER BY
-		        -- Prefer actionable conflicts so expanding a group shows what needs attention.
-		        CASE WHEN sc2.status = 'open' THEN 0 ELSE 1 END ASC,
-		        sc2.significance DESC NULLS LAST,
-		        sc2.detected_at DESC
-		    LIMIT 1
-		) rep ON true
-		LEFT JOIN decisions rep_da ON rep_da.id = rep.decision_a_id
-		LEFT JOIN decisions rep_db ON rep_db.id = rep.decision_b_id
-		WHERE cg.org_id = $1`
-
-	args := []any{orgID}
-	args = append(args, statusArgs...)
-	suffix, extra := conflictGroupWhere(f, len(args)+1)
-	query += suffix
-	args = append(args, extra...)
-
-	query += `
-		GROUP BY
-		    cg.id, cg.org_id, cg.agent_a, cg.agent_b, cg.conflict_kind, cg.decision_type,
-		    cg.group_topic,
-		    cg.first_detected_at, cg.last_detected_at,
-		    cg.times_reopened,
-		    rep.id, rep.conflict_kind, rep.decision_a_id, rep.decision_b_id,
-		    rep.agent_a, rep.agent_b,
-		    rep.decision_type_a, rep.decision_type_b, rep.outcome_a, rep.outcome_b,
-		    rep.topic_similarity, rep.outcome_divergence, rep.significance, rep.scoring_method,
-		    rep.explanation, rep.detected_at,
-		    rep.category, rep.severity, rep.status,
-		    rep.resolved_by, rep.resolved_at, rep.resolution_note,
-		    rep.relationship, rep.confidence_weight, rep.temporal_decay,
-		    rep.resolution_decision_id, rep.winning_decision_id, rep.group_id,
-		    rep.claim_text_a, rep.claim_text_b, rep.disputed_question,
-		    rep.reopens_resolution_id,
-		    rep.project_a, rep.project_b,
-		    rep_da.run_id, rep_db.run_id,
-		    rep_da.confidence, rep_db.confidence,
-		    rep_da.reasoning, rep_db.reasoning,
-		    rep_da.valid_from, rep_db.valid_from`
-	query += statusHaving
-	args = append(args, limit, offset)
-	query += fmt.Sprintf(" ORDER BY cg.last_detected_at DESC LIMIT $%d OFFSET $%d", len(args)-1, len(args))
-
-	rows, err := db.pool.Query(ctx, query, args...)
+	defer func() { _ = tx.Rollback(ctx) }()
+	scope := ConflictGroupQuery{OrgID: orgID, Filters: f}
+	query, args := scope.Page(limit, offset)
+	rows, err := tx.Query(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("storage: list conflict groups: %w", err)
 	}
 	defer rows.Close()
-
 	groups := make([]model.ConflictGroup, 0)
+	var ids []uuid.UUID
 	for rows.Next() {
 		var g model.ConflictGroup
-		var rep model.DecisionConflict
-		var repID *uuid.UUID
-		var repRunA, repRunB *uuid.UUID
-		var repConfA, repConfB *float32
-		var repReasonA, repReasonB *string
-		var repValidA, repValidB *time.Time
-		var repConflictKind *string
-		var repDecAID, repDecBID *uuid.UUID
-		var repAgentA, repAgentB *string
-		var repTypeA, repTypeB *string
-		var repOutcomeA, repOutcomeB *string
-		var repTopicSim, repOutcomeDiv, repSig *float64
-		var repMethod *string
-		var repExplanation *string
-		var repDetectedAt *time.Time
-		var repCategory, repSeverity, repStatus *string
-		var repResolvedBy *string
-		var repResolvedAt *time.Time
-		var repResolutionNote *string
-		var repRelationship *string
-		var repConfWeight, repTempDecay *float64
-		var repResDecID, repWinDecID, repGroupID *uuid.UUID
-		var repClaimTextA, repClaimTextB, repDisputedQuestion *string
-		var repReopensResID *uuid.UUID
-		var repProjectA, repProjectB *string
-
-		if err := rows.Scan(
-			&g.ID, &g.OrgID, &g.AgentA, &g.AgentB, &g.ConflictKind, &g.DecisionType,
-			&g.GroupTopic,
-			&g.FirstDetectedAt, &g.LastDetectedAt,
-			&g.TimesReopened,
-			&g.ConflictCount, &g.OpenCount,
-			// representative columns
-			&repID, &repConflictKind, &repDecAID, &repDecBID,
-			&repAgentA, &repAgentB,
-			&repTypeA, &repTypeB, &repOutcomeA, &repOutcomeB,
-			&repTopicSim, &repOutcomeDiv, &repSig, &repMethod,
-			&repExplanation, &repDetectedAt,
-			&repCategory, &repSeverity, &repStatus,
-			&repResolvedBy, &repResolvedAt, &repResolutionNote,
-			&repRelationship, &repConfWeight, &repTempDecay,
-			&repResDecID, &repWinDecID, &repGroupID,
-			&repClaimTextA, &repClaimTextB, &repDisputedQuestion,
-			&repReopensResID,
-			&repProjectA, &repProjectB,
-			&repRunA, &repRunB,
-			&repConfA, &repConfB,
-			&repReasonA, &repReasonB,
-			&repValidA, &repValidB,
-		); err != nil {
+		if err := rows.Scan(&g.ID, &g.OrgID, &g.AgentA, &g.AgentB, &g.ConflictKind, &g.DecisionType,
+			&g.FirstDetectedAt, &g.LastDetectedAt, &g.ConflictCount, &g.OpenCount, &g.TimesReopened); err != nil {
 			return nil, fmt.Errorf("storage: scan conflict group: %w", err)
 		}
-
-		// Only attach a representative if the LATERAL returned a row (group has members).
-		if repID != nil {
-			rep.ID = *repID
-			if repConflictKind != nil {
-				rep.ConflictKind = model.ConflictKind(*repConflictKind)
-			}
-			if repDecAID != nil {
-				rep.DecisionAID = *repDecAID
-			}
-			if repDecBID != nil {
-				rep.DecisionBID = *repDecBID
-			}
-			if repAgentA != nil {
-				rep.AgentA = *repAgentA
-			}
-			if repAgentB != nil {
-				rep.AgentB = *repAgentB
-			}
-			if repTypeA != nil {
-				rep.DecisionTypeA = *repTypeA
-				rep.DecisionType = *repTypeA
-			}
-			if repTypeB != nil {
-				rep.DecisionTypeB = *repTypeB
-			}
-			if repOutcomeA != nil {
-				rep.OutcomeA = *repOutcomeA
-			}
-			if repOutcomeB != nil {
-				rep.OutcomeB = *repOutcomeB
-			}
-			rep.TopicSimilarity = repTopicSim
-			rep.OutcomeDivergence = repOutcomeDiv
-			rep.Significance = repSig
-			if repMethod != nil {
-				rep.ScoringMethod = *repMethod
-			}
-			rep.Explanation = repExplanation
-			if repDetectedAt != nil {
-				rep.DetectedAt = *repDetectedAt
-			}
-			rep.Category = repCategory
-			rep.Severity = repSeverity
-			if repStatus != nil {
-				rep.Status = *repStatus
-			}
-			rep.ResolvedBy = repResolvedBy
-			rep.ResolvedAt = repResolvedAt
-			rep.ResolutionNote = repResolutionNote
-			rep.Relationship = repRelationship
-			rep.ConfidenceWeight = repConfWeight
-			rep.TemporalDecay = repTempDecay
-			rep.ResolutionDecisionID = repResDecID
-			rep.WinningDecisionID = repWinDecID
-			rep.GroupID = repGroupID
-			rep.ClaimTextA = repClaimTextA
-			rep.ClaimTextB = repClaimTextB
-			rep.DisputedQuestion = repDisputedQuestion
-			rep.ReopensResolutionID = repReopensResID
-			rep.ProjectA = repProjectA
-			rep.ProjectB = repProjectB
-			if repRunA != nil {
-				rep.RunA = *repRunA
-			}
-			if repRunB != nil {
-				rep.RunB = *repRunB
-			}
-			if repConfA != nil {
-				rep.ConfidenceA = *repConfA
-			}
-			if repConfB != nil {
-				rep.ConfidenceB = *repConfB
-			}
-			rep.ReasoningA = repReasonA
-			rep.ReasoningB = repReasonB
-			if repValidA != nil {
-				rep.DecidedAtA = *repValidA
-			}
-			if repValidB != nil {
-				rep.DecidedAtB = *repValidB
-			}
-			g.Representative = &rep
-		}
 		groups = append(groups, g)
+		ids = append(ids, g.ID)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("storage: conflict groups rows: %w", err)
 	}
-
-	// Batch-fetch all open conflicts for the returned groups so
-	// the UI can show every open conflict, not just the single representative.
-	if len(groups) > 0 {
-		groupIDs := make([]uuid.UUID, len(groups))
-		for i, g := range groups {
-			groupIDs[i] = g.ID
-		}
-		openConflicts, err := db.listOpenConflictsByGroupIDs(ctx, orgID, groupIDs)
+	if len(ids) > 0 {
+		join, args := scope.Members(ids)
+		rows, err := tx.Query(ctx, conflictSelectBase+join, args...)
 		if err != nil {
-			return nil, fmt.Errorf("storage: open conflicts for groups: %w", err)
+			return nil, fmt.Errorf("storage: list conflict group members: %w", err)
 		}
-		// Index by group_id for O(1) attachment.
-		openByGroup := make(map[uuid.UUID][]model.DecisionConflict, len(groups))
-		for _, c := range openConflicts {
-			if c.GroupID != nil {
-				openByGroup[*c.GroupID] = append(openByGroup[*c.GroupID], c)
-			}
+		defer rows.Close()
+		members, err := scanConflictRows(rows)
+		if err != nil {
+			return nil, err
 		}
-		for i, g := range groups {
-			if cs, ok := openByGroup[g.ID]; ok {
-				groups[i].OpenConflicts = cs
-			}
-		}
+		scope.Attach(groups, members)
 	}
-
-	return groups, nil
+	return groups, tx.Commit(ctx)
 }
 
 // ResolveConflictGroup batch-resolves all open conflicts in a conflict group.
@@ -593,15 +227,18 @@ func (db *DB) ResolveConflictGroup(
 			*winningAgent, agentA, agentB, ErrWinningAgentNotInGroup)
 	}
 
+	if winningAgent != nil && agentA == agentB {
+		return 0, ErrAmbiguousWinningAgent
+	}
+
 	// Build the UPDATE with RETURNING id so we know exactly which rows were
 	// changed. This feeds the false-positive labeling below and avoids
 	// the fragile pattern of re-querying by status + resolved_by.
 	//
 	// When winning_agent is set, derive winning_decision_id per-row by
 	// JOINing the decisions table to check actual agent ownership. We cannot
-	// rely on agent_a corresponding to decision_a_id because
-	// InsertScoredConflict canonicalizes decisions by UUID bytes and agents
-	// by string sort independently — breaking positional correspondence.
+	// rely on agent_a corresponding to decision_a_id because older rows
+	// sorted decision UUIDs and agent names independently.
 	// The JOIN also filters by valid_to IS NULL to avoid resolving conflicts
 	// whose referenced decisions have been superseded.
 	var updatedIDs []uuid.UUID
@@ -685,6 +322,27 @@ func (db *DB) ResolveConflictGroup(
 
 	affected := len(updatedIDs)
 
+	// The API authorizes a group using a representative pair. Verify that
+	// the exact rows updated still belong to that pair, including older
+	// groups whose decision IDs and names were sorted independently.
+	if affected > 0 {
+		var mismatch bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (
+			SELECT 1 FROM scored_conflicts sc
+			LEFT JOIN decisions da ON da.id=sc.decision_a_id AND da.org_id=sc.org_id
+			LEFT JOIN decisions db ON db.id=sc.decision_b_id AND db.org_id=sc.org_id
+			WHERE sc.org_id=$1 AND sc.id=ANY($2)
+			  AND (da.id IS NULL OR db.id IS NULL
+			    OR (da.agent_id,db.agent_id) NOT IN (($3,$4),($4,$3))
+			    OR (sc.agent_a,sc.agent_b) NOT IN (($3,$4),($4,$3)))
+		)`, orgID, updatedIDs, agentA, agentB).Scan(&mismatch); err != nil {
+			return 0, fmt.Errorf("storage: check resolved group membership: %w", err)
+		}
+		if mismatch {
+			return 0, ErrNotFound
+		}
+	}
+
 	// Atomically label the exact rows we just updated. Using the RETURNING IDs
 	// eliminates the fragile pattern of re-querying by status + resolved_by
 	// (which could accidentally match rows from concurrent transactions).
@@ -722,15 +380,55 @@ func (db *DB) ResolveConflictGroup(
 	return affected, nil
 }
 
-// CascadeResolveByOutcome auto-resolves open conflicts in the same conflict
-// group when their outcome embeddings align with the winning decision's outcome.
-// For each candidate conflict, cosine similarity is computed between the
-// winning decision's outcome_embedding and each side's outcome_embedding.
-// If one side exceeds the threshold (typically 0.80), that conflict is resolved
-// with the aligned side as winner.
-//
-// The triggering conflict (triggerID) is excluded from the cascade.
-// Returns the number of conflicts auto-resolved.
+// Preview and execution must always agree on eligibility and similarity.
+const cascadeCandidatesSQL = `WITH winning AS (
+			SELECT d.outcome_embedding, d.project, src.agent_a, src.agent_b
+			FROM decisions d
+			JOIN scored_conflicts src ON src.org_id=d.org_id AND src.id=$4 AND src.group_id=$3
+			 AND d.id IN(src.decision_a_id,src.decision_b_id)
+			WHERE d.id = $1 AND d.org_id = $2 AND d.valid_to IS NULL
+			  AND vector_norm(d.outcome_embedding) > 0
+			  AND NOT EXISTS (SELECT 1 FROM decision_erasures e WHERE e.org_id=src.org_id
+			    AND e.decision_id IN(src.decision_a_id,src.decision_b_id))
+		),
+		compared AS (
+			SELECT
+				sc.id,
+				sc.decision_a_id,
+				sc.decision_b_id, sc.reopens_resolution_id, sc.scoring_method, sc.severity,
+				1.0 - (da.outcome_embedding <=> w.outcome_embedding) AS sim_a,
+				1.0 - (db.outcome_embedding <=> w.outcome_embedding) AS sim_b
+			FROM scored_conflicts sc
+			JOIN decisions da ON da.id = sc.decision_a_id AND da.org_id = $2 AND da.valid_to IS NULL
+			JOIN decisions db ON db.id = sc.decision_b_id AND db.org_id = $2 AND db.valid_to IS NULL
+			CROSS JOIN winning w
+			WHERE sc.group_id = $3
+			  AND sc.org_id = $2
+			  AND sc.id != $4
+			  AND sc.status = 'open'
+			  AND (da.agent_id,db.agent_id) IN ((w.agent_a,w.agent_b),(w.agent_b,w.agent_a))
+			  AND (sc.agent_a,sc.agent_b) IN ((w.agent_a,w.agent_b),(w.agent_b,w.agent_a))
+			  AND NOT EXISTS (SELECT 1 FROM decision_erasures e WHERE e.org_id=sc.org_id
+			    AND e.decision_id IN(da.id,db.id))
+			  AND da.project IS NOT DISTINCT FROM w.project
+			  AND db.project IS NOT DISTINCT FROM w.project
+			  AND vector_norm(da.outcome_embedding) > 0
+			  AND vector_norm(db.outcome_embedding) > 0
+			  AND (sc.severity IS DISTINCT FROM 'high' OR da.confidence <= 0.8 OR db.confidence <= 0.8)
+		),
+		candidates AS (
+			SELECT c.* FROM compared c
+			WHERE c.reopens_resolution_id IS NULL
+		  AND c.severity IS DISTINCT FROM 'critical'
+		  AND c.scoring_method NOT IN ('binding_v1', 'binding_extracted_v1')
+		  AND (c.sim_a >= $5 OR c.sim_b >= $5)
+		  AND ABS(c.sim_a - c.sim_b) >= 0.10
+		)
+		`
+
+// CascadeResolveByOutcome propagates a winner only to open conflicts in
+// the same group and project with two comparable outcomes and a clear margin.
+// Reopened rulings and binding mismatches require independent review.
 func (db *DB) CascadeResolveByOutcome(
 	ctx context.Context,
 	orgID, groupID, winningDecisionID, triggerID uuid.UUID,
@@ -744,58 +442,24 @@ func (db *DB) CascadeResolveByOutcome(
 			triggerID, winningDecisionID, threshold,
 		)
 
-		// Use pgvector's cosine distance operator (<=>). Cosine similarity = 1 - distance.
-		// For each open conflict in the group, compare both sides' outcome_embeddings
-		// against the winner. If exactly one side exceeds the threshold, resolve with
-		// that side as winner. If both exceed, pick the more aligned side.
-		//
-		// All decision JOINs filter valid_to IS NULL to ensure we only compare
-		// current (non-revised) decision embeddings. A revised decision's embedding
-		// may no longer represent the agent's actual position.
-		tag, err := tx.Exec(ctx, `
-		WITH winning AS (
-			SELECT outcome_embedding
-			FROM decisions
-			WHERE id = $1 AND org_id = $2 AND valid_to IS NULL
-		),
-		candidates AS (
-			SELECT
-				sc.id,
-				sc.decision_a_id,
-				sc.decision_b_id,
-				CASE
-					WHEN da.outcome_embedding IS NOT NULL AND w.outcome_embedding IS NOT NULL
-					THEN 1.0 - (da.outcome_embedding <=> w.outcome_embedding)
-					ELSE 0.0
-				END AS sim_a,
-				CASE
-					WHEN db.outcome_embedding IS NOT NULL AND w.outcome_embedding IS NOT NULL
-					THEN 1.0 - (db.outcome_embedding <=> w.outcome_embedding)
-					ELSE 0.0
-				END AS sim_b
-			FROM scored_conflicts sc
-			JOIN decisions da ON da.id = sc.decision_a_id AND da.org_id = $2 AND da.valid_to IS NULL
-			JOIN decisions db ON db.id = sc.decision_b_id AND db.org_id = $2 AND db.valid_to IS NULL
-			CROSS JOIN winning w
-			WHERE sc.group_id = $3
-			  AND sc.org_id = $2
-			  AND sc.id != $4
-			  AND sc.status = 'open'
-		)
-		UPDATE scored_conflicts sc
+		// Cosine similarity is undefined for zero vectors. PostgreSQL sorts
+		// NaN above every number, so a simple threshold would let it win.
+		tag, err := tx.Exec(ctx, cascadeCandidatesSQL+`UPDATE scored_conflicts sc
 		SET status = 'resolved',
 		    resolved_by = 'cascade',
 		    resolved_at = now(),
-		    resolution_note = $5,
+		    resolution_note = $6,
 		    winning_decision_id = CASE
 		        WHEN c.sim_a >= c.sim_b THEN c.decision_a_id
 		        ELSE c.decision_b_id
 		    END
 		FROM candidates c
 		WHERE sc.id = c.id
-		  AND (c.sim_a >= $6 OR c.sim_b >= $6)
-		  AND ABS(c.sim_a - c.sim_b) >= 0.10`,
-			winningDecisionID, orgID, groupID, triggerID, note, threshold,
+		  AND sc.org_id = $2 AND sc.group_id = $3 AND sc.status = 'open'
+		  AND sc.decision_a_id = c.decision_a_id AND sc.decision_b_id = c.decision_b_id
+		  AND sc.reopens_resolution_id IS NULL AND sc.severity IS NOT DISTINCT FROM c.severity
+		  AND sc.scoring_method = c.scoring_method`,
+			winningDecisionID, orgID, groupID, triggerID, threshold, note,
 		)
 		if err != nil {
 			return fmt.Errorf("storage: cascade resolve by outcome: %w", err)
@@ -855,8 +519,8 @@ type PriorResolutionMatch struct {
 
 // FindReopenedResolution checks whether a new conflict pair contradicts the
 // winning side of a prior resolved conflict. It searches for resolved conflicts
-// in the same org with a winning_decision_id whose outcome_embedding is similar
-// to one side of the new pair (above threshold), while the other side diverges.
+// in the same org and project where both sides match the new pair and
+// the prior winning decision is still active.
 //
 // This detects the pattern: "Resolution R said approach A wins over approach B.
 // Now a new decision re-introduces approach B (or something very like it),
@@ -879,16 +543,18 @@ func (db *DB) FindReopenedResolution(
 	// orientations: (winner~A AND loser~B) or (winner~B AND loser~A). The best
 	// pair must have both similarities above the threshold.
 	row := db.pool.QueryRow(ctx, `
-		WITH target_projects AS (
-			SELECT DISTINCT project
+		WITH target AS (
+			SELECT project
 			FROM decisions
-			WHERE id IN ($4, $5) AND org_id = $1 AND project IS NOT NULL
+			WHERE id IN ($4, $5) AND org_id = $1 AND valid_to IS NULL
+			GROUP BY project
+			HAVING count(*) = 2
 		),
 		prior AS (
 			SELECT
 				sc.id,
 				CASE WHEN sc.winning_decision_id = sc.decision_a_id THEN sc.outcome_a ELSE sc.outcome_b END AS winning_outcome,
-				CASE WHEN sc.winning_decision_id = sc.decision_a_id THEN sc.agent_a  ELSE sc.agent_b  END AS winning_agent,
+				wd.agent_id AS winning_agent,
 				sc.explanation,
 				sc.resolution_note,
 				1.0 - (wd.outcome_embedding <=> $2::vector) AS win_sim_a,
@@ -905,14 +571,16 @@ func (db *DB) FindReopenedResolution(
 			  AND sc.status = 'resolved'
 			  AND sc.winning_decision_id IS NOT NULL
 			  AND sc.resolved_at >= now() - interval '90 days'
-			  AND wd.outcome_embedding IS NOT NULL
-			  AND ld.outcome_embedding IS NOT NULL
+			  AND wd.valid_to IS NULL
+			  AND vector_norm($2::vector) > 0 AND vector_norm($3::vector) > 0
+			  AND vector_norm(wd.outcome_embedding) > 0
+			  AND vector_norm(ld.outcome_embedding) > 0
 			  AND sc.decision_a_id != $4 AND sc.decision_b_id != $4
 			  AND sc.decision_a_id != $5 AND sc.decision_b_id != $5
-			  AND (
-				  NOT EXISTS (SELECT 1 FROM target_projects)
-				  OR sc.project_a IN (SELECT project FROM target_projects)
-				  OR sc.project_b IN (SELECT project FROM target_projects)
+			  AND EXISTS (
+				  SELECT 1 FROM target t
+				  WHERE wd.project IS NOT DISTINCT FROM t.project
+				    AND ld.project IS NOT DISTINCT FROM t.project
 			  )
 			ORDER BY sc.resolved_at DESC
 			LIMIT 200

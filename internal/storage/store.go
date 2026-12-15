@@ -93,7 +93,9 @@ type Store interface {
 	GetConflict(ctx context.Context, id, orgID uuid.UUID) (*model.DecisionConflict, error)
 	GetConflictCount(ctx context.Context, decisionID, orgID uuid.UUID) (int, error)
 	GetConflictCountsBatch(ctx context.Context, ids []uuid.UUID, orgID uuid.UUID) (map[uuid.UUID]int, error)
-	GetResolvedConflictsByType(ctx context.Context, orgID uuid.UUID, decisionType string, limit int) ([]model.ConflictResolution, error)
+	GetConflictSignalsBatchScoped(ctx context.Context, ids []uuid.UUID, orgID uuid.UUID, granted map[string]bool) (map[uuid.UUID]ConflictSignals, error)
+	ListCheckResolutions(ctx context.Context, orgID uuid.UUID, scope ResolutionScope, limit int) ([]model.ConflictResolution, error)
+	GetResolvedConflictsByType(ctx context.Context, orgID uuid.UUID, decisionType, project string, limit int) ([]model.ConflictResolution, error)
 	UpdateConflictStatusWithAudit(ctx context.Context, id, orgID uuid.UUID, status, resolvedBy string, resolutionNote *string, winningDecisionID *uuid.UUID, resolutionLabel *string, audit MutationAuditEntry) (oldStatus string, err error)
 	UpdateConflictResolutionNoteWithAudit(ctx context.Context, id, orgID uuid.UUID, resolutionNote *string, amendedBy string, audit MutationAuditEntry) error
 	ResolveConflictGroup(ctx context.Context, groupID, orgID uuid.UUID, status, resolvedBy string, resolutionNote *string, winningAgent *string, resolutionLabel *string, audit MutationAuditEntry) (int, error)
@@ -155,7 +157,7 @@ type Store interface {
 	// DistinctProjects returns all distinct project names used in active
 	// decisions within the org. Used to surface "did you mean" suggestions
 	// when an unknown project name is rejected.
-	DistinctProjects(ctx context.Context, orgID uuid.UUID) ([]string, error)
+	DistinctProjects(ctx context.Context, orgID uuid.UUID, granted map[string]bool) ([]string, error)
 
 	// ---- Supersedes Suggestions ----
 
@@ -173,6 +175,10 @@ type Store interface {
 	// where superseding_id is in supersedingIDs. Ordered by superseding_id,
 	// recorded_at DESC. Returns nil for an empty input set.
 	ListSupersedesSuggestionsForDecisions(ctx context.Context, orgID uuid.UUID, supersedingIDs []uuid.UUID) ([]model.SupersedesSuggestion, error)
+
+	// ListSupersedesSuggestionsForCheck also includes incoming links, so a
+	// check matching only the predecessor can withhold citation advice.
+	ListSupersedesSuggestionsForCheck(ctx context.Context, orgID uuid.UUID, ids []uuid.UUID) ([]model.SupersedesSuggestion, error)
 
 	// DeleteOldSupersedesSuggestions removes 'suggested' rows older than
 	// before. Confirmed rows ('supersedes', 'reconciles') are not touched.

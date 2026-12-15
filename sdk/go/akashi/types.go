@@ -1,6 +1,7 @@
 package akashi
 
 import (
+	"encoding/json"
 	"time"
 
 	"github.com/google/uuid"
@@ -202,6 +203,7 @@ type TraceRequest struct {
 	TraceID         *string            `json:"trace_id,omitempty"` // OTEL trace ID correlation
 	Alternatives    []TraceAlternative `json:"alternatives,omitempty"`
 	Evidence        []TraceEvidence    `json:"evidence,omitempty"`
+	Bindings        []TraceBinding     `json:"bindings,omitempty"`
 	Metadata        map[string]any     `json:"metadata,omitempty"`
 	Context         map[string]any     `json:"context,omitempty"`
 
@@ -209,6 +211,12 @@ type TraceRequest struct {
 	// If empty, a random UUID is generated automatically. Sent as the
 	// X-Idempotency-Key header.
 	IdempotencyKey string `json:"-"`
+}
+
+// TraceBinding declares a parameter value for exact conflict detection.
+type TraceBinding struct {
+	Parameter string `json:"parameter"`
+	Value     string `json:"value"`
 }
 
 // TraceAlternative is an alternative in a trace request.
@@ -293,6 +301,7 @@ type CheckResponse struct {
 	HasPrecedent          bool                   `json:"has_precedent"`
 	Decisions             []Decision             `json:"decisions"`
 	Conflicts             []DecisionConflict     `json:"conflicts,omitempty"`
+	PartialMatch          bool                   `json:"partial_match,omitempty"`
 	ConflictsUnavailable  bool                   `json:"conflicts_unavailable,omitempty"`
 	PriorResolutions      []ConflictResolution   `json:"prior_resolutions,omitempty"`
 	SupersedesSuggestions []SupersedesSuggestion `json:"supersedes_suggestions,omitempty"`
@@ -753,6 +762,7 @@ type AdjudicateConflictRequest struct {
 	DecisionType      string      `json:"decision_type,omitempty"`
 	WinningDecisionID *uuid.UUID  `json:"winning_decision_id,omitempty"`
 	Supersedes        []uuid.UUID `json:"supersedes,omitempty"`
+	Cascade           *bool       `json:"cascade,omitempty"` // Set false to apply the winner only to this conflict.
 }
 
 // ConflictStatusUpdate is the input for Client.PatchConflict.
@@ -761,6 +771,7 @@ type ConflictStatusUpdate struct {
 	ResolutionNote     string     `json:"resolution_note,omitempty"`
 	WinningDecisionID  *uuid.UUID `json:"winning_decision_id,omitempty"`
 	FalsePositiveLabel string     `json:"false_positive_label,omitempty"`
+	Cascade            *bool      `json:"cascade,omitempty"` // Set false to apply the winner only to this conflict.
 }
 
 // ConflictResolutionNoteUpdate is the input for Client.AmendConflictResolutionNote.
@@ -955,7 +966,8 @@ type OrgSettingsData struct {
 	ConflictResolution *ConflictResolutionPolicy `json:"conflict_resolution,omitempty"`
 }
 
-// RetentionPolicy is the output of Client.GetRetention.
+// RetentionPolicy is returned by GetRetention and SetRetention.
+// RetentionDays is zero for indefinite retention. LastRun is nil before the first run.
 type RetentionPolicy struct {
 	RetentionDays         int             `json:"retention_days"`
 	RetentionExcludeTypes []string        `json:"retention_exclude_types"`
@@ -970,8 +982,8 @@ type RetentionHold struct {
 	ID            uuid.UUID  `json:"id"`
 	OrgID         uuid.UUID  `json:"org_id"`
 	Reason        string     `json:"reason"`
-	HoldFrom      time.Time  `json:"hold_from"`
-	HoldTo        time.Time  `json:"hold_to"`
+	HoldFrom      time.Time  `json:"from"`
+	HoldTo        time.Time  `json:"to"`
 	DecisionTypes []string   `json:"decision_types,omitempty"`
 	AgentIDs      []string   `json:"agent_ids,omitempty"`
 	CreatedBy     string     `json:"created_by"`
@@ -999,14 +1011,31 @@ type PurgeCounts struct {
 	Alternatives int `json:"alternatives"`
 	Evidence     int `json:"evidence"`
 	Claims       int `json:"claims"`
+	Assessments  int `json:"assessments"`
 	Events       int `json:"events"`
 }
 
-// PurgeResponse is the output of Client.PurgeDecisions.
+// PurgeResponse is the output of Client.PurgeDecisions. DryRun selects
+// WouldDelete for previews or Deleted for real purges. The other field is zero.
 type PurgeResponse struct {
 	DryRun      bool        `json:"dry_run"`
 	WouldDelete PurgeCounts `json:"would_delete"`
 	Deleted     PurgeCounts `json:"deleted"`
+}
+
+// MarshalJSON keeps the value fields source-compatible while emitting only
+// the active counts, including when every count is zero.
+func (p PurgeResponse) MarshalJSON() ([]byte, error) {
+	if p.DryRun {
+		return json.Marshal(struct {
+			DryRun      bool        `json:"dry_run"`
+			WouldDelete PurgeCounts `json:"would_delete"`
+		}{true, p.WouldDelete})
+	}
+	return json.Marshal(struct {
+		DryRun  bool        `json:"dry_run"`
+		Deleted PurgeCounts `json:"deleted"`
+	}{false, p.Deleted})
 }
 
 // CreateHoldRequest is the input for Client.CreateHold.
@@ -1332,11 +1361,20 @@ type ListConflictLabelsResponse struct {
 	Counts ConflictLabelCounts `json:"counts"`
 }
 
-// ScorerEvalResponse is the output of Client.ScorerEval.
-type ScorerEvalResponse struct {
+// ScorerMetrics describes measured precision for one scoring method.
+type ScorerMetrics struct {
 	Precision      float64 `json:"precision"`
 	TruePositives  int     `json:"true_positives"`
 	FalsePositives int     `json:"false_positives"`
 	TotalLabeled   int     `json:"total_labeled"`
-	Message        string  `json:"message,omitempty"`
+}
+
+// ScorerEvalResponse is the output of Client.ScorerEval.
+type ScorerEvalResponse struct {
+	Precision       float64                  `json:"precision"`
+	TruePositives   int                      `json:"true_positives"`
+	FalsePositives  int                      `json:"false_positives"`
+	TotalLabeled    int                      `json:"total_labeled"`
+	ByScoringMethod map[string]ScorerMetrics `json:"by_scoring_method,omitempty"`
+	Message         string                   `json:"message,omitempty"`
 }

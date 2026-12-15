@@ -21,10 +21,7 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
-from pathlib import Path
-
-
-ROOT = Path(__file__).resolve().parent.parent
+from uuid import UUID
 
 
 def qdrant_rest_base(raw_url: str) -> str:
@@ -138,8 +135,9 @@ ON CONFLICT (decision_id, operation) DO UPDATE
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--repair", action="store_true", help="enqueue missing Postgres decisions into search_outbox")
-    parser.add_argument("--org-id", default=None, help="limit reconciliation to one organization UUID")
+    parser.add_argument("--org-id", type=UUID, help="limit reconciliation to one organization UUID")
     args = parser.parse_args()
+    org_id = str(args.org_id) if args.org_id else None
 
     database_url = os.environ.get("DATABASE_URL", "")
     qdrant_url = os.environ.get("QDRANT_URL", "")
@@ -155,8 +153,8 @@ def main() -> int:
 
     base_url = qdrant_rest_base(qdrant_url)
 
-    pg_map = pg_current_decisions(database_url, args.org_id)
-    qdrant_ids = qdrant_scroll_ids(base_url, collection, api_key, args.org_id)
+    pg_map = pg_current_decisions(database_url, org_id)
+    qdrant_ids = qdrant_scroll_ids(base_url, collection, api_key, org_id)
 
     pg_ids = set(pg_map.keys())
     missing_in_qdrant = sorted(pg_ids - qdrant_ids)
@@ -169,7 +167,7 @@ def main() -> int:
                 "qdrant_count": len(qdrant_ids),
                 "missing_in_qdrant": len(missing_in_qdrant),
                 "extra_in_qdrant": len(extra_in_qdrant),
-                "org_scope": args.org_id,
+                "org_scope": org_id,
             },
             indent=2,
         )

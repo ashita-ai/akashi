@@ -2,7 +2,7 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ include "akashi.fullname" . }}-ollama
+  name: {{ include "akashi.ollamaName" . }}
   labels:
     {{- include "akashi.labels" . | nindent 4 }}
     app.kubernetes.io/component: ollama
@@ -55,13 +55,13 @@ spec:
       volumes:
         - name: ollama-data
           persistentVolumeClaim:
-            claimName: {{ include "akashi.fullname" . }}-ollama
+            claimName: {{ include "akashi.ollamaName" . }}
       {{- end }}
 ---
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ include "akashi.fullname" . }}-ollama
+  name: {{ include "akashi.ollamaName" . }}
   labels:
     {{- include "akashi.labels" . | nindent 4 }}
     app.kubernetes.io/component: ollama
@@ -80,7 +80,7 @@ spec:
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
-  name: {{ include "akashi.fullname" . }}-ollama
+  name: {{ include "akashi.ollamaName" . }}
   labels:
     {{- include "akashi.labels" . | nindent 4 }}
     app.kubernetes.io/component: ollama

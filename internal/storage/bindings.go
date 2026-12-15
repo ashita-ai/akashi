@@ -24,6 +24,7 @@ func (db *DB) CreateBindingsBatch(ctx context.Context, bindings []model.Binding)
 	}
 	columns := []string{"id", "decision_id", "org_id", "parameter", "parameter_key", "value", "value_key", "provenance", "created_at"}
 	rows := make([][]any, len(bindings))
+	ids, orgs := make([]uuid.UUID, len(bindings)), make([]uuid.UUID, len(bindings))
 	now := time.Now().UTC()
 	for i, b := range bindings {
 		if b.ParameterKey == "" || b.ValueKey == "" {
@@ -37,12 +38,22 @@ func (db *DB) CreateBindingsBatch(ctx context.Context, bindings []model.Binding)
 		if prov == "" {
 			prov = model.BindingProvenanceDeclared
 		}
+		ids[i], orgs[i] = b.DecisionID, b.OrgID
 		rows[i] = []any{id, b.DecisionID, b.OrgID, b.Parameter, b.ParameterKey, b.Value, b.ValueKey, prov, now}
 	}
-	if _, err := db.pool.CopyFrom(ctx, pgx.Identifier{"decision_bindings"}, columns, pgx.CopyFromRows(rows)); err != nil {
-		return fmt.Errorf("storage: copy decision bindings: %w", err)
-	}
-	return nil
+	return db.WithTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		current, err := scoringTargetsCurrent(ctx, tx, ids, orgs)
+		if err != nil {
+			return err
+		}
+		if !current {
+			return ErrNotFound
+		}
+		if _, err := tx.CopyFrom(ctx, pgx.Identifier{"decision_bindings"}, columns, pgx.CopyFromRows(rows)); err != nil {
+			return fmt.Errorf("storage: copy decision bindings: %w", err)
+		}
+		return nil
+	})
 }
 
 // ConflictingBinding is one prior decision that bound the same parameter to a
@@ -93,29 +104,35 @@ func (db *DB) FindConflictingBindings(
 	valueKeys := make([]string, len(bindings))
 	for i, b := range bindings {
 		paramKeys[i] = b.ParameterKey
-		valueKeys[i] = b.ValueKey
+		valueKeys[i] = b.ComparisonValueKey()
 	}
 
-	// unnest pairs each parameter with the value THIS decision binds it to, so
-	// one query covers every binding without building a variable-length OR.
+	// Bound the number of prior decisions, keeping all matching parameters
+	// from each (at most MaxBindingsPerDecision). Truncating individual rows
+	// can discard the declared binding that determines the scoring method.
 	rows, err := db.pool.Query(ctx,
 		`WITH mine AS (
-		     SELECT unnest($3::text[]) AS parameter_key,
-		            unnest($4::text[]) AS value_key
+		     SELECT * FROM unnest($3::text[], $4::text[]) AS p(parameter_key, value_key)
+		 ), matched AS (
+		     SELECT d.id, d.created_at
+		     FROM decisions src
+		     JOIN decision_bindings b ON b.org_id=src.org_id AND b.decision_id<>src.id
+		     JOIN mine ON mine.parameter_key=b.parameter_key AND mine.value_key<>`+BindingComparisonKeySQL+`
+		     JOIN decisions d ON d.id=b.decision_id AND d.org_id=b.org_id
+		     WHERE src.id=$1 AND src.org_id=$2 AND src.valid_to IS NULL AND d.valid_to IS NULL
+		       AND d.project IS NOT DISTINCT FROM src.project
+		       AND NOT EXISTS (SELECT 1 FROM decision_erasures e
+		           WHERE e.org_id=src.org_id AND e.decision_id IN (src.id,d.id))
+		     GROUP BY d.id,d.created_at
+		     ORDER BY d.created_at DESC,d.id
+		     LIMIT 100
 		 )
 		 SELECT b.parameter, mine.value_key, b.decision_id, b.value, b.provenance, d.agent_id, d.project, d.decision_type, d.outcome
-		 FROM decision_bindings b
-		 JOIN mine ON mine.parameter_key = b.parameter_key
-		 JOIN decisions d ON d.id = b.decision_id AND d.org_id = b.org_id
-		 WHERE b.org_id = $2
-		   AND b.decision_id <> $1
-		   AND b.value_key <> mine.value_key
-		   AND d.valid_to IS NULL
-		   AND d.project IS NOT DISTINCT FROM (
-		       SELECT project FROM decisions WHERE id = $1 AND org_id = $2
-		   )
-		 ORDER BY d.created_at DESC
-		 LIMIT 100`,
+		 FROM matched m
+		 JOIN decisions d ON d.id=m.id AND d.org_id=$2
+		 JOIN decision_bindings b ON b.decision_id=m.id AND b.org_id=$2
+		 JOIN mine ON mine.parameter_key=b.parameter_key AND mine.value_key<>`+BindingComparisonKeySQL+`
+		 ORDER BY m.created_at DESC,m.id,b.parameter_key`,
 		decisionID, orgID, paramKeys, valueKeys)
 	if err != nil {
 		return nil, fmt.Errorf("storage: find conflicting bindings: %w", err)

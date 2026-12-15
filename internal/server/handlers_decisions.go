@@ -35,11 +35,11 @@ func (h *Handlers) HandleTrace(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, model.ErrCodeInvalidInput, err.Error())
 		return
 	}
-	if req.Decision.DecisionType == "" {
+	if strings.TrimSpace(req.Decision.DecisionType) == "" {
 		writeError(w, r, http.StatusBadRequest, model.ErrCodeInvalidInput, "decision.decision_type is required")
 		return
 	}
-	if req.Decision.Outcome == "" {
+	if strings.TrimSpace(req.Decision.Outcome) == "" {
 		writeError(w, r, http.StatusBadRequest, model.ErrCodeInvalidInput, "decision.outcome is required")
 		return
 	}
@@ -331,7 +331,11 @@ func (h *Handlers) buildTraceAgentContext(
 			return hasProjects
 		},
 		func() []string {
-			projects, err := h.db.DistinctProjects(r.Context(), orgID)
+			granted, err := authz.LoadGrantedSet(r.Context(), h.db, claims, nil)
+			if err != nil {
+				return nil
+			}
+			projects, err := h.db.DistinctProjects(r.Context(), orgID, granted)
 			if err != nil {
 				h.logger.Warn("distinct projects lookup failed (suggestions suppressed)", "error", err)
 				return nil
@@ -388,9 +392,17 @@ func (h *Handlers) HandleGetDecision(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// As with the single decision access check, use current grants for peers.
+	granted, err := authz.LoadGrantedSet(r.Context(), h.db, claims, nil)
+	if err != nil {
+		h.writeInternalError(w, r, "authorization check failed", err)
+		return
+	}
+
 	// Populate enrichment data concurrently — these are independent read-only queries.
 	var (
 		agreementCount, conflictCount int
+		scopedFate                    model.ConflictFate
 		consensusErr                  error
 		signals                       model.OutcomeSignals
 		signalsErr                    error
@@ -401,7 +413,13 @@ func (h *Handlers) HandleGetDecision(w http.ResponseWriter, r *http.Request) {
 	wg.Add(3)
 	go func() {
 		defer wg.Done()
-		agreementCount, conflictCount, consensusErr = h.decisionSvc.ConsensusScores(r.Context(), d.ID, orgID)
+		if granted != nil {
+			rows := []model.Decision{d}
+			consensusErr = h.decisionSvc.EnrichScopedConsensus(r.Context(), orgID, rows, granted)
+			agreementCount, conflictCount, scopedFate = rows[0].AgreementCount, rows[0].ConflictCount, rows[0].ConflictFate
+			return
+		}
+		agreementCount, conflictCount, consensusErr = h.decisionSvc.ConsensusScores(r.Context(), d, orgID)
 	}()
 	go func() {
 		defer wg.Done()
@@ -421,13 +439,34 @@ func (h *Handlers) HandleGetDecision(w http.ResponseWriter, r *http.Request) {
 	if signalsErr == nil {
 		d.SupersessionVelocityHours = signals.SupersessionVelocityHours
 		d.PrecedentCitationCount = signals.PrecedentCitationCount
-		d.ConflictFate = signals.ConflictFate
+		if granted == nil {
+			d.ConflictFate = signals.ConflictFate
+		}
+	}
+	if granted != nil && consensusErr == nil {
+		d.ConflictFate = scopedFate
 	}
 	if summaryErr == nil {
 		d.AssessmentSummary = &summary
 	}
 
 	writeJSON(w, r, http.StatusOK, d)
+}
+
+// Scope before LIMIT, OFFSET and COUNT. Post-filtering alone lets an
+// invisible result occupy a slot and can count rows on inaccessible pages.
+func (h *Handlers) scopeDecisionPage(w http.ResponseWriter, r *http.Request, filters *model.QueryFilters, limit, offset int) bool {
+	granted, err := authz.LoadGrantedSet(r.Context(), h.db, ClaimsFromContext(r.Context()), h.grantCache)
+	if err != nil {
+		h.writeInternalError(w, r, "authorization check failed", err)
+		return false
+	}
+	if !authz.ScopeAgents(filters, granted) {
+		zero := 0
+		writeListJSON(w, r, []any{}, &zero, false, limit, offset)
+		return false
+	}
+	return true
 }
 
 // HandleQuery handles POST /v1/query.
@@ -452,6 +491,9 @@ func (h *Handlers) HandleQuery(w http.ResponseWriter, r *http.Request) {
 		req.Offset = maxQueryOffset
 	}
 
+	if !h.scopeDecisionPage(w, r, &req.Filters, req.Limit, req.Offset) {
+		return
+	}
 	decisions, total, err := h.decisionSvc.Query(r.Context(), orgID, req)
 	if err != nil {
 		h.writeInternalError(w, r, "query failed", err)
@@ -487,6 +529,15 @@ func (h *Handlers) HandleTemporalQuery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	granted, err := authz.LoadGrantedSet(r.Context(), h.db, claims, h.grantCache)
+	if err != nil {
+		h.writeInternalError(w, r, "authorization check failed", err)
+		return
+	}
+	if !authz.ScopeAgents(&req.Filters, granted) {
+		writeJSON(w, r, http.StatusOK, model.TemporalQueryResponse{AsOf: req.AsOf, Decisions: []model.Decision{}})
+		return
+	}
 	decisions, err := h.decisionSvc.QueryTemporal(r.Context(), orgID, req)
 	if err != nil {
 		h.writeInternalError(w, r, "temporal query failed", err)
@@ -576,7 +627,12 @@ func (h *Handlers) HandleSearch(w http.ResponseWriter, r *http.Request) {
 		searchBackend = "text"
 	}
 
-	results, err := h.decisionSvc.Search(r.Context(), orgID, req.Query, req.Semantic, req.Filters, req.Limit)
+	granted, err := authz.LoadGrantedSet(r.Context(), h.db, claims, h.grantCache)
+	if err != nil {
+		h.writeInternalError(w, r, "authorization check failed", err)
+		return
+	}
+	results, err := h.decisionSvc.SearchScoped(r.Context(), orgID, req.Query, req.Semantic, req.Filters, req.Limit, granted)
 	if err != nil {
 		h.writeInternalError(w, r, "search failed", err)
 		return
@@ -615,20 +671,14 @@ func (h *Handlers) HandleCheck(w http.ResponseWriter, r *http.Request) {
 		h.hookChecks.Record(claims.AgentID)
 	}
 
-	// Preload the RBAC grant set concurrently with the check queries.
-	// For admin+ callers this returns nil immediately (no DB call).
-	// For agents, this overlaps the grant DB lookup with the search/conflict queries.
-	var granted map[string]bool
-	var grantErr error
-	var grantWg sync.WaitGroup
-	grantWg.Add(1)
-	defer grantWg.Wait()
-	go func() {
-		defer grantWg.Done()
-		granted, grantErr = authz.LoadGrantedSet(r.Context(), h.db, claims, h.grantCache)
-	}()
+	granted, err := authz.LoadGrantedSet(r.Context(), h.db, claims, h.grantCache)
+	if err != nil {
+		h.writeInternalError(w, r, "authorization check failed", err)
+		return
+	}
 
 	resp, err := h.decisionSvc.Check(r.Context(), orgID, decisions.CheckInput{
+		Granted:      granted,
 		DecisionType: req.DecisionType,
 		Query:        req.Query,
 		AgentID:      req.AgentID,
@@ -640,47 +690,13 @@ func (h *Handlers) HandleCheck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	grantWg.Wait()
-	if grantErr != nil {
-		h.writeInternalError(w, r, "authorization check failed", grantErr)
-		return
-	}
+	authz.FilterCheckResponse(r.Context(), h.db, orgID, &resp, granted)
 
-	// Apply RBAC filtering with the preloaded grant set across decisions,
-	// conflicts, prior resolutions, and supersedes suggestions.
-	if granted != nil {
-		var extraAgents map[uuid.UUID]string
-		if len(resp.SupersedesSuggestions) > 0 {
-			known := make(map[uuid.UUID]struct{}, len(resp.Decisions))
-			for _, d := range resp.Decisions {
-				known[d.ID] = struct{}{}
-			}
-			var missingIDs []uuid.UUID
-			seenMissing := make(map[uuid.UUID]struct{})
-			for _, sug := range resp.SupersedesSuggestions {
-				for _, id := range []uuid.UUID{sug.SupersedingID, sug.SupersededID} {
-					if _, ok := known[id]; !ok {
-						if _, dup := seenMissing[id]; !dup {
-							seenMissing[id] = struct{}{}
-							missingIDs = append(missingIDs, id)
-						}
-					}
-				}
-			}
-			if len(missingIDs) > 0 {
-				if byID, fetchErr := h.db.GetDecisionsByIDs(r.Context(), orgID, missingIDs); fetchErr == nil {
-					extraAgents = make(map[uuid.UUID]string, len(byID))
-					for id, d := range byID {
-						extraAgents[id] = d.AgentID
-					}
-				}
-			}
-		}
-		filterCheckResponseByGrants(&resp, granted, extraAgents)
+	// Semantic search may already have populated organization-wide scores.
+	// Replace them for restricted readers even in the full response.
+	if req.Format == "concise" || granted != nil {
+		h.decisionSvc.EnrichCheck(r.Context(), orgID, &resp, granted)
 	}
-	resp.HasPrecedent = len(resp.Decisions) > 0
-
-	// Concise format: compact the response using the same logic as the MCP layer.
 	if req.Format == "concise" {
 		canSuggestPrecedent := claims != nil && model.RoleAtLeast(claims.Role, model.RoleAgent)
 		writeJSON(w, r, http.StatusOK, compact.CheckResult(resp, canSuggestPrecedent))
@@ -705,6 +721,9 @@ func (h *Handlers) HandleDecisionsRecent(w http.ResponseWriter, r *http.Request)
 		filters.DecisionType = &dt
 	}
 
+	if !h.scopeDecisionPage(w, r, &filters, limit, offset) {
+		return
+	}
 	decisions, total, err := h.decisionSvc.Recent(r.Context(), orgID, filters, limit, offset)
 	if err != nil {
 		h.writeInternalError(w, r, "query failed", err)
@@ -973,7 +992,7 @@ func (h *Handlers) HandleDecisionTimeline(w http.ResponseWriter, r *http.Request
 	}()
 	go func() {
 		defer wg.Done()
-		projects, projErr = h.db.DistinctProjects(r.Context(), orgID)
+		projects, projErr = h.db.DistinctProjects(r.Context(), orgID, granted)
 	}()
 	wg.Wait()
 
@@ -1001,30 +1020,14 @@ func (h *Handlers) HandleDecisionTimeline(w http.ResponseWriter, r *http.Request
 func (h *Handlers) HandleDecisionFacets(w http.ResponseWriter, r *http.Request) {
 	orgID := OrgIDFromContext(r.Context())
 
-	var (
-		types    []string
-		projects []string
-		typeErr  error
-		projErr  error
-		wg       sync.WaitGroup
-	)
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		types, typeErr = h.db.DistinctDecisionTypes(r.Context(), orgID)
-	}()
-	go func() {
-		defer wg.Done()
-		projects, projErr = h.db.DistinctProjects(r.Context(), orgID)
-	}()
-	wg.Wait()
-
-	if typeErr != nil {
-		h.writeInternalError(w, r, "failed to list decision types", typeErr)
+	granted, err := authz.LoadGrantedSet(r.Context(), h.db, ClaimsFromContext(r.Context()), nil)
+	if err != nil {
+		h.writeInternalError(w, r, "authorization check failed", err)
 		return
 	}
-	if projErr != nil {
-		h.writeInternalError(w, r, "failed to list projects", projErr)
+	types, projects, err := h.db.DecisionFacets(r.Context(), orgID, granted)
+	if err != nil {
+		h.writeInternalError(w, r, "failed to list decision facets", err)
 		return
 	}
 
@@ -1087,60 +1090,6 @@ func (h *Handlers) HandleGetDecisionLineage(w http.ResponseWriter, r *http.Reque
 	}
 
 	writeJSON(w, r, http.StatusOK, lineage)
-}
-
-// filterCheckResponseByGrants filters all agent-scoped slices on a CheckResponse
-// against the caller's preloaded grant set. extraDecisionAgents optionally maps
-// decision IDs not present in resp.Decisions (e.g. SupersededIDs) to their
-// owning agent_id; suggestions referencing decisions whose owner is unknown or
-// ungranted are dropped (fail-closed).
-func filterCheckResponseByGrants(resp *model.CheckResponse, granted map[string]bool, extraDecisionAgents map[uuid.UUID]string) {
-	if granted == nil {
-		return
-	}
-
-	allowedDecisionIDs := make(map[uuid.UUID]bool, len(resp.Decisions))
-	filtered := make([]model.Decision, 0, len(resp.Decisions))
-	for _, d := range resp.Decisions {
-		if granted[d.AgentID] {
-			filtered = append(filtered, d)
-			allowedDecisionIDs[d.ID] = true
-		}
-	}
-	resp.Decisions = filtered
-
-	filteredConflicts := make([]model.DecisionConflict, 0, len(resp.Conflicts))
-	for _, c := range resp.Conflicts {
-		if granted[c.AgentA] && granted[c.AgentB] {
-			filteredConflicts = append(filteredConflicts, c)
-		}
-	}
-	resp.Conflicts = filteredConflicts
-
-	if len(resp.PriorResolutions) > 0 {
-		filteredResolutions := make([]model.ConflictResolution, 0, len(resp.PriorResolutions))
-		for _, pr := range resp.PriorResolutions {
-			if granted[pr.WinningAgent] && granted[pr.LosingAgent] {
-				filteredResolutions = append(filteredResolutions, pr)
-			}
-		}
-		resp.PriorResolutions = filteredResolutions
-	}
-
-	if len(resp.SupersedesSuggestions) > 0 {
-		for id, agentID := range extraDecisionAgents {
-			if granted[agentID] {
-				allowedDecisionIDs[id] = true
-			}
-		}
-		filteredSuggestions := make([]model.SupersedesSuggestion, 0, len(resp.SupersedesSuggestions))
-		for _, sug := range resp.SupersedesSuggestions {
-			if allowedDecisionIDs[sug.SupersedingID] && allowedDecisionIDs[sug.SupersededID] {
-				filteredSuggestions = append(filteredSuggestions, sug)
-			}
-		}
-		resp.SupersedesSuggestions = filteredSuggestions
-	}
 }
 
 // filterTimelineBucketsByAccess strips decisions and agent counts belonging to

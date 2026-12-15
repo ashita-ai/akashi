@@ -1,9 +1,9 @@
 # Akashi: Complete local stack — TimescaleDB + Qdrant + Ollama + Akashi.
 #
 # Requires nothing but Docker. No API keys, no external services.
-# Two Ollama models are downloaded on first launch:
+# Default Ollama models downloaded on first launch:
 #   - mxbai-embed-large (~670MB): embeddings for semantic search and conflict detection
-#   - qwen3.5:9b (~6.6GB): LLM conflict validation (reduces false positives ~93%)
+#   - qwen3.5:9b (~6.6GB): LLM conflict validation
 #
 # Usage:
 #   docker compose -f docker-compose.complete.yml up -d
@@ -18,17 +18,24 @@
 #
 # Open http://localhost:8080 for the audit dashboard (or http://localhost:$AKASHI_PORT if overridden).
 
+# Keep the initial downloads in sync with the models Akashi requests.
+x-ollama-models: &ollama-models
+  OLLAMA_MODEL: ${OLLAMA_MODEL:-mxbai-embed-large}
+  AKASHI_CONFLICT_LLM_MODEL: ${AKASHI_CONFLICT_LLM_MODEL:-qwen3.5:9b}
+
 services:
 
   # Generate persistent Ed25519 JWT signing keys into ./data on first launch.
-  # Skipped on subsequent launches if keys already exist.
+  # The bind mount hides /data/wal from the image. Create it for the unprivileged
+  # server user on each launch, including when the keys already exist.
   keygen:
     image: alpine:3.21
     command: >
       sh -c "
-        apk add --no-cache --quiet openssl &&
-        mkdir -p /data &&
+        mkdir -p /data/wal &&
+        chown 10001:10001 /data/wal &&
         if [ ! -f /data/jwt_private.pem ]; then
+          apk add --no-cache --quiet openssl &&
           openssl genpkey -algorithm ed25519 -out /data/jwt_private.pem 2>/dev/null &&
           openssl pkey -in /data/jwt_private.pem -pubout -out /data/jwt_public.pem 2>/dev/null &&
           chown 10001:10001 /data/jwt_private.pem /data/jwt_public.pem &&
@@ -75,7 +82,9 @@ services:
       start_period: 10s
 
   qdrant:
-    image: qdrant/qdrant:v1.13.6
+    # Preserve the previous pin for existing volumes. New deployments
+    # can opt into the version exercised by the integration journey.
+    image: ${QDRANT_IMAGE:-qdrant/qdrant:v1.13.6}
     restart: unless-stopped
     # Loopback only — see the note on postgres above.
     ports:
@@ -108,33 +117,23 @@ services:
   # postgres and qdrant are ready. Embeddings and conflict validation activate
   # automatically once model pulls complete.
   ollama-init:
-    image: alpine:3.21
+    image: ollama/ollama
     depends_on:
       ollama:
         condition: service_healthy
+    environment:
+      <<: *ollama-models
+      OLLAMA_HOST: http://ollama:11434
+    entrypoint: ["/bin/sh", "-ec"]
     command:
-      - sh
-      - -c
       - |
-        apk add --no-cache --quiet curl &&
-        if curl -sf http://ollama:11434/api/tags | grep -q 'mxbai-embed-large'; then
-          echo 'mxbai-embed-large already available'
-        else
-          echo 'Pulling mxbai-embed-large (~670MB, first launch only)...' &&
-          curl -sf -X POST http://ollama:11434/api/pull \
-            -H 'Content-Type: application/json' \
-            -d '{"model":"mxbai-embed-large","stream":false}' > /dev/null &&
-          echo 'mxbai-embed-large ready'
-        fi &&
-        if curl -sf http://ollama:11434/api/tags | grep -q 'qwen3.5:9b'; then
-          echo 'qwen3.5:9b already available'
-        else
-          echo 'Pulling qwen3.5:9b (~6.6GB, first launch only)...' &&
-          curl -sf -X POST http://ollama:11434/api/pull \
-            -H 'Content-Type: application/json' \
-            -d '{"model":"qwen3.5:9b","stream":false}' > /dev/null &&
-          echo 'qwen3.5:9b ready'
-        fi
+        for model in "$$OLLAMA_MODEL" "$$AKASHI_CONFLICT_LLM_MODEL"; do
+          if ollama show "$$model" >/dev/null 2>&1; then
+            echo "$$model already available"
+          else
+            ollama pull "$$model"
+          fi
+        done
     restart: "no"
 
   # NLI sidecar: DeBERTa-v3-base for stance-aware conflict pre-filtering.
@@ -175,21 +174,21 @@ services:
       AKASHI_EMBEDDING_PROVIDER: ollama
       AKASHI_EMBEDDING_DIMENSIONS: "1024"
       OLLAMA_URL: http://ollama:11434
-      OLLAMA_MODEL: ${OLLAMA_MODEL:-mxbai-embed-large}
+      <<: *ollama-models
 
-      # NLI sidecar — stance-aware pre-filtering, reduces LLM calls 70-80%.
+      AKASHI_CONFLICT_OLLAMA_TIMEOUT: ${AKASHI_CONFLICT_OLLAMA_TIMEOUT:-90s}
+      AKASHI_CONFLICT_OLLAMA_NO_THINK: ${AKASHI_CONFLICT_OLLAMA_NO_THINK:-false}
+      AKASHI_CONFLICT_OLLAMA_STRUCTURED: ${AKASHI_CONFLICT_OLLAMA_STRUCTURED:-false}
+      # NLI sidecar for stance-aware pre-filtering.
       AKASHI_CONFLICT_NLI_URL: http://nli:5000
-
-      # LLM conflict validation — reduces false positives ~93%.
-      # qwen3.5:9b is pulled automatically by ollama-init on first launch.
-      # Override with a smaller model (e.g. qwen2.5:3b) for faster inference.
-      AKASHI_CONFLICT_LLM_MODEL: ${AKASHI_CONFLICT_LLM_MODEL:-qwen3.5:9b}
 
       AKASHI_JWT_PRIVATE_KEY: /data/jwt_private.pem
       AKASHI_JWT_PUBLIC_KEY: /data/jwt_public.pem
       AKASHI_JWT_EXPIRATION: ${AKASHI_JWT_EXPIRATION:-24h}
 
-      # Hooks API key — set by dev-setup.sh or manually in .env.
+      # Keep the IDE integration and automatic commit recording configurable.
+      AKASHI_HOOKS_ENABLED: ${AKASHI_HOOKS_ENABLED:-true}
+      AKASHI_AUTO_TRACE: ${AKASHI_AUTO_TRACE:-true}
       AKASHI_HOOKS_API_KEY: ${AKASHI_HOOKS_API_KEY:-}
 
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}

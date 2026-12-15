@@ -77,6 +77,35 @@ describe("Decisions page", () => {
     });
   });
 
+  it("recovers an empty page without clearing filters and sorts in both directions", async () => {
+    const user = userEvent.setup();
+    const requests: unknown[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.includes("/v1/query")) {
+        const body = JSON.parse(String(init?.body));
+        requests.push(body);
+        const row = {
+          id: "d-1", run_id: "r-1", outcome: "Archive invoices", agent_id: "platform", project: "demo",
+          decision_type: "configuration", confidence: 0.7, completeness_score: 0.3, created_at: "2026-01-01T00:00:00Z",
+        };
+        return Response.json({ data: body.offset ? [] : [row], has_more: false, limit: 25, offset: body.offset });
+      }
+      return Response.json({ data: [] });
+    }));
+    renderWithProviders(<Decisions />, { initialEntries: ["/decisions?agent=platform&project=demo&page=2"] });
+    await user.click(await screen.findByRole("button", { name: "Back to first page" }));
+    const link = await screen.findByRole("link", { name: "Archive invoices" });
+    expect(link).toHaveAttribute("href", "/decisions/r-1");
+    expect(screen.getByText("Page 1")).toBeVisible();
+    const filters = { agent_id: ["platform"], project: "demo" };
+    for (const direction of ["asc", "desc"]) {
+      await user.click(await screen.findByRole("button", { name: "Confidence" }));
+      await waitFor(() => expect(requests.at(-1)).toMatchObject({
+        filters, order_by: "confidence", order_dir: direction, offset: 0,
+      }));
+    }
+  });
+
   it("guards invalid ?page= params so offset is never NaN or negative", async () => {
     const requestBodies: Array<Record<string, unknown>> = [];
 

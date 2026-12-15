@@ -1,3 +1,8 @@
+{{- $walClaim := (.Values.wal | default dict).existingClaim }}
+{{- if and $walClaim (or .Values.autoscaling.enabled (ne (int .Values.replicaCount) 1)) }}
+{{- fail "wal.existingClaim requires replicaCount=1 and autoscaling.enabled=false to prevent concurrent WAL writers" }}
+{{- end }}
+{{- $image := printf "%s:%s" .Values.image.repository (.Values.image.tag | default .Chart.AppVersion | toString) }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -5,6 +10,10 @@ metadata:
   labels:
     {{- include "akashi.labels" . | nindent 4 }}
 spec:
+  {{- if $walClaim }}
+  strategy:
+    type: Recreate
+  {{- end }}
   {{- if not .Values.autoscaling.enabled }}
   replicas: {{ .Values.replicaCount }}
   {{- end }}
@@ -21,7 +30,8 @@ spec:
         {{- end }}
       labels:
         {{- include "akashi.selectorLabels" . | nindent 8 }}
-        {{- with .Values.podLabels }}
+        app.kubernetes.io/component: server
+        {{- with omit .Values.podLabels "app.kubernetes.io/name" "app.kubernetes.io/instance" "app.kubernetes.io/component" }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
     spec:
@@ -34,14 +44,64 @@ spec:
         runAsNonRoot: true
         runAsUser: 10001
         fsGroup: 10001
+      volumes:
+        - name: wal
+          {{- if $walClaim }}
+          persistentVolumeClaim:
+            claimName: {{ $walClaim | quote }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        {{- if .Values.akashi.jwtSecretName }}
+        - name: jwt-source
+          secret:
+            secretName: {{ .Values.akashi.jwtSecretName | quote }}
+            defaultMode: 0440
+        - name: jwt
+          emptyDir:
+            medium: Memory
+      # The server enforces owner-only PEM files. Secret volumes are root-owned,
+      # so copy them into a memory volume as the server UID before startup.
+      initContainers:
+        - name: prepare-jwt
+          image: {{ $image | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              umask 077
+              for key in jwt_private.pem jwt_public.pem; do
+                cat "/keys/$key" > "/run/akashi/$key"
+              done
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: jwt-source
+              mountPath: /keys
+              readOnly: true
+            - name: jwt
+              mountPath: /run/akashi
+        {{- end }}
       containers:
         - name: akashi
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          image: {{ $image | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           ports:
             - name: http
               containerPort: {{ .Values.akashi.port | int }}
               protocol: TCP
+          volumeMounts:
+            - name: wal
+              mountPath: /data/wal
+            {{- if .Values.akashi.jwtSecretName }}
+            - name: jwt
+              mountPath: /run/akashi
+              readOnly: true
+            {{- end }}
           envFrom:
             - configMapRef:
                 name: {{ include "akashi.fullname" . }}
@@ -75,6 +135,13 @@ spec:
                   name: {{ include "akashi.fullname" . }}
                   key: openai-api-key
             {{- end }}
+          startupProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 60
           livenessProbe:
             httpGet:
               path: /health
@@ -85,7 +152,7 @@ spec:
             failureThreshold: 3
           readinessProbe:
             httpGet:
-              path: /health
+              path: /readyz
               port: http
             initialDelaySeconds: 5
             periodSeconds: 10

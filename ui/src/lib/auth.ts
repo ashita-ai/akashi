@@ -7,6 +7,7 @@ import {
   type ReactNode,
 } from "react";
 import { createElement } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { login as apiLogin } from "@/lib/api";
 
 const STORAGE_KEY_TOKEN = "akashi_token";
@@ -39,7 +40,8 @@ export function useAuth(): AuthContextValue {
 
 // Normalize RFC3339Nano (9 fractional digits) to millisecond precision.
 // Go's time.Time JSON marshals with nanosecond precision; JS Date only supports milliseconds.
-function parseExpiresAt(raw: string): Date | null {
+function parseExpiresAt(raw: unknown): Date | null {
+  if (typeof raw !== "string") return null;
   const normalized = raw.replace(/(\.\d{3})\d*/, "$1");
   const d = new Date(normalized);
   return Number.isFinite(d.getTime()) ? d : null;
@@ -66,11 +68,15 @@ function loadPersistedAuth(): AuthState {
 
 function persistAuth(token: string, agentId: string, expiresAt: Date): void {
   try {
-    localStorage.setItem(STORAGE_KEY_TOKEN, token);
     localStorage.setItem(STORAGE_KEY_AGENT, agentId);
     localStorage.setItem(STORAGE_KEY_EXPIRES, expiresAt.toISOString());
+    // Other tabs listen for this key, so write it last.
+    localStorage.setItem(STORAGE_KEY_TOKEN, token);
   } catch {
-    // localStorage may be unavailable (private browsing, quota exceeded).
+    // The HTTP client reads storage directly. Never enter the dashboard with
+    // an unavailable token or a partially written session.
+    clearPersistedAuth();
+    throw new Error("Could not save your session. Enable site storage and sign in again.");
   }
 }
 
@@ -87,44 +93,60 @@ function clearPersistedAuth(): void {
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [state, setState] = useState<AuthState>(loadPersistedAuth);
 
-  // Auto-logout when token expires.
+  // Query keys are scoped to the current session. Discard cached responses
+  // at each identity change, even when a new token has the same agent ID.
+  const queryClient = useQueryClient();
+  // API requests read localStorage directly. Keep open tabs and their SSE
+  // connections on the same identity. Remount any active query observers
+  // and drafts when a different tab switches accounts.
+  const [sessionVersion, setSessionVersion] = useState(0);
   useEffect(() => {
-    if (!state.expiresAt || !Number.isFinite(state.expiresAt.getTime())) return;
-    const ms = state.expiresAt.getTime() - Date.now();
-    if (ms <= 0) {
-      clearPersistedAuth();
-      setState({ token: null, agentId: null, expiresAt: null });
-      return;
+    function syncAuth(event: StorageEvent) {
+      if (event.key !== STORAGE_KEY_TOKEN && event.key !== null) return;
+      const next = loadPersistedAuth();
+      if (next.token === state.token) return;
+      queryClient.clear();
+      setSessionVersion((version) => version + 1);
+      setState(next);
     }
-    // setTimeout delay is a 32-bit signed integer internally; values above
-    // 2^31-1 ms (~24.8 days) wrap around and fire immediately. Cap the delay
-    // so long-lived tokens don't instantly log the user out. If the cap fires
-    // before actual expiry, the callback re-checks before clearing.
-    const MAX_TIMEOUT_MS = 2_147_483_647; // 2^31 - 1
-    const delay = Math.min(ms, MAX_TIMEOUT_MS);
-    const timer = setTimeout(() => {
-      if (!state.expiresAt || state.expiresAt.getTime() <= Date.now()) {
-        clearPersistedAuth();
-        setState({ token: null, agentId: null, expiresAt: null });
+    window.addEventListener("storage", syncAuth);
+    return () => window.removeEventListener("storage", syncAuth);
+  }, [queryClient, state.token]);
+
+  const logout = useCallback(() => {
+    clearPersistedAuth();
+    queryClient.clear();
+    setState({ token: null, agentId: null, expiresAt: null });
+  }, [queryClient]);
+
+  useEffect(() => {
+    const expiry = state.expiresAt?.getTime();
+    if (expiry === undefined) return;
+    // A browser timeout holds at most 2^31 - 1 ms. Recheck the wall clock
+    // after each interval for long sessions and laptops waking from sleep.
+    let timer: ReturnType<typeof setTimeout>;
+    function checkExpiry(deadline: number) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        logout();
+        return;
       }
-    }, delay);
+      timer = setTimeout(() => checkExpiry(deadline), Math.min(remaining, 2_147_483_647));
+    }
+    checkExpiry(expiry);
     return () => clearTimeout(timer);
-  }, [state.expiresAt]);
+  }, [state.expiresAt, logout]);
 
   const login = useCallback(async (agentId: string, apiKey: string) => {
     const result = await apiLogin(agentId, apiKey);
     const expiresAt = parseExpiresAt(result.expires_at);
-    if (!expiresAt || !Number.isFinite(expiresAt.getTime())) {
-      throw new Error("Invalid token expiration from server");
+    if (!result.token?.trim() || !expiresAt || expiresAt.getTime() <= Date.now()) {
+      throw new Error("The server returned an invalid or expired session. Sign in again.");
     }
+    queryClient.clear();
     persistAuth(result.token, agentId, expiresAt);
     setState({ token: result.token, agentId, expiresAt });
-  }, []);
-
-  const logout = useCallback(() => {
-    clearPersistedAuth();
-    setState({ token: null, agentId: null, expiresAt: null });
-  }, []);
+  }, [queryClient]);
 
   const value: AuthContextValue = {
     isAuthenticated: state.token !== null,
@@ -134,5 +156,5 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     logout,
   };
 
-  return createElement(AuthContext.Provider, { value }, children);
+  return createElement(AuthContext.Provider, { key: sessionVersion, value }, children);
 }

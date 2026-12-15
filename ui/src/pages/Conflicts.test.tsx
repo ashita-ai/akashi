@@ -2,10 +2,11 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter } from "react-router";
+import { Link, MemoryRouter, Route, Routes } from "react-router";
 import { AuthProvider } from "@/lib/auth";
 import { renderWithProviders } from "@/test/test-utils";
-import Conflicts, { ConflictGroupCard } from "./Conflicts";
+import Conflicts from "./Conflicts";
+import { ConflictGroupCard } from "@/components/ConflictGroupCard";
 import type { ConflictGroup, DecisionConflict } from "@/types/api";
 
 function makeConflict(overrides: Partial<DecisionConflict> = {}): DecisionConflict {
@@ -91,8 +92,8 @@ describe("ConflictGroupCard", () => {
     expect(within(betaOutcome.parentElement!).getByText("agent-beta")).toBeInTheDocument();
 
     // Expand resolved group card and verify left/right links & agent attribution are aligned too.
-    await user.click(screen.getByRole("button", { name: "Expand" }));
-    const links = screen.getAllByRole("link");
+    await user.click(screen.getByRole("button", { name: "Evidence" }));
+    const links = screen.getAllByRole("link", { name: /View decision/ });
     expect(links).toHaveLength(2);
     expect(links[0]).toHaveAttribute("href", "/decisions/run-alpha");
     expect(within(links[0]!).getByText("agent-alpha")).toBeInTheDocument();
@@ -100,6 +101,45 @@ describe("ConflictGroupCard", () => {
     expect(links[1]).toHaveAttribute("href", "/decisions/run-beta");
     expect(within(links[1]!).getByText("agent-beta")).toBeInTheDocument();
     expect(within(links[1]!).getByText("Use DynamoDB (from beta)")).toBeInTheDocument();
+  });
+
+  it("shows each pair once and reviews the actual pair behind the selected evidence", async () => {
+    const user = userEvent.setup();
+    const adjudicate = vi.fn();
+    const reconcile = vi.fn();
+    const first = makeConflict();
+    const second = makeConflict({
+      id: "c2", agent_a: first.agent_b, agent_b: first.agent_a, run_a: "run-other",
+      outcome_a: "New recommendation", outcome_b: first.outcome_a,
+      decision_a_id: "dec-other", decision_b_id: first.decision_a_id,
+      claim_text_a: "Nonrelational store", reasoning_a: "Variable schema", project_a: "acme/ledger",
+      disputed_question: "Where should invoices live?",
+    });
+    renderWithProviders(<ConflictGroupCard group={{
+      id: "g1", agent_a: first.agent_a, agent_b: first.agent_b,
+      decision_type: first.decision_type, conflict_kind: first.conflict_kind,
+      first_detected_at: first.detected_at, last_detected_at: second.detected_at,
+      conflict_count: 2, open_count: 2, representative: first, open_conflicts: [first, second],
+    }} onAdjudicate={adjudicate} onReconcile={reconcile} />);
+    const more = screen.getByRole("button", { name: "View 2 pairs" });
+    expect(more).toHaveAttribute("aria-expanded", "false");
+    await user.click(more);
+    expect(more).toHaveAttribute("aria-expanded", "true");
+    const decision = screen.getByRole("link", { name: /Nonrelational store/ });
+    expect(decision).toHaveAttribute("href", "/decisions/run-other");
+    expect(within(decision).getByText("agent-beta")).toBeVisible();
+    expect(within(decision).getByText("acme/ledger")).toBeVisible();
+    expect(within(decision).getByText("Variable schema")).toBeVisible();
+    expect(screen.getAllByRole("link", { name: "Details" })).toHaveLength(2);
+    const pair = within(screen.getByText(second.disputed_question!).closest("section")!);
+    expect(pair.getByRole("link", { name: "Details" })).toHaveAttribute("href", "/conflicts/c2");
+    expect(pair.getByText("Also in an earlier pair")).toBeInTheDocument();
+    expect(pair.getByRole("button", { name: "Adjudicate" })).toHaveAccessibleDescription(second.disputed_question!);
+    expect(pair.getByRole("button", { name: "Reconcile" })).toHaveAccessibleDescription(second.disputed_question!);
+    await user.click(pair.getByRole("button", { name: "Adjudicate" }));
+    expect(adjudicate).toHaveBeenCalledWith(second);
+    await user.click(pair.getByRole("button", { name: "Reconcile" }));
+    expect(reconcile).toHaveBeenCalledWith(second);
   });
 
   it("shows LLM badge when scoring_method is llm_v2", () => {
@@ -165,6 +205,43 @@ describe("Conflicts page", () => {
     vi.unstubAllGlobals();
   });
 
+  it("keeps every filter across tabs, advances using has_more and resets the offset on changes", async () => {
+    const user = userEvent.setup();
+    const requests: URLSearchParams[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (url.includes("/v1/conflict-groups")) {
+        const params = new URL(url, "http://localhost").searchParams;
+        requests.push(params);
+        return Response.json({ data: [], has_more: !params.has("offset") });
+      }
+      if (url.includes("facets")) {
+        return Response.json({ data: { projects: ["alpha/beta", "proj"], types: ["security"] } });
+      }
+      return Response.json({ data: [] });
+    }));
+    renderWithProviders(<Conflicts />, {
+      initialEntries: ["/conflicts?status=all&agent=worker&project=alpha%2Fbeta&severity=high&decision_type=security&conflict_kind=cross_agent"],
+    });
+    await user.click(await screen.findByRole("button", { name: "Next page" }));
+    const expected = {
+      agent_id: "worker", project: "alpha/beta", decision_type: "security", severity: "high",
+      conflict_kind: "cross_agent", limit: "25",
+    };
+    await waitFor(() => expect(Object.fromEntries(requests.at(-1)!)).toEqual({ ...expected, offset: "25" }));
+    const groups = screen.getByRole("tab", { name: "Conflict Groups" });
+    groups.focus();
+    await user.keyboard("{ArrowRight}");
+    expect(screen.getByRole("tab", { name: "Supersedes Suggestions" })).toHaveFocus();
+    await user.keyboard("{Home}");
+    expect(groups).toHaveFocus();
+    expect(screen.getByRole("combobox", { name: "Severity" })).toHaveValue("high");
+    expect(await screen.findByRole("button", { name: "Back to first page" })).toBeVisible();
+    await user.selectOptions(screen.getByRole("combobox", { name: "Project" }), "proj");
+    await waitFor(() => expect(Object.fromEntries(requests.at(-1)!)).toEqual({ ...expected, project: "proj" }));
+    await user.click(screen.getByRole("button", { name: "Clear filters" }));
+    await waitFor(() => expect(Object.fromEntries(requests.at(-1)!)).toEqual({ status: "open", limit: "25" }));
+  });
+
   it("shows error state with retry instead of green empty state when API fails", async () => {
     const user = userEvent.setup();
     let callCount = 0;
@@ -211,13 +288,13 @@ describe("Conflicts page", () => {
     expect(screen.getByText("Failed to load conflicts")).toBeInTheDocument();
     expect(screen.getByText("Database unavailable")).toBeInTheDocument();
     expect(
-      screen.queryByText("All agents are in agreement."),
+      screen.queryByText("No detected conflicts are waiting for review."),
     ).not.toBeInTheDocument();
 
     // Clicking Retry refetches and recovers.
     await user.click(screen.getByRole("button", { name: /Retry/i }));
     await waitFor(() => {
-      expect(screen.getByText("All agents are in agreement.")).toBeInTheDocument();
+      expect(screen.getByText("No detected conflicts are waiting for review.")).toBeInTheDocument();
     });
   });
 
@@ -257,6 +334,74 @@ describe("Conflicts page", () => {
     const groupUrl = fetchedUrls.find((u) => u.includes("/v1/conflict-groups"))!;
     expect(groupUrl).not.toContain("NaN");
     expect(groupUrl).not.toContain("offset=-");
+  });
+
+  it("blocks a duplicate submission when another reviewer has already closed the pair", async () => {
+    const user = userEvent.setup();
+    const pair = makeConflict();
+    const group: ConflictGroup = {
+      id: "g1", agent_a: pair.agent_a, agent_b: pair.agent_b, conflict_kind: pair.conflict_kind,
+      decision_type: pair.decision_type, first_detected_at: pair.detected_at, last_detected_at: pair.detected_at,
+      conflict_count: 1, open_count: 1, representative: pair, open_conflicts: [pair],
+    };
+    const writes = vi.fn();
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method === "PATCH") writes();
+      if (url.includes("conflict-groups")) return Response.json({ data: [group], total: 1 });
+      if (url.includes("/conflicts/c1")) return Response.json({ data: { ...pair, status: "resolved" } });
+      return Response.json({ data: [] });
+    }));
+    renderWithProviders(<Conflicts />);
+    await user.click(await screen.findByRole("button", { name: "Adjudicate" }));
+    const dialog = within(screen.getByRole("dialog"));
+    expect(await dialog.findByText(/already been reviewed/)).toBeVisible();
+    const save = dialog.getByRole("button", { name: "Save" });
+    expect(save).toBeDisabled();
+    await user.click(save);
+    expect(writes).not.toHaveBeenCalled();
+  });
+
+  it("allows retrying inaccessible details before saving and focuses failed saves without losing the note", async () => {
+    const user = userEvent.setup();
+    const pair = makeConflict();
+    const group: ConflictGroup = {
+      id: "g1", agent_a: pair.agent_a, agent_b: pair.agent_b, conflict_kind: pair.conflict_kind,
+      decision_type: pair.decision_type, first_detected_at: pair.detected_at, last_detected_at: pair.detected_at,
+      conflict_count: 1, open_count: 1, representative: pair, open_conflicts: [pair],
+    };
+    let reads = 0;
+    const writes: unknown[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.includes("conflict-groups")) return Response.json({ data: [group], total: 1 });
+      if (init?.method === "PATCH") {
+        writes.push(JSON.parse(String(init.body)));
+        if (writes.length === 1) return Response.json({ error: { message: "Could not save your note" } }, { status: 503 });
+        return Response.json({ data: { ...pair, status: "resolved" } });
+      }
+      if (url.includes("/conflicts/c1")) {
+        if (++reads === 1) return new Response(null, { status: 403 });
+        return Response.json({ data: pair });
+      }
+      return Response.json({ data: [] });
+    }));
+    renderWithProviders(<Conflicts />);
+    await user.click(await screen.findByRole("button", { name: "Adjudicate" }));
+    const dialog = within(screen.getByRole("dialog"));
+    const retry = await dialog.findByRole("button", { name: "Retry details" });
+    const save = dialog.getByRole("button", { name: "Save" });
+    expect(save).toBeDisabled();
+    await user.click(retry);
+    await waitFor(() => expect(save).toBeEnabled());
+    const note = dialog.getByRole("textbox", { name: "Note (optional)" });
+    await user.type(note, "Agreed");
+    await user.click(save);
+    await waitFor(() => expect(dialog.getByRole("alert")).toHaveFocus());
+    expect(dialog.getByRole("alert")).toHaveTextContent("Could not save your note");
+    expect(note).toHaveValue("Agreed");
+    await user.click(save);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(writes).toHaveLength(2);
+    expect(writes[1]).toMatchObject({ resolution_note: "Agreed" });
   });
 
   it("invalidates dashboard, conflict-detail, conflicts, and conflict-groups after adjudication", async () => {
@@ -401,19 +546,18 @@ describe("Conflicts page", () => {
 
     renderWithProviders(<Conflicts />);
 
-    await waitFor(() => {
-      expect(screen.getByRole("button", { name: /Adjudicate/i })).toBeInTheDocument();
-    });
-    await user.click(screen.getByRole("button", { name: /Adjudicate/i }));
-    await user.click(screen.getByRole("button", { name: /False Positive/i }));
+    await user.click(await screen.findByRole("button", { name: /Adjudicate/i }));
+    const dialog = within(await screen.findByRole("dialog"));
+    await user.click(dialog.getByRole("button", { name: /False Positive/i }));
 
-    const labelSelect = screen.getByLabelText("False positive reason");
+    const labelSelect = dialog.getByLabelText("False positive reason");
     expect(labelSelect).toHaveValue("unrelated_false_positive");
     await user.selectOptions(labelSelect, "related_not_contradicting");
-    await user.click(screen.getByRole("button", { name: /Save/i }));
+    await user.click(dialog.getByRole("button", { name: /Save/i }));
 
     await waitFor(() => {
       expect(patchBody).toEqual({
+        review: { active_ms: expect.any(Number) },
         status: "false_positive",
         false_positive_label: "related_not_contradicting",
       });
@@ -492,20 +636,17 @@ describe("Conflicts page", () => {
     });
     await user.click(screen.getByRole("button", { name: /^Reconcile$/i }));
 
-    await user.type(
-      screen.getByLabelText(/Synthesis outcome/i),
-      "Standardize on PostgreSQL 18 with pgvector",
-    );
-    await user.type(
-      screen.getByLabelText(/Reasoning/i),
-      "Unifies relational and vector queries in one store",
-    );
+    await user.click(screen.getByLabelText(/Synthesis outcome/i));
+    await user.paste("Standardize on PostgreSQL 18 with pgvector");
+    await user.click(screen.getByLabelText(/Reasoning/i));
+    await user.paste("Unifies relational and vector queries in one store");
 
     const reconcileBtns = screen.getAllByRole("button", { name: /^Reconcile$/i });
     await user.click(reconcileBtns[reconcileBtns.length - 1]!);
 
     await waitFor(() => {
       expect(adjudicateBody).toEqual({
+        review: { active_ms: expect.any(Number) },
         outcome: "Standardize on PostgreSQL 18 with pgvector",
         reasoning: "Unifies relational and vector queries in one store",
       });
@@ -525,7 +666,7 @@ describe("Conflicts page", () => {
     const user = userEvent.setup();
     const calledEndpoints: { method: string; url: string }[] = [];
 
-    const suggestions = [
+    let suggestions = [
       {
         superseding_id: "dec-new-1",
         superseded_id: "dec-old-1",
@@ -541,9 +682,9 @@ describe("Conflicts page", () => {
       {
         superseding_id: "dec-new-2",
         superseded_id: "dec-old-2",
-        suggested_by: "validator:supersedes",
+        suggested_by: "detector:llm_supersession_backdated",
         confidence: 0.87,
-        reason: "Newer decision explicitly refines rate-limit threshold",
+        reason: "Replaces the prior rate limit.",
         recorded_at: "2026-06-03T12:00:00Z",
       },
     ];
@@ -553,6 +694,7 @@ describe("Conflicts page", () => {
       vi.fn().mockImplementation((url: string, init?: RequestInit) => {
         if (url.includes("/v1/supersedes-suggestions/") && init?.method === "POST") {
           calledEndpoints.push({ method: "POST", url });
+          suggestions = suggestions.filter(s => !url.includes(`/${s.superseding_id}/${s.superseded_id}/`));
           return Promise.resolve({ ok: true, status: 204 });
         }
         if (url.includes("/v1/supersedes-suggestions")) {
@@ -594,12 +736,20 @@ describe("Conflicts page", () => {
     expect(
       await screen.findByText('same agent "claude-code", same ticket "ARD-958"'),
     ).toBeInTheDocument();
-    expect(screen.getByText("detector:same_agent_same_ticket")).toBeInTheDocument();
+    expect(screen.getByText("Same agent and ticket")).toHaveAttribute("title", "detector:same_agent_same_ticket");
+    expect(screen.getByText("92% topic similarity")).toBeVisible();
+    expect(screen.getByText(/earlier start date/)).toBeVisible();
+    expect(screen.queryByText(/^(Newer|Older) decision$/)).not.toBeInTheDocument();
     expect(screen.getByText("Use Redis Streams for event buffering")).toBeInTheDocument();
     expect(screen.getByText("Use in-memory channel for event buffering")).toBeInTheDocument();
 
-    const confirmButtons = screen.getAllByRole("button", { name: /Confirm/i });
-    await user.click(confirmButtons[0]!);
+    await user.click(screen.getAllByRole("button", { name: "Review replacement" })[0]!);
+    const review = within(screen.getByRole("dialog", { name: "Review replacement" }));
+    expect(review.getByText(/closes all its open conflicts without choosing a winner/)).toBeVisible();
+    expect(review.getByRole("region", { name: "Proposed replacement" })).toHaveTextContent("dec-new-1");
+    expect(review.getByRole("region", { name: "Decision to retire" })).toHaveTextContent("dec-old-1");
+    expect(calledEndpoints).toHaveLength(0);
+    await user.click(review.getByRole("button", { name: "Confirm replacement" }));
 
     await waitFor(() => {
       expect(calledEndpoints).toContainEqual({
@@ -608,8 +758,9 @@ describe("Conflicts page", () => {
       });
     });
 
-    const dismissButtons = screen.getAllByRole("button", { name: /Dismiss/i });
-    await user.click(dismissButtons[1]!);
+    expect(await screen.findByText(/Replacement confirmed/)).toBeVisible();
+    expect(screen.queryByText("Use Redis Streams for event buffering")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Dismiss suggestion" }));
 
     await waitFor(() => {
       expect(calledEndpoints).toContainEqual({
@@ -617,6 +768,79 @@ describe("Conflicts page", () => {
         url: "/v1/supersedes-suggestions/dec-new-2/dec-old-2/dismiss",
       });
     });
+    expect(await screen.findByText(/Suggestion dismissed/)).toBeVisible();
+  });
+
+  it("focuses the linked replacement, shows full outcomes and lets the reviewer cancel", async () => {
+    const user = userEvent.setup();
+    const current = "4b82b361-69c7-4f4f-bcaf-bd1dfecfac4b";
+    const previous = "ba8b9bc7-5efa-4202-9232-f0c93967e815";
+    const request = vi.fn(async () => Response.json({ data: [{
+      superseding_id: current, superseded_id: previous,
+      superseding_run_id: "run-a", superseded_run_id: "run-b",
+      superseding_agent_id: "writer", superseded_agent_id: "reviewer",
+      superseding_outcome: "Consider this. ".repeat(15) + "Only for the staging cluster.",
+      superseded_outcome: "Stay with the original.",
+      suggested_by: "detector:llm_supersession_backdated",
+    }] }));
+    vi.stubGlobal("fetch", request);
+    const changes = "?date=2026-06-01&project=team%2Fapp";
+    renderWithProviders(
+      <Routes>
+        <Route path="/" element={<Link to={`/conflicts?tab=supersedes#suggestion-${current}-${previous}`}
+          state={{ changes, changeLink: "change-1" }}>Open</Link>} />
+        <Route path="/conflicts" element={<Conflicts />} />
+      </Routes>,
+    );
+    await user.click(screen.getByRole("link", { name: "Open" }));
+    const trigger = await screen.findByRole("button", { name: "Review replacement" });
+    expect(document.getElementById(`suggestion-${current}-${previous}`)).toHaveFocus();
+    expect(request).toHaveBeenCalledWith(`/v1/supersedes-suggestions?focus=${current}%2C${previous}`, expect.anything());
+    expect(screen.getByRole("link", { name: "Back to changes" })).toHaveAttribute("href", `/changes${changes}`);
+    const proposed = within(screen.getByRole("region", { name: "Proposed replacement" }));
+    expect(proposed.getByRole("link")).toHaveAttribute("href", "/decisions/run-a");
+    expect(proposed.queryByText(/Only for the staging cluster/)).not.toBeInTheDocument();
+    await user.click(trigger);
+    const review = within(screen.getByRole("dialog"));
+    expect(review.getByText(/Only for the staging cluster/)).toBeVisible();
+    expect(review.getByText(/earlier start date/)).toBeVisible();
+    expect(review.getByRole("region", { name: "Proposed replacement" })).toHaveTextContent("writer");
+    expect(review.getByRole("region", { name: "Decision to retire" })).toHaveTextContent("reviewer");
+    await user.click(review.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
+  it("hides every suggestion involving a retired decision while the refresh is pending", async () => {
+    const user = userEvent.setup();
+    const request = vi.fn()
+      .mockResolvedValueOnce(Response.json({ data: [
+        { superseding_id: "left", superseded_id: "right" },
+        { superseding_id: "right", superseded_id: "third" },
+        { superseding_id: "fourth", superseded_id: "right" },
+        { superseding_id: "fifth", superseded_id: "sixth" },
+      ] }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockReturnValue(new Promise(() => {}));
+    vi.stubGlobal("fetch", request);
+    renderWithProviders(<Conflicts />, { initialEntries: ["/conflicts?tab=supersedes"] });
+    await user.click((await screen.findAllByRole("button", { name: "Review replacement" }))[0]!);
+    await user.click(screen.getByRole("button", { name: "Confirm replacement" }));
+    expect(await screen.findByText(/Replacement confirmed/)).toBeVisible();
+    expect(screen.getAllByRole("button", { name: "Review replacement" })).toHaveLength(1);
+    expect(screen.getByText("fifth")).toBeVisible();
+  });
+
+  it("reports a missing suggestion target without selecting a different pair", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ data: [{
+      superseding_id: "another", superseded_id: "pair",
+    }] })));
+    renderWithProviders(<Conflicts />, {
+      initialEntries: ["/conflicts?tab=supersedes#suggestion-left-right"],
+    });
+    expect(await screen.findByText("This suggestion is no longer in the list.")).toBeVisible();
+    expect(document.getElementById("suggestion-another-pair")).not.toHaveFocus();
+    expect(screen.queryByRole("link", { name: "Back to changes" })).not.toBeInTheDocument();
   });
 
   it("handles 404 from /v1/supersedes-suggestions gracefully", async () => {

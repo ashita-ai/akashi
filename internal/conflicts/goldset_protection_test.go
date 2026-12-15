@@ -148,3 +148,35 @@ func TestClearUnvalidatedConflicts_StillDeletesUnlabelled(t *testing.T) {
 	assert.True(t, labelledLives, "labelled pair must be exempt from the clear")
 	assert.False(t, unlabelledLives, "unlabelled pair must still be cleared")
 }
+
+func TestScoringResetsPreserveBindingEvidenceAndAdjudicationLabels(t *testing.T) {
+	ctx := t.Context()
+	scorer := NewScorer(testDB, slog.Default(), 0.3, stubConflictValidator{}, 0, 0)
+	ids := make([]uuid.UUID, 0, 3)
+	for _, method := range []string{"embedding", "binding_v1", "binding_extracted_v1"} {
+		id, org := seedLabelledConflict(t, ctx, method)
+		_, err := testDB.Pool().Exec(ctx, `DELETE FROM conflict_gold_labels WHERE scored_conflict_id=$1`, id)
+		require.NoError(t, err)
+		if method == "embedding" {
+			_, err = testDB.Pool().Exec(ctx, `INSERT INTO conflict_labels(scored_conflict_id,org_id,label,labeled_by)
+				VALUES ($1,$2,'genuine','reviewer')`, id, org)
+			require.NoError(t, err)
+		}
+		ids = append(ids, id)
+	}
+	for _, reset := range []func(context.Context) (int, error){scorer.ClearUnvalidatedConflicts, scorer.ClearAllConflicts} {
+		_, err := reset(ctx)
+		require.NoError(t, err)
+		n, err := testDB.CountUnvalidatedConflicts(ctx)
+		require.NoError(t, err)
+		require.Zero(t, n, "protected rows must not trigger another reset")
+		for _, id := range ids {
+			c, err := testDB.GetConflict(ctx, id, uuid.Nil)
+			require.NoError(t, err)
+			require.NotNil(t, c)
+		}
+		label, err := testDB.GetConflictLabel(ctx, ids[0], uuid.Nil)
+		require.NoError(t, err)
+		require.Equal(t, "reviewer", label.LabeledBy)
+	}
+}

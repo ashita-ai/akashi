@@ -166,7 +166,7 @@ Akashi logs JSON to stdout. Key log messages to monitor:
 
 **Symptoms**: SSE subscriptions (`GET /v1/subscribe`) stop receiving updates. Log lines: `"storage: notify reconnect attempt failed"` followed by `"storage: notify connection restored"` on success.
 
-**Impact**: Real-time event streaming paused. All other functionality (API, ingestion, search) is unaffected.
+**Impact**: Decision streaming pauses. Conflict subscribers continue to catch up at each heartbeat while the normal database pool is healthy.
 
 **Automatic recovery**: The connection reconnects with exponential backoff (500ms base, doubling, up to 5 attempts with jitter). All previously subscribed channels (`akashi_decisions`, `akashi_conflicts`) are re-established on reconnect.
 
@@ -360,6 +360,7 @@ Standard `pg_dump` works. Key tables by priority:
 | `evidence`                   | Decision evidence and citations.                            |
 | `access_grants`              | RBAC grants. Small. Always back up.                         |
 | `scored_conflicts`           | Conflict graph data used by conflict APIs.                  |
+| `conflict_scoring_pairs`     | Paid validation progress, retries and exhausted pairs by scorer version. |
 | `integrity_proofs`           | Merkle batch proofs for tamper/audit verification.          |
 | `idempotency_keys`           | Replay safety records for write APIs.                       |
 | `schema_migrations`          | Migration version tracking.                                 |
@@ -470,17 +471,13 @@ Optional thresholds:
 
 When `QDRANT_URL` is set, the verifier also checks Postgres/Qdrant drift by running reconciliation in read-only mode.
 
-### Branch Protection Policy
+### Branch protection
 
-For protected branches (for example `main`), configure GitHub branch protection to require this status check before merge:
-
-- `Verify Exit Criteria`
-
-Recommended minimum required checks:
-
-- `CI`
-- `Build with UI`
-- `Verify Exit Criteria`
+Use the job names from [CI](../.github/workflows/ci.yml) as required checks.
+Include the build, integration, UI, SDK, workflow and chart checks, both
+architecture packaging jobs and `Verify Exit Criteria`. Exclude
+`Publish tagged release` because pull requests skip it. See the
+[release guide](releases.md) for tag controls and verification.
 
 ### GDPR / Right-to-Erasure (Delete Agent Data)
 
@@ -493,7 +490,25 @@ X-Akashi-Org-Id: <org-uuid>
 ```
 
 This performs a transactional delete of the agent and related records (runs, events, decisions, access grants), and clears supersedes links that point at deleted decisions.
-The endpoint is disabled by default; set `AKASHI_ENABLE_DESTRUCTIVE_DELETE=true` to allow execution.
+The endpoint is disabled by default. Set `AKASHI_ENABLE_DESTRUCTIVE_DELETE=true` to enable it.
+A hold or a decision with immutable [erasure evidence](erasure.md) blocks agent
+deletion with HTTP 409. The agent and keys remain in place. Revoke credentials
+separately when withdrawing access.
+
+### Retention purge checklist
+
+1. Confirm the organization, time cutoff and current backup. Review active
+   holds with `GET /v1/retention`. Include both
+   retention days and exclusions when replacing a policy with `PUT`.
+2. Preview `POST /v1/retention/purge` with `dry_run` set to `true`. Review
+   all six counts, especially events and assessments. Check the agent and
+   decision type filters. An omitted filter broadens the operation.
+3. When authorized, submit the same criteria with `dry_run` set to `false`.
+   The preview is a snapshot. Check the returned counts against the deletion
+   log and confirm that protected decisions still verify.
+4. If a run fails, check for an incomplete log or `deleted_counts.partial`.
+   Earlier batches may have committed. Preview the remaining scope before
+   retrying. See [data lifecycle operations](operations/data-lifecycle.md).
 
 ### Event Retention and Archival (TimescaleDB)
 
@@ -545,7 +560,7 @@ Run multiple Akashi instances behind a load balancer.
 | Event buffer            | Per-instance. Each instance flushes its own buffer to PostgreSQL.                 |
 | Outbox worker           | Per-instance. Uses `FOR UPDATE SKIP LOCKED` -- multiple workers safely share work.|
 | LISTEN/NOTIFY           | Per-instance. Each instance maintains its own direct PostgreSQL connection.        |
-| SSE broker              | Per-instance. Clients receive events only from the instance they are connected to.|
+| SSE broker              | Each broker can replay conflict events from the same PostgreSQL database.|
 | JWT validation          | Stateless. All instances must have the same public key.                            |
 
 ### Bottlenecks
@@ -553,9 +568,24 @@ Run multiple Akashi instances behind a load balancer.
 1. **PostgreSQL** is the primary bottleneck. Scale read replicas for query load. Consider connection pooling (PgBouncer) tuning.
 2. **Qdrant** for vector search at scale. Monitor query latency via `http.server.duration` on `/v1/search`.
 
-### SSE Limitation
+### Conflict replay and deduplication
 
-SSE subscriptions are bound to the instance the client connects to. With multiple instances behind a load balancer, a client only receives events produced by its connected instance. For full coverage, clients should use polling (`GET /v1/decisions/recent`) or ensure sticky sessions.
+PostgreSQL records each new open conflict or reopening and sends a wakeup in the same transaction. Migration 114 starts with an empty journal. Existing open conflicts remain accessible through the API. A counter row per organization orders events by publication, including when transactions start in a different order or share a detection time. Rescoring an open conflict leaves its event ID unchanged.
+
+A new `GET /v1/subscribe` stream starts at the current head with an `id:` checkpoint. Save the last complete SSE frame's ID and supply it as `Last-Event-ID` when reconnecting to any instance sharing the database. Each `akashi_conflicts` frame carries the same UUID in `id:` and the JSON `event_id`. Use that UUID for deduplication. Reopening the same conflict produces a fresh UUID. Keep the checkpoint separate for each identity. Replay checks the current organization and both agents' grants. Decision events are live only.
+
+A 15-second heartbeat catches missed wakeups. The journal keeps up to 30 days of alerts under normal cleanup, and removing a conflict removes its events. An expired, malformed or unknown checkpoint yields `akashi_resync` with the current head as its ID. Refresh cached data from the API and continue from the new checkpoint. Replayed alerts describe past openings, so check current status before acting.
+
+In-process `OnConflictDetected` hooks share a durable lease per event. Register the same handlers on each worker. Before dispatch, the worker checks that the conflict is still open, the event is its latest opening, and both decisions remain active and unerased. A reopening gets a new lease and event ID.
+
+The worker attempts each callback even if an earlier callback returns an error or panics. It acknowledges the event only when all callbacks succeed. A failed attempt or interrupted acknowledgment can cause **every callback** to run again, including those that succeeded. Retries start after one minute with exponential backoff up to one hour while the event remains eligible and retained. Deduplicate each side effect using the destination and `akashi.ConflictEventID(ctx)`.
+
+Run the disposable regression journeys with Docker available for the full build. The full test launches TimescaleDB and Qdrant, uses a deterministic validator, and checks authenticated HTTP requests and live SSE IDs. Lite invokes the MCP tools against a temporary SQLite database. Both builds check audit records, review, history, recurrence and project isolation.
+
+```sh
+go test -race -count=1 -tags integration ./internal/journey
+go test -race -count=1 -tags lite ./internal/journey
+```
 
 ---
 
@@ -730,33 +760,52 @@ Open conflicts return `400`; resolve or mark them false-positive first.
 
 ### Reducing False Positives
 
-**Change the judge model first.** It is the only lever measured to move precision, and by a
-factor of five:
+**Compare judges on a fixed sample.** A stronger judge reduced false alarms on
+the historical [evaluation corpus](conflict-detection.md). Check the cost and label
+quality on your own workload before changing defaults. To test the historical configuration
+in a staging environment, set both the model and its deadline.
 
 ```sh
-export AKASHI_CONFLICT_OPENAI_MODEL=gpt-5   # default gpt-4o-mini: ~8% queue precision
-export AKASHI_CONFLICT_LLM_TIMEOUT=120s     # MANDATORY: at the 15s default, gpt-5 failed 159/200 calls
+export AKASHI_CONFLICT_OPENAI_MODEL=gpt-5
+export AKASHI_CONFLICT_LLM_TIMEOUT=120s
 ```
 
-The timeout is not optional. A validation timeout is fail-safe — the candidate is skipped, not
-flagged — so too low a value produces no error and no alert, only a quiet drop in detections
-that reads exactly like "the new model is more precise." After switching, check
-`akashi.conflicts.llm_calls{result="timeout"}` before concluding anything.
+At the 15s default, 159 of 200 calls timed out in one historical run. Check
+`akashi.conflicts.llm_calls{result="timeout"}` before interpreting a smaller
+queue as improved precision. A timed-out pair has up to four retries after
+the initial attempt. The scorer remembers completed sibling pairs.
 
-The `high_precision` profile is a throughput and cost lever, not a precision lever — its
-thresholds sit on the diagonal, removing true and false positives in the same proportion. Use
-it to shrink the queue, not to clean it:
+**Check for exhausted pairs.** The `akashi.conflicts.backfill_remaining`
+gauge tracks decisions awaiting discovery. It can reach zero while retries
+remain. Set `ORG_ID` to the affected organization’s UUID and use the
+[recovery procedure](scoring-retries.md) to inspect failures and replay
+one exhausted pair after correcting the cause.
+
+```sh
+psql -X "$DATABASE_URL" -v org_id="$ORG_ID" -f scripts/scoring-retries.sql
+```
+
+**Reserve a forced rescore for deliberate, deployment-wide changes.**
+The `high_precision` profile reduced true and false positives in similar
+proportions on the historical sample. Measure the tradeoff in staging
+before adopting it. To re-evaluate the last 30 days under this profile,
+configure the following variables for a single restart.
 
 ```sh
 export AKASHI_CONFLICT_PROFILE=high_precision
+export AKASHI_CONFLICT_BACKFILL_WINDOW=720h
 export AKASHI_FORCE_CONFLICT_RESCORE=true
 ```
 
-Restart once with both variables set, wait for the rescore to complete, then remove
-`AKASHI_FORCE_CONFLICT_RESCORE` so future restarts do not clear and rebuild the conflict
-table again. On a large corpus, bound the cost first with `AKASHI_CONFLICT_BACKFILL_WINDOW`
-(e.g. `720h`) — a forced rescore re-judges every surviving candidate pair at one LLM call
-each.
+The startup transaction clears eligible open conflicts, resets all decision
+discovery marks and clears the active scorer version’s pair ledger across
+**all organizations**. This also resets exhausted and scheduled work for
+that version. The window limits rediscovery only. Older open conflicts can
+disappear until discovery reaches them again. The reset preserves binding
+conflicts, reviewed resolutions, false positives, adjudication and gold labels,
+and other scorer versions’ ledgers.
+Disable `AKASHI_FORCE_CONFLICT_RESCORE` after that restart. Each additional
+restart with the flag enabled can incur fresh validation charges.
 
 ### Running Scorer Eval (Precision from Labels)
 

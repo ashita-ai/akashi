@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/ashita-ai/akashi/internal/model"
 )
@@ -73,32 +74,46 @@ func (db *DB) GetConflictStatusCounts(ctx context.Context, orgID uuid.UUID, from
 }
 
 // GetResolvedConflictsByType returns recently resolved conflicts with a declared
-// winner for the given decision type. Used by akashi_check to surface prior
-// resolutions so agents avoid resurrecting the losing approach.
-func (db *DB) GetResolvedConflictsByType(ctx context.Context, orgID uuid.UUID, decisionType string, limit int) ([]model.ConflictResolution, error) {
+// winner that is still current. Either side may match the requested type
+// and optional project, just as for open conflicts in akashi_check.
+func (db *DB) GetResolvedConflictsByType(ctx context.Context, orgID uuid.UUID, decisionType, project string, limit int) ([]model.ConflictResolution, error) {
+	return db.ListCheckResolutions(ctx, orgID, ResolutionScope{DecisionType: decisionType, Project: project}, limit)
+}
+
+// ListCheckResolutions filters on the actual owners and either matched side.
+func (db *DB) ListCheckResolutions(ctx context.Context, orgID uuid.UUID, scope ResolutionScope, limit int) ([]model.ConflictResolution, error) {
 	if limit <= 0 {
 		limit = 5
 	}
 	rows, err := db.pool.Query(ctx, `
 		SELECT
 			sc.id,
-			sc.decision_type_a,
+			CASE WHEN LOWER(TRIM(sc.decision_type_a)) = LOWER(TRIM($2)) THEN sc.decision_type_a ELSE sc.decision_type_b END,
 			sc.winning_decision_id,
 			CASE WHEN sc.winning_decision_id = sc.decision_a_id THEN sc.outcome_a ELSE sc.outcome_b END AS winning_outcome,
 			CASE WHEN sc.winning_decision_id = sc.decision_a_id THEN sc.outcome_b ELSE sc.outcome_a END AS losing_outcome,
-			CASE WHEN sc.winning_decision_id = sc.decision_a_id THEN sc.agent_a  ELSE sc.agent_b  END AS winning_agent,
-			CASE WHEN sc.winning_decision_id = sc.decision_a_id THEN sc.agent_b  ELSE sc.agent_a  END AS losing_agent,
+			winner.agent_id AS winning_agent,
+			loser.agent_id AS losing_agent,
 			sc.explanation,
 			sc.resolution_note,
 			sc.resolved_at
 		FROM scored_conflicts sc
-		WHERE sc.org_id = $1
+		JOIN decisions winner ON winner.id = sc.winning_decision_id AND winner.org_id = sc.org_id
+		JOIN decisions loser ON loser.org_id = sc.org_id AND loser.id = CASE
+		    WHEN sc.winning_decision_id = sc.decision_a_id THEN sc.decision_b_id
+		    WHEN sc.winning_decision_id = sc.decision_b_id THEN sc.decision_a_id END
+		WHERE sc.org_id = $1 AND winner.valid_to IS NULL
 		  AND sc.status = 'resolved'
-		  AND sc.winning_decision_id IS NOT NULL
-		  AND sc.decision_type_a = $2
-		ORDER BY sc.resolved_at DESC NULLS LAST
-		LIMIT $3`,
-		orgID, decisionType, limit,
+		  AND NOT EXISTS (SELECT 1 FROM decision_erasures e WHERE e.org_id = sc.org_id
+		                  AND e.decision_id IN (sc.decision_a_id, sc.decision_b_id))
+		  AND LOWER(TRIM($2)) IN (LOWER(TRIM(sc.decision_type_a)), LOWER(TRIM(sc.decision_type_b)))
+		  AND ($3 = '' OR sc.project_a = $3 OR sc.project_b = $3)
+		  AND ($5::text[] IS NULL OR (winner.agent_id = ANY($5) AND loser.agent_id = ANY($5)))
+          AND ($6::uuid[] IS NULL OR winner.id = ANY($6) OR loser.id = ANY($6))
+          AND ($7::text = '' OR $7 IN (winner.agent_id,loser.agent_id))
+        ORDER BY sc.resolved_at DESC NULLS LAST, sc.id
+        LIMIT $4`,
+		orgID, scope.DecisionType, scope.Project, limit, scope.Agents(), scope.DecisionIDs, scope.AgentID,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("storage: get resolved conflicts by type: %w", err)
@@ -131,7 +146,8 @@ type AgentWinRate struct {
 }
 
 // GetAgentWinRates returns resolution win rates for the given agents within a
-// decision type. Only counts resolved conflicts with a declared winner.
+// decision type. Self-contradictions are automatic wins for the sole agent.
+// Exclude them and automated picks to prevent recommendations reinforcing themselves.
 // Results are keyed by agent ID; agents with no history are absent from the map.
 func (db *DB) GetAgentWinRates(ctx context.Context, orgID uuid.UUID, agentIDs []string, decisionType string) (map[string]AgentWinRate, error) {
 	if len(agentIDs) == 0 {
@@ -143,7 +159,7 @@ func (db *DB) GetAgentWinRates(ctx context.Context, orgID uuid.UUID, agentIDs []
 			SELECT
 				unnest(ARRAY[
 					CASE WHEN agent_a = ANY($2) THEN agent_a END,
-					CASE WHEN agent_b = ANY($2) AND agent_b <> agent_a THEN agent_b END
+					CASE WHEN agent_b = ANY($2) THEN agent_b END
 				]) AS agent_id,
 				winning_decision_id,
 				decision_a_id, decision_b_id,
@@ -152,6 +168,9 @@ func (db *DB) GetAgentWinRates(ctx context.Context, orgID uuid.UUID, agentIDs []
 			WHERE org_id = $1
 			  AND status = 'resolved'
 			  AND winning_decision_id IS NOT NULL
+			  AND agent_a <> agent_b
+			  AND resolved_by IS DISTINCT FROM 'cascade'
+			  AND resolved_by IS DISTINCT FROM 'system:auto_resolve'
 			  AND (decision_type_a = $3 OR decision_type_b = $3)
 			  AND (agent_a = ANY($2) OR agent_b = ANY($2))
 		)
@@ -232,6 +251,14 @@ func (db *DB) GetConflictAnalytics(ctx context.Context, orgID uuid.UUID, filters
 	var result model.ConflictAnalytics
 	result.Period = model.TimePeriod{Start: filters.From, End: filters.To}
 
+	// Summary, breakdowns and dates must describe the same set even while
+	// scoring and review workers are writing.
+	tx, err := db.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return result, fmt.Errorf("storage: start conflict analytics snapshot: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
 	baseWhere := "sc.org_id = $1 AND sc.detected_at >= $2 AND sc.detected_at < $3"
 	extraClause, extraArgs := analyticsWhere(filters, 4)
 	where := baseWhere + extraClause
@@ -256,7 +283,7 @@ func (db *DB) GetConflictAnalytics(ctx context.Context, orgID uuid.UUID, filters
 		FROM scored_conflicts sc
 		WHERE %s`, where)
 
-	if err := db.pool.QueryRow(ctx, summaryQuery, args...).Scan(
+	if err := tx.QueryRow(ctx, summaryQuery, args...).Scan(
 		&result.Summary.TotalDetected,
 		&result.Summary.TotalResolved,
 		&result.Summary.MeanTimeToResolutionHours,
@@ -277,7 +304,7 @@ func (db *DB) GetConflictAnalytics(ctx context.Context, orgID uuid.UUID, filters
 		ORDER BY count(*) DESC
 		LIMIT 50`, where)
 
-	pairRows, err := db.pool.Query(ctx, pairQuery, args...)
+	pairRows, err := tx.Query(ctx, pairQuery, args...)
 	if err != nil {
 		return result, fmt.Errorf("storage: conflict analytics by agent pair: %w", err)
 	}
@@ -306,7 +333,7 @@ func (db *DB) GetConflictAnalytics(ctx context.Context, orgID uuid.UUID, filters
 		ORDER BY count(*) DESC
 		LIMIT 50`, where)
 
-	typeRows, err := db.pool.Query(ctx, typeQuery, args...)
+	typeRows, err := tx.Query(ctx, typeQuery, args...)
 	if err != nil {
 		return result, fmt.Errorf("storage: conflict analytics by decision type: %w", err)
 	}
@@ -337,7 +364,7 @@ func (db *DB) GetConflictAnalytics(ctx context.Context, orgID uuid.UUID, filters
 			WHEN 'low'      THEN 4
 		END`, where)
 
-	sevRows, err := db.pool.Query(ctx, sevQuery, args...)
+	sevRows, err := tx.Query(ctx, sevQuery, args...)
 	if err != nil {
 		return result, fmt.Errorf("storage: conflict analytics by severity: %w", err)
 	}
@@ -360,23 +387,27 @@ func (db *DB) GetConflictAnalytics(ctx context.Context, orgID uuid.UUID, filters
 	// then left-joins detected (by detected_at) and resolved (by resolved_at).
 	// The resolved subquery matches on resolved_at within the period,
 	// regardless of when the conflict was detected.
-	nextArg := 4 + len(extraArgs)
 	resolvedWhere := "sc.org_id = $1 AND sc.resolved_at >= $2 AND sc.resolved_at < $3"
 	resolvedWhere += extraClause // same agent/type/kind filters apply
-	// We need a second copy of from/to for the resolved subquery's generate_series args.
+	// Generate UTC midnights intersecting [from, to). A rolling seven-day
+	// window normally covers eight dates. A midnight end excludes that date.
 	trendQuery := fmt.Sprintf(`
 		WITH days AS (
 			SELECT d::date AS date
-			FROM generate_series($%d::date, ($%d::date - interval '1 day')::date, '1 day') d
+			FROM generate_series(
+				date_trunc('day', $2::timestamptz AT TIME ZONE 'UTC'),
+				$3::timestamptz AT TIME ZONE 'UTC', interval '1 day'
+			) d
+			WHERE d < ($3::timestamptz AT TIME ZONE 'UTC') AND $2 < $3
 		),
 		detected AS (
-			SELECT date_trunc('day', sc.detected_at)::date AS date, count(*) AS cnt
+			SELECT (sc.detected_at AT TIME ZONE 'UTC')::date AS date, count(*) AS cnt
 			FROM scored_conflicts sc
 			WHERE %s
 			GROUP BY 1
 		),
 		resolved AS (
-			SELECT date_trunc('day', sc.resolved_at)::date AS date, count(*) AS cnt
+			SELECT (sc.resolved_at AT TIME ZONE 'UTC')::date AS date, count(*) AS cnt
 			FROM scored_conflicts sc
 			WHERE %s
 			GROUP BY 1
@@ -386,12 +417,9 @@ func (db *DB) GetConflictAnalytics(ctx context.Context, orgID uuid.UUID, filters
 		LEFT JOIN detected det ON days.date = det.date
 		LEFT JOIN resolved res ON days.date = res.date
 		ORDER BY days.date`,
-		nextArg, nextArg+1, where, resolvedWhere)
+		where, resolvedWhere)
 
-	// Args: base args (orgID, from, to, extraArgs...) + from, to for generate_series.
-	trendArgs := append(args, filters.From, filters.To) //nolint:gocritic // intentional append to new slice
-
-	trendRows, err := db.pool.Query(ctx, trendQuery, trendArgs...)
+	trendRows, err := tx.Query(ctx, trendQuery, args...)
 	if err != nil {
 		return result, fmt.Errorf("storage: conflict analytics trend: %w", err)
 	}
@@ -411,6 +439,9 @@ func (db *DB) GetConflictAnalytics(ctx context.Context, orgID uuid.UUID, filters
 		return result, fmt.Errorf("storage: conflict analytics trend rows: %w", err)
 	}
 
+	if err := tx.Commit(ctx); err != nil {
+		return result, fmt.Errorf("storage: finish conflict analytics snapshot: %w", err)
+	}
 	return result, nil
 }
 

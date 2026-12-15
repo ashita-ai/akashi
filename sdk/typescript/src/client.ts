@@ -114,51 +114,46 @@ function buildCheckBody(
   return body;
 }
 
-/** Cache for the git-inferred project name (undefined = not yet computed). */
-let inferredProjectCache: string | undefined;
+// Share one lookup across concurrent traces. A process may switch repositories.
+let projectLookup: { cwd: string; result: Promise<string> } | undefined;
 
-/**
- * @internal Reset the cached project name. Exported for testing only —
- * setting the cache to "" prevents inferProjectFromGit from running git.
- */
+/** @internal Supply a deterministic project for tests. */
 export function _resetProjectCache(value: string = ""): void {
-  inferredProjectCache = value;
+  projectLookup = { cwd: process.cwd(), result: Promise.resolve(value) };
 }
 
-/**
- * Resolve the canonical project name from git remote origin.
- * Runs `git remote get-url origin`, strips `.git`, and returns the basename.
- * Cached for the process lifetime. Returns "" on any failure.
- */
-function inferProjectFromGit(): string {
-  if (inferredProjectCache !== undefined) return inferredProjectCache;
+async function gitProject(cwd: string): Promise<string> {
   try {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const { execSync } = require("node:child_process");
-    const remote = (
-      execSync("git remote get-url origin", {
-        timeout: 2000,
-        encoding: "utf-8",
-        stdio: ["ignore", "pipe", "ignore"],
-      }) as string
-    ).trim();
-    if (!remote) {
-      inferredProjectCache = "";
-      return "";
-    }
-    const name = remote.replace(/\.git$/, "").split("/").pop() ?? "";
-    inferredProjectCache = name;
-    return name;
+    // The package is ESM. Load Node's optional process API only on Node.
+    const { execFile } = await import("node:child_process");
+    return await new Promise<string>((resolve) => {
+      execFile("git", ["remote", "get-url", "origin"], { cwd, timeout: 2000, encoding: "utf8" },
+        (error, stdout) => {
+          if (error) return resolve("");
+          const remote = stdout.trim().replace(/\/+$/, "");
+          // Only send a repository name, never a remote URL or its credentials.
+          const name = remote.slice(remote.lastIndexOf("/") + 1).replace(/\.git$/, "");
+          resolve(remote.includes("/") && /^[a-zA-Z0-9_.-]+$/.test(name) ? name : "");
+        });
+    });
   } catch {
-    inferredProjectCache = "";
     return "";
   }
 }
 
-function buildTraceBody(
+async function inferProjectFromGit(): Promise<string> {
+  if (typeof process === "undefined" || !process.versions?.node) return "";
+  const cwd = process.cwd();
+  if (projectLookup?.cwd !== cwd) {
+    projectLookup = { cwd, result: gitProject(cwd) };
+  }
+  return projectLookup.result;
+}
+
+async function buildTraceBody(
   agentId: string,
   request: TraceRequest,
-): Record<string, unknown> {
+): Promise<Record<string, unknown>> {
   const decision: Record<string, unknown> = {
     decision_type: request.decisionType.trim().toLowerCase(),
     outcome: request.outcome,
@@ -168,12 +163,13 @@ function buildTraceBody(
   if (request.alternatives !== undefined)
     decision.alternatives = request.alternatives;
   if (request.evidence !== undefined) decision.evidence = request.evidence;
+  if (request.bindings !== undefined) decision.bindings = request.bindings;
 
   // Auto-detect project from git remote when not explicitly set.
   // This prevents workspace/directory names from leaking as project names.
   const ctx: Record<string, unknown> = { ...(request.context ?? {}) };
   if (!ctx.project) {
-    const detected = inferProjectFromGit();
+    const detected = await inferProjectFromGit();
     if (detected) ctx.project = detected;
   }
 
@@ -507,7 +503,7 @@ export class AkashiClient {
     const idempotencyKey = request.idempotencyKey ?? crypto.randomUUID();
     return this.post<TraceResponse>(
       "/v1/trace",
-      buildTraceBody(this.agentId, request),
+      await buildTraceBody(this.agentId, request),
       { "X-Idempotency-Key": idempotencyKey },
     );
   }

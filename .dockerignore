@@ -8,4 +8,11 @@ docker/
 specs/
 *.md
 !migrations/
-ui/node_modules
+data/
+akashi
+akashi-*
+eval-results/
+scratchpad/
+ui/dist/
+**/node_modules/
+**/.venv/

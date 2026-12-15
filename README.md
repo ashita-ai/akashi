@@ -39,8 +39,17 @@ Point an MCP client at it — for Claude Code:
 claude mcp add akashi -- /absolute/path/to/bin/akashi-local
 ```
 
-`akashi_check` and `akashi_trace` work immediately. Conflict detection in this mode is
-text-based rather than semantic; see [Conflict Detection](docs/conflicts.md).
+`akashi_check` and `akashi_trace` work immediately. Lite detects conflicting
+[explicit settings](docs/conflicts.md#settings-in-lite) and compares outcome text. See [Conflict Detection](docs/conflicts.md) for its scope.
+
+**Before upgrading Lite**, stop all clients and back up the database with SQLite's
+`.backup` command. On first open, the binary upgrades earlier
+Lite schemas in a transaction. It preserves decision history, review notes and
+confirmed revision links. Schema version 2 separates new conflict groups by
+project. Keep the backup if you need to roll back to an older binary.
+If the upgrade fails, keep the original database
+and check the reported error. You can try the upgrade on your backup copy
+by setting `AKASHI_DB_PATH` to the copy's absolute path.
 
 ## Quick start (full stack)
 
@@ -111,9 +120,12 @@ claude mcp add --transport http --scope user akashi http://localhost:8080/mcp \
 |---|---|
 | [FAQ](docs/faq.md) | Setup, concepts, auth, integrity, SDKs, architecture |
 | [Self-Hosting](docs/self-hosting.md) | Postgres-only through full stack with Qdrant and Ollama |
+| [Releases](docs/releases.md) | Download CI builds, verify archives and publish stable versions |
 | [Configuration](docs/configuration.md) | Every environment variable |
+| [Daily Changes](docs/changes.md) | Catch up on a project, compare replacements and review unresolved changes |
 | [Conflict Detection](docs/conflicts.md) | Scoring, LLM validation, resolution |
 | [Detector Internals](docs/conflict-detection.md) | Operating point, judge models, evaluation, rejected alternatives |
+| [Conflict Quality Plan](docs/quality-plan.md) | How to measure missed conflicts, reviewer effort and resolution quality |
 | [Quality Scoring](docs/quality-scoring.md) | Completeness scores and anti-gaming |
 | [GDPR Erasure](docs/erasure.md) | Tombstone erasure for right-to-be-forgotten |
 | [IDE Hooks](docs/hooks.md) | Claude Code and Cursor integration |

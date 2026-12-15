@@ -21,6 +21,9 @@ func ComputeConsensusWeight(agreementCount, conflictCount int) *float64 {
 	return &cw
 }
 
+// ErasedSentinel replaces scrubbed text. Erasure does not set valid_to.
+const ErasedSentinel = "[erased]"
+
 // Decision is a first-class decision entity with bi-temporal modeling.
 // Created from DecisionMade events and revised via DecisionRevised events.
 type Decision struct {
@@ -101,6 +104,11 @@ type Decision struct {
 	SupersessionVelocityHours *float64     `json:"supersession_velocity_hours"`
 	PrecedentCitationCount    int          `json:"precedent_citation_count"`
 	ConflictFate              ConflictFate `json:"conflict_fate"`
+	// PendingReplacement blocks automatic citations even when the counterpart
+	// is outside the visible page. Do not expose hidden relationships.
+	PendingReplacement bool `json:"-"`
+	// A hidden open conflict or loss blocks citation without exposing the pair.
+	ConflictCitationBlocked bool `json:"-"`
 
 	// Explicit outcome feedback (Spec 29): assessment counts from agents who
 	// observed whether this decision turned out to be correct.
@@ -148,9 +156,12 @@ type Evidence struct {
 
 // ConflictFate tracks how a decision fared in resolved conflict pairs.
 type ConflictFate struct {
-	Won              int `json:"won"`
-	Lost             int `json:"lost"`
-	ResolvedNoWinner int `json:"resolved_no_winner"`
+	// OverriddenBy is set only for a single recorded loss. Never serialize it:
+	// the other decision may be outside the caller's grants or search scope.
+	OverriddenBy     uuid.UUID `json:"-"`
+	Won              int       `json:"won"`
+	Lost             int       `json:"lost"`
+	ResolvedNoWinner int       `json:"resolved_no_winner"`
 }
 
 // OutcomeSignals holds all computed outcome signal fields for a decision.
@@ -184,6 +195,7 @@ func ValidConflictKind(k string) bool {
 
 // DecisionConflict represents a detected conflict between two decisions.
 type DecisionConflict struct {
+	ResolutionBatchID *uuid.UUID   `json:"resolution_batch_id,omitempty"`
 	ID                uuid.UUID    `json:"id"`
 	ConflictKind      ConflictKind `json:"conflict_kind"` // cross_agent or self_contradiction
 	DecisionAID       uuid.UUID    `json:"decision_a_id"`
@@ -313,11 +325,15 @@ type ConflictDetail struct {
 
 // ConflictStatusUpdate is the request body for PATCH /v1/conflicts/{id}.
 type ConflictStatusUpdate struct {
-	Status         string  `json:"status"` // resolved, false_positive
-	ResolutionNote *string `json:"resolution_note,omitempty"`
+	Review         *ReviewInput `json:"review,omitempty"`
+	Status         string       `json:"status"` // resolved, false_positive
+	ResolutionNote *string      `json:"resolution_note,omitempty"`
 	// WinningDecisionID identifies which side prevailed. Only valid when status is
 	// "resolved"; must be decision_a_id or decision_b_id of the conflict.
 	WinningDecisionID *uuid.UUID `json:"winning_decision_id,omitempty"`
+	// Cascade allows similar conflicts in the group to inherit a winner.
+	// Omission preserves the original API behavior.
+	Cascade *bool `json:"cascade,omitempty"`
 	// FalsePositiveLabel classifies why this conflict is a false positive.
 	// "unrelated_false_positive" or "related_not_contradicting"; defaults to "unrelated_false_positive".
 	FalsePositiveLabel *string `json:"false_positive_label,omitempty"`
@@ -427,4 +443,10 @@ type DecisionErasure struct {
 	ErasedHash   string    `json:"erased_hash"`
 	Reason       string    `json:"reason"`
 	ErasedAt     time.Time `json:"erased_at"`
+}
+
+// ReviewInput opts into a version-checked, reversible review.
+type ReviewInput struct {
+	ActiveMS     int    `json:"active_ms"`
+	PreviewToken string `json:"preview_token,omitempty"`
 }

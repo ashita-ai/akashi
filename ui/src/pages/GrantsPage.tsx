@@ -24,8 +24,7 @@ import {
 import {
   Dialog,
   DialogContent,
-  DialogHeader,
-  DialogTitle,
+  DialogDescription,
   DialogFooter,
 } from "@/components/ui/dialog";
 import { Shield, Plus, Trash2 } from "lucide-react";
@@ -193,15 +192,12 @@ export default function GrantsPage() {
 
       {/* Create dialog */}
       <Dialog open={showCreate} onOpenChange={setShowCreate}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Create Grant</DialogTitle>
-          </DialogHeader>
+        <DialogContent heading="Create Grant">
           <div className="space-y-4">
-            <p className="text-sm text-muted-foreground">
+            <DialogDescription>
               Grant read access to an agent's decision traces. The grantee will
               be able to view decisions made by the specified resource agent.
-            </p>
+            </DialogDescription>
             {createError && (
               <div className="rounded-md bg-destructive/10 p-3 text-sm text-destructive">
                 {createError}
@@ -280,14 +276,11 @@ export default function GrantsPage() {
         open={deleteTarget !== null}
         onOpenChange={() => setDeleteTarget(null)}
       >
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Revoke Grant</DialogTitle>
-          </DialogHeader>
-          <p className="text-sm text-muted-foreground">
+        <DialogContent heading="Revoke Grant">
+          <DialogDescription>
             Are you sure you want to revoke this grant? The grantee will
             immediately lose access.
-          </p>
+          </DialogDescription>
           <DialogFooter>
             <Button
               variant="outline"

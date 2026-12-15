@@ -26,6 +26,20 @@ It is durability-first: no silent deletion, clear paper trail, and explicit oper
 - **Search sync buffers**: `search_outbox`, `search_outbox_dead_letters`
 - **Audit ledgers**: `mutation_audit_log`, `integrity_proofs`
 
+## Decision retention
+
+Use the [purge checklist](../runbook.md#retention-purge-checklist) for the
+retention API. A manual purge uses the supplied cutoff and filters. A
+scheduled run uses the organization's policy and decision type exclusions.
+Both preserve active holds, erased decision rows and their erasure evidence.
+Type filters must not sweep unrelated run events. When a run mixes retained
+and eligible decisions, its events are kept under type filtering.
+
+A purge commits in batches. The deletion log records the committed counts
+for decisions, alternatives, evidence, claims, assessments and events.
+A partial run can leave eligible rows for a later pass. The event archive
+script below operates separately from the retention API.
+
 ## Lifecycle Flows
 
 ### 1) Event Retention and Archival

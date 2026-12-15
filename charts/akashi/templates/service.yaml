@@ -12,4 +12,5 @@ spec:
       protocol: TCP
       name: http
   selector:
+    app.kubernetes.io/component: server
     {{- include "akashi.selectorLabels" . | nindent 4 }}

@@ -1,0 +1,108 @@
+# Review and undo conflict resolutions
+
+The PostgreSQL web app records reviews when you resolve a conflict, dismiss a
+false positive or reconcile two decisions. Open **Conflicts → My reviews** or use
+**View or undo** after saving. The history shows your latest 100 visible reviews
+in this organization. Access to both sides of every pair is required for a batch
+to appear. Older writes and automated resolutions have no review receipt.
+
+## Before saving
+
+Choose a winner to resolve just the selected pair. Select **Also resolve** to
+preview the [eligible related conflicts](conflicts.md#resolution-methods).
+Compare the proposed winner with the other outcome in each row. The percentages
+measure cosine similarity to your pick. They cannot tell you which side is right. Open the
+linked conflicts for more context. Switching winners clears cascade consent.
+
+**Reconcile** records a new decision. By default it keeps both originals active.
+Replacing both retires them and closes other open conflicts involving either one,
+including conflicts outside the current group. The preview lists these closures
+without assigning winners. You can cancel without changing the decisions.
+
+A project link lets the detector compare decisions across projects. Reviewed
+cascades and replacements require one project across the affected pairs.
+Two unscoped decisions count as a match. If only one side has a project,
+resolve the pair directly, dismiss it, or reconcile while keeping both
+originals. The same options work for linked projects. A reconciliation inherits
+the current project when both sides agree or only one has a project. If the
+two named projects differ, the reconciliation stays unscoped.
+
+If another reviewer changes the impact or is editing an affected pair, refresh
+the preview and read it again. If any pair is inaccessible, the server blocks
+the batch. You can still resolve the original pair alone if you have access.
+
+## Undo
+
+Confirm **Undo** in **My reviews**. Only the original reviewer can do this.
+
+- A single review or ordinary cascade reopens unchanged conflicts and reports
+  how many members it skipped. Later edits to a note or label protect that member.
+  Independent annotations survive. Undo removes labels created by the review
+  only when they are still unchanged. A batch can be undone only once.
+- A reconciliation is indivisible. Undo retracts the new decision, restores
+  any originals retired by that review and reopens the affected conflicts together.
+  A later dependency such as another conflict, revision, assessment or precedent
+  can block the whole operation. The audit trail retains both actions.
+- A later retirement of either side marks a pair as changed. History omits
+  reviews involving an erased decision or an erased reconciliation.
+- If nothing is safe to undo, the server declines the request. The version checks
+  are conservative. Even a later database update that writes the same value can
+  invalidate a guard. Refresh history to check the current state.
+
+## API
+
+Both resolution endpoints opt in with a `review` object. A single review
+can send `{"status":"resolved","review":{"active_ms":4200}}` to
+`PATCH /v1/conflicts/{id}`. Omitted `cascade` means false for reviewed writes.
+Clients that omit `review` retain the [legacy behavior](conflicts.md#resolution-methods).
+
+For a cascade, first call `POST /v1/conflicts/{id}/preview` with
+`{"winning_decision_id":"<winner-uuid>"}`. Inspect `data.related`. Include
+`data.token` when saving with `PATCH /v1/conflicts/{id}`.
+
+```json
+{
+  "status": "resolved",
+  "winning_decision_id": "<winner-uuid>",
+  "cascade": true,
+  "review": {"active_ms": 4200, "preview_token": "<token>"}
+}
+```
+
+For replacement, preview with `{"replace_both":true}` and then send the following
+body to `POST /v1/conflicts/{id}/adjudicate`.
+
+```json
+{
+  "outcome": "Keep the ledger in PostgreSQL and rebuild the read model from it.",
+  "supersedes": ["<decision-a-uuid>", "<decision-b-uuid>"],
+  "review": {"active_ms": 12500, "preview_token": "<token>"}
+}
+```
+
+The server checks the token and permissions again on save. HTTP 409 means the
+review is stale or unsafe to apply. For `REVIEW_SCOPE_CONFLICT`, switch to a
+direct review. The requested batch spans projects, includes a retired
+dependent decision, or the cascade no longer matches the original owners.
+For a stale preview, refresh it and check the changes before saving.
+A successful save returns
+`data.resolution_batch_id`. List receipts with `GET /v1/resolution-batches`.
+Send `POST /v1/resolution-batches/{batch}/undo` to undo a review and inspect
+`data.reopened` and `data.skipped`. See the [OpenAPI contract](../api/openapi.yaml).
+
+## Reading the metrics
+
+Filtering by review type recomputes the summary over the visible records.
+
+- Active time is a client estimate for saved reviews. It excludes hidden or
+  unfocused time and caps each idle interval at one minute. Dismissals and
+  later-undone reviews still consumed time. Abandoned sessions are absent.
+- Confirmed pairs count distinct directly reviewed conflict IDs with a genuine
+  label, recorded time and an unchanged, still-resolved batch. A winner can
+  supply this label. It represents reviewer feedback. Use the [blind study](conflict-study.md)
+  for independent validation. The hourly rate appears after one recorded minute.
+- After 30 days, a review counts as reopened if any member has a visible linked
+  recurrence during that window. Dismissals and undone reviews are excluded.
+  Median elapsed time from detection to resolution uses the original pair in
+  unchanged batches with no recurrence in the window. **Pending** means there
+  is no eligible observation yet.

@@ -2,6 +2,7 @@ package akashi
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -34,6 +35,16 @@ func (a *decisionHookAdapter) OnConflictDetected(ctx context.Context, c model.De
 // externalScorerAdapter wraps an akashi.ConflictScorer to satisfy conflicts.PairwiseScorer.
 type externalScorerAdapter struct {
 	scorer ConflictScorer
+}
+
+// ScorerVersion allows external scorers to invalidate previous validations
+// when changing the model or prompt without changing their Go type.
+func (a *externalScorerAdapter) ScorerVersion() string {
+	version := ""
+	if v, ok := a.scorer.(interface{ ScorerVersion() string }); ok {
+		version = v.ScorerVersion()
+	}
+	return fmt.Sprintf("%T:%s", a.scorer, version)
 }
 
 func (a *externalScorerAdapter) ScorePair(ctx context.Context, da, db model.Decision) (float32, string, error) {
@@ -148,8 +159,11 @@ func resolveEmbeddingModelProfile(cfg config.Config, embedder embedding.Provider
 
 func newConflictValidator(cfg config.Config, logger *slog.Logger) conflicts.Validator {
 	if cfg.ConflictLLMModel != "" {
-		logger.Info("conflict validator: ollama", "model", cfg.ConflictLLMModel, "url", cfg.OllamaURL, "num_threads", cfg.ConflictLLMThreads)
-		return conflicts.NewOllamaValidator(cfg.OllamaURL, cfg.ConflictLLMModel, cfg.ConflictLLMThreads)
+		logger.Info("conflict validator: ollama", "model", cfg.ConflictLLMModel, "num_threads", cfg.ConflictLLMThreads, "timeout", cfg.ConflictOllamaTimeout, "no_think", cfg.ConflictOllamaNoThink, "structured", cfg.ConflictOllamaStructured)
+		return conflicts.NewOllamaJudge(conflicts.OllamaJudgeOptions{
+			URL: cfg.OllamaURL, Model: cfg.ConflictLLMModel, NumThreads: cfg.ConflictLLMThreads,
+			Timeout: cfg.ConflictOllamaTimeout, DisableThinking: cfg.ConflictOllamaNoThink, Structured: cfg.ConflictOllamaStructured,
+		})
 	}
 	if cfg.OpenAIAPIKey != "" {
 		confirm := conflicts.NewOpenAIValidator(cfg.OpenAIAPIKey.Value(), cfg.ConflictOpenAIModel,

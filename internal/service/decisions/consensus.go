@@ -8,116 +8,115 @@ import (
 	"github.com/google/uuid"
 	"golang.org/x/sync/errgroup"
 
+	"github.com/ashita-ai/akashi/internal/model"
 	"github.com/ashita-ai/akashi/internal/search"
 )
 
-// ConsensusScores returns agreement and conflict counts for a single decision.
-//
-// Agreement is computed by:
-//  1. Asking Qdrant for the top-50 embedding neighbors of this decision.
-//  2. Fetching their outcome_embeddings from Postgres.
-//  3. Counting neighbors where outcome cosine similarity ≥ 0.75.
-//
-// Conflict count is an index-backed join on scored_conflicts (no ANN needed).
-// Returns 0 for agreement if Qdrant is not available or the decision has no embedding.
-func (s *Service) ConsensusScores(ctx context.Context, decisionID, orgID uuid.UUID) (agreementCount, conflictCount int, err error) {
-	conflictCount, err = s.db.GetConflictCount(ctx, decisionID, orgID)
+// ConsensusScores returns agreement and open conflict counts for one decision.
+func (s *Service) ConsensusScores(ctx context.Context, decision model.Decision, orgID uuid.UUID) (agreementCount, conflictCount int, err error) {
+	conflictCount, err = s.db.GetConflictCount(ctx, decision.ID, orgID)
 	if err != nil {
 		return 0, 0, err
 	}
-
-	cf, ok := s.searcher.(search.CandidateFinder)
-	if !ok {
-		return 0, conflictCount, nil
-	}
-	if s.searcher.Healthy(ctx) != nil {
-		return 0, conflictCount, nil
-	}
-
-	// Fetch the source decision's embeddings for the Qdrant query and pairwise comparison.
-	embMap, err := s.db.GetDecisionEmbeddings(ctx, []uuid.UUID{decisionID}, orgID)
-	if err != nil || len(embMap) == 0 {
-		return 0, conflictCount, nil //nolint:nilerr // missing embedding is not an error
-	}
-	embs := embMap[decisionID]
-	sourceOutcome := embs[1]
-
-	results, err := cf.FindSimilar(ctx, orgID, embs[0].Slice(), decisionID, nil, 50)
-	if err != nil {
-		s.logger.Warn("consensus: qdrant find similar failed", "decision_id", decisionID, "error", err)
-		return 0, conflictCount, nil
-	}
-	if len(results) == 0 {
-		return 0, conflictCount, nil
-	}
-
-	neighborIDs := make([]uuid.UUID, len(results))
-	for i, r := range results {
-		neighborIDs[i] = r.DecisionID
-	}
-	neighborEmbs, err := s.db.GetDecisionEmbeddings(ctx, neighborIDs, orgID)
-	if err != nil {
-		s.logger.Warn("consensus: fetch neighbor embeddings failed", "error", err)
-		return 0, conflictCount, nil
-	}
-
-	for _, id := range neighborIDs {
-		if n, ok := neighborEmbs[id]; ok {
-			if cosineSimFloat32(sourceOutcome.Slice(), n[1].Slice()) >= 0.75 {
-				agreementCount++
-			}
-		}
-	}
-	return agreementCount, conflictCount, nil
+	scores := make(map[uuid.UUID][2]int, 1)
+	s.addAgreements(ctx, orgID, []uuid.UUID{decision.ID}, map[uuid.UUID]*string{decision.ID: decision.Project}, scores, nil)
+	return scores[decision.ID][0], conflictCount, nil
 }
 
-// ConsensusScoresBatch returns agreement and conflict counts for multiple decisions.
-// Conflict counts are computed via a batch join on scored_conflicts (no ANN).
-// Agreement counts use Qdrant for ANN; decisions without Qdrant have agreement=0.
-// The returned map includes all input IDs; absent entries have [0,0] scores.
-func (s *Service) ConsensusScoresBatch(ctx context.Context, ids []uuid.UUID, orgID uuid.UUID) (map[uuid.UUID][2]int, error) {
-	result := make(map[uuid.UUID][2]int, len(ids))
-	if len(ids) == 0 {
+// ConsensusScoresBatch returns [agreement, open conflict] counts for each decision.
+func (s *Service) ConsensusScoresBatch(ctx context.Context, decisions []model.Decision, orgID uuid.UUID) (map[uuid.UUID][2]int, error) {
+	result := make(map[uuid.UUID][2]int, len(decisions))
+	if len(decisions) == 0 {
 		return result, nil
 	}
 
-	// Conflict counts: index-backed join, no ANN needed.
+	projects := make(map[uuid.UUID]*string, len(decisions))
+	ids := make([]uuid.UUID, 0, len(decisions))
+	for i := range decisions {
+		id := decisions[i].ID
+		if _, seen := projects[id]; !seen {
+			ids = append(ids, id)
+			projects[id] = decisions[i].Project
+		}
+	}
 	conflictCounts, err := s.db.GetConflictCountsBatch(ctx, ids, orgID)
 	if err != nil {
 		return nil, err
 	}
-	for id, count := range conflictCounts {
-		v := result[id]
-		v[1] = count
-		result[id] = v
+	for _, id := range ids {
+		result[id] = [2]int{0, conflictCounts[id]}
 	}
+	s.addAgreements(ctx, orgID, ids, projects, result, nil)
+	return result, nil
+}
 
+// EnrichScopedConsensus replaces any unfiltered search signals before the
+// response is rendered, even if the scoped lookup fails.
+func (s *Service) EnrichScopedConsensus(ctx context.Context, orgID uuid.UUID, decisions []model.Decision, granted map[string]bool) error {
+	projects := make(map[uuid.UUID]*string, len(decisions))
+	ids := make([]uuid.UUID, 0, len(decisions))
+	for i := range decisions {
+		d := &decisions[i]
+		d.ConflictCount, d.AgreementCount, d.ConsensusWeight = 0, 0, nil
+		d.ConflictFate = model.ConflictFate{}
+		projects[d.ID] = d.Project
+		ids = append(ids, d.ID)
+	}
+	signals, err := s.db.GetConflictSignalsBatchScoped(ctx, ids, orgID, granted)
+	if err != nil {
+		return err
+	}
+	scores := make(map[uuid.UUID][2]int, len(ids))
+	s.addAgreements(ctx, orgID, ids, projects, scores, granted)
+	for i := range decisions {
+		d := &decisions[i]
+		sig := signals[d.ID]
+		d.ConflictCount, d.AgreementCount = sig.Open, scores[d.ID][0]
+		d.ConflictFate = sig.Fate
+		d.ConflictCitationBlocked = sig.BlockCitation
+	}
+	return nil
+}
+
+// addAgreements counts neighbors with outcome cosine similarity >= 0.75 among
+// each decision's 50 closest same-project matches. The project comes from the
+// already loaded decision. A nil filter specifically selects untagged decisions.
+// Missing embeddings and search failures leave conflict counts intact.
+func (s *Service) addAgreements(ctx context.Context, orgID uuid.UUID, ids []uuid.UUID, projects map[uuid.UUID]*string, result map[uuid.UUID][2]int, granted map[string]bool) {
 	cf, ok := s.searcher.(search.CandidateFinder)
 	if !ok || s.searcher.Healthy(ctx) != nil {
-		return result, nil
+		return
 	}
 
 	// Fetch embeddings for all input decisions (only those with both populated).
 	embMap, err := s.db.GetDecisionEmbeddings(ctx, ids, orgID)
 	if err != nil || len(embMap) == 0 {
-		return result, nil //nolint:nilerr
+		return
 	}
 
-	// Per-decision Qdrant queries, parallelized with bounded concurrency.
-	// Collect all neighbor IDs for a single batch Postgres fetch, avoiding
+	// Per-decision neighbor queries, parallelized with bounded concurrency.
+	// Collect all neighbor IDs for a single batch fetch, avoiding
 	// N+1 embedding lookups.
 	neighborResultsByID := make(map[uuid.UUID][]search.Result, len(embMap))
 	allNeighborIDs := make(map[uuid.UUID]struct{})
 	var mu sync.Mutex
 
 	g, gCtx := errgroup.WithContext(ctx)
-	g.SetLimit(10) // bound concurrent Qdrant RPCs
+	g.SetLimit(10) // bound concurrent searches
 
-	for id, embs := range embMap {
+	for _, id := range ids {
+		embs, ok := embMap[id]
+		if !ok {
+			continue
+		}
+		var scope []string
+		if project := projects[id]; project != nil && *project != "" {
+			scope = []string{*project}
+		}
 		g.Go(func() error {
-			results, qErr := cf.FindSimilar(gCtx, orgID, embs[0].Slice(), id, nil, 50)
+			results, qErr := cf.FindSimilar(gCtx, orgID, embs[0].Slice(), id, scope, 50)
 			if qErr != nil {
-				s.logger.Warn("consensus batch: qdrant find similar failed", "decision_id", id, "error", qErr)
+				s.logger.Warn("consensus: find similar failed", "decision_id", id, "error", qErr)
 				return nil // non-fatal: skip this decision
 			}
 			mu.Lock()
@@ -130,11 +129,11 @@ func (s *Service) ConsensusScoresBatch(ctx context.Context, ids []uuid.UUID, org
 		})
 	}
 	if err := g.Wait(); err != nil {
-		return result, nil //nolint:nilerr // Qdrant errors are non-fatal for consensus
+		return
 	}
 
 	if len(allNeighborIDs) == 0 {
-		return result, nil
+		return
 	}
 
 	// Batch-fetch outcome embeddings for all unique neighbors.
@@ -142,15 +141,33 @@ func (s *Service) ConsensusScoresBatch(ctx context.Context, ids []uuid.UUID, org
 	for id := range allNeighborIDs {
 		neighborIDList = append(neighborIDList, id)
 	}
+	// CandidateFinder scopes by project only. Check the current source
+	// owners in a single batch before counting any neighbor's evidence.
+	if granted != nil {
+		neighbors, err := s.db.GetDecisionsByIDs(ctx, orgID, neighborIDList)
+		if err != nil {
+			s.logger.Warn("consensus: fetch neighbor owners failed", "error", err)
+			return
+		}
+		neighborIDList = neighborIDList[:0]
+		for id, d := range neighbors {
+			if granted[d.AgentID] {
+				neighborIDList = append(neighborIDList, id)
+			}
+		}
+		if len(neighborIDList) == 0 {
+			return
+		}
+	}
 	neighborEmbs, err := s.db.GetDecisionEmbeddings(ctx, neighborIDList, orgID)
 	if err != nil {
-		s.logger.Warn("consensus batch: fetch neighbor embeddings failed", "error", err)
-		return result, nil
+		s.logger.Warn("consensus: fetch neighbor embeddings failed", "error", err)
+		return
 	}
 
 	// Compute agreement counts using outcome cosine similarity in Go.
-	for id, embs := range embMap {
-		neighbors := neighborResultsByID[id]
+	for id, neighbors := range neighborResultsByID {
+		embs := embMap[id]
 		agreement := 0
 		for _, r := range neighbors {
 			if n, ok := neighborEmbs[r.DecisionID]; ok {
@@ -163,8 +180,6 @@ func (s *Service) ConsensusScoresBatch(ctx context.Context, ids []uuid.UUID, org
 		v[0] = agreement
 		result[id] = v
 	}
-
-	return result, nil
 }
 
 // cosineSimFloat32 computes cosine similarity between two float32 vectors.

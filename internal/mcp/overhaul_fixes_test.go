@@ -188,6 +188,9 @@ func (m *mcpMockStore) ListConflicts(_ context.Context, _ uuid.UUID, filters sto
 			if filters.Status != nil && c.Status != *filters.Status {
 				continue
 			}
+			if id := filters.DecisionID; id != nil && *id != c.DecisionAID && *id != c.DecisionBID {
+				continue
+			}
 			out = append(out, c)
 		}
 		return out, nil
@@ -358,6 +361,41 @@ func TestAuth_ReaderRoleDeniedOnWriteTools(t *testing.T) {
 		require.True(t, res.IsError)
 		assert.Contains(t, toolResultText(t, res), "insufficient permissions")
 	})
+}
+
+func TestResolveGroupRequiresUnambiguousOpenWinner(t *testing.T) {
+	for _, tc := range []struct {
+		name, status, agentB, want string
+		unrelated                  bool
+	}{
+		{"not a group decision", "open", "beta", "not found in this group", true},
+		{"already resolved", "resolved", "beta", "open conflict", false},
+		{"same agent on both sides", "open", "alpha", "individual conflict ID", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ms := newMCPMockStore()
+			groupID, winner := uuid.New(), uuid.New()
+			member := model.DecisionConflict{
+				ID: uuid.New(), GroupID: &groupID, Status: tc.status,
+				AgentA: "alpha", AgentB: tc.agentB, DecisionAID: winner, DecisionBID: uuid.New(),
+			}
+			ms.groupConflicts[groupID] = []model.DecisionConflict{member}
+			if tc.unrelated {
+				winner = uuid.New()
+			}
+			srv, _ := newUnitMCPServer(ms)
+			res, err := srv.handleResolve(unitClaimsCtx("admin", model.RoleAdmin), mcplib.CallToolRequest{
+				Params: mcplib.CallToolParams{Arguments: map[string]any{
+					"conflict_id": groupID.String(), "status": "resolved", "winning_decision_id": winner.String(),
+				}},
+			})
+			require.NoError(t, err)
+			require.True(t, res.IsError)
+			assert.Contains(t, toolResultText(t, res), tc.want)
+			assert.Zero(t, ms.resolveGroupCalls)
+			assert.Zero(t, ms.updateConflictCalls)
+		})
+	}
 }
 
 func TestAuth_ResolveAndReconcileEnforceConflictGrants(t *testing.T) {
@@ -603,6 +641,43 @@ func TestHandleReconcile_GroupID_ProjectInheritance_And_GateBypass(t *testing.T)
 	require.True(t, ok, "reconciliation decision should inherit server context with project")
 	assert.Equal(t, "akashi", serverCtx["project"])
 	assert.InDelta(t, 0.9, float64(ms.lastAdjudicateParams.Decision.Confidence), 0.2)
+}
+
+func TestHandleReconcile_BindingFollowUp(t *testing.T) {
+	for _, method := range []string{"binding_v1", "binding_extracted_v1", "text_claims"} {
+		t.Run(method, func(t *testing.T) {
+			ms := newMCPMockStore()
+			id := uuid.New()
+			ms.conflicts[id] = &model.DecisionConflict{
+				ID: id, Status: "open", ScoringMethod: method,
+				AgentA: "agent-a", AgentB: "agent-b", DecisionAID: uuid.New(), DecisionBID: uuid.New(),
+			}
+			ms.agents["admin-1"] = model.Agent{AgentID: "admin-1", Role: model.RoleAdmin}
+			srv, _ := newUnitMCPServer(ms)
+			res, err := srv.handleReconcile(unitClaimsCtx("admin-1", model.RoleAdmin), mcplib.CallToolRequest{
+				Params: mcplib.CallToolParams{Arguments: map[string]any{
+					"conflict_id": id.String(), "outcome": "Set the cache TTL to 5 minutes.",
+				}},
+			})
+			require.NoError(t, err)
+			require.False(t, res.IsError, toolResultText(t, res))
+			var receipt map[string]any
+			require.NoError(t, json.Unmarshal([]byte(toolResultText(t, res)), &receipt))
+			assert.Equal(t, "resolved", receipt["status"])
+			assert.Len(t, receipt["supersedes"], 2)
+			assert.Empty(t, ms.lastAdjudicateParams.Bindings)
+			if method == "text_claims" {
+				assert.NotContains(t, receipt, "warnings")
+				return
+			}
+			warnings, ok := receipt["warnings"].([]any)
+			require.True(t, ok)
+			require.Len(t, warnings, 1)
+			assert.Contains(t, warnings[0], "does not copy their bindings")
+			assert.Contains(t, warnings[0], "akashi_trace in the same project")
+			assert.Contains(t, warnings[0], "explicit bindings")
+		})
+	}
 }
 
 func TestInheritConflictProject(t *testing.T) {
@@ -875,6 +950,34 @@ func TestComputeMissingFields_EveryTipPercentageEqualsExactScoreDelta(t *testing
 	}
 }
 
+func TestTraceReminderRequiresAnUnconsumedCitationHint(t *testing.T) {
+	ms := newMCPMockStore()
+	ms.agents["agent-1"] = model.Agent{AgentID: "agent-1", Role: model.RoleAgent}
+	srv, _ := newUnitMCPServer(ms)
+	sid := uuid.NewString()
+	ctx := withSession(unitClaimsCtx("agent-1", model.RoleAgent), sid)
+	trace := func(outcome string, cite bool) string {
+		t.Helper()
+		args := map[string]any{"decision_type": "architecture", "outcome": outcome, "confidence": 0.7}
+		if cite {
+			args["precedent_ref"] = uuid.NewString()
+		}
+		res, err := srv.handleTrace(ctx, mcplib.CallToolRequest{Params: mcplib.CallToolParams{Arguments: args}})
+		require.NoError(t, err)
+		require.False(t, res.IsError, toolResultText(t, res))
+		return toolResultText(t, res)
+	}
+	assert.NotContains(t, trace("No recommendation was made", false), "precedent_ref")
+	srv.checkCache.Store(sid, true)
+	assert.NotContains(t, trace("Build on the recommended precedent", true), "precedent_ref_missed")
+	assert.NotContains(t, trace("Independent decision after a citation", false), "precedent_ref")
+	srv.checkCache.Store(sid, true)
+	tip := trace("Review an earlier recommendation", false)
+	assert.Contains(t, tip, "precedent_ref_missed")
+	assert.Contains(t, tip, "only if this decision built on it")
+	assert.NotContains(t, trace("One reminder per check", false), "precedent_ref")
+}
+
 func TestHandleTrace_PostNormalizedTypeUsedForTipsAndScoreMatchesDB(t *testing.T) {
 	ms := newMCPMockStore()
 	ms.agents["agent-1"] = model.Agent{AgentID: "agent-1", Role: model.RoleAgent}
@@ -969,6 +1072,35 @@ func TestTruncateRunes_UTF8Safe(t *testing.T) {
 	got := truncateRunes(s, model.MaxPrecedentReasonLen)
 	assert.True(t, utf8.ValidString(got), "truncated string must be valid UTF-8")
 	assert.Equal(t, model.MaxPrecedentReasonLen, utf8.RuneCountInString(got))
+}
+
+func TestHandleTrace_InvalidDecisionFailsBeforeRegistration(t *testing.T) {
+	for _, tc := range []struct {
+		field string
+		value any
+		want  string
+	}{
+		{"outcome", "  ", "outcome"},
+		{"bindings", `null`, "bindings"},
+		{"bindings", 42, "bindings"},
+		{"bindings", `[{"parameter":"cacheTTL","value":"5m"},{"parameter":"cache_ttl","value":"30s"}]`, "bound twice"},
+		{"evidence_snippets", strings.Repeat("z", model.MaxEvidenceContentLen+1), "content exceeds"},
+		{"alternatives", `[{"label":"` + strings.Repeat("z", model.MaxAlternativeLabelLen+1) + `"}]`, "label exceeds"},
+	} {
+		t.Run(tc.field, func(t *testing.T) {
+			store := newMCPMockStore()
+			srv, _ := newUnitMCPServer(store)
+			args := map[string]any{"agent_id": "new-agent", "decision_type": "deployment", "outcome": "cache for five minutes", "confidence": 0.8}
+			args[tc.field] = tc.value
+			res, err := srv.handleTrace(unitClaimsCtx("admin", model.RoleAdmin), mcplib.CallToolRequest{
+				Params: mcplib.CallToolParams{Arguments: args},
+			})
+			require.NoError(t, err)
+			require.True(t, res.IsError)
+			assert.Contains(t, toolResultText(t, res), tc.want)
+			assert.Empty(t, store.agents)
+		})
+	}
 }
 
 func TestHandleTrace_MalformedOptionalArgsSurfaceWarnings(t *testing.T) {

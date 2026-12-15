@@ -14,38 +14,36 @@ const checkCacheTTL = 5 * time.Minute
 // many ephemeral MCP sessions.
 const maxCheckCacheEntries = 4096
 
-// checkCacheEntry records whether a check returned results for a session.
-type checkCacheEntry struct {
-	hadResults bool // true when the check returned at least one decision
-	capturedAt time.Time
-}
-
 // checkCache tracks whether the most recent akashi_check per MCP session
-// returned results, so handleTrace can nudge the agent to cite precedents.
+// offered a hint, so handleTrace can nudge the agent to cite precedents.
 // Keyed by MCP session ID.
 type checkCache struct {
 	mu         sync.Mutex
-	cache      map[string]checkCacheEntry
+	cache      map[string]time.Time
 	maxEntries int
 }
 
 func newCheckCache() *checkCache {
 	return &checkCache{
-		cache:      make(map[string]checkCacheEntry),
+		cache:      make(map[string]time.Time),
 		maxEntries: maxCheckCacheEntries,
 	}
 }
 
-// Store saves whether a check returned results for the given session,
+// Store saves whether a check offered a hint for the given session,
 // replacing any previous entry. Evicts expired or oldest entries when at capacity.
-func (cc *checkCache) Store(sessionID string, hadResults bool) {
+func (cc *checkCache) Store(sessionID string, offeredHint bool) {
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
+	if !offeredHint {
+		delete(cc.cache, sessionID)
+		return
+	}
 	now := time.Now()
 	if _, exists := cc.cache[sessionID]; !exists && cc.maxEntries > 0 && len(cc.cache) >= cc.maxEntries {
 		// Sweep expired entries first.
 		for k, v := range cc.cache {
-			if now.Sub(v.capturedAt) > checkCacheTTL {
+			if now.Sub(v) > checkCacheTTL {
 				delete(cc.cache, k)
 			}
 		}
@@ -55,9 +53,9 @@ func (cc *checkCache) Store(sessionID string, hadResults bool) {
 			var oldestTime time.Time
 			first := true
 			for k, v := range cc.cache {
-				if first || v.capturedAt.Before(oldestTime) {
+				if first || v.Before(oldestTime) {
 					oldestKey = k
-					oldestTime = v.capturedAt
+					oldestTime = v
 					first = false
 				}
 			}
@@ -66,25 +64,14 @@ func (cc *checkCache) Store(sessionID string, hadResults bool) {
 			}
 		}
 	}
-	cc.cache[sessionID] = checkCacheEntry{
-		hadResults: hadResults,
-		capturedAt: now,
-	}
+	cc.cache[sessionID] = now
 }
 
-// HadResults returns whether the cached check for this session returned
-// decisions and removes the entry. Consume-on-read ensures the precedent
-// penalty in handleTrace fires at most once per check-then-trace cycle.
-func (cc *checkCache) HadResults(sessionID string) bool {
+// TakeHint consumes the session's citation reminder on the first trace.
+func (cc *checkCache) TakeHint(sessionID string) bool {
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
-	entry, ok := cc.cache[sessionID]
-	if !ok {
-		return false
-	}
+	when, ok := cc.cache[sessionID]
 	delete(cc.cache, sessionID)
-	if time.Since(entry.capturedAt) > checkCacheTTL {
-		return false
-	}
-	return entry.hadResults
+	return ok && time.Since(when) <= checkCacheTTL
 }

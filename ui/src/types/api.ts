@@ -187,6 +187,12 @@ export interface AgentEvent {
 export type ConflictKind = "cross_agent" | "self_contradiction";
 
 export interface DecisionConflict {
+  project_a?: string;
+  project_b?: string;
+  claim_text_a?: string;
+  claim_text_b?: string;
+  reopens_resolution_id?: string;
+  resolution_batch_id?: string;
   id: string;
   conflict_kind: ConflictKind;
   decision_a_id: string;
@@ -228,6 +234,13 @@ export interface Recommendation {
 // ConflictDetail extends DecisionConflict with lazily-computed fields.
 export interface ConflictDetail extends DecisionConflict {
   recommendation?: Recommendation;
+  reopens_resolution?: {
+    id: string;
+    winning_agent: string;
+    winning_outcome: string;
+    resolution_note?: string;
+    resolved_at: string;
+  };
 }
 
 // Search
@@ -266,7 +279,8 @@ export interface QueryRequest {
 
 export interface PaginatedDecisions {
   decisions: Decision[];
-  total: number;
+  total?: number | null;
+  has_more?: boolean;
   count: number;
   limit: number;
   offset: number;
@@ -296,7 +310,9 @@ export interface ConflictGroup {
 
 export interface ConflictGroupsList {
   conflict_groups: ConflictGroup[];
-  total: number;
+  // Totals may be withheld when access checks filter the current page.
+  total?: number | null;
+  has_more?: boolean;
   limit: number;
   offset: number;
 }

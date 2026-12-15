@@ -1,0 +1,115 @@
+package decisions_test
+
+import (
+	"log/slog"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
+
+	"github.com/ashita-ai/akashi/internal/model"
+	"github.com/ashita-ai/akashi/internal/service/decisions"
+	"github.com/ashita-ai/akashi/internal/service/embedding"
+	"github.com/ashita-ai/akashi/internal/storage"
+	"github.com/ashita-ai/akashi/internal/storage/sqlite"
+)
+
+func TestCheckConflictScopeLite(t *testing.T) {
+	db, err := sqlite.New(t.Context(), ":memory:", slog.Default())
+	require.NoError(t, err)
+	defer db.Close(t.Context())
+	require.NoError(t, db.EnsureDefaultOrg(t.Context()))
+	checkConflictScope(t, db, func(c model.DecisionConflict) uuid.UUID {
+		t.Helper()
+		id := uuid.New()
+		_, err := db.RawDB().ExecContext(t.Context(), `INSERT INTO scored_conflicts
+			(id,org_id,decision_a_id,decision_b_id,agent_a,agent_b,decision_type_a,decision_type_b,project_a,project_b,detected_at)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?)`, id.String(), c.OrgID.String(), c.DecisionAID.String(), c.DecisionBID.String(),
+			c.AgentA, c.AgentB, c.DecisionTypeA, c.DecisionTypeB, c.ProjectA, c.ProjectB, c.DetectedAt.Format(time.RFC3339))
+		require.NoError(t, err)
+		return id
+	})
+}
+
+// A newer denied pair must not evict the visible pair from a one-row page.
+// Exercise both real stores before the HTTP/MCP grants pass can hide mistakes.
+func checkConflictScope(t *testing.T, db storage.Store, insert func(model.DecisionConflict) uuid.UUID) storage.ConflictFilters {
+	t.Helper()
+	ctx := t.Context()
+	org := uuid.Nil
+	project := "scope-" + uuid.NewString()[:8]
+	author, reviewer := "author-"+project, "reviewer-"+project
+	hidden, third := "hidden-"+project, "third-"+project
+	trace := func(agent, kind, scope, outcome string) model.Decision {
+		t.Helper()
+		_, d, err := db.CreateTraceTx(ctx, storage.CreateTraceParams{
+			OrgID: org, AgentID: agent, AgentContext: map[string]any{"project": scope},
+			Decision: model.Decision{Outcome: outcome, Confidence: 0.8, DecisionType: kind, Project: &scope},
+		})
+		require.NoError(t, err)
+		d.Project = &scope
+		return d
+	}
+	target := trace(author, "policy", project, "cobaltquorum")
+	peer := trace(reviewer, "implementation", "other-"+project, "different rule")
+	now := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+	pair := func(a, b model.Decision, minutes int) uuid.UUID {
+		t.Helper()
+		return insert(model.DecisionConflict{
+			OrgID: org, ConflictKind: model.ConflictKindCrossAgent, ScoringMethod: "text",
+			DecisionAID: a.ID, AgentA: a.AgentID, DecisionTypeA: a.DecisionType, ProjectA: a.Project,
+			DecisionBID: b.ID, AgentB: b.AgentID, DecisionTypeB: b.DecisionType, ProjectB: b.Project,
+			DetectedAt: now.Add(time.Duration(minutes) * time.Minute),
+		})
+	}
+	eligible := pair(peer, target, 0)
+	unrelated := pair(peer, trace(third, "policy", project, "another rule"), 1)
+	pair(target, trace(hidden, "policy", project, "private"), 2)
+	malformed := trace(hidden, "policy", project, "private owner")
+	malformed.AgentID = reviewer // recorded labels look visible, actual owner is hidden
+	pair(malformed, target, 3)
+	pair(peer, trace(author, "policy", "other-"+project, "wrong project"), 4)
+	pair(peer, trace(author, "implementation", project, "wrong type"), 5)
+
+	svc := decisions.New(db, embedding.NewNoopProvider(1024), nil, slog.Default(), nil)
+	grants := map[string]bool{author: true, reviewer: true, third: true, hidden: false}
+	// The same pair can match both endpoints. Empty slices and grants
+	// are explicit restrictions, unlike an omitted filter.
+	kind := " POLICY "
+	scope := storage.ConflictFilters{
+		DecisionIDs: []uuid.UUID{peer.ID, target.ID, target.ID}, Granted: grants,
+		DecisionType: &kind, AgentID: &author, Project: &project, StatusIn: []string{"open", "resolved"},
+	}
+	rows, err := db.ListConflicts(ctx, org, scope, 10, 0)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Equal(t, eligible, rows[0].ID)
+	for _, denied := range []storage.ConflictFilters{
+		{DecisionIDs: []uuid.UUID{}}, {Granted: map[string]bool{}}, {Granted: map[string]bool{author: false}},
+	} {
+		rows, err := db.ListConflicts(ctx, org, denied, 1, 0)
+		require.NoError(t, err)
+		require.Empty(t, rows)
+	}
+
+	for _, tc := range []struct {
+		name, query, agent string
+		want               uuid.UUID
+	}{
+		{"matched decision", "cobaltquorum", "", eligible},
+		{"structured agent", "", author, eligible},
+		{"structured project", "", "", unrelated},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := svc.Check(ctx, org, decisions.CheckInput{
+				Granted: grants, Query: tc.query, DecisionType: "policy", AgentID: tc.agent, Project: project, Limit: 1,
+			})
+			require.NoError(t, err)
+			require.False(t, got.ConflictsUnavailable)
+			require.Len(t, got.Conflicts, 1)
+			require.Equal(t, tc.want, got.Conflicts[0].ID)
+		})
+	}
+	return scope
+}

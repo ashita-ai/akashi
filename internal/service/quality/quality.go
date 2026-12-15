@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"strconv"
 	"strings"
 
 	"github.com/ashita-ai/akashi/internal/model"
@@ -510,7 +511,7 @@ type ConfidenceAdjustment struct {
 // Rather than relying on warnings that agents ignore, this adjusts the stored
 // value and preserves the original for auditability.
 //
-// Rules (applied independently, stacking):
+// Rules apply in order. Each threshold uses the result of the previous rule:
 //   - conf >= 0.8 with 0 evidence items → reduce by 0.15
 //   - conf >= 0.85 with 0 alternatives → reduce by 0.10
 //   - conf >= 0.8 with reasoning < 50 chars → reduce by 0.10
@@ -534,15 +535,15 @@ func AdjustConfidence(confidence float32, evidenceCount, altCount, reasoningLen 
 	var reasons []string
 
 	if confidence >= 0.8 && evidenceCount == 0 {
-		confidence -= 0.15
+		confidence = subtractConfidence(confidence, 0.15)
 		reasons = append(reasons, "confidence >= 0.8 with no evidence: reduced by 0.15")
 	}
 	if confidence >= 0.85 && altCount == 0 {
-		confidence -= 0.10
+		confidence = subtractConfidence(confidence, 0.10)
 		reasons = append(reasons, "confidence >= 0.85 with no alternatives: reduced by 0.10")
 	}
 	if confidence >= 0.8 && reasoningLen < 50 {
-		confidence -= 0.10
+		confidence = subtractConfidence(confidence, 0.10)
 		reasons = append(reasons, "confidence >= 0.8 with reasoning < 50 chars: reduced by 0.10")
 	}
 
@@ -556,6 +557,16 @@ func AdjustConfidence(confidence float32, evidenceCount, altCount, reasoningLen 
 		WasAdjusted: confidence != original,
 		Reasons:     reasons,
 	}
+}
+
+// Subtract from the decimal value a JSON client sees. Direct float32
+// subtraction gives 0.79999995 for 0.90 - 0.10, missing both the next
+// rule and an inclusive confidence_min=0.8 query. Use the shortest
+// round-tripping decimal so finer-grained scores retain their precision.
+func subtractConfidence(score float32, penalty float64) float32 {
+	text := strconv.FormatFloat(float64(score), 'f', -1, 32)
+	decimal, _ := strconv.ParseFloat(text, 64) // FormatFloat always emits a valid number.
+	return float32(decimal - penalty)
 }
 
 // ComputeOutcomeScore computes an outcome score (0.0-1.0) from assessment counts.

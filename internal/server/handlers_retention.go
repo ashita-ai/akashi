@@ -24,6 +24,13 @@ func (h *Handlers) HandleGetRetention(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Both fields are arrays in the API, even before a policy or hold exists.
+	if holds == nil {
+		holds = []storage.RetentionHold{}
+	}
+	if policy.RetentionExcludeTypes == nil {
+		policy.RetentionExcludeTypes = []string{}
+	}
 	writeJSON(w, r, http.StatusOK, model.RetentionPolicyResponse{
 		RetentionDays:         policy.RetentionDays,
 		RetentionExcludeTypes: policy.RetentionExcludeTypes,
@@ -62,19 +69,8 @@ func (h *Handlers) HandleSetRetention(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	policy, err := h.db.GetRetentionPolicy(r.Context(), orgID, h.retentionInterval)
-	if err != nil {
-		h.writeInternalError(w, r, "failed to read retention policy after update", err)
-		return
-	}
-
-	writeJSON(w, r, http.StatusOK, model.RetentionPolicyResponse{
-		RetentionDays:         policy.RetentionDays,
-		RetentionExcludeTypes: policy.RetentionExcludeTypes,
-		LastRun:               policy.LastRunAt,
-		LastRunDeleted:        policy.LastRunDeleted,
-		NextRun:               policy.NextRunAt,
-	})
+	// Return the same representation as GET, including current holds.
+	h.HandleGetRetention(w, r)
 }
 
 // purgeRequest is the body for POST /v1/retention/purge.
@@ -138,23 +134,18 @@ func (h *Handlers) HandlePurge(w http.ResponseWriter, r *http.Request) {
 	}
 
 	counts, err := h.db.BatchDeleteDecisions(r.Context(), orgID, req.Before, req.DecisionType, req.AgentID, nil, 1000)
+	// Purges commit in batches. Preserve counts even after a disconnect
+	// or a later batch failure. A log write error cannot undo the deletion.
+	if logErr := h.db.CompletePurgeLog(r.Context(), orgID, logID, counts, err != nil); logErr != nil {
+		h.logger.Error("purge: failed to complete deletion log", "org_id", orgID, "log_id", logID, "error", logErr)
+	}
 	if err != nil {
 		h.writeInternalError(w, r, "purge failed", err)
 		return
 	}
-
-	countMap := map[string]any{
-		"decisions":    counts.Decisions,
-		"alternatives": counts.Alternatives,
-		"evidence":     counts.Evidence,
-		"claims":       counts.Claims,
-		"events":       counts.Events,
-	}
-	_ = h.db.CompleteDeletionLog(r.Context(), orgID, logID, countMap)
-
 	writeJSON(w, r, http.StatusOK, model.PurgeResponse{
 		DryRun:  false,
-		Deleted: countMap,
+		Deleted: counts,
 	})
 }
 

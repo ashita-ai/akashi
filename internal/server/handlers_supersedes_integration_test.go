@@ -100,6 +100,29 @@ func TestSupersedesSuggestions_LifecycleAndGrants(t *testing.T) {
 		return out.Data
 	}
 
+	// A link to an older change must survive the first-page cutoff.
+	focusURL := fmt.Sprintf("%s/v1/supersedes-suggestions?limit=1&focus=%s,%s", testSrv.URL, newConfirm, oldConfirm)
+	focused, err := authedRequest(http.MethodGet, focusURL, ownerToken, nil)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, focused.StatusCode)
+	var result struct {
+		Data []model.SupersedesSuggestion `json:"data"`
+	}
+	require.NoError(t, json.NewDecoder(focused.Body).Decode(&result))
+	_ = focused.Body.Close()
+	require.Len(t, result.Data, 1)
+	assert.Equal(t, newConfirm, result.Data[0].SupersedingID)
+	invisible, err := authedRequest(http.MethodGet, focusURL, otherToken, nil)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, invisible.StatusCode)
+	require.NoError(t, json.NewDecoder(invisible.Body).Decode(&result))
+	_ = invisible.Body.Close()
+	assert.Empty(t, result.Data)
+	invalid, err := authedRequest(http.MethodGet, testSrv.URL+"/v1/supersedes-suggestions?focus=invalid", ownerToken, nil)
+	require.NoError(t, err)
+	_ = invalid.Body.Close()
+	assert.Equal(t, http.StatusBadRequest, invalid.StatusCode)
+
 	// Owner sees both suggestions with populated display metadata.
 	ownerList := listSuggestions(ownerToken)
 	var foundConfirm, foundDismiss bool
