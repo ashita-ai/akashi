@@ -108,22 +108,34 @@ func NewQdrantIndex(cfg QdrantConfig, logger *slog.Logger) (*QdrantIndex, error)
 	}, nil
 }
 
-// EnsureCollection creates the collection if it doesn't already exist and
-// ensures all payload indexes are present. Index creation is always attempted
-// regardless of whether the collection pre-existed — CreateFieldIndex is
-// idempotent on Qdrant, so this safely backfills any indexes added after the
-// collection was first created (e.g. when a field is renamed in a migration).
+type collectionClient interface {
+	CollectionExists(context.Context, string) (bool, error)
+	CreateCollection(context.Context, *qdrant.CreateCollection) error
+	GetCollectionInfo(context.Context, string) (*qdrant.CollectionInfo, error)
+	CreateFieldIndex(context.Context, *qdrant.CreateFieldIndexCollection) (*qdrant.UpdateResult, error)
+}
+
+// EnsureCollection creates a missing collection and checks for payload indexes
+// added since the last startup. Only a confirmed type match can skip a write.
 func (q *QdrantIndex) EnsureCollection(ctx context.Context) error {
-	exists, err := q.client.CollectionExists(ctx, q.collection)
+	return q.ensureCollection(ctx, q.client)
+}
+
+func (q *QdrantIndex) ensureCollection(ctx context.Context, client collectionClient) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	exists, err := client.CollectionExists(ctx, q.collection)
 	if err != nil {
 		return fmt.Errorf("search: check collection exists: %w", err)
 	}
 
+	var schema map[string]*qdrant.PayloadSchemaInfo
 	if !exists {
 		m := uint64(16)
 		efConstruct := uint64(128)
 
-		if err := q.client.CreateCollection(ctx, &qdrant.CreateCollection{
+		if err := client.CreateCollection(ctx, &qdrant.CreateCollection{
 			CollectionName: q.collection,
 			VectorsConfig: qdrant.NewVectorsConfig(&qdrant.VectorParams{
 				Size:     q.dims,
@@ -138,31 +150,48 @@ func (q *QdrantIndex) EnsureCollection(ctx context.Context) error {
 		}
 		q.logger.Info("qdrant: created collection", "collection", q.collection, "dims", q.dims)
 	} else {
-		q.logger.Info("qdrant: collection already exists", "collection", q.collection)
-	}
-
-	// Always ensure payload indexes exist. CreateFieldIndex is idempotent —
-	// calling it on an existing index is a no-op. This guarantees indexes
-	// added after the collection was first created are backfilled on restart.
-	keywordType := qdrant.FieldType_FieldTypeKeyword
-	for _, field := range []string{"org_id", "agent_id", "decision_type", "session_id", "tool", "model", "project"} {
-		if _, err := q.client.CreateFieldIndex(ctx, &qdrant.CreateFieldIndexCollection{
-			CollectionName: q.collection,
-			FieldName:      field,
-			FieldType:      &keywordType,
-		}); err != nil {
-			return fmt.Errorf("search: ensure index on %q: %w", field, err)
+		// Metadata is optional. Limit the extra lookup even if startup uses
+		// a background context, then fall back to requesting all indexes.
+		lookup, cancel := context.WithTimeout(ctx, 3*time.Second)
+		info, err := client.GetCollectionInfo(lookup, q.collection)
+		cancel()
+		if err != nil {
+			q.logger.Debug("qdrant: payload schema unavailable", "collection", q.collection, "error", err)
+		} else {
+			schema = info.GetPayloadSchema()
 		}
 	}
 
-	floatType := qdrant.FieldType_FieldTypeFloat
-	for _, field := range []string{"confidence", "completeness_score", "valid_from_unix"} {
-		if _, err := q.client.CreateFieldIndex(ctx, &qdrant.CreateFieldIndexCollection{
-			CollectionName: q.collection,
-			FieldName:      field,
-			FieldType:      &floatType,
-		}); err != nil {
-			return fmt.Errorf("search: ensure index on %q: %w", field, err)
+	// Qdrant uses different enum values for the schema and create requests.
+	for _, group := range []struct {
+		fields    []string
+		expected  qdrant.PayloadSchemaType
+		fieldType qdrant.FieldType
+	}{
+		{[]string{"org_id", "agent_id", "decision_type", "session_id", "tool", "model", "project"},
+			qdrant.PayloadSchemaType_Keyword, qdrant.FieldType_FieldTypeKeyword},
+		{[]string{"confidence", "completeness_score", "valid_from_unix"},
+			qdrant.PayloadSchemaType_Float, qdrant.FieldType_FieldTypeFloat},
+	} {
+		for _, field := range group.fields {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			actual := schema[field].GetDataType()
+			if actual == group.expected {
+				continue
+			}
+			if actual != qdrant.PayloadSchemaType_UnknownType {
+				q.logger.Warn("qdrant: unexpected payload index type", "collection", q.collection,
+					"field", field, "expected", group.expected.String(), "actual", actual.String())
+			}
+			if _, err := client.CreateFieldIndex(ctx, &qdrant.CreateFieldIndexCollection{
+				CollectionName: q.collection,
+				FieldName:      field,
+				FieldType:      &group.fieldType,
+			}); err != nil {
+				return fmt.Errorf("search: ensure index on %q: %w", field, err)
+			}
 		}
 	}
 
