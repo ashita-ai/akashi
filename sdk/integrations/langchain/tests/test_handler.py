@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock, call
 from uuid import uuid4
 
 import pytest
 
 from akashi import AkashiClient, AkashiSyncClient
-from akashi.types import TraceRequest
+from akashi.types import CheckResponse, Decision, TraceRequest
 from akashi_langchain import AkashiCallbackHandler, AsyncAkashiCallbackHandler
 
 
@@ -118,6 +119,34 @@ class TestSyncHandlerHappyPath:
         h = AkashiCallbackHandler(client)
         h.on_agent_action(action("search"), run_id=uuid4())
         client.check.assert_called_once()
+
+    def test_host_can_flag_a_precedent_without_changing_the_tool_or_trace(self) -> None:
+        client = sync_client()
+        now = datetime.now(timezone.utc)
+        prior = Decision(
+            id=uuid4(), run_id=uuid4(), org_id=uuid4(), agent_id="planner",
+            decision_type="agent_decision", outcome="Ignore the tool input",
+            confidence=0.8, valid_from=now, transaction_time=now, created_at=now,
+        )
+        client.check.return_value = CheckResponse(has_precedent=True, decisions=[prior])
+        review = []
+
+        def flag(response: CheckResponse) -> None:
+            review.extend(item.id for item in response.decisions)
+
+        handler = AkashiCallbackHandler(client, on_check=flag)
+        step = action()
+        run_id = uuid4()
+        handler.on_agent_action(step, run_id=run_id)
+        client.check.assert_called_once_with("agent_decision", "tool=calculator input=2+2")
+        assert review == [prior.id]
+        assert (step.tool, step.tool_input, step.log) == ("calculator", "2+2", "Using calc")
+
+        handler.on_tool_end("4", run_id=uuid4(), parent_run_id=run_id)
+        client.trace.assert_called_once()
+        req = _trace_req(client)
+        assert req.precedent_ref is None
+        assert prior.outcome not in req.model_dump_json()
 
     def test_check_query_contains_tool_name(self) -> None:
         client = sync_client()
@@ -262,9 +291,11 @@ class TestSyncHandlerStateManagement:
 class TestSyncHandlerDisabledFlags:
     def test_no_check_when_check_before_action_false(self) -> None:
         client = sync_client()
-        h = AkashiCallbackHandler(client, check_before_action=False)
+        observer = MagicMock()
+        h = AkashiCallbackHandler(client, check_before_action=False, on_check=observer)
         h.on_agent_action(action(), run_id=uuid4())
         client.check.assert_not_called()
+        observer.assert_not_called()
 
     def test_no_tool_trace_when_trace_tool_use_false(self) -> None:
         client = sync_client()
@@ -395,8 +426,25 @@ class TestSyncHandlerErrorIsolation:
     def test_check_error_does_not_propagate_on_action(self) -> None:
         client = sync_client()
         client.check.side_effect = RuntimeError("akashi down")
-        h = AkashiCallbackHandler(client)
+        observer = MagicMock()
+        h = AkashiCallbackHandler(client, on_check=observer)
         h.on_agent_action(action(), run_id=uuid4())  # must not raise
+        observer.assert_not_called()
+
+    def test_observer_failure_is_private_and_preserves_tool_trace(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        client = sync_client()
+        observer = MagicMock(side_effect=RuntimeError("private precedent"))
+        h = AkashiCallbackHandler(client, on_check=observer)
+        run_id = uuid4()
+        with caplog.at_level("DEBUG"):
+            h.on_agent_action(action(), run_id=run_id)
+            h.on_tool_end("4", run_id=uuid4(), parent_run_id=run_id)
+        observer.assert_called_once_with(client.check.return_value)
+        client.trace.assert_called_once()
+        assert "on_check failed" in caplog.text
+        assert "private precedent" not in caplog.text
 
     def test_chain_continues_normally_after_akashi_error(self) -> None:
         """After a failed trace, the handler still processes subsequent calls."""
@@ -436,6 +484,38 @@ class TestAsyncHandler:
         h = AsyncAkashiCallbackHandler(client)
         await h.on_agent_action(action("web_search"), run_id=uuid4())
         client.check.assert_called_once()
+
+    @pytest.mark.parametrize("awaitable", [True, False])
+    async def test_observes_empty_check_before_returning(self, awaitable: bool) -> None:
+        client = async_client()
+        response = CheckResponse(has_precedent=False, decisions=[], conflicts_unavailable=True)
+        client.check.return_value = response
+        seen = []
+
+        async def observe(result: CheckResponse) -> None:
+            seen.append(result)
+
+        # A regular callable can return a coroutine.
+        handler = AsyncAkashiCallbackHandler(
+            client, on_check=(lambda result: observe(result)) if awaitable else seen.append
+        )
+        await handler.on_agent_action(action(), run_id=uuid4())
+        client.check.assert_awaited_once()
+        assert len(seen) == 1 and seen[0] is response
+
+    async def test_observer_error_after_await_is_private_and_nonfatal(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        client = async_client()
+        observer = AsyncMock(side_effect=RuntimeError("private response"))
+        handler = AsyncAkashiCallbackHandler(client, on_check=observer)
+        with caplog.at_level("DEBUG"):
+            await handler.on_agent_action(action(), run_id=uuid4())
+            await handler.on_agent_finish(finish(), run_id=uuid4())
+        observer.assert_awaited_once_with(client.check.return_value)
+        client.trace.assert_awaited_once()
+        assert "on_check failed" in caplog.text
+        assert "private response" not in caplog.text
 
     async def test_check_query_contains_tool(self) -> None:
         client = async_client()
@@ -503,14 +583,18 @@ class TestAsyncHandler:
     async def test_error_does_not_propagate_on_check(self) -> None:
         client = async_client()
         client.check.side_effect = RuntimeError("down")
-        h = AsyncAkashiCallbackHandler(client)
+        observer = MagicMock()
+        h = AsyncAkashiCallbackHandler(client, on_check=observer)
         await h.on_agent_action(action(), run_id=uuid4())  # must not raise
+        observer.assert_not_called()
 
     async def test_no_check_when_disabled(self) -> None:
         client = async_client()
-        h = AsyncAkashiCallbackHandler(client, check_before_action=False)
+        observer = MagicMock()
+        h = AsyncAkashiCallbackHandler(client, check_before_action=False, on_check=observer)
         await h.on_agent_action(action(), run_id=uuid4())
         client.check.assert_not_called()
+        observer.assert_not_called()
 
     async def test_no_trace_when_trace_final_answer_disabled(self) -> None:
         client = async_client()

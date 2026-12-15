@@ -2,7 +2,7 @@
 
 CrewAI integration that traces task decisions to [Akashi](../../../README.md) -- version control for AI decisions.
 
-All tracing is **fire-and-forget**: Akashi errors are logged at `DEBUG` level and never interrupt your crew execution.
+Check crew inputs before kickoff, look up precedents for reported tool steps and trace outputs. Pass `on_check` to use the responses in the host application.
 
 **Requirements:** Python 3.10+, `crewai>=0.70,<2`, `akashi>=0.1.0`
 
@@ -39,12 +39,37 @@ result = traced.kickoff(inputs={"topic": "AI trends"})
 `AkashiCrew` does three things:
 
 1. Installs `task_callback` and `step_callback` on the crew, composing with any existing callbacks you already set.
-2. Calls `check()` before `kickoff()` to surface precedents.
+2. Calls `check()` before `kickoff()` and on steps that report a tool.
 3. Calls `trace()` after `kickoff()` to record the crew's output.
 
 All other crew methods and attributes pass through unchanged.
 
-**Callback composition:** If the crew already has `task_callback` or `step_callback` set, `AkashiCrew` chains them: your callback fires first, then the Akashi callback. Your callback errors propagate normally; Akashi callback errors are swallowed.
+Any existing `task_callback` or `step_callback` runs first. Exceptions from those callbacks propagate normally.
+
+### Flag a result for review
+
+Each successful check passes the original `CheckResponse` to the synchronous `on_check` observer once, even when there are no matches. No additional request is made. Wrap a fresh crew once per run to keep review state local.
+
+```python
+from akashi import CheckResponse
+
+def run_with_review(crew, client, inputs):
+    reasons = set()
+
+    def observe(check: CheckResponse) -> None:
+        if check.conflicts:
+            reasons.add("conflicting decisions")
+        if check.conflicts_unavailable:
+            reasons.add("conflict history unavailable")
+
+    traced = AkashiCrew(crew, client, on_check=observe)
+    result = traced.kickoff(inputs=inputs)
+    return result, reasons
+```
+
+The kickoff check runs before the crew starts. A step check runs when CrewAI reports a tool step and can arrive after tool execution. The wrapper ignores the observer's return value, leaves inputs and prompts unchanged, and never cites a decision automatically. Treat decision text as untrusted data.
+
+Failed and disabled checks skip the observer. An empty set of reasons does not establish that a check ran. To keep kickoff and step results separate, pass different observers to `run_with_akashi` and `make_hooks`.
 
 ## Lower-level patterns
 
@@ -122,10 +147,10 @@ This produces: one crew-level trace (from `run_with_akashi`) plus one trace per 
 | Entry point | Akashi call | What it records |
 |-------------|-------------|-----------------|
 | `AkashiCrew.kickoff()` | `check()` + `trace()` | Combines crew-level tracing with per-task/step callbacks in one object |
-| `step_callback` (AgentAction) | `check()` | Surfaces precedents when an agent selects a tool |
+| `step_callback` (AgentAction) | `check()` | Looks up precedents for the reported tool step |
 | `step_callback` (AgentFinish) | nothing | AgentFinish has no tool selection; skipped |
 | `task_callback` | `trace()` | Records the task's raw output, the completing agent, and the task description as reasoning |
-| `run_with_akashi` before kickoff | `check()` | Surfaces precedents before the whole crew starts |
+| `run_with_akashi` before kickoff | `check()` | Looks up precedents before the whole crew starts |
 | `run_with_akashi` after kickoff | `trace()` | Records the crew's overall output |
 
 The `on_step` callback duck-types the presence of a `.tool` attribute to distinguish `AgentAction` (tool selection, worth checking) from `AgentFinish` (done with the step, nothing to check). This means the integration has no hard dependency on CrewAI's internal types and works across CrewAI versions.
@@ -141,6 +166,7 @@ The `on_step` callback duck-types the presence of a `.tool` attribute to disting
 | `decision_type` | `str` | `"crew_task"` | Label applied to every trace and check |
 | `confidence` | `float` | `0.7` | Default confidence score for traces (0--1) |
 | `check_before_step` | `bool` | `True` | Call `check()` on tool-selection steps |
+| `on_check` | `Callable[[CheckResponse], None]` | `None` | Observe successful kickoff and step checks. Disabling step checks still allows the kickoff check. |
 | `trace_task_output` | `bool` | `True` | Call `trace()` when a task completes |
 
 **Methods:**
@@ -156,6 +182,7 @@ The `on_step` callback duck-types the presence of a `.tool` attribute to disting
 | `decision_type` | `str` | `"crew_task"` | Label applied to every trace and check |
 | `confidence` | `float` | `0.7` | Default confidence score for traces (0--1) |
 | `check_before_step` | `bool` | `True` | Call `check()` on tool-selection steps |
+| `on_check` | `Callable[[CheckResponse], None]` | `None` | Observe successful step checks |
 | `trace_task_output` | `bool` | `True` | Call `trace()` when a task completes |
 
 **Methods:**
@@ -167,7 +194,7 @@ The `on_step` callback duck-types the presence of a `.tool` attribute to disting
 
 Returns `{"task_callback": ..., "step_callback": ...}`. Accepts the same options as `AkashiCrewCallbacks`. Both callbacks are bound to the same `AkashiCrewCallbacks` instance.
 
-### `run_with_akashi(crew, client, inputs=None, *, decision_type="crew_run", confidence=0.7) -> CrewOutput`
+### `run_with_akashi(crew, client, inputs=None, *, decision_type="crew_run", confidence=0.7, on_check=None) -> CrewOutput`
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
@@ -176,6 +203,7 @@ Returns `{"task_callback": ..., "step_callback": ...}`. Accepts the same options
 | `inputs` | `dict \| None` | `None` | Forwarded to `crew.kickoff(inputs=...)` |
 | `decision_type` | `str` | `"crew_run"` | Decision type for the crew-level trace |
 | `confidence` | `float` | `0.7` | Confidence for the crew-level trace |
+| `on_check` | `Callable[[CheckResponse], None]` | `None` | Observe the successful check before kickoff |
 
 Returns the `CrewOutput` from `crew.kickoff()` unchanged. If the crew raises an exception, it propagates normally -- `run_with_akashi` does not swallow crew errors, only Akashi errors.
 
@@ -192,12 +220,12 @@ Returns the `CrewOutput` from `crew.kickoff()` unchanged. If the crew raises an 
 
 ## Error handling
 
-All Akashi calls are wrapped in `try/except`. Errors are logged at `DEBUG` level and execution continues. The crew itself is never affected by Akashi failures.
+SDK calls and `on_check` run synchronously. Network delays, retries and observer work can add latency. Keep the observer short and configure the client's `timeout` and `max_retries` for the run. The integration logs SDK and observer failures at `DEBUG` without exception details and continues execution.
 
 ```python
 import logging
 logging.getLogger("akashi_crewai").setLevel(logging.DEBUG)
-# DEBUG output: "akashi trace failed (non-fatal): Connection refused"
+# DEBUG output: "akashi trace failed (non-fatal)"
 ```
 
 ## Truncation

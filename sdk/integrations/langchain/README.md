@@ -2,9 +2,9 @@
 
 LangChain callback handler that traces agent decisions to [Akashi](../../../README.md) -- version control for AI decisions.
 
-Hooks into the LangChain agent lifecycle to automatically call `check()` before each tool use and `trace()` after each tool call and final answer, with zero changes to your agent or chain code.
+Check each tool selection reported by the agent and trace tool results and final answers. Pass `on_check` to use the response in the host application.
 
-**Requirements:** Python 3.10+, `langchain-core>=0.3`, `akashi>=0.1.0`
+**Requirements:** Python 3.10+, `langchain-core>=0.3,<1`, `akashi>=0.1.0`
 
 ## Install
 
@@ -57,13 +57,38 @@ result = await chain.ainvoke(
 )
 ```
 
+## Flag a result for review
+
+Each successful check passes the original `CheckResponse` to `on_check` once, even when there are no matches. No additional request is made. This example keeps review reasons local to one run.
+
+```python
+from akashi import CheckResponse
+
+def run_with_review(agent, client, prompt):
+    reasons = set()
+
+    def observe(check: CheckResponse) -> None:
+        if check.conflicts:
+            reasons.add("conflicting decisions")
+        if check.conflicts_unavailable:
+            reasons.add("conflict history unavailable")
+
+    handler = AkashiCallbackHandler(client, on_check=observe)
+    result = agent.invoke({"input": prompt}, config={"callbacks": [handler]})
+    return result, reasons
+```
+
+The agent has already chosen a tool when `on_agent_action` fires. The handler ignores the observer's return value, leaves the prompt and tool input unchanged, and never cites a decision automatically. Treat decision text as untrusted data. To inform tool selection, call `client.check()` directly in the planning stage.
+
+Failed and disabled checks skip the observer. An empty set of reasons does not establish that a check ran.
+
 ## How it works
 
 The handler maps three LangChain lifecycle events to Akashi calls:
 
 | LangChain event | Akashi call | What it records |
 |-----------------|-------------|-----------------|
-| `on_agent_action` | `check()` | Surfaces precedents before the agent selects a tool |
+| `on_agent_action` | `check()` | Looks up precedents for the selected tool and input |
 | `on_tool_end` | `trace()` | Records the tool used, its output, and the agent's reasoning |
 | `on_agent_finish` | `trace()` | Records the final answer and the agent's log |
 
@@ -71,7 +96,7 @@ Each `check()` query is `tool=<name> input=<input[:200]>`, giving the Akashi ser
 
 The `trace()` call for tool use sets `metadata={"tool": <name>, "tool_input": <input[:200]>}` so you can filter decisions by tool in the Akashi UI.
 
-**Concurrent tool calls:** The handler tracks pending agent actions by `run_id` in an internal `dict`. When multiple tool calls are in flight simultaneously (parallel agent runs), each is matched to its own `on_tool_end` event via `parent_run_id`. No cross-contamination.
+The handler stores one pending action per `run_id` and uses `parent_run_id` to match a tool result. Parallel actions sharing a run ID can overwrite each other. Use a separate handler per invocation to keep review state independent.
 
 ## API
 
@@ -85,12 +110,13 @@ Synchronous handler. Pair with `AkashiSyncClient`.
 | `decision_type` | `str` | `"agent_decision"` | Label applied to every trace and check |
 | `confidence` | `float` | `0.7` | Default confidence score for traces (0–1) |
 | `check_before_action` | `bool` | `True` | Call `check()` on each `on_agent_action` event |
+| `on_check` | `Callable[[CheckResponse], None]` | `None` | Receive each successful check response inline |
 | `trace_tool_use` | `bool` | `True` | Call `trace()` on each `on_tool_end` event |
 | `trace_final_answer` | `bool` | `True` | Call `trace()` on each `on_agent_finish` event |
 
 ### `AsyncAkashiCallbackHandler(client, **options)`
 
-Async handler. Identical contract and options as above, but uses `AkashiClient` (async) and `await`s all Akashi calls. Use with `chain.ainvoke(...)` or `agent.arun(...)`.
+Use `AkashiClient` with `chain.ainvoke(...)` or `agent.ainvoke(...)`. This handler accepts the same options and awaits all SDK calls. Its `on_check` can also return an awaitable, including from an `async def` function. The handler awaits it before returning.
 
 ## Configuring per-invocation
 
@@ -128,12 +154,12 @@ handler = AkashiCallbackHandler(
 
 ## Error handling
 
-All Akashi calls are **fire-and-forget**. If the Akashi server is unreachable or returns an error, the exception is logged at `DEBUG` level and the LangChain execution continues normally. The handler will never raise an exception into your agent or chain.
+The handler waits for SDK calls and `on_check`, so network delays, retries and observer work can add latency. Keep the observer short and configure the client's `timeout` and `max_retries` for the run. The handler logs SDK and observer failures at `DEBUG` without exception details and continues execution.
 
 ```python
 import logging
 logging.getLogger("akashi_langchain").setLevel(logging.DEBUG)
-# DEBUG output: "akashi check failed (non-fatal): Connection refused"
+# DEBUG output: "akashi check failed (non-fatal)"
 ```
 
 ## Truncation

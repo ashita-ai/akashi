@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Awaitable, Callable
+from inspect import isawaitable
 from typing import Any
 from uuid import UUID
 
 from langchain_core.callbacks import AsyncCallbackHandler, BaseCallbackHandler
 
 from akashi import AkashiClient, AkashiSyncClient
-from akashi.types import TraceRequest
+from akashi.types import CheckResponse, TraceRequest
 
 logger = logging.getLogger(__name__)
 
@@ -28,15 +30,15 @@ class AkashiCallbackHandler(BaseCallbackHandler):
 
     Hooks into three lifecycle events:
 
-    - ``on_agent_action``: the agent chose a tool. Calls ``check()`` to surface
-      any relevant precedents before the action proceeds.
+    - ``on_agent_action``: check the selected tool and input for precedents.
+      An optional ``on_check`` callback receives the response.
     - ``on_tool_end``: the tool completed. Records a ``trace()`` capturing which
       tool was used, the result, and the agent's reasoning.
     - ``on_agent_finish``: the agent produced its final answer. Records a
       ``trace()`` with the output and log.
 
-    All Akashi calls are fire-and-forget: exceptions are logged at DEBUG level
-    and never propagated into the calling chain.
+    SDK calls and ``on_check`` run inline and can add latency. Failures are
+    logged at DEBUG without exception details and the chain continues.
 
     Usage::
 
@@ -63,6 +65,7 @@ class AkashiCallbackHandler(BaseCallbackHandler):
         check_before_action: bool = True,
         trace_tool_use: bool = True,
         trace_final_answer: bool = True,
+        on_check: Callable[[CheckResponse], None] | None = None,
     ) -> None:
         """
         Args:
@@ -70,8 +73,9 @@ class AkashiCallbackHandler(BaseCallbackHandler):
             decision_type: Label applied to every trace. Defaults to
                 ``"agent_decision"``.
             confidence: Default confidence score for traced decisions (0–1).
-            check_before_action: If True, call ``check()`` before each tool
-                selection so the agent can surface relevant precedents.
+            check_before_action: If True, check each reported tool selection.
+            on_check: Synchronous observer for each successful check. The
+                handler ignores the return value and leaves the action unchanged.
             trace_tool_use: If True, record a trace after each tool call.
             trace_final_answer: If True, record a trace when the agent returns
                 its final answer.
@@ -83,6 +87,7 @@ class AkashiCallbackHandler(BaseCallbackHandler):
         self.check_before_action = check_before_action
         self.trace_tool_use = trace_tool_use
         self.trace_final_answer = trace_final_answer
+        self._on_check = on_check
         # Maps agent run_id → AgentAction for pending tool calls.
         self._pending: dict[UUID, Any] = {}
 
@@ -92,15 +97,21 @@ class AkashiCallbackHandler(BaseCallbackHandler):
 
     def _check(self, query: str | None) -> None:
         try:
-            self.client.check(self.decision_type, query)
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("akashi check failed (non-fatal): %s", exc)
+            response = self.client.check(self.decision_type, query)
+        except Exception:  # noqa: BLE001
+            logger.debug("akashi check failed (non-fatal)")
+            return
+        if self._on_check is not None:
+            try:
+                self._on_check(response)
+            except Exception:  # noqa: BLE001
+                logger.debug("akashi on_check failed (non-fatal)")
 
     def _trace(self, req: TraceRequest) -> None:
         try:
             self.client.trace(req)
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("akashi trace failed (non-fatal): %s", exc)
+        except Exception:  # noqa: BLE001
+            logger.debug("akashi trace failed (non-fatal)")
 
     # ------------------------------------------------------------------
     # LangChain callbacks
@@ -131,7 +142,7 @@ class AkashiCallbackHandler(BaseCallbackHandler):
         """Tool completed — trace the tool-use decision."""
         if not self.trace_tool_use:
             return
-        # parent_run_id is the agent's run_id, where we stored the action.
+        # parent_run_id identifies the agent run that stored the action.
         action = self._pending.pop(parent_run_id, None) if parent_run_id else None
         if action is None:
             return
@@ -186,8 +197,9 @@ class AkashiCallbackHandler(BaseCallbackHandler):
 class AsyncAkashiCallbackHandler(AsyncCallbackHandler):
     """Async variant of :class:`AkashiCallbackHandler`.
 
-    Identical contract but uses ``AkashiClient`` (async) instead of
-    ``AkashiSyncClient``.  Use with async LangChain chains::
+    Awaits each SDK call. An optional ``on_check`` can be synchronous or
+    return an awaitable, which completes before the handler returns.
+    Use with async LangChain chains::
 
         client = AkashiClient(base_url="...", agent_id="...", api_key="...")
         handler = AsyncAkashiCallbackHandler(client)
@@ -209,6 +221,7 @@ class AsyncAkashiCallbackHandler(AsyncCallbackHandler):
         check_before_action: bool = True,
         trace_tool_use: bool = True,
         trace_final_answer: bool = True,
+        on_check: Callable[[CheckResponse], Awaitable[None] | None] | None = None,
     ) -> None:
         super().__init__()
         self.client = client
@@ -217,6 +230,7 @@ class AsyncAkashiCallbackHandler(AsyncCallbackHandler):
         self.check_before_action = check_before_action
         self.trace_tool_use = trace_tool_use
         self.trace_final_answer = trace_final_answer
+        self._on_check = on_check
         self._pending: dict[UUID, Any] = {}
 
     # ------------------------------------------------------------------
@@ -225,15 +239,23 @@ class AsyncAkashiCallbackHandler(AsyncCallbackHandler):
 
     async def _check(self, query: str | None) -> None:
         try:
-            await self.client.check(self.decision_type, query)
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("akashi check failed (non-fatal): %s", exc)
+            response = await self.client.check(self.decision_type, query)
+        except Exception:  # noqa: BLE001
+            logger.debug("akashi check failed (non-fatal)")
+            return
+        if self._on_check is not None:
+            try:
+                result = self._on_check(response)
+                if isawaitable(result):
+                    await result
+            except Exception:  # noqa: BLE001
+                logger.debug("akashi on_check failed (non-fatal)")
 
     async def _trace(self, req: TraceRequest) -> None:
         try:
             await self.client.trace(req)
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("akashi trace failed (non-fatal): %s", exc)
+        except Exception:  # noqa: BLE001
+            logger.debug("akashi trace failed (non-fatal)")
 
     # ------------------------------------------------------------------
     # LangChain async callbacks

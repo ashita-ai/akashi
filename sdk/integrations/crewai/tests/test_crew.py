@@ -7,7 +7,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from akashi import AkashiSyncClient
-from akashi.types import TraceRequest
+from akashi.types import CheckResponse, TraceRequest
 from akashi_crewai import AkashiCrew
 from akashi_crewai._crew import _chain_callback
 
@@ -66,6 +66,37 @@ def _trace_req(client: MagicMock) -> TraceRequest:
 
 
 class TestAkashiCrewKickoff:
+    def test_host_observes_kickoff_then_step_without_injecting_precedents(self) -> None:
+        client = sync_client()
+        kickoff = CheckResponse(has_precedent=False, decisions=[], conflicts_unavailable=True)
+        step = CheckResponse(has_precedent=False, decisions=[], scoring_warning="change topic")
+        client.check.side_effect = [kickoff, step]
+        crew = mock_crew()
+        review = []
+
+        def flag(response: CheckResponse) -> None:
+            if response.conflicts_unavailable:
+                review.append("check conflicts")
+            if response.scoring_warning:
+                review.append("check score")
+
+        def run(inputs: dict[str, str]) -> str:
+            assert review == ["check conflicts"]
+            assert inputs == {"topic": "AI"}
+            action = agent_action()
+            crew.step_callback(action)
+            assert action.tool_input == "query"
+            return "done"
+
+        crew.kickoff.side_effect = run
+        traced = AkashiCrew(crew, client, on_check=flag)
+        assert traced.kickoff({"topic": "AI"}) == "done"
+        assert review == ["check conflicts", "check score"]
+        assert client.check.call_count == 2
+        client.trace.assert_called_once()
+        assert _trace_req(client).precedent_ref is None
+        assert "change topic" not in _trace_req(client).model_dump_json()
+
     def test_calls_check_before_kickoff(self) -> None:
         client = sync_client()
         crew = mock_crew()
