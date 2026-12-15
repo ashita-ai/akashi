@@ -310,6 +310,7 @@ func (db *DB) GetDecisionOutcomeSignalsBatch(ctx context.Context, ids []uuid.UUI
 	for id, conflict := range conflicts {
 		s := result[id]
 		s.ConflictFate = conflict.Fate
+		s.ConflictCount = conflict.Open
 		result[id] = s
 	}
 

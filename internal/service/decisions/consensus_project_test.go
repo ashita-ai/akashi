@@ -47,6 +47,13 @@ func TestConsensusScores_ProjectIsolation(t *testing.T) {
 		assert.Equal(t, want, scores[inputs[i].ID][0], "batch decision %d", i)
 	}
 
+	page := model.CheckResponse{Decisions: inputs}
+	svc.EnrichCheck(ctx, uuid.Nil, &page, nil)
+	assert.False(t, page.ConflictsUnavailable)
+	for _, d := range page.Decisions {
+		assert.Equal(t, scores[d.ID][0], d.AgreementCount)
+	}
+
 	// Same-project neighbors from other agents require a grant, even
 	// when already present in the vector index.
 	restricted := []model.Decision{inputs[0], inputs[3]}

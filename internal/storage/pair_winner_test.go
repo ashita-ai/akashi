@@ -114,6 +114,7 @@ func checkPairWinner(t *testing.T, db storage.Store, org, id, a, b, c uuid.UUID,
 			batch, err := db.GetDecisionOutcomeSignalsBatch(ctx, ids, org, nil)
 			require.NoError(t, err)
 			assert.Equal(t, tc.fate, batch[a].ConflictFate)
+			assert.Equal(t, tc.open, batch[a].ConflictCount)
 			assert.Zero(t, batch[c].ConflictFate)
 			scoped, err := db.GetConflictSignalsBatchScoped(ctx, ids, org, grants)
 			require.NoError(t, err)
