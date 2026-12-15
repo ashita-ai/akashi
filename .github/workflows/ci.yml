@@ -320,6 +320,15 @@ jobs:
           node --test tests/dist.test.mjs
           git diff --exit-code -- dist
 
+      - name: Test Vercel AI middleware against the local SDK
+        working-directory: sdk/integrations/vercel-ai
+        run: |
+          npm ci --no-audit
+          npm audit --audit-level=high
+          npm run typecheck
+          npm test
+          npm run build
+
   verify-exit-criteria:
     name: Verify Exit Criteria
     runs-on: ubuntu-latest
