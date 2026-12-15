@@ -44,45 +44,45 @@ type mockCandidateFetchStore struct {
 	candMap map[uuid.UUID]model.Decision
 	candErr error
 
-	recentCands []model.Decision
-	recentErr   error
+	recentIDs []uuid.UUID
+	recentErr error
 
-	mu            sync.Mutex
-	recentCalled  bool
-	capturedSince time.Time
-	capturedLimit int
-	capturedProj  *string
+	embeddingIDs     []uuid.UUID
+	decisionIDs      []uuid.UUID
+	recentCalled     bool
+	capturedSince    time.Time
+	capturedLimit    int
+	capturedProjects []string
+	capturedWindow   *search.CandidateWindow
 }
 
 func (m *mockCandidateFetchStore) LinkedProjects(_ context.Context, _ uuid.UUID, _, _ string) ([]string, error) {
 	return m.linkedProjects, m.linkedErr
 }
 
-func (m *mockCandidateFetchStore) GetDecisionEmbeddings(_ context.Context, _ []uuid.UUID, _ uuid.UUID) (map[uuid.UUID][2]pgvector.Vector, error) {
+func (m *mockCandidateFetchStore) GetDecisionEmbeddings(_ context.Context, ids []uuid.UUID, _ uuid.UUID) (map[uuid.UUID][2]pgvector.Vector, error) {
+	m.embeddingIDs = ids
 	if m.embErr != nil {
 		return nil, m.embErr
 	}
 	return m.embMap, nil
 }
 
-func (m *mockCandidateFetchStore) GetDecisionsByIDs(_ context.Context, _ uuid.UUID, _ []uuid.UUID) (map[uuid.UUID]model.Decision, error) {
+func (m *mockCandidateFetchStore) GetDecisionsByIDs(_ context.Context, _ uuid.UUID, ids []uuid.UUID) (map[uuid.UUID]model.Decision, error) {
+	m.decisionIDs = ids
 	if m.candErr != nil {
 		return nil, m.candErr
 	}
 	return m.candMap, nil
 }
 
-func (m *mockCandidateFetchStore) FindRecentDecisionsInProject(_ context.Context, _, _ uuid.UUID, project *string, since time.Time, limit int) ([]model.Decision, error) {
-	m.mu.Lock()
+func (m *mockCandidateFetchStore) FindRecentScoringIDs(_ context.Context, _, _ uuid.UUID, projects []string, since time.Time, limit int, window *search.CandidateWindow, _ bool) ([]uuid.UUID, bool, error) {
 	m.recentCalled = true
 	m.capturedSince = since
 	m.capturedLimit = limit
-	m.capturedProj = project
-	m.mu.Unlock()
-	if m.recentErr != nil {
-		return nil, m.recentErr
-	}
-	return m.recentCands, nil
+	m.capturedProjects = projects
+	m.capturedWindow = window
+	return m.recentIDs, m.recentErr == nil, m.recentErr
 }
 
 func TestFetchCandidatesWithStore_MergesAndDeduplicates60sHotZone(t *testing.T) {
@@ -116,8 +116,9 @@ func TestFetchCandidatesWithStore_MergesAndDeduplicates60sHotZone(t *testing.T) 
 
 	store := &mockCandidateFetchStore{
 		embMap: map[uuid.UUID][2]pgvector.Vector{
-			qdrantOnlyID: {topicVec, outVecB},
-			overlapID:    {topicVec, outVecB},
+			qdrantOnlyID:  {topicVec, outVecB},
+			overlapID:     {topicVec, outVecB},
+			hotZoneOnlyID: {hotTopicVec, outVecB},
 		},
 		candMap: map[uuid.UUID]model.Decision{
 			qdrantOnlyID: {
@@ -126,28 +127,15 @@ func TestFetchCandidatesWithStore_MergesAndDeduplicates60sHotZone(t *testing.T) 
 			},
 			overlapID: {
 				ID: overlapID, AgentID: "agent-b", DecisionType: "architecture",
-				Project: &proj, Outcome: "From Qdrant version", Confidence: 0.9, ValidFrom: now,
+				Project: &proj, Outcome: "Current SQL outcome", Confidence: 0.9, ValidFrom: now,
 			},
-		},
-		recentCands: []model.Decision{
-			{
-				// Duplicate of overlapID — Qdrant version must be kept.
-				ID: overlapID, AgentID: "agent-b", DecisionType: "architecture",
-				Outcome: "From Postgres duplicate", Confidence: 0.9, ValidFrom: now,
-				Embedding: &topicVec, OutcomeEmbedding: &outVecB,
-			},
-			{
-				// Fresh Postgres decision not yet in Qdrant outbox.
-				ID: hotZoneOnlyID, AgentID: "agent-c", DecisionType: "architecture",
+			hotZoneOnlyID: {
+				ID: hotZoneOnlyID, AgentID: "agent-c", DecisionType: "architecture", Project: &proj,
 				Outcome: "Use Memcached for session store", Confidence: 0.9, ValidFrom: now,
-				Embedding: &hotTopicVec, OutcomeEmbedding: &outVecB,
 			},
-			{
-				// Not yet embedded — must be safely skipped without panicking.
-				ID: nilEmbID, AgentID: "agent-d", DecisionType: "architecture",
-				Outcome: "Unembedded decision", Confidence: 0.9, ValidFrom: now,
-			},
+			nilEmbID: {ID: nilEmbID, Project: &proj, Outcome: "Unembedded decision"},
 		},
+		recentIDs: []uuid.UUID{decID, overlapID, hotZoneOnlyID, nilEmbID},
 	}
 
 	finder := &mockCandidateFinder{
@@ -165,13 +153,15 @@ func TestFetchCandidatesWithStore_MergesAndDeduplicates60sHotZone(t *testing.T) 
 	require.True(t, store.recentCalled)
 	assert.Equal(t, now.Add(-60*time.Second), store.capturedSince, "hot-zone query must look back 60s")
 	assert.Equal(t, 20, store.capturedLimit, "hot-zone query limit must be 20")
-	require.NotNil(t, store.capturedProj)
-	assert.Equal(t, proj, *store.capturedProj)
+	assert.Equal(t, []string{proj}, store.capturedProjects)
 
 	require.Len(t, cands, 3)
 	assert.Equal(t, qdrantOnlyID, cands[0].ID)
 	assert.Equal(t, overlapID, cands[1].ID)
-	assert.Equal(t, "From Qdrant version", cands[1].Outcome, "Qdrant candidate must win on ID deduplication")
+	assert.Equal(t, "Current SQL outcome", cands[1].Outcome)
+	wantIDs := []uuid.UUID{qdrantOnlyID, overlapID, hotZoneOnlyID, nilEmbID}
+	assert.Equal(t, wantIDs, store.embeddingIDs)
+	assert.Equal(t, wantIDs, store.decisionIDs)
 	assert.Equal(t, hotZoneOnlyID, cands[2].ID)
 	assert.Equal(t, "Use Memcached for session store", cands[2].Outcome)
 
@@ -208,13 +198,12 @@ func TestFetchCandidatesWithStore_EmptyQdrantStillReturnsHotZone(t *testing.T) {
 	}
 
 	store := &mockCandidateFetchStore{
-		recentCands: []model.Decision{
-			{
-				ID: hotID, AgentID: "agent-b", DecisionType: "architecture",
-				Outcome: "Contradicting decision traced 500ms ago", Confidence: 0.9,
-				ValidFrom: now, Embedding: &topicVec, OutcomeEmbedding: &outVecB,
-			},
-		},
+		recentIDs: []uuid.UUID{hotID},
+		embMap:    map[uuid.UUID][2]pgvector.Vector{hotID: {topicVec, outVecB}},
+		candMap: map[uuid.UUID]model.Decision{hotID: {
+			ID: hotID, AgentID: "agent-b", DecisionType: "architecture", Project: &proj,
+			Outcome: "Contradicting decision traced 500ms ago", Confidence: 0.9, ValidFrom: now,
+		}},
 	}
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -227,7 +216,7 @@ func TestFetchCandidatesWithStore_EmptyQdrantStillReturnsHotZone(t *testing.T) {
 	assert.Equal(t, hotID, cands[0].ID)
 }
 
-func TestFetchCandidatesWithStore_HotZoneErrorIsNonFatal(t *testing.T) {
+func TestFetchCandidatesWithStore_HotZoneErrorLeavesDiscoveryPending(t *testing.T) {
 	ctx := context.Background()
 	orgID := uuid.New()
 	decID := uuid.New()
@@ -249,9 +238,14 @@ func TestFetchCandidatesWithStore_HotZoneErrorIsNonFatal(t *testing.T) {
 		WithCandidateFinder(&mockCandidateFinder{results: []search.Result{{DecisionID: qdrantID, Score: 0.9}}})
 
 	cands, ok := scorer.fetchCandidatesWithStore(ctx, store, d, decID, orgID, now)
-	require.True(t, ok, "hot-zone query failure must be non-fatal")
+	require.False(t, ok, "keep usable ANN results but leave discovery pending for retry")
 	require.Len(t, cands, 1)
 	assert.Equal(t, qdrantID, cands[0].ID)
+
+	scorer.WithCandidateFinder(&mockCandidateFinder{})
+	cands, ok = scorer.fetchCandidatesWithStore(ctx, store, d, decID, orgID, now)
+	assert.False(t, ok, "a failed fallback and empty ANN result must never mark the source scored")
+	assert.Empty(t, cands)
 }
 
 type parallelTestValidator struct {
@@ -459,6 +453,8 @@ func TestFetchCandidatesUsesDecisionTimeBeforeRanking(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, &search.CandidateWindow{From: anchor.Add(-gap), To: anchor.Add(gap)}, finder.window)
 	assert.Equal(t, []string{own, "billing-worker"}, finder.projects)
+	assert.Equal(t, finder.projects, store.capturedProjects)
+	assert.Equal(t, finder.window, store.capturedWindow)
 	assert.Equal(t, d.OrgID, finder.orgID)
 	assert.Equal(t, d.ID, finder.excludeID)
 	assert.Equal(t, 4, finder.limit)

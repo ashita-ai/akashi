@@ -588,56 +588,68 @@ func (db *DB) GetDecisionForScoring(ctx context.Context, id, orgID uuid.UUID) (m
 	return d, nil
 }
 
-// FindRecentDecisionsInProject returns active decisions in the same org and
-// project (with NULL matching only NULL via IS NOT DISTINCT FROM) created at or
-// after since, excluding excludeDecisionID. Selects the same scoring columns as
-// GetDecisionForScoring so the conflict scorer can merge recent Postgres
-// decisions alongside Qdrant results to close the ~1s Qdrant outbox lag.
-func (db *DB) FindRecentDecisionsInProject(
-	ctx context.Context,
-	orgID, excludeDecisionID uuid.UUID,
-	project *string,
-	since time.Time,
-	limit int,
-) ([]model.Decision, error) {
+// FindRecentScoringIDs covers recent writes and older decisions still awaiting
+// indexing, e.g. after embedding recovery. Read one extra pending ID to avoid
+// declaring discovery complete when the queue exceeds the fallback budget.
+// The direct PostgreSQL finder needs no outbox coverage.
+func (db *DB) FindRecentScoringIDs(ctx context.Context, orgID, excludeID uuid.UUID, projects []string,
+	since time.Time, limit int, window *search.CandidateWindow, includePending bool,
+) ([]uuid.UUID, bool, error) {
 	if limit <= 0 {
 		limit = 50
 	}
+	if len(projects) == 0 {
+		projects = nil
+	}
+	var from, to any
+	if window != nil {
+		from, to = window.From, window.To
+	}
 
-	rows, err := db.pool.Query(ctx,
-		`SELECT id, run_id, agent_id, org_id, decision_type, outcome, confidence, reasoning,
-		        valid_from, embedding, outcome_embedding, session_id, agent_context, project, transaction_time,
-		        precedent_ref, supersedes_id
-		 FROM decisions
-		 WHERE org_id = $1
-		   AND id <> $2
-		   AND valid_to IS NULL
-		   AND project IS NOT DISTINCT FROM $3::text
-		   AND NOT EXISTS(SELECT 1 FROM decision_erasures e WHERE e.org_id=$1 AND e.decision_id=decisions.id)
-		   AND created_at >= $4
-		 ORDER BY created_at DESC
-		 LIMIT $5`,
-		orgID, excludeDecisionID, project, since, limit,
-	)
+	// Keep separate indexed paths for the outbox and the 60s creation window.
+	// Apply scope and embedding eligibility before limiting either branch.
+	rows, err := db.pool.Query(ctx, `
+		WITH eligible AS NOT MATERIALIZED (
+			SELECT d.id, d.created_at FROM decisions d
+			WHERE d.org_id = $1 AND d.id <> $2 AND d.valid_to IS NULL
+			  AND (d.project = ANY($3::text[]) OR ($3 IS NULL AND d.project IS NULL))
+			  AND d.embedding IS NOT NULL AND d.outcome_embedding IS NOT NULL
+			  AND ($6::timestamptz IS NULL OR d.valid_from BETWEEN $6 AND $7)
+			  AND d.outcome <> $9
+			  AND NOT EXISTS (SELECT 1 FROM decision_erasures e WHERE e.org_id = d.org_id AND e.decision_id = d.id)
+		), pending AS (
+			SELECT d.id, d.created_at, true AS queued
+			FROM search_outbox o JOIN eligible d ON d.id = o.decision_id
+			WHERE $8 AND o.org_id = $1 AND o.operation = 'upsert'
+			LIMIT ($5 + 1)
+		), recent AS (
+			SELECT d.id, d.created_at, false AS queued FROM eligible d
+			WHERE d.created_at >= $4 AND NOT EXISTS (SELECT 1 FROM pending p WHERE p.id = d.id)
+			ORDER BY d.created_at DESC LIMIT $5
+		)
+		SELECT id, queued FROM (
+			SELECT * FROM pending UNION ALL SELECT * FROM recent
+		) candidates
+		ORDER BY queued DESC, created_at DESC, id
+		LIMIT ($5 + 1)`, orgID, excludeID, projects, since, limit, from, to, includePending, model.ErasedSentinel)
 	if err != nil {
-		return nil, fmt.Errorf("storage: find recent decisions in project: %w", err)
+		return nil, false, fmt.Errorf("storage: find recent scoring IDs: %w", err)
 	}
 	defer rows.Close()
 
-	var out []model.Decision
+	var ids []uuid.UUID
+	complete := true
 	for rows.Next() {
-		var d model.Decision
-		if err := rows.Scan(
-			&d.ID, &d.RunID, &d.AgentID, &d.OrgID, &d.DecisionType, &d.Outcome, &d.Confidence, &d.Reasoning,
-			&d.ValidFrom, &d.Embedding, &d.OutcomeEmbedding, &d.SessionID, &d.AgentContext, &d.Project, &d.TransactionTime,
-			&d.PrecedentRef, &d.SupersedesID,
-		); err != nil {
-			return nil, fmt.Errorf("storage: scan recent decision in project: %w", err)
+		var id uuid.UUID
+		var queued bool
+		if err := rows.Scan(&id, &queued); err != nil {
+			return nil, false, fmt.Errorf("storage: scan recent scoring ID: %w", err)
 		}
-		out = append(out, d)
+		if len(ids) == limit {
+			complete = !queued
+			break
+		}
+		ids = append(ids, id)
 	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("storage: iterate recent decisions in project: %w", err)
-	}
-	return out, nil
+	return ids, complete, rows.Err()
 }

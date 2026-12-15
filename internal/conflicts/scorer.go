@@ -462,8 +462,8 @@ const (
 	// catch recently-traced decisions that Qdrant's ~1s asynchronous outbox
 	// has not indexed yet.
 	hotZoneWindow = 60 * time.Second
-	// hotZoneCandidateLimit caps the number of recent Postgres decisions
-	// merged per scoring pass.
+	// hotZoneCandidateLimit caps recent and pending PostgreSQL candidates
+	// per pass. An overflowing outbox leaves the source eligible for retry.
 	hotZoneCandidateLimit = 20
 	// maxConcurrentValidations bounds how many candidate pairs are validated
 	// concurrently for a single decision. Reasoning models (e.g., gpt-5) can
@@ -502,7 +502,7 @@ type candidateFetchStore interface {
 	LinkedProjects(ctx context.Context, orgID uuid.UUID, project, scope string) ([]string, error)
 	GetDecisionEmbeddings(ctx context.Context, decisionIDs []uuid.UUID, orgID uuid.UUID) (map[uuid.UUID][2]pgvector.Vector, error)
 	GetDecisionsByIDs(ctx context.Context, orgID uuid.UUID, ids []uuid.UUID) (map[uuid.UUID]model.Decision, error)
-	FindRecentDecisionsInProject(ctx context.Context, orgID, excludeDecisionID uuid.UUID, project *string, since time.Time, limit int) ([]model.Decision, error)
+	FindRecentScoringIDs(ctx context.Context, orgID, excludeID uuid.UUID, projects []string, since time.Time, limit int, window *search.CandidateWindow, includePending bool) ([]uuid.UUID, bool, error)
 }
 
 // scoreForDecision is the internal implementation. The optional pairCache
@@ -535,14 +535,12 @@ func (s *Scorer) scoreForDecision(ctx context.Context, decisionID, orgID uuid.UU
 		return false
 	}
 
-	candidates, ok := s.fetchCandidates(ctx, d, decisionID, orgID)
-	if !ok {
-		return false // transient lookup/hydration failure — leave unscored so backfill retries
-	}
+	candidates, discoveryOK := s.fetchCandidates(ctx, d, decisionID, orgID)
+	// Score usable candidates even on partial discovery. Keep the source
+	// eligible for backfill until both lookups have succeeded.
+	complete := bindingsOK && discoveryOK
 	if len(candidates) == 0 {
-		// Clean 0-candidate result: mark scored so backfill stops re-fetching
-		// this decision on every tick.
-		return bindingsOK && s.markDecisionScored(ctx, decisionID, orgID)
+		return complete && s.markDecisionScored(ctx, decisionID, orgID)
 	}
 
 	// Build a set of revision chain IDs to exclude. Intentional revisions
@@ -626,7 +624,6 @@ func (s *Scorer) scoreForDecision(ctx context.Context, decisionID, orgID uuid.UU
 	// Commit each bounded wave before starting another. A slow tail must not
 	// leave an earlier paid result waiting behind the entire candidate list.
 	inserted := 0
-	complete := bindingsOK
 	for len(survivors) > 0 {
 		n := min(len(survivors), maxConcurrentValidations)
 		validated := s.validateCandidatesParallel(ctx, d, survivors[:n], ticketRefsA, isNoop, cache)
@@ -711,11 +708,9 @@ func (s *Scorer) markDecisionScored(ctx context.Context, decisionID, orgID uuid.
 	return true
 }
 
-// fetchCandidates queries Qdrant for similar decisions, hydrates them from
-// Postgres, and merges recent (60s hot-zone) Postgres decisions in the same
-// project so pairs traced within Qdrant's ~1s outbox lag do not miss each
-// other. Returns (candidates, true) on clean completion (even if 0 candidates
-// were found) and (nil, false) on transient errors so callers skip marking scored.
+// fetchCandidates merges recent and pending PostgreSQL writes with ANN
+// neighbors. A false result means discovery needs another pass, even when
+// some candidates were retrieved and can already be scored.
 func (s *Scorer) fetchCandidates(ctx context.Context, d model.Decision, decisionID, orgID uuid.UUID) ([]model.Decision, bool) {
 	return s.fetchCandidatesWithStore(ctx, s.db, d, decisionID, orgID, time.Now().UTC())
 }
@@ -738,135 +733,87 @@ func (s *Scorer) fetchCandidatesWithStore(
 		projects = append(projects, linked...)
 	}
 
-	// Apply the same inclusive interval used by exceedsMaxGap before top-K.
-	// Otherwise older near-duplicates can occupy every slot during backfill.
-	var (
-		qdrantResults []search.Result
-		err           error
-	)
-	if finder, ok := s.finder.(search.WindowedCandidateFinder); ok && s.maxGap > 0 {
-		window := &search.CandidateWindow{From: d.ValidFrom.Add(-s.maxGap), To: d.ValidFrom.Add(s.maxGap)}
-		qdrantResults, err = finder.FindSimilarInWindow(ctx, orgID, d.Embedding.Slice(), decisionID, projects, s.candidateLimit, window)
+	// Snapshot pending IDs before ANN. An upsert that finishes during the
+	// search could otherwise disappear from both reads. Qdrant upserts wait
+	// for indexing before the worker removes the outbox entry.
+	var window *search.CandidateWindow
+	if s.maxGap > 0 {
+		window = &search.CandidateWindow{From: d.ValidFrom.Add(-s.maxGap), To: d.ValidFrom.Add(s.maxGap)}
+	}
+	_, direct := s.finder.(*storage.PgCandidateFinder)
+	recent, complete, err := store.FindRecentScoringIDs(ctx, orgID, decisionID, projects,
+		now.Add(-hotZoneWindow), hotZoneCandidateLimit, window, !direct)
+	if err != nil {
+		s.logger.Warn("conflict scorer: recent candidate lookup failed", "decision_id", decisionID, "error", err)
+		complete = false
+	}
+
+	var results []search.Result
+	if finder, ok := s.finder.(search.WindowedCandidateFinder); ok && window != nil {
+		results, err = finder.FindSimilarInWindow(ctx, orgID, d.Embedding.Slice(), decisionID, projects, s.candidateLimit, window)
 	} else {
-		qdrantResults, err = s.finder.FindSimilar(ctx, orgID, d.Embedding.Slice(), decisionID, projects, s.candidateLimit)
+		results, err = s.finder.FindSimilar(ctx, orgID, d.Embedding.Slice(), decisionID, projects, s.candidateLimit)
 	}
 	if err != nil {
 		s.logger.Warn("conflict scorer: candidate lookup failed", "decision_id", decisionID, "error", err)
 		return nil, false
 	}
 
-	since := now.Add(-hotZoneWindow)
-
-	var (
-		embMap       map[uuid.UUID][2]pgvector.Vector
-		candidateMap map[uuid.UUID]model.Decision
-		recentCands  []model.Decision
-	)
-
-	if len(qdrantResults) > 0 {
-		neighborIDs := make([]uuid.UUID, len(qdrantResults))
-		for i, r := range qdrantResults {
-			neighborIDs[i] = r.DecisionID
-		}
-
-		g, gCtx := errgroup.WithContext(ctx)
-		g.Go(func() error {
-			var err error
-			embMap, err = store.GetDecisionEmbeddings(gCtx, neighborIDs, orgID)
-			return err
-		})
-		g.Go(func() error {
-			var err error
-			candidateMap, err = store.GetDecisionsByIDs(gCtx, orgID, neighborIDs)
-			return err
-		})
-		g.Go(func() error {
-			recent, err := store.FindRecentDecisionsInProject(gCtx, orgID, decisionID, d.Project, since, hotZoneCandidateLimit)
-			if err != nil {
-				s.logger.Warn("conflict scorer: recent hot-zone lookup failed", "decision_id", decisionID, "error", err)
-				return nil // non-fatal: Qdrant candidates still proceed
-			}
-			recentCands = recent
-			return nil
-		})
-		if err := g.Wait(); err != nil {
-			s.logger.Warn("conflict scorer: hydrate candidates failed", "decision_id", decisionID, "error", err)
-			return nil, false
-		}
-	} else {
-		recent, err := store.FindRecentDecisionsInProject(ctx, orgID, decisionID, d.Project, since, hotZoneCandidateLimit)
-		if err != nil {
-			s.logger.Warn("conflict scorer: recent hot-zone lookup failed", "decision_id", decisionID, "error", err)
-		} else {
-			recentCands = recent
+	// Hydrate each decision once after both reads. Preserve ANN rank first,
+	// then include unindexed writes whose vectors are only available locally.
+	seen := map[uuid.UUID]bool{decisionID: true}
+	ids := make([]uuid.UUID, 0, len(results)+len(recent))
+	add := func(id uuid.UUID) {
+		if !seen[id] {
+			ids = append(ids, id)
+			seen[id] = true
 		}
 	}
+	for _, r := range results {
+		add(r.DecisionID)
+	}
+	for _, id := range recent {
+		add(id)
+	}
+	if len(ids) == 0 {
+		return nil, complete
+	}
 
-	qdrantCands := make([]model.Decision, 0, len(qdrantResults))
-	for _, r := range qdrantResults {
-		embs, hasEmb := embMap[r.DecisionID]
-		if !hasEmb {
+	var embMap map[uuid.UUID][2]pgvector.Vector
+	var candidateMap map[uuid.UUID]model.Decision
+	g, gCtx := errgroup.WithContext(ctx)
+	g.Go(func() error {
+		var err error
+		embMap, err = store.GetDecisionEmbeddings(gCtx, ids, orgID)
+		return err
+	})
+	g.Go(func() error {
+		var err error
+		candidateMap, err = store.GetDecisionsByIDs(gCtx, orgID, ids)
+		return err
+	})
+	if err := g.Wait(); err != nil {
+		s.logger.Warn("conflict scorer: hydrate candidates failed", "decision_id", decisionID, "error", err)
+		return nil, false
+	}
+
+	candidates := make([]model.Decision, 0, len(ids))
+	for _, id := range ids {
+		embs, hasEmb := embMap[id]
+		cand, ok := candidateMap[id]
+		if !ok || !hasEmb || cand.Outcome == model.ErasedSentinel {
 			continue
 		}
-		cand, ok := candidateMap[r.DecisionID]
-		if !ok {
-			continue
-		}
-		// ANN payloads may still name the old project after reassignment.
-		// Recheck the current SQL row before exposing it to a judge.
+		// The project may have changed after either lookup.
 		project := derefString(cand.Project)
 		if len(projects) == 0 && project != "" || len(projects) > 0 && !slices.Contains(projects, project) {
 			continue
 		}
 		cand.Embedding = &embs[0]
 		cand.OutcomeEmbedding = &embs[1]
-		qdrantCands = append(qdrantCands, cand)
+		candidates = append(candidates, cand)
 	}
-
-	merged, hotZoneAdded := mergeHotZoneCandidates(d, qdrantCands, recentCands)
-	if hotZoneAdded > 0 {
-		s.logger.Debug("conflict scorer: merged hot-zone postgres candidates",
-			"decision_id", decisionID, "qdrant_count", len(qdrantCands), "hot_zone_added", hotZoneAdded)
-	}
-	return merged, true
-}
-
-// mergeHotZoneCandidates deduplicates Qdrant-retrieved candidates with recent
-// Postgres hot-zone decisions by ID. Existing Qdrant candidates are preserved
-// first; any recent Postgres decision not already present and carrying both
-// topic and outcome embeddings is appended so scoreAndRankCandidates can score
-// its local cosine similarity.
-func mergeHotZoneCandidates(d model.Decision, qdrantCands, recentCands []model.Decision) ([]model.Decision, int) {
-	seen := make(map[uuid.UUID]struct{}, len(qdrantCands)+len(recentCands))
-	seen[d.ID] = struct{}{}
-
-	merged := make([]model.Decision, 0, len(qdrantCands)+len(recentCands))
-	for _, c := range qdrantCands {
-		if _, dup := seen[c.ID]; dup {
-			continue
-		}
-		seen[c.ID] = struct{}{}
-		merged = append(merged, c)
-	}
-
-	added := 0
-	for _, rc := range recentCands {
-		if _, dup := seen[rc.ID]; dup {
-			continue
-		}
-		if rc.Embedding == nil || rc.OutcomeEmbedding == nil {
-			continue
-		}
-		// Compute local topic similarity when both embeddings are present to
-		// verify the vectors are comparable before merging into the candidate pool.
-		if d.Embedding != nil {
-			_ = cosineSimilarity(d.Embedding.Slice(), rc.Embedding.Slice())
-		}
-		seen[rc.ID] = struct{}{}
-		merged = append(merged, rc)
-		added++
-	}
-	return merged, added
+	return candidates, complete
 }
 
 // scoreAndRankCandidates pre-filters candidates (binding collisions, revision
