@@ -125,6 +125,22 @@ jobs:
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
           version: v2.11.0
+          # Run the same required schema check separately so a network
+          # timeout can be retried without retrying any lint findings.
+          verify: false
+
+      - name: Verify lint configuration
+        run: |
+          for attempt in 1 2 3; do
+            if output=$(golangci-lint config verify 2>&1); then
+              exit 0
+            fi
+            printf '%s\n' "$output" >&2
+            if [[ "$output" != *'failing loading "https://golangci-lint.run/jsonschema/'* || "$attempt" == 3 ]]; then
+              exit 1
+            fi
+            sleep "$((attempt * 5))"
+          done
 
       - name: Vet
         run: go vet ./...
