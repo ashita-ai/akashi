@@ -515,7 +515,7 @@ function OutcomeSignals({ decision }: { decision: Decision }) {
         {/* Consensus counts */}
         {hasConsensus && (
           <div className="text-xs text-muted-foreground">
-            {(decision.agreement_count ?? 0) > 0 && <span className="text-emerald-600">{decision.agreement_count} agree</span>}
+            {(decision.agreement_count ?? 0) > 0 && <span>{decision.agreement_count} other {decision.agreement_count === 1 ? "agent" : "agents"} with similar outcomes</span>}
             {(decision.agreement_count ?? 0) > 0 && (decision.conflict_count ?? 0) > 0 && " / "}
             {(decision.conflict_count ?? 0) > 0 && <span className="text-amber-600">{decision.conflict_count} conflict</span>}
           </div>

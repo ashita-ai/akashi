@@ -242,6 +242,23 @@ func (db *DB) HasDecisionsWithNullSearchVector(ctx context.Context) (bool, error
 	return exists, nil
 }
 
+// Rank each scoped hit before LIMIT. The cached outcome_score includes
+// automatic assessments. Only each reviewer's most recent direct observation
+// can move a match above or below neutral. Keep a positive floor even for a
+// rejected decision and never give a future date a recency bonus.
+const textRelevance = `(0.5 + 0.3 * COALESCE((
+	SELECT AVG(CASE outcome WHEN 'correct' THEN 1.0 WHEN 'incorrect' THEN 0.0 ELSE 0.5 END)
+	FROM (
+		SELECT DISTINCT ON (a.assessor_agent_id) a.outcome
+		FROM decision_assessments a
+		WHERE a.org_id = decisions.org_id AND a.decision_id = decisions.id AND a.source = 'manual'
+		  AND decisions.outcome <> '` + model.ErasedSentinel + `'
+		  AND NOT EXISTS (SELECT 1 FROM decision_erasures e
+		                  WHERE e.org_id = a.org_id AND e.decision_id = a.decision_id)
+		ORDER BY a.assessor_agent_id, a.created_at DESC, a.id DESC
+	) latest
+), 0.5)) / (1.0 + GREATEST(0, EXTRACT(EPOCH FROM (NOW() - valid_from))) / 86400.0 / 90.0)`
+
 // searchByFTS uses PostgreSQL websearch_to_tsquery for full-text search with
 // stemming, stop word removal, and weighted ranking (outcome > type > reasoning).
 func (db *DB) searchByFTS(ctx context.Context, orgID uuid.UUID, query string, filters model.QueryFilters, limit int) ([]model.SearchResult, error) {
@@ -259,11 +276,9 @@ func (db *DB) searchByFTS(ctx context.Context, orgID uuid.UUID, query string, fi
 		 valid_from, valid_to, transaction_time, created_at, session_id, agent_context,
 		 api_key_id, tool, model, project,
 		 ts_rank(search_vector, websearch_to_tsquery('english', $%d))
-		   * (0.5 + 0.2 * COALESCE(completeness_score, 0) + 0.3 * COALESCE(outcome_score, 0))
-		   * (1.0 / (1.0 + EXTRACT(EPOCH FROM (NOW() - valid_from)) / 86400.0 / 90.0))
-		   AS relevance
+		   * `+textRelevance+` AS relevance
 		 FROM decisions%s
-		 ORDER BY relevance DESC
+		 ORDER BY relevance DESC, valid_from DESC, id
 		 LIMIT $%d`, qp, where, limitIdx,
 	)
 
@@ -303,11 +318,9 @@ func (db *DB) searchByILIKE(ctx context.Context, orgID uuid.UUID, query string, 
 		 metadata, completeness_score, outcome_score, precedent_ref, precedent_reason, supersedes_id, content_hash,
 		 valid_from, valid_to, transaction_time, created_at, session_id, agent_context,
 		 api_key_id, tool, model, project,
-		 (0.5 + 0.2 * COALESCE(completeness_score, 0) + 0.3 * COALESCE(outcome_score, 0))
-		   * (1.0 / (1.0 + EXTRACT(EPOCH FROM (NOW() - valid_from)) / 86400.0 / 90.0))
-		   AS relevance
+		 `+textRelevance+` AS relevance
 		 FROM decisions%s
-		 ORDER BY relevance DESC
+		 ORDER BY relevance DESC, valid_from DESC, id
 		 LIMIT $%d`, where, limitIdx,
 	)
 

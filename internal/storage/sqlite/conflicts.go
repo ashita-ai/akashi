@@ -148,7 +148,7 @@ func (l *LiteDB) GetConflictCountsBatch(ctx context.Context, ids []uuid.UUID, or
 	}
 	idsJSON := uuidSliceToJSON(ids)
 	rows, err := l.db.QueryContext(ctx,
-		`WITH batch AS (SELECT value AS id FROM json_each(?))
+		`WITH batch AS (SELECT DISTINCT value AS id FROM json_each(?))
 		 SELECT b.id, COUNT(*) AS conflict_count
 		 FROM batch b
 		 JOIN scored_conflicts sc

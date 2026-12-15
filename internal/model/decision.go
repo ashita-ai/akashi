@@ -90,7 +90,8 @@ type Decision struct {
 	Bindings []Binding  `json:"bindings,omitempty"`
 	Evidence []Evidence `json:"evidence,omitempty"`
 
-	// Consensus scoring (Spec 34): computed at query time from embedding similarity cluster.
+	// AgreementCount counts distinct other agents with similar outcomes in the project.
+	// This is a similarity signal. Only an explicit assessment expresses approval.
 	// Returns 0 for decisions without embeddings.
 	AgreementCount int `json:"agreement_count"`
 	ConflictCount  int `json:"conflict_count"`

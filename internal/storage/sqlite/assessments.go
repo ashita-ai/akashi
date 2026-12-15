@@ -272,38 +272,18 @@ func (l *LiteDB) GetDecisionOutcomeSignalsBatch(ctx context.Context, ids []uuid.
 		return nil, fmt.Errorf("sqlite: conflict fate rows: %w", err)
 	}
 
-	// 4. Agreement and conflict counts.
-	acRows, err := l.db.QueryContext(ctx,
-		`WITH sides AS (
-		     SELECT decision_a_id AS target_id, relationship, status FROM scored_conflicts
-		     WHERE org_id = ? AND decision_a_id IN (SELECT value FROM json_each(?))
-		     UNION ALL
-		     SELECT decision_b_id AS target_id, relationship, status FROM scored_conflicts
-		     WHERE org_id = ? AND decision_b_id IN (SELECT value FROM json_each(?))
-		 )
-		 SELECT target_id,
-		     SUM(CASE WHEN status = 'open' THEN 1 ELSE 0 END),
-		     SUM(CASE WHEN relationship = 'complementary' THEN 1 ELSE 0 END)
-		 FROM sides GROUP BY target_id`,
-		uuidStr(orgID), idsJSON, uuidStr(orgID), idsJSON,
-	)
+	// 4. Count open conflicts. A complementary pair (even from the
+	// same author) does not establish that anyone agrees with a decision.
+	counts, err := l.GetConflictCountsBatch(ctx, ids, orgID)
 	if err != nil {
-		return nil, fmt.Errorf("sqlite: agreement/conflict counts: %w", err)
+		return nil, fmt.Errorf("sqlite: conflict counts: %w", err)
 	}
-	defer acRows.Close() //nolint:errcheck
-	for acRows.Next() {
-		var idStr string
-		var conflictCount, agreementCount int
-		if err := acRows.Scan(&idStr, &conflictCount, &agreementCount); err != nil {
-			return nil, fmt.Errorf("sqlite: scan agreement/conflict: %w", err)
-		}
-		id := parseUUID(idStr)
+	for id, count := range counts {
 		sig := result[id]
-		sig.ConflictCount = conflictCount
-		sig.AgreementCount = agreementCount
+		sig.ConflictCount = count
 		result[id] = sig
 	}
-	return result, acRows.Err()
+	return result, nil
 }
 
 // GetAssessmentSummary returns aggregated outcome counts for a decision,

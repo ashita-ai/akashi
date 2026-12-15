@@ -882,6 +882,24 @@ func questionKeywords(query string, hasQuestionMark bool) (string, []string) {
 	return strings.Join(terms, " AND "), exact
 }
 
+// Keep the existing FTS5 rank at neutral (no review or partial credit).
+// Normalize the PostgreSQL text weight by its midpoint. The indexed EXISTS
+// avoids running a window per hit on the common unassessed path. A correction
+// in the same second wins by rowid, as in assessmentSummaryBatch.
+const textFeedbackWeight = `CASE WHEN d.outcome <> '` + model.ErasedSentinel + `' AND EXISTS (
+	SELECT 1 FROM decision_assessments a
+	WHERE a.org_id = d.org_id AND a.decision_id = d.id AND a.source = 'manual'
+) THEN (0.5 + 0.3 * (
+	SELECT AVG(CASE outcome WHEN 'correct' THEN 1.0 WHEN 'incorrect' THEN 0.0 ELSE 0.5 END)
+	FROM (
+		SELECT a.outcome, ROW_NUMBER() OVER (
+			PARTITION BY a.assessor_agent_id ORDER BY a.created_at DESC, a.rowid DESC
+		) AS rn
+		FROM decision_assessments a
+		WHERE a.org_id = d.org_id AND a.decision_id = d.id AND a.source = 'manual'
+	) latest WHERE rn = 1
+)) / 0.65 ELSE 1.0 END`
+
 func (l *LiteDB) queryDecisionMatches(ctx context.Context, orgID uuid.UUID, query string, filters model.QueryFilters, limit int, exact []string) (*sql.Rows, error) {
 	filterWhere, filterArgs := buildDecisionFilterWhere("d", filters)
 	// FTS5 drops punctuation. Check identifiers and numbers literally before
@@ -904,7 +922,7 @@ func (l *LiteDB) queryDecisionMatches(ctx context.Context, orgID uuid.UUID, quer
 		        d.outcome_score, d.precedent_ref, d.precedent_reason, d.supersedes_id, d.content_hash,
 		        d.valid_from, d.valid_to, d.transaction_time, d.created_at,
 		        d.session_id, d.agent_context, d.api_key_id, d.tool, d.model, d.project,
-		        -rank AS relevance
+		        -rank * `+textFeedbackWeight+` AS relevance
 		 FROM decisions_fts f
 		 CROSS JOIN decisions d ON d.rowid = f.rowid
 		 WHERE decisions_fts MATCH ?
@@ -999,6 +1017,8 @@ func scanSearchResults(rows *sql.Rows, fullText bool) ([]model.SearchResult, err
 // searchDecisionsByLike is a fallback when FTS5 MATCH fails (e.g. bad query syntax).
 func (l *LiteDB) searchDecisionsByLike(ctx context.Context, orgID uuid.UUID, query string, filters model.QueryFilters, limit int) ([]model.SearchResult, error) {
 	// User input is literal here. In particular, "%" must not match every decision.
+	// Every literal match still scores 1.0. Feedback orders those matches
+	// before applying the recency tie-breaker and result limit.
 	literal := strings.NewReplacer("!", "!!", "%", "!%", "_", "!_").Replace(query)
 	pattern := "%" + literal + "%"
 	filterWhere, filterArgs := buildDecisionFilterWhere("d", filters)
@@ -1014,7 +1034,7 @@ func (l *LiteDB) searchDecisionsByLike(ctx context.Context, orgID uuid.UUID, que
 		 WHERE d.org_id = ? AND d.valid_to IS NULL
 		   AND (d.outcome LIKE ? ESCAPE '!' OR COALESCE(d.reasoning, '') LIKE ? ESCAPE '!' OR d.decision_type LIKE ? ESCAPE '!')
 		   %s
-		 ORDER BY d.valid_from DESC
+		 ORDER BY `+textFeedbackWeight+` DESC, d.valid_from DESC, d.id
 		 LIMIT ?`,
 		filterWhere,
 	)

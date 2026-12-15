@@ -448,6 +448,9 @@ type mockStore struct {
 	conflictCountsErr  error
 	embeddings         map[uuid.UUID][2]pgvector.Vector
 	embeddingsErr      error
+	neighbors          map[uuid.UUID]storage.ConsensusNeighbor
+	neighborsErr       error
+	neighborBatches    [][]uuid.UUID
 	retriableFailures  []storage.ClaimRetryRef
 	retriableErr       error
 	decisionForScoring model.Decision
@@ -506,6 +509,11 @@ func (m *mockStore) GetConflictCountsBatch(_ context.Context, _ []uuid.UUID, _ u
 
 func (m *mockStore) GetDecisionEmbeddings(_ context.Context, _ []uuid.UUID, _ uuid.UUID) (map[uuid.UUID][2]pgvector.Vector, error) {
 	return m.embeddings, m.embeddingsErr
+}
+
+func (m *mockStore) GetConsensusNeighbors(_ context.Context, ids []uuid.UUID, _ uuid.UUID) (map[uuid.UUID]storage.ConsensusNeighbor, error) {
+	m.neighborBatches = append(m.neighborBatches, ids)
+	return m.neighbors, m.neighborsErr
 }
 
 // Supersedes-suggestion helpers default to empty / no-op so the Check path
@@ -633,7 +641,7 @@ func TestConsensusScores(t *testing.T) {
 		t.Parallel()
 		ms := &mockStore{conflictCountErr: fmt.Errorf("db down")}
 		svc := newTestService(ms, &mockSearcher{}, nil)
-		_, _, err := svc.ConsensusScores(context.Background(), model.Decision{ID: decID}, orgID)
+		_, _, err := svc.ConsensusScores(context.Background(), model.Decision{ID: decID, AgentID: "author"}, orgID)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "db down")
 	})
@@ -642,7 +650,7 @@ func TestConsensusScores(t *testing.T) {
 		t.Parallel()
 		ms := &mockStore{conflictCount: 3}
 		svc := newTestService(ms, nonCandidateSearcher{}, nil)
-		agreement, conflicts, err := svc.ConsensusScores(context.Background(), model.Decision{ID: decID}, orgID)
+		agreement, conflicts, err := svc.ConsensusScores(context.Background(), model.Decision{ID: decID, AgentID: "author"}, orgID)
 		require.NoError(t, err)
 		assert.Equal(t, 0, agreement)
 		assert.Equal(t, 3, conflicts)
@@ -653,7 +661,7 @@ func TestConsensusScores(t *testing.T) {
 		ms := &mockStore{conflictCount: 2}
 		searcher := &mockSearcher{healthy: fmt.Errorf("qdrant down")}
 		svc := newTestService(ms, searcher, nil)
-		agreement, conflicts, err := svc.ConsensusScores(context.Background(), model.Decision{ID: decID}, orgID)
+		agreement, conflicts, err := svc.ConsensusScores(context.Background(), model.Decision{ID: decID, AgentID: "author"}, orgID)
 		require.NoError(t, err)
 		assert.Equal(t, 0, agreement)
 		assert.Equal(t, 2, conflicts)
@@ -667,7 +675,7 @@ func TestConsensusScores(t *testing.T) {
 		}
 		searcher := &mockSearcher{}
 		svc := newTestService(ms, searcher, nil)
-		agreement, conflicts, err := svc.ConsensusScores(context.Background(), model.Decision{ID: decID}, orgID)
+		agreement, conflicts, err := svc.ConsensusScores(context.Background(), model.Decision{ID: decID, AgentID: "author"}, orgID)
 		require.NoError(t, err)
 		assert.Equal(t, 0, agreement)
 		assert.Equal(t, 1, conflicts)
@@ -681,7 +689,7 @@ func TestConsensusScores(t *testing.T) {
 		}
 		searcher := &mockSearcher{findResults: nil}
 		svc := newTestService(ms, searcher, nil)
-		agreement, conflicts, err := svc.ConsensusScores(context.Background(), model.Decision{ID: decID}, orgID)
+		agreement, conflicts, err := svc.ConsensusScores(context.Background(), model.Decision{ID: decID, AgentID: "author"}, orgID)
 		require.NoError(t, err)
 		assert.Equal(t, 0, agreement)
 		assert.Equal(t, 0, conflicts)
@@ -696,11 +704,11 @@ func TestConsensusScores(t *testing.T) {
 
 		ms := &mockStore{
 			conflictCount: 1,
-			embeddings: map[uuid.UUID][2]pgvector.Vector{
-				decID:        makeEmb([]float32{1, 0, 0}),
-				neighborHigh: makeEmb([]float32{1, 0, 0}), // identical: cosine = 1.0
-				neighborLow:  makeEmb([]float32{0, 1, 0}), // orthogonal: cosine = 0
-				neighborMid:  makeEmb([]float32{2, 0, 0}), // parallel: cosine = 1.0
+			embeddings:    map[uuid.UUID][2]pgvector.Vector{decID: makeEmb([]float32{1, 0, 0})},
+			neighbors: map[uuid.UUID]storage.ConsensusNeighbor{
+				neighborHigh: {AgentID: "alice", OutcomeEmbedding: pgvector.NewVector([]float32{1, 0, 0})},
+				neighborLow:  {AgentID: "bob", OutcomeEmbedding: pgvector.NewVector([]float32{0, 1, 0})},
+				neighborMid:  {AgentID: "carol", OutcomeEmbedding: pgvector.NewVector([]float32{2, 0, 0})},
 			},
 		}
 		searcher := &mockSearcher{
@@ -711,10 +719,43 @@ func TestConsensusScores(t *testing.T) {
 			},
 		}
 		svc := newTestService(ms, searcher, nil)
-		agreement, conflicts, err := svc.ConsensusScores(context.Background(), model.Decision{ID: decID}, orgID)
+		agreement, conflicts, err := svc.ConsensusScores(context.Background(), model.Decision{ID: decID, AgentID: "author"}, orgID)
 		require.NoError(t, err)
 		assert.Equal(t, 2, agreement, "neighborHigh and neighborMid have cosine >= 0.75")
 		assert.Equal(t, 1, conflicts)
+	})
+
+	t.Run("counts each other owner at most once using current project", func(t *testing.T) {
+		t.Parallel()
+		project := "payments"
+		high, low := pgvector.NewVector([]float32{1, 0}), pgvector.NewVector([]float32{0, 1})
+		ms := &mockStore{
+			embeddings: map[uuid.UUID][2]pgvector.Vector{decID: {high, high}},
+			neighbors:  make(map[uuid.UUID]storage.ConsensusNeighbor),
+		}
+		searcher := &mockSearcher{}
+		add := func(id uuid.UUID, owner, scope string, outcome pgvector.Vector) {
+			ms.neighbors[id] = storage.ConsensusNeighbor{AgentID: owner, Project: scope, OutcomeEmbedding: outcome}
+			searcher.findResults = append(searcher.findResults, search.Result{DecisionID: id})
+		}
+		add(decID, "different", project, high) // Even inconsistent ownership cannot make a decision its own peer.
+		add(uuid.New(), "author", project, high)
+		add(uuid.New(), "peer", project, low) // A non-match cannot veto a later match.
+		add(uuid.New(), "peer", project, high)
+		repeat := uuid.New()
+		add(repeat, "peer", project, high)
+		add(repeat, "peer", project, high)
+		add(uuid.New(), "elsewhere", "catalog", high)
+		add(uuid.New(), "untagged", "", high)
+		add(uuid.New(), "", project, high)
+		source := model.Decision{ID: decID, AgentID: "author", Project: &project}
+		svc := newTestService(ms, searcher, nil)
+		got, err := svc.ConsensusScoresBatch(t.Context(), []model.Decision{source, source}, orgID)
+		require.NoError(t, err)
+		assert.Equal(t, [2]int{1, 0}, got[decID])
+		assert.Equal(t, int32(1), searcher.findCallCount.Load())
+		require.Len(t, ms.neighborBatches, 1)
+		assert.Len(t, ms.neighborBatches[0], len(ms.neighbors))
 	})
 
 	t.Run("qdrant find similar error returns zero agreement gracefully", func(t *testing.T) {
@@ -725,7 +766,7 @@ func TestConsensusScores(t *testing.T) {
 		}
 		searcher := &mockSearcher{findErr: fmt.Errorf("qdrant timeout")}
 		svc := newTestService(ms, searcher, nil)
-		agreement, conflicts, err := svc.ConsensusScores(context.Background(), model.Decision{ID: decID}, orgID)
+		agreement, conflicts, err := svc.ConsensusScores(context.Background(), model.Decision{ID: decID, AgentID: "author"}, orgID)
 		require.NoError(t, err)
 		assert.Equal(t, 0, agreement)
 		assert.Equal(t, 0, conflicts)
@@ -733,42 +774,21 @@ func TestConsensusScores(t *testing.T) {
 
 	t.Run("neighbor embeddings fetch error returns zero agreement gracefully", func(t *testing.T) {
 		t.Parallel()
-		// Use a wrapper mock that fails on the second GetDecisionEmbeddings call.
-		dualMock := &dualCallEmbeddingStore{
-			mockStore: mockStore{conflictCount: 0},
-			calls:     0,
-			firstResult: map[uuid.UUID][2]pgvector.Vector{
-				decID: makeEmb([]float32{1, 0, 0}),
-			},
-			secondErr: fmt.Errorf("neighbor fetch failed"),
+		ms := &mockStore{
+			conflictCount: 2,
+			embeddings:    map[uuid.UUID][2]pgvector.Vector{decID: makeEmb([]float32{1, 0, 0})},
+			neighborsErr:  fmt.Errorf("neighbor fetch failed"),
 		}
 		searcher := &mockSearcher{
 			findResults: []search.Result{{DecisionID: uuid.New(), Score: 0.9}},
 		}
-		svc := newTestService(dualMock, searcher, nil)
-		agreement, conflicts, err := svc.ConsensusScores(context.Background(), model.Decision{ID: decID}, orgID)
+		svc := newTestService(ms, searcher, nil)
+		agreement, conflicts, err := svc.ConsensusScores(context.Background(), model.Decision{ID: decID, AgentID: "author"}, orgID)
 		require.NoError(t, err)
 		assert.Equal(t, 0, agreement, "should gracefully return 0 on neighbor fetch error")
-		assert.Equal(t, 0, conflicts)
+		assert.Equal(t, 2, conflicts)
+		assert.Len(t, ms.neighborBatches, 1)
 	})
-}
-
-// dualCallEmbeddingStore returns different results for the first and second
-// GetDecisionEmbeddings call, enabling tests to simulate the source-fetch
-// succeeding while the neighbor-fetch fails.
-type dualCallEmbeddingStore struct {
-	mockStore
-	calls       int
-	firstResult map[uuid.UUID][2]pgvector.Vector
-	secondErr   error
-}
-
-func (d *dualCallEmbeddingStore) GetDecisionEmbeddings(ctx context.Context, ids []uuid.UUID, orgID uuid.UUID) (map[uuid.UUID][2]pgvector.Vector, error) {
-	d.calls++
-	if d.calls == 1 {
-		return d.firstResult, nil
-	}
-	return nil, d.secondErr
 }
 
 // ---------------------------------------------------------------------------
@@ -846,17 +866,20 @@ func TestConsensusScoresBatch(t *testing.T) {
 		ms := &mockStore{
 			conflictCounts: map[uuid.UUID]int{dec1: 0, dec2: 1},
 			embeddings: map[uuid.UUID][2]pgvector.Vector{
-				dec1:     makeEmb([]float32{1, 0, 0}),
-				dec2:     makeEmb([]float32{0, 1, 0}),
-				neighbor: makeEmb([]float32{1, 0, 0}), // identical to dec1
+				dec1: makeEmb([]float32{1, 0, 0}),
+				dec2: makeEmb([]float32{0, 1, 0}),
+			},
+			neighbors: map[uuid.UUID]storage.ConsensusNeighbor{
+				neighbor: {AgentID: "alice", OutcomeEmbedding: pgvector.NewVector([]float32{1, 0, 0})},
 			},
 		}
 		searcher := &mockSearcher{
 			findResults: []search.Result{{DecisionID: neighbor, Score: 0.9}},
 		}
 		svc := newTestService(ms, searcher, nil)
-		result, err := svc.ConsensusScoresBatch(context.Background(), []model.Decision{{ID: dec1}, {ID: dec2}}, orgID)
+		result, err := svc.ConsensusScoresBatch(context.Background(), []model.Decision{{ID: dec1, AgentID: "author"}, {ID: dec2, AgentID: "author"}}, orgID)
 		require.NoError(t, err)
+		assert.Equal(t, [][]uuid.UUID{{neighbor}}, ms.neighborBatches)
 		// dec1 outcome [1,0,0] vs neighbor [1,0,0] => cosine 1.0 >= 0.75 => agreement 1
 		assert.Equal(t, 1, result[dec1][0], "dec1 agreement")
 		assert.Equal(t, 0, result[dec1][1], "dec1 conflicts")
@@ -2133,7 +2156,7 @@ func TestConsensusScoresBatch_FindSimilarError(t *testing.T) {
 	srch := &mockSearcher{findErr: fmt.Errorf("qdrant down")}
 	svc := newTestService(ms, srch, nil)
 
-	result, err := svc.ConsensusScoresBatch(context.Background(), []model.Decision{{ID: decID}}, uuid.Nil)
+	result, err := svc.ConsensusScoresBatch(context.Background(), []model.Decision{{ID: decID, AgentID: "author"}}, uuid.Nil)
 	require.NoError(t, err)
 	assert.Equal(t, 0, result[decID][0], "agreement should be 0 on qdrant error")
 	assert.Equal(t, 1, result[decID][1])
@@ -2149,7 +2172,7 @@ func TestConsensusScoresBatch_EmbeddingsError(t *testing.T) {
 	srch := &mockSearcher{}
 	svc := newTestService(ms, srch, nil)
 
-	result, err := svc.ConsensusScoresBatch(context.Background(), []model.Decision{{ID: decID}}, uuid.Nil)
+	result, err := svc.ConsensusScoresBatch(context.Background(), []model.Decision{{ID: decID, AgentID: "author"}}, uuid.Nil)
 	require.NoError(t, err)
 	assert.Equal(t, 0, result[decID][0])
 	assert.Equal(t, 2, result[decID][1])
@@ -2162,21 +2185,18 @@ func TestConsensusScoresBatch_NeighborEmbeddingsError(t *testing.T) {
 	makeEmb := func(v []float32) [2]pgvector.Vector {
 		return [2]pgvector.Vector{pgvector.NewVector(v), pgvector.NewVector(v)}
 	}
-	dualMock := &dualCallEmbeddingStore{
-		mockStore:   mockStore{conflictCounts: map[uuid.UUID]int{decID: 0}},
-		firstResult: map[uuid.UUID][2]pgvector.Vector{decID: makeEmb([]float32{1, 0, 0})},
-		secondErr:   fmt.Errorf("neighbor fetch failed"),
+	ms := &mockStore{
+		conflictCounts: map[uuid.UUID]int{decID: 3},
+		embeddings:     map[uuid.UUID][2]pgvector.Vector{decID: makeEmb([]float32{1, 0, 0})},
+		neighborsErr:   fmt.Errorf("neighbor fetch failed"),
 	}
 	srch := &mockSearcher{findResults: []search.Result{{DecisionID: neighborID, Score: 0.9}}}
-	svc := newTestService(dualMock, srch, nil)
+	svc := newTestService(ms, srch, nil)
 
-	result, err := svc.ConsensusScoresBatch(context.Background(), []model.Decision{{ID: decID}}, uuid.Nil)
+	result, err := svc.ConsensusScoresBatch(context.Background(), []model.Decision{{ID: decID, AgentID: "author"}}, uuid.Nil)
 	require.NoError(t, err)
-	assert.Equal(t, 0, result[decID][0])
-}
-
-func (d *dualCallEmbeddingStore) GetConflictCountsBatch(_ context.Context, _ []uuid.UUID, _ uuid.UUID) (map[uuid.UUID]int, error) {
-	return d.conflictCounts, d.conflictCountsErr
+	assert.Equal(t, [2]int{0, 3}, result[decID])
+	assert.Equal(t, [][]uuid.UUID{{neighborID}}, ms.neighborBatches)
 }
 
 func TestConsensusScores_EmbeddingsFetchError(t *testing.T) {

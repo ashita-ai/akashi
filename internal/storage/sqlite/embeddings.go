@@ -46,6 +46,36 @@ func (l *LiteDB) GetDecisionEmbeddings(ctx context.Context, ids []uuid.UUID, org
 	return result, rows.Err()
 }
 
+// GetConsensusNeighbors returns current, unerased outcome vectors and their scope.
+func (l *LiteDB) GetConsensusNeighbors(ctx context.Context, ids []uuid.UUID, orgID uuid.UUID) (map[uuid.UUID]storage.ConsensusNeighbor, error) {
+	result := make(map[uuid.UUID]storage.ConsensusNeighbor, len(ids))
+	if len(ids) == 0 {
+		return result, nil
+	}
+	rows, err := l.db.QueryContext(ctx, `SELECT id, agent_id, COALESCE(project, ''), outcome_embedding
+		FROM decisions
+		WHERE id IN (SELECT value FROM json_each(?)) AND org_id = ? AND valid_to IS NULL
+		  AND embedding IS NOT NULL AND outcome_embedding IS NOT NULL AND outcome <> ?`,
+		uuidSliceToJSON(ids), uuidStr(orgID), storage.ErasedSentinel)
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: get consensus neighbors: %w", err)
+	}
+	defer rows.Close() //nolint:errcheck
+	for rows.Next() {
+		var id string
+		var n storage.ConsensusNeighbor
+		var blob []byte
+		if err := rows.Scan(&id, &n.AgentID, &n.Project, &blob); err != nil {
+			return nil, fmt.Errorf("sqlite: scan consensus neighbor: %w", err)
+		}
+		if v := blobToVector(blob); v != nil {
+			n.OutcomeEmbedding = *v
+			result[parseUUID(id)] = n
+		}
+	}
+	return result, rows.Err()
+}
+
 // FindUnembeddedDecisions returns decisions without embeddings.
 func (l *LiteDB) FindUnembeddedDecisions(ctx context.Context, limit int) ([]storage.UnembeddedDecision, error) {
 	rows, err := l.db.QueryContext(ctx,

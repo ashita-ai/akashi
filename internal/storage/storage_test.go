@@ -7493,20 +7493,127 @@ func TestGetAgentWinRates_WithResolvedConflicts(t *testing.T) {
 
 	result, err := testDB.GetAgentWinRates(ctx, dA.OrgID, []string{agentA, agentB}, decisionType)
 	require.NoError(t, err)
-	// Both agents should appear. Exactly one should have a win (the winner).
-	// Due to UUID-based normalization in InsertScoredConflict, we check aggregate counts
-	// rather than assuming which agent maps to which side.
-	totalWins := 0
-	for _, r := range result {
-		totalWins += r.WinCount
-		assert.Equal(t, 1, r.Total, "each agent should appear in exactly 1 resolved conflict")
+	assert.Equal(t, map[string]storage.AgentWinRate{
+		agentA: {AgentID: agentA, WinRate: 1, WinCount: 1, Total: 1},
+		agentB: {AgentID: agentB, Total: 1},
+	}, result)
+}
+
+func TestGetAgentWinRates_GroupReview(t *testing.T) {
+	ctx := t.Context()
+	org := uuid.Nil
+	agents := []string{uuid.NewString(), uuid.NewString()}
+	var ids []uuid.UUID
+	for range 3 {
+		a := bindingDecision(t, ctx, agents[0], "A", nil, nil)
+		b := bindingDecision(t, ctx, agents[1], "B", nil, nil)
+		id, err := testDB.InsertScoredConflict(ctx, model.DecisionConflict{
+			OrgID: org, ConflictKind: model.ConflictKindCrossAgent,
+			DecisionAID: a.ID, DecisionBID: b.ID, AgentA: a.AgentID, AgentB: b.AgentID,
+			DecisionTypeA: a.DecisionType, DecisionTypeB: b.DecisionType,
+			OutcomeA: a.Outcome, OutcomeB: b.Outcome,
+		})
+		require.NoError(t, err)
+		ids = append(ids, id)
 	}
-	assert.Equal(t, 1, totalWins, "exactly one agent should have a win")
+	c, err := testDB.GetConflict(ctx, ids[0], org)
+	require.NoError(t, err)
+	require.NotNil(t, c)
+	require.NotNil(t, c.GroupID)
+
+	// Mix a legacy pair with reversed names into the same group.
+	_, err = testDB.Pool().Exec(ctx, `UPDATE scored_conflicts SET agent_a = agent_b, agent_b = agent_a
+		WHERE org_id = $1 AND id = $2`, org, ids[0])
+	require.NoError(t, err)
+	n, err := testDB.ResolveConflictGroup(ctx, *c.GroupID, org, "resolved", "reviewer", nil, &agents[0], nil,
+		storage.MutationAuditEntry{OrgID: org, ActorAgentID: "reviewer", ActorRole: "admin",
+			Operation: "resolve_conflict_group", ResourceType: "conflict_group", ResourceID: c.GroupID.String()})
+	require.NoError(t, err)
+	require.Equal(t, 3, n)
+
+	// A single review cannot satisfy the three-review recommendation threshold.
+	rates, err := testDB.GetAgentWinRates(ctx, org, agents, "architecture")
+	require.NoError(t, err)
+	assert.Equal(t, map[string]storage.AgentWinRate{
+		agents[0]: {AgentID: agents[0], WinRate: 1, WinCount: 1, Total: 1},
+		agents[1]: {AgentID: agents[1], Total: 1},
+	}, rates)
+	other, err := testDB.GetAgentWinRates(ctx, uuid.New(), agents, "architecture")
+	require.NoError(t, err)
+	assert.Empty(t, other)
+	other, err = testDB.GetAgentWinRates(ctx, org, agents, "other")
+	require.NoError(t, err)
+	assert.Empty(t, other)
+
+	// A later review and a different reviewer at the same instant are independent.
+	_, err = testDB.Pool().Exec(ctx, `UPDATE scored_conflicts
+		SET resolved_at = CASE WHEN id = $2 THEN resolved_at + interval '1 day' ELSE resolved_at END,
+		    resolved_by = CASE WHEN id = $3 THEN 'another-reviewer' ELSE resolved_by END
+		WHERE org_id = $1 AND id IN ($2, $3)`, org, ids[1], ids[2])
+	require.NoError(t, err)
+	rates, err = testDB.GetAgentWinRates(ctx, org, agents[:1], "architecture")
+	require.NoError(t, err)
+	assert.Equal(t, map[string]storage.AgentWinRate{
+		agents[0]: {AgentID: agents[0], WinRate: 1, WinCount: 3, Total: 3},
+	}, rates)
+
+	// Legacy rows without timestamps provide no evidence of a shared review.
+	_, err = testDB.Pool().Exec(ctx, `UPDATE scored_conflicts SET resolved_at = NULL, resolved_by = 'reviewer'
+		WHERE org_id = $1 AND group_id = $2`, org, *c.GroupID)
+	require.NoError(t, err)
+	legacy, err := testDB.GetAgentWinRates(ctx, org, agents[:1], "architecture")
+	require.NoError(t, err)
+	assert.Equal(t, rates, legacy)
+}
+
+func TestGetAgentWinRates_RejectsUnusableReviews(t *testing.T) {
+	ctx := t.Context()
+	org := uuid.Nil
+	a := bindingDecision(t, ctx, uuid.NewString(), "A", nil, nil)
+	b := bindingDecision(t, ctx, uuid.NewString(), "B", nil, nil)
+	other := bindingDecision(t, ctx, a.AgentID, "unrelated", nil, nil)
+	id, err := testDB.InsertScoredConflict(ctx, model.DecisionConflict{
+		OrgID: org, ConflictKind: model.ConflictKindCrossAgent,
+		DecisionAID: a.ID, DecisionBID: b.ID, AgentA: a.AgentID, AgentB: b.AgentID,
+		DecisionTypeA: a.DecisionType, DecisionTypeB: b.DecisionType,
+		OutcomeA: a.Outcome, OutcomeB: b.Outcome,
+	})
+	require.NoError(t, err)
+
+	checkExcluded := func(reviewer string, winner *uuid.UUID) {
+		t.Helper()
+		_, err := testDB.Pool().Exec(ctx, `UPDATE scored_conflicts
+			SET status = 'resolved', resolved_by = $3, resolved_at = now(), winning_decision_id = $4
+			WHERE org_id = $1 AND id = $2`, org, id, reviewer, winner)
+		require.NoError(t, err)
+		rates, err := testDB.GetAgentWinRates(ctx, org, []string{a.AgentID, b.AgentID}, a.DecisionType)
+		require.NoError(t, err)
+		assert.Empty(t, rates)
+	}
+	checkExcluded("reviewer", nil)
+	checkExcluded("reviewer", &other.ID)
+	checkExcluded("cascade", &a.ID)
+	_, err = testDB.EraseDecision(ctx, org, b.ID, "erasure", b.AgentID, &storage.MutationAuditEntry{
+		OrgID: org, ActorAgentID: b.AgentID, ActorRole: "admin",
+		Operation: "erase_decision", ResourceType: "decision", ResourceID: b.ID.String(),
+	})
+	require.NoError(t, err)
+	checkExcluded("reviewer", &a.ID)
 }
 
 // ---------------------------------------------------------------------------
 // Tests: GetDecisionEmbeddings (57.1% -> cover empty input and happy path)
 // ---------------------------------------------------------------------------
+
+func TestPostgresConsensusNeighbors(t *testing.T) {
+	org := isolatedTestOrg(t)
+	checkConsensusNeighbors(t, testDB, org, func(id uuid.UUID) {
+		// Reject a tombstone even if unsanitized content and vectors remain.
+		_, err := testDB.Pool().Exec(t.Context(), `INSERT INTO decision_erasures(decision_id, org_id, erased_by, original_hash, erased_hash)
+			VALUES ($1, $2, 'operator', 'old', 'erased')`, id, org)
+		require.NoError(t, err)
+	})
+}
 
 func TestGetDecisionEmbeddings_EmptyIDs(t *testing.T) {
 	ctx := context.Background()
