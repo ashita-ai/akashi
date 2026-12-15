@@ -341,11 +341,24 @@ go run ./cmd/eval-conflicts --mode=lite --pairs cmd/eval-conflicts/testdata/swit
 
 On 100 separately written synthetic pairs, the change raised detection
 from 36 to 38 of 50 conflicts and reduced false alerts from 34 to 29 of
-50 compatible pairs. Swapping the inputs gave the same results. Six
-true alerts came from explicit patterns. Word overlap accounted for
-the other 32 and all 29 false alerts. Treat a word-overlap alert as a
-reason to read both decisions before acting. The test scores supplied
-pairs directly and excludes candidate retrieval.
+50 compatible pairs. Recognizing qualified settings and visibility
+commands such as `Keep the toolbar visible while editing` then reduced
+false alerts to 25. Six true alerts came from explicit patterns. Word
+overlap accounted for the other 32 and all 25 false alerts.
+
+The second change also reduced false alerts from 27 to 24 on a separate
+100-pair set about controls, roles and conditions. Detection stayed at
+24 of 50 conflicts. Swapping inputs produced the same results in both
+sets. A qualifier can describe an overlapping group, so differently
+worded conditions can still trigger an alert.
+
+```sh
+go run ./cmd/eval-conflicts --mode=lite --pairs cmd/eval-conflicts/testdata/control-pairs.jsonl --check-order
+```
+
+These tests score supplied pairs directly and exclude candidate retrieval.
+Treat a word-overlap alert as a reason to read both decisions. The
+absence of an alert cannot establish that two decisions agree.
 
 ### Numeric constraints
 

@@ -100,6 +100,12 @@ func TestRecurringInstructions(t *testing.T) {
 		{"phrasal suffix", "Switch the display off.", "Turn on the display.", true},
 		{"phrasal negation", "Do not turn on compact mode.", "Enable compact mode.", true},
 		{"explicit state", "Keep new account alerts enabled.", "New account alerts must be disabled.", true},
+		{"qualified switch", "Keep notifications on for active jobs.", "Disable notifications for active jobs.", true},
+		{"qualified visibility", "Show the launch badge during setup.", "Leave the launch badge hidden during setup.", true},
+		{"same visible state", "Show the editor toolbar while editing.", "Keep the editor toolbar visible while editing.", false},
+		{"visibility ban", "Never show client names.", "Display client names.", true},
+		{"visibility command", "Workers must display the status banner.", "Workers must hide the status banner.", true},
+		{"qualified agreement", "Keep retry enabled for queued uploads.", "Do not disable retry for queued uploads.", false},
 		{"same state", "Leave signups off.", "Signups must be disabled.", false},
 		{"negated state", "Email previews must not be enabled.", "Disable email previews.", false},
 		{"separate state", "Set autosave to on.", "Disable autosave during import.", false},
@@ -132,6 +138,11 @@ func TestLiteSharedTopics(t *testing.T) {
 		name, a, b string
 		want       bool
 	}{
+		{"exclusive value", "Show only cached prices on the cart page.", "Show only live discounted prices on the cart page.", true},
+		{"exclusive recipients", "Display the alert only for administrators.", "Display the alert for all users.", true},
+		{"opposing partial scopes", "Show draft status in every editor.", "Hide draft status in the mobile editor.", true},
+		{"visibility extension", "Show the progress count on review cards.", "Display the progress count on review cards and task headers.", false},
+		{"complementary bans", "Never hide the labels in preview.", "Do not hide the labels or tooltips in preview.", false},
 		{"separate schedules", "Start the overnight billing export at midnight on weekdays.", "Start the overnight billing export after lunch on weekends.", false},
 		{"explicit negation", "Do not archive the audit logs on weekdays.", "Archive the audit logs on weekdays.", true},
 		{"different environments by label", "Send all service health events to the shared preview environment.", "Do not send service health events to production.", false},

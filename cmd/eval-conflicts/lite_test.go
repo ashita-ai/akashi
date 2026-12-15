@@ -149,7 +149,8 @@ func TestLiteRegressionCorpora(t *testing.T) {
 	}{
 		{"built-in", conflicts.DefaultEvalDataset(), 22, 1},
 		{"policies", readCorpus("policy", 120), 13, 6},
-		{"switches", readCorpus("switch", 100), 38, 29},
+		{"switches", readCorpus("switch", 100), 38, 25},
+		{"controls", readCorpus("control", 100), 24, 24},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			forward := conflicts.EvaluateLite(tc.pairs)
