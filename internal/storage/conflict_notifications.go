@@ -78,9 +78,25 @@ const actionableConflictHook = `
 // ClaimConflictHook leases one actionable event. A crashed worker's lease
 // expires automatically. A later reopening supersedes any old pending lease.
 func (db *DB) ClaimConflictHook(ctx context.Context, orgID uuid.UUID) (uuid.UUID, *model.DecisionConflict, error) {
+	var id uuid.UUID
+	var claimed *model.DecisionConflict
+	// The lease must not outlive a failed read. READ COMMITTED gives
+	// the second statement a fresh snapshot for the eligibility check.
+	err := db.WithTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		var err error
+		id, claimed, err = claimConflictHook(ctx, tx, orgID)
+		return err
+	})
+	if err != nil {
+		return uuid.Nil, nil, err
+	}
+	return id, claimed, nil
+}
+
+func claimConflictHook(ctx context.Context, tx pgx.Tx, orgID uuid.UUID) (uuid.UUID, *model.DecisionConflict, error) {
 	var eventID uuid.UUID
 	var attempt int
-	err := db.pool.QueryRow(ctx, `
+	err := tx.QueryRow(ctx, `
 		WITH candidate AS (
 			SELECT n.event_id FROM conflict_notifications n
 			JOIN scored_conflicts sc ON sc.id = n.conflict_id AND sc.org_id = n.org_id
@@ -102,7 +118,7 @@ func (db *DB) ClaimConflictHook(ctx context.Context, orgID uuid.UUID) (uuid.UUID
 	// The lease and the read run in separate snapshots. A concurrent
 	// reopen gives the same conflict a new event ID. Never pair that
 	// newer state with an old idempotency key or an expired lease.
-	rows, err := db.pool.Query(ctx, conflictSelectBase+`
+	rows, err := tx.Query(ctx, conflictSelectBase+`
 		JOIN conflict_notifications n ON n.org_id=sc.org_id AND n.conflict_id=sc.id
 		WHERE n.org_id=$1 AND n.event_id=$2 AND n.hook_attempts=$3
 		  AND n.hook_retry_at>now() AND `+actionableConflictHook, orgID, eventID, attempt)

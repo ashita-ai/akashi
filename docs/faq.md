@@ -109,6 +109,12 @@ proposal sets `action_needed`, flags the override and leaves the hint out. Check
 `winning_decision_id` and `resolution_note`. Verify that the pair covers
 your decision before citing it.
 
+For a decision with direct feedback, Akashi suggests a citation only when
+a majority of assessors marked it correct. A partial verdict may concern
+the exact detail you need. If the top match has only partial, negative or
+evenly split feedback, verify the relevant detail before acting. With no
+direct feedback, the usual checks for conflicts and replacements still apply.
+
 A typed search includes only prior resolutions involving a matched decision.
 If a specific search comes up empty, try fewer terms in the same project.
 If `conflicts_unavailable` is true, retry before relying on the result.

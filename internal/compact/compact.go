@@ -285,6 +285,12 @@ func GenerateCheckSummary(decisions []model.Decision, conflicts []model.Decision
 	return checkSummary(resp, precedentCandidate(resp))
 }
 
+// A partial verdict does not identify which part of a decision still holds.
+// Keep the result searchable but avoid recommending the whole decision.
+func feedbackNeedsReview(a *model.AssessmentSummary) bool {
+	return a != nil && a.Total > 0 && a.Correct <= a.Total/2
+}
+
 func describeTopMatch(resp model.CheckResponse, candidate *model.Decision) string {
 	// Semantic results are ranked by relevance, not necessarily by time.
 	d := resp.Decisions[0]
@@ -307,6 +313,16 @@ func describeTopMatch(resp model.CheckResponse, candidate *model.Decision) strin
 		return "Partial text match only. Verify that the decision covers this task before relying on it."
 	}
 
+	if a := d.AssessmentSummary; feedbackNeedsReview(a) {
+		switch {
+		case a.Incorrect > a.Total/2:
+			return "The top match was assessed incorrect. Verify the current rule before acting."
+		case a.PartiallyCorrect == a.Total:
+			return "The top match was assessed partially correct. Verify which parts still apply."
+		default:
+			return "Feedback on the top match is mixed. Verify the disputed details before acting."
+		}
+	}
 	signals := []string{fmt.Sprintf("%.0f%% reported confidence", d.Confidence*100)}
 	if d.SupersessionVelocityHours == nil {
 		signals = append(signals, "never superseded")
@@ -541,14 +557,18 @@ func CheckResult(resp model.CheckResponse, canSuggestPrecedent bool) map[string]
 		summary += fmt.Sprintf(" %d supersedes_id suggestion(s) pending review. Both decisions remain active. Confirm only if the proposed replacement covers the entire earlier decision.", len(resp.SupersedesSuggestions))
 	}
 
-	// A rejected match is useful history. Without an eligible winner,
-	// the agent still needs to verify the current rule before acting.
-	verifyWinner := len(resp.Decisions) > 0 && resp.Decisions[0].ConflictFate.Lost > 0 && candidate == nil
+	// A rejected or poorly assessed match needs verification. If a safe
+	// winner replaces the first result, the advice concerns that winner.
+	verifyMatch := false
+	if len(resp.Decisions) > 0 && candidate == nil {
+		top := resp.Decisions[0]
+		verifyMatch = top.ConflictFate.Lost > 0 || (!resp.BrowseOnly && top.Outcome != model.ErasedSentinel && feedbackNeedsReview(top.AssessmentSummary))
+	}
 	result := map[string]any{
 		"supersedes_suggestions": compactSuggestions,
 		"has_precedent":          resp.HasPrecedent,
 		"summary":                summary,
-		"action_needed":          ActionNeeded(resp.Conflicts) || resp.ConflictsUnavailable || verifyWinner || bindingWarning != "",
+		"action_needed":          ActionNeeded(resp.Conflicts) || resp.ConflictsUnavailable || verifyMatch || bindingWarning != "",
 		"relevant_count":         len(resp.Decisions),
 		"decisions":              compactDecs,
 		"conflicts":              compactConfs,
@@ -634,7 +654,7 @@ func precedentCandidate(resp model.CheckResponse) *model.Decision {
 		d.ConflictFate.Lost > 0 || d.ConflictCitationBlocked || needsReview(resp, *d) || d.PrecedentCitationCount >= 5 {
 		return nil
 	}
-	if a := d.AssessmentSummary; a != nil && a.Incorrect*2 > a.Total {
+	if feedbackNeedsReview(d.AssessmentSummary) {
 		return nil
 	}
 	return d
