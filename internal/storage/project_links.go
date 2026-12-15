@@ -284,19 +284,23 @@ func (db *DB) DecisionFacets(ctx context.Context, orgID uuid.UUID, granted map[s
 	return types, projects, nil
 }
 
-// ProjectExists checks whether a project name has been used in any active decision within the org.
-// Used to validate client-supplied project names against known projects.
-func (db *DB) ProjectExists(ctx context.Context, orgID uuid.UUID, project string) (bool, error) {
+// ProjectKnownOrFirst checks the name and the bootstrap exception in one
+// snapshot. Concurrent first traces for the same project must succeed on
+// either side of the first commit.
+func (db *DB) ProjectKnownOrFirst(ctx context.Context, orgID uuid.UUID, project string) (bool, error) {
 	var exists bool
 	err := db.pool.QueryRow(ctx,
 		`SELECT EXISTS(
 		     SELECT 1 FROM decisions
 		     WHERE org_id = $1 AND project = $2 AND valid_to IS NULL
+		 ) OR NOT EXISTS (
+		     SELECT 1 FROM decisions
+		     WHERE org_id = $1 AND project IS NOT NULL AND valid_to IS NULL
 		 )`,
 		orgID, project,
 	).Scan(&exists)
 	if err != nil {
-		return false, fmt.Errorf("storage: project exists: %w", err)
+		return false, fmt.Errorf("storage: validate trace project: %w", err)
 	}
 	return exists, nil
 }

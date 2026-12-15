@@ -304,23 +304,14 @@ func (h *Handlers) buildTraceAgentContext(
 			return canonical
 		},
 		func(project string) bool {
-			exists, err := h.db.ProjectExists(r.Context(), orgID, project)
+			allowed, err := h.db.ProjectKnownOrFirst(r.Context(), orgID, project)
 			if err != nil {
 				// DB error — fail closed. Reject the project rather than
 				// silently accepting an unvalidated name.
 				h.logger.Error("project existence check failed", "project", project, "error", err)
 				return false
 			}
-			if exists {
-				return true
-			}
-			// First-ever project in this org — accept to bootstrap.
-			hasProjects, hpErr := h.db.HasAnyProjects(r.Context(), orgID)
-			if hpErr != nil {
-				h.logger.Error("has-any-projects check failed", "error", hpErr)
-				return false
-			}
-			return !hasProjects
+			return allowed
 		},
 		func() bool {
 			hasProjects, err := h.db.HasAnyProjects(r.Context(), orgID)
