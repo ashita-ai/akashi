@@ -628,7 +628,11 @@ func compactCheckedBindings(resp model.CheckResponse, rows []map[string]any, can
 		rows[i]["bindings"] = []map[string]string{{
 			"parameter": b.Parameter, "value": b.Value, "provenance": b.Provenance,
 		}}
-		if candidate != nil && d.ConflictFate.Lost == 1 && d.ConflictFate.OverriddenBy == candidate.ID {
+		// Ignore a different declaration only when it could refer us to
+		// the same winner if returned first. A pending or disputed loser
+		// is still evidence of disagreement, regardless of search order.
+		if candidate != nil && d.ConflictFate.Lost == 1 && d.ConflictFate.OverriddenBy == candidate.ID &&
+			!d.PendingReplacement && !d.ConflictCitationBlocked && !needsReview(resp, d) {
 			continue
 		}
 		key := b.ComparisonValueKey()
