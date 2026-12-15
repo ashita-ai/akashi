@@ -2870,11 +2870,23 @@ func TestEnrichCheckUnavailableHistory(t *testing.T) {
 	}
 }
 
+type checkWinnerStore struct {
+	hydrateStore
+	batches    [][]uuid.UUID
+	historyErr error
+}
+
+func (m *checkWinnerStore) GetConflictSignalsBatchScoped(_ context.Context, ids []uuid.UUID, _ uuid.UUID, _ map[string]bool) (map[uuid.UUID]storage.ConflictSignals, error) {
+	m.batches = append(m.batches, ids)
+	return nil, m.historyErr
+}
+
 func TestEnrichCheckHistoryOnly(t *testing.T) {
 	winner := uuid.New()
-	db := &hydrateStore{assessments: map[uuid.UUID]model.AssessmentSummary{
+	db := &checkWinnerStore{}
+	db.assessments = map[uuid.UUID]model.AssessmentSummary{
 		winner: {Total: 2, Correct: 1, Incorrect: 1},
-	}}
+	}
 	svc := newTestService(db, nil, nil)
 	resp := model.CheckResponse{PriorResolutions: []model.ConflictResolution{{WinningDecisionID: winner}}}
 	svc.EnrichCheck(t.Context(), uuid.Nil, &resp, nil)
@@ -2884,6 +2896,28 @@ func TestEnrichCheckHistoryOnly(t *testing.T) {
 	svc.EnrichCheck(t.Context(), uuid.Nil, &resp, nil)
 	assert.Contains(t, resp.PriorResolutions[0].WinnerWarning, "unavailable")
 	assert.True(t, resp.PrecedentSignalsUnavailable)
+	db.assessmentsErr = nil
+	db.historyErr = errors.New("missing history")
+	svc.EnrichCheck(t.Context(), uuid.Nil, &resp, nil)
+	assert.True(t, resp.ConflictsUnavailable)
+	assert.Contains(t, resp.PriorResolutions[0].WinnerWarning, "Conflict history unavailable")
+	assert.Contains(t, resp.PriorResolutions[0].WinnerWarning, "mixed")
+}
+
+func TestEnrichCheckSharedWinnerBatch(t *testing.T) {
+	onPage, offPage := uuid.New(), uuid.New()
+	db := &checkWinnerStore{}
+	db.signals = map[uuid.UUID]model.OutcomeSignals{onPage: {}}
+	svc := newTestService(db, nil, nil)
+	resp := model.CheckResponse{
+		Decisions: []model.Decision{{ID: onPage}},
+		PriorResolutions: []model.ConflictResolution{
+			{WinningDecisionID: offPage}, {WinningDecisionID: onPage}, {WinningDecisionID: offPage},
+		},
+	}
+	svc.EnrichCheck(t.Context(), uuid.Nil, &resp, nil)
+	assert.Equal(t, [][]uuid.UUID{{onPage, offPage}}, db.batches)
+	assert.False(t, resp.ConflictsUnavailable)
 }
 
 type unfinishedScoringStore struct {

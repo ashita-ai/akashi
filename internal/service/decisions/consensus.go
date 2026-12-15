@@ -10,6 +10,7 @@ import (
 
 	"github.com/ashita-ai/akashi/internal/model"
 	"github.com/ashita-ai/akashi/internal/search"
+	"github.com/ashita-ai/akashi/internal/storage"
 )
 
 // ConsensusScores returns agreement and open conflict counts for one decision.
@@ -45,15 +46,22 @@ func (s *Service) ConsensusScoresBatch(ctx context.Context, decisions []model.De
 // EnrichScopedConsensus replaces any unfiltered search signals before the
 // response is rendered, even if the scoped lookup fails.
 func (s *Service) EnrichScopedConsensus(ctx context.Context, orgID uuid.UUID, decisions []model.Decision, granted map[string]bool) error {
+	_, err := s.enrichScopedConsensus(ctx, orgID, decisions, granted, nil)
+	return err
+}
+
+// Include past winners in the same visibility check, without requesting
+// embeddings or neighbor searches for decisions outside the page.
+func (s *Service) enrichScopedConsensus(ctx context.Context, orgID uuid.UUID, decisions []model.Decision, granted map[string]bool, offPage []uuid.UUID) (map[uuid.UUID]storage.ConflictSignals, error) {
 	ids, sources := consensusInputs(decisions)
 	for i := range decisions {
 		d := &decisions[i]
 		d.ConflictCount, d.AgreementCount, d.ConsensusWeight = 0, 0, nil
 		d.ConflictFate = model.ConflictFate{}
 	}
-	signals, err := s.db.GetConflictSignalsBatchScoped(ctx, ids, orgID, granted)
-	if err != nil {
-		return err
+	signals, err := s.db.GetConflictSignalsBatchScoped(ctx, append(ids, offPage...), orgID, granted)
+	if err != nil || len(decisions) == 0 {
+		return signals, err
 	}
 	scores := make(map[uuid.UUID][2]int, len(ids))
 	s.addAgreements(ctx, orgID, ids, sources, scores, granted)
@@ -64,7 +72,7 @@ func (s *Service) EnrichScopedConsensus(ctx context.Context, orgID uuid.UUID, de
 		d.ConflictFate = sig.Fate
 		d.ConflictCitationBlocked = sig.BlockCitation
 	}
-	return nil
+	return signals, nil
 }
 
 func consensusInputs(decisions []model.Decision) ([]uuid.UUID, map[uuid.UUID]*model.Decision) {

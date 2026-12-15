@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/ashita-ai/akashi/internal/model"
@@ -111,5 +112,45 @@ func checkConflictScope(t *testing.T, db storage.Store, insert func(model.Decisi
 			require.Equal(t, tc.want, got.Conflicts[0].ID)
 		})
 	}
+	t.Run("off-page winner", func(t *testing.T) {
+		const query = "silverquorum"
+		old := trace(author, "policy", project, query)
+		chosen := trace(reviewer, "policy", project, "selected rule")
+		challenger := trace(hidden, "policy", project, "challenge")
+		review := func(id uuid.UUID, status string, winner *uuid.UUID) {
+			t.Helper()
+			_, err := db.UpdateConflictStatusWithAudit(ctx, id, org, status, reviewer, nil, winner, nil, storage.MutationAuditEntry{})
+			require.NoError(t, err)
+		}
+		review(pair(old, chosen, 6), "resolved", &chosen.ID)
+		warning := func(allowed map[string]bool) string {
+			t.Helper()
+			got, err := svc.Check(ctx, org, decisions.CheckInput{
+				Granted: allowed, Query: query, DecisionType: "policy", Project: project, Limit: 1,
+			})
+			require.NoError(t, err)
+			svc.EnrichCheck(ctx, org, &got, allowed)
+			require.Len(t, got.Decisions, 1)
+			require.Equal(t, old.ID, got.Decisions[0].ID)
+			require.Len(t, got.PriorResolutions, 1)
+			require.Equal(t, chosen.ID, got.PriorResolutions[0].WinningDecisionID)
+			assert.False(t, got.ConflictsUnavailable)
+			return got.PriorResolutions[0].WinnerWarning
+		}
+		visible := map[string]bool{author: true, reviewer: true, hidden: true}
+		assert.Empty(t, warning(nil))
+		id := pair(challenger, chosen, 7)
+		assert.Contains(t, warning(visible), "open conflict")
+		assert.Empty(t, warning(grants))
+		review(id, "resolved", nil)
+		assert.Contains(t, warning(nil), "without a winner")
+		assert.Empty(t, warning(grants))
+		review(id, "resolved", &challenger.ID)
+		assert.Contains(t, warning(visible), "overridden")
+		assert.Contains(t, warning(nil), "overridden")
+		assert.Empty(t, warning(grants))
+		review(id, "false_positive", nil)
+		assert.Empty(t, warning(visible))
+	})
 	return scope
 }

@@ -4546,7 +4546,7 @@ components:
         winning_outcome: { type: string }
         winner_warning:
           type: string
-          description: Later feedback is disputed or unavailable. Verify the ruling before reuse.
+          description: Another review or direct feedback challenges the winner, or a lookup failed. Verify the ruling before reuse.
         losing_agent: { type: string }
         losing_outcome: { type: string }
         explanation: { type: string }
