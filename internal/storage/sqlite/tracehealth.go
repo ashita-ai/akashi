@@ -235,9 +235,9 @@ const directAssessmentJoin = `
 	        SELECT org_id, decision_id, outcome,
 	               ROW_NUMBER() OVER (
 	                   PARTITION BY decision_id, assessor_agent_id
-	                   ORDER BY created_at DESC, rowid DESC
+	                   ORDER BY ` + storage.SQLiteAssessmentOrder + `
 	               ) AS rn
-	        FROM decision_assessments
+	        FROM decision_assessments a
 	        WHERE org_id = ?1 AND source = 'manual'
 	    ) latest
 	    WHERE rn = 1

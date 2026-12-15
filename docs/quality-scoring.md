@@ -208,11 +208,25 @@ someone cites a decision after a review, which side do they reference?
 | `mixed` | Later references to a decision with both wins and losses |
 | `other_agent` | References in those three groups from another agent ID |
 | `distinct_targets` | Different decisions referenced across those groups |
+| `assessed` | Citing decisions with direct outcome feedback |
+| `majority_correct` | Assessed citing decisions with a strict majority of correct verdicts |
 
-Add the first three counts for the total. The last two describe the same
-references. For example, ten citations of the same decision by its author
+Add the first three counts for the total. The remaining fields describe
+those same references. For example, ten citations of the same decision by its author
 can produce `selected=10`, `other_agent=0` and `distinct_targets=1`.
 One citation counts once even when the cited decision won several reviews.
+
+Check feedback coverage before interpreting results. If 20 decisions cite
+reviewed choices and only four have direct feedback, `assessed=4` and
+`majority_correct=3` mean three of the four assessed decisions earned a
+majority. The other 16 outcomes are unknown. With zero assessments, leave
+the success rate undefined.
+
+Feedback applies to the later decision that cited the precedent. Count
+each assessor's latest explicit verdict once. A partially correct verdict
+counts in the denominator but does not endorse the whole decision. Ties
+do not qualify. Automated signals are excluded. Feedback can arrive after
+the report window and change the result for an earlier cohort.
 
 Only currently resolved pairs with a selected side qualify. The review must
 precede the citing decision's recording time. The report window filters
@@ -229,8 +243,9 @@ do not supply training labels or change a review.
 
 ## Outcome score
 
-The outcome score (0.0–1.0, or `null`) measures how correct a decision turned out to be
-based on human assessments recorded via `POST /v1/decisions/{id}/assess`.
+The stored outcome score (0.0–1.0, or `null`) summarizes the latest
+assessment from each assessor, including automatic signals. Agents can
+record direct feedback via `POST /v1/decisions/{id}/assess`.
 
 ### Formula
 
@@ -245,11 +260,11 @@ outcome_score = (correct + 0.5 × partially_correct) / total_assessments
 
 ### How it influences search
 
-The outcome score feeds into the search re-ranking formula as the **assessment signal**, the
-largest of the five outcome signals at 40%. Decisions assessed as correct rank higher in
-`akashi_check` results, creating a feedback loop: decisions that turned out to be right
-surface more often as precedents. An unassessed decision contributes 0 here rather than a
-neutral score — absence of feedback is not a middling grade.
+Semantic search calculates the **assessment signal** from each assessor's
+latest explicit feedback using the same formula. It carries 40% of the
+outcome weight. Automatic events cannot supply this boost. Missing direct
+feedback contributes zero. A strict majority of incorrect verdicts removes
+all outcome boosts. Relevance and other signals still affect the order.
 
 **Completeness does not affect ranking.** It was deliberately removed from the relevance
 formula: filling in evidence and alternatives says how thorough a trace is, not whether the
@@ -272,6 +287,6 @@ POST /v1/decisions/{id}/assess
 
 Valid assessment values: `correct`, `partially_correct`, `incorrect`.
 
-Assessments are append-only — multiple assessments from different agents accumulate to
-form the outcome score. This allows diverse perspectives (the implementing agent, a
-reviewer, a post-mortem analysis) to all contribute.
+Assessments are append-only. A correction from the same assessor
+replaces its previous vote in the summary and preserves the earlier
+verdict in the audit trail.

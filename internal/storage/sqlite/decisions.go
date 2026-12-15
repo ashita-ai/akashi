@@ -908,7 +908,7 @@ const textFeedbackWeight = `CASE WHEN d.outcome <> '` + model.ErasedSentinel + `
 	SELECT AVG(CASE outcome WHEN 'correct' THEN 1.0 WHEN 'incorrect' THEN 0.0 ELSE 0.5 END)
 	FROM (
 		SELECT a.outcome, ROW_NUMBER() OVER (
-			PARTITION BY a.assessor_agent_id ORDER BY a.created_at DESC, a.rowid DESC
+			PARTITION BY a.assessor_agent_id ORDER BY ` + storage.SQLiteAssessmentOrder + `
 		) AS rn
 		FROM decision_assessments a
 		WHERE a.org_id = d.org_id AND a.decision_id = d.id AND a.source = 'manual'

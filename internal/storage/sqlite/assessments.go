@@ -118,14 +118,14 @@ func (l *LiteDB) assessmentSummaryBatch(ctx context.Context, orgID uuid.UUID, de
 	idsJSON := uuidSliceToJSON(decisionIDs)
 
 	// Use ROW_NUMBER to emulate DISTINCT ON (latest assessment per decision+assessor).
-	rows, err := l.db.QueryContext(ctx,
-		`SELECT decision_id, outcome, COUNT(*) FROM (
+	const stmt = `SELECT decision_id, outcome, COUNT(*) FROM (
 		     SELECT decision_id, outcome,
-		            ROW_NUMBER() OVER (PARTITION BY decision_id, assessor_agent_id ORDER BY created_at DESC, rowid DESC) AS rn
-		     FROM decision_assessments
+		            ROW_NUMBER() OVER (PARTITION BY decision_id, assessor_agent_id ORDER BY ` + storage.SQLiteAssessmentOrder + `) AS rn
+		     FROM decision_assessments a
 		     WHERE decision_id IN (SELECT value FROM json_each(?)) AND org_id = ? AND (? = '' OR source = ?)
 		 ) WHERE rn = 1
-		 GROUP BY decision_id, outcome`,
+		 GROUP BY decision_id, outcome`
+	rows, err := l.db.QueryContext(ctx, stmt,
 		idsJSON, uuidStr(orgID), source, source,
 	)
 	if err != nil {
@@ -267,14 +267,14 @@ func assessmentSummary(
 	query func(context.Context, string, ...any) (*sql.Rows, error),
 	orgID, decisionID uuid.UUID,
 ) (model.AssessmentSummary, error) {
-	rows, err := query(ctx,
-		`SELECT outcome, COUNT(*) FROM (
+	const stmt = `SELECT outcome, COUNT(*) FROM (
 		     SELECT outcome,
-		            ROW_NUMBER() OVER (PARTITION BY assessor_agent_id ORDER BY created_at DESC, rowid DESC) AS rn
-		     FROM decision_assessments
+		            ROW_NUMBER() OVER (PARTITION BY assessor_agent_id ORDER BY ` + storage.SQLiteAssessmentOrder + `) AS rn
+		     FROM decision_assessments a
 		     WHERE decision_id = ? AND org_id = ?
 		 ) WHERE rn = 1
-		 GROUP BY outcome`,
+		 GROUP BY outcome`
+	rows, err := query(ctx, stmt,
 		uuidStr(decisionID), uuidStr(orgID),
 	)
 	if err != nil {
