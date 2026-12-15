@@ -14,7 +14,9 @@ which customers, environments or dates the rule covers.
 In **Decision changes**, follow the original and replacement to their
 source decisions. Short edits inside similar wording are highlighted.
 An ellipsis marks omitted context. A retired replacement can itself have a
-successor. Check the revision history before relying on it.
+successor. Check the revision history before relying on it. **Retracted**
+marks a decision withdrawn that day, even if it was recorded earlier.
+Stop applying that decision. A retraction alone does not name a replacement.
 
 **Closed conflicts** can include automatic closures when a source was
 retired. A winner appears only if one was recorded. **Recorded decisions**
@@ -49,6 +51,8 @@ It does not send mail or preserve an immutable record of past inboxes.
 Pending items appear on their detection or suggestion day while actionable.
 Confirming an older suggestion moves it to the day's changes when the
 prior decision is retired, no earlier than recording the replacement.
+Undoing a review removes its replacement from the digest. Revising a
+restored decision later shows only the new replacement.
 Dismissing a proposal removes it. Check **Conflicts** for older open work.
 
 The daily endpoint includes up to 100 entries. It prioritizes review,

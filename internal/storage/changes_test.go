@@ -108,6 +108,71 @@ func TestDailyChanges(t *testing.T) {
 	assert.Nil(t, remaining[0].Peer)
 }
 
+func TestDailyChangesRetraction(t *testing.T) {
+	ctx, org := t.Context(), isolatedTestOrg(t)
+	recorded := time.Now().UTC().Add(-23 * time.Hour)
+	_, d, err := testDB.CreateTraceTx(ctx, storage.CreateTraceParams{
+		OrgID: org, AgentID: "writer", AgentContext: map[string]any{"project": "billing"},
+		Decision: model.Decision{
+			DecisionType: "policy", Outcome: "Retry invoices", Confidence: .8,
+			ValidFrom: recorded, TransactionTime: recorded,
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, testDB.RetractDecision(ctx, org, d.ID, "withdrawn", "reviewer", nil))
+	var at time.Time
+	require.NoError(t, testDB.Pool().QueryRow(ctx, `SELECT occurred_at FROM agent_events
+		WHERE org_id=$1 AND run_id=$2 AND event_type='DecisionRetracted'`, org, d.RunID).Scan(&at))
+
+	// The recording falls before the cutoff. Only the retraction belongs to the next day.
+	get := func(tenant uuid.UUID, project string, agents []string) []storage.Change {
+		t.Helper()
+		page, err := testDB.ListChanges(ctx, tenant, at, at.Add(24*time.Hour), project, agents)
+		require.NoError(t, err)
+		return page.Changes
+	}
+	got := get(org, "billing", []string{"writer"})
+	require.Len(t, got, 1)
+	assert.Equal(t, "retracted", got[0].Kind)
+	assert.True(t, got[0].At.Equal(at))
+	assert.Equal(t, d.ID, got[0].Decision.ID)
+	assert.False(t, got[0].Decision.Active)
+	assert.Nil(t, got[0].Peer)
+	assert.Nil(t, got[0].ConflictID)
+	assert.Nil(t, got[0].WinningDecisionID)
+	assert.Empty(t, get(isolatedTestOrg(t), "", nil))
+	assert.Empty(t, get(org, "shipping", nil))
+	assert.Empty(t, get(org, "", []string{"reviewer"}))
+	assert.Empty(t, get(org, "", []string{}))
+	before, err := testDB.ListChanges(ctx, org, at.Add(-24*time.Hour), at, "", nil)
+	require.NoError(t, err)
+	require.Len(t, before.Changes, 1)
+	assert.Equal(t, "recorded", before.Changes[0].Kind)
+	both, err := testDB.ListChanges(ctx, org, at.Add(-24*time.Hour), at.Add(time.Minute), "", nil)
+	require.NoError(t, err)
+	require.Len(t, both.Changes, 2)
+	assert.Equal(t, got[0], both.Changes[0])
+	assert.Equal(t, before.Changes[0], both.Changes[1])
+
+	// The archive may briefly or permanently overlap with the events table.
+	tag, err := testDB.Pool().Exec(ctx, `INSERT INTO agent_events_archive
+		(id, run_id, event_type, sequence_num, occurred_at, agent_id, payload, org_id, created_at)
+		SELECT id, run_id, event_type, sequence_num, occurred_at, agent_id, payload, org_id, created_at
+		FROM agent_events WHERE org_id=$1 AND run_id=$2 AND event_type='DecisionRetracted'`, org, d.RunID)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, tag.RowsAffected())
+	assert.Equal(t, got, get(org, "", nil))
+	tag, err = testDB.Pool().Exec(ctx, `DELETE FROM agent_events
+		WHERE org_id=$1 AND run_id=$2 AND event_type='DecisionRetracted'`, org, d.RunID)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, tag.RowsAffected())
+	assert.Equal(t, got, get(org, "", nil))
+
+	_, err = testDB.EraseDecision(ctx, org, d.ID, "test", "admin", nil)
+	require.NoError(t, err)
+	assert.Empty(t, get(org, "", nil))
+}
+
 func TestDailyChangesLimitAfterVisibility(t *testing.T) {
 	org, ctx := isolatedTestOrg(t), t.Context()
 	from := time.Now().Add(-time.Minute)

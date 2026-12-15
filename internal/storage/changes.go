@@ -60,6 +60,16 @@ func (db *DB) ListChanges(ctx context.Context, orgID uuid.UUID, from, to time.Ti
           AND ($5::text[] IS NULL OR d.agent_id=ANY($5))
           AND NOT EXISTS (SELECT 1 FROM decision_erasures e
                           WHERE e.org_id=d.org_id AND e.decision_id=d.id)
+    ), retractions AS (
+        -- Archiving may leave a copy in both tables. Only project the
+        -- decision identifier, never the reason or the reviewer's identity.
+        SELECT org_id, run_id, occurred_at, payload->>'decision_id' AS decision_id
+        FROM agent_events
+        WHERE org_id=$1 AND event_type='DecisionRetracted' AND occurred_at >= $2 AND occurred_at < $3
+        UNION
+        SELECT org_id, run_id, occurred_at, payload->>'decision_id'
+        FROM agent_events_archive
+        WHERE org_id=$1 AND event_type='DecisionRetracted' AND occurred_at >= $2 AND occurred_at < $3
     ), events(priority, kind, at_time, decision_id, peer_id, conflict_id, winner) AS (
         SELECT 0, 'conflict', detected_at, decision_a_id, decision_b_id, id, NULL::uuid
         FROM scored_conflicts
@@ -82,8 +92,17 @@ func (db *DB) ListChanges(ctx context.Context, orgID uuid.UUID, from, to time.Ti
         JOIN decisions a ON a.org_id=s.org_id AND a.id=s.superseding_id
         JOIN decisions b ON b.org_id=s.org_id AND b.id=s.superseded_id
         WHERE s.org_id=$1 AND s.relationship IN ('supersedes','reconciles')
+          AND NOT EXISTS (
+              SELECT 1 FROM resolution_batches rb
+              WHERE rb.org_id=s.org_id AND rb.synthesis_id=s.superseding_id AND rb.undone_at IS NOT NULL
+          )
           AND b.valid_to IS NOT NULL AND greatest(a.transaction_time,b.valid_to) >= $2
           AND greatest(a.transaction_time,b.valid_to) < $3
+        UNION ALL
+        SELECT 1, 'retracted', r.occurred_at, d.id, NULL, NULL, NULL
+        FROM retractions r
+        JOIN decisions d ON d.org_id=r.org_id AND d.run_id=r.run_id
+                        AND d.id::text=r.decision_id AND d.valid_to=r.occurred_at
         UNION ALL
         SELECT 2, 'recorded', transaction_time, id, NULL, NULL, NULL
         FROM decisions
@@ -95,7 +114,7 @@ func (db *DB) ListChanges(ctx context.Context, orgID uuid.UUID, from, to time.Ti
     FROM events e
     JOIN visible a ON a.org_id=$1 AND a.id=e.decision_id
     LEFT JOIN visible b ON b.org_id=$1 AND b.id=e.peer_id
-    WHERE (e.kind='recorded' OR b.id IS NOT NULL)
+    WHERE (e.kind IN ('recorded','retracted') OR b.id IS NOT NULL)
       AND (e.priority<>0 OR (a.active AND b.active))
     ORDER BY e.priority, e.at_time DESC, e.kind, e.decision_id, e.peer_id, e.conflict_id
     LIMIT $6`
