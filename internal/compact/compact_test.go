@@ -816,3 +816,21 @@ func TestUnfinishedScoringWithholdsCitation(t *testing.T) {
 	assert.NotContains(t, result, "precedent_ref_hint")
 	assert.Contains(t, result["summary"], "Verify the top match")
 }
+
+func TestBindingEvidenceInConciseResults(t *testing.T) {
+	for _, tc := range []struct{ method, tail string }{
+		{"binding_v1", " Both decisions are current, so a reader has no way to know which value holds."},
+		{"binding_extracted_v1", " Both decisions are current, so a reader has no way to know which values hold."},
+	} {
+		evidence := "Original comparison."
+		raw := evidence + tc.tail
+		c := model.DecisionConflict{ScoringMethod: tc.method, Explanation: &raw, Status: "open"}
+		for _, m := range []map[string]any{compact.Conflict(c, ""), compact.ConflictGroup(model.ConflictGroup{Representative: &c})} {
+			assert.Equal(t, tc.method, m["scoring_method"])
+			assert.Equal(t, evidence, m["explanation"])
+		}
+		assert.Equal(t, evidence+tc.tail, *c.Explanation)
+		c.ScoringMethod = "llm"
+		assert.Equal(t, raw, compact.Conflict(c, "")["explanation"])
+	}
+}

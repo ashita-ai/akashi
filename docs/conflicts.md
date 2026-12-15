@@ -60,8 +60,17 @@ string. For example, include these fields with the rest of the trace.
 A second agent that chooses `memcached` for `thumbnail_cache_backend` in
 the same project creates one `binding_v1` alert, even across a restart or
 a change in decision type. Either type filter finds it. The explanation
-names both values. Use the individual conflict ID and winning decision ID
-with `akashi_resolve` to record the choice.
+names both values. A difference can reflect incompatible instructions,
+a revision, or two descriptions of the same policy. Check the scope and
+effective dates on both decisions before choosing a side. Use the
+individual conflict ID and winning decision ID with `akashi_resolve`
+to record the choice.
+
+Concise conflict results distinguish `binding_v1` (both values declared)
+from `binding_extracted_v1` (at least one value inferred from prose).
+New explanations mark each inferred value. Older alerts may lack the
+side-specific label. Check the original statements before treating an
+inference as a rule.
 
 - Akashi compares up to 100 recent conflicting decisions in the same organization
   and project, after excluding retired decisions and confirmed revisions.
@@ -70,8 +79,8 @@ with `akashi_resolve` to record the choice.
   normalize case and separators. Use consistent units because declarations
   carry no type information. For example, `60s` and `1m` differ as declared
   values even though the text heuristic recognizes equivalent durations.
-- Multiple settings in dispute on the same pair share one alert. Each such
-  pair has its own group. Text groups stay in a single project.
+- Multiple settings in dispute on the same pair share one alert.
+  Check `open_count` before treating a representative as the entire group.
 - Upgrading preserves existing groups and review history. Earlier binaries
   did not store declarations, so past values cannot be recovered. Review
   mixed-project groups one pair at a time. Bulk review checks both current

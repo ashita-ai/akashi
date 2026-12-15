@@ -48,25 +48,33 @@ func formatBindingCollisionText(agentA, agentB string, idA, idB uuid.UUID, cols 
 		agentA += " (" + idA.String() + ")"
 		agentB += " (" + idB.String() + ")"
 	}
-	if len(cols) == 1 {
+	if len(cols) == 1 && bindingConflictScoringMethod(cols) == scoringMethodBinding {
 		col := cols[0]
 		question = fmt.Sprintf("the value of %s", col.Parameter)
-		explanation = fmt.Sprintf(
-			"%s set %s to %q; %s set the same parameter to %q. Both decisions are current, so a reader has no way to know which value holds.",
+		explanation = fmt.Sprintf("%s set %s to %q. %s set the same parameter to %q.",
 			agentA, col.Parameter, col.Value, agentB, col.OtherValue)
 		return question, explanation
 	}
 
+	// Extraction can differ by side and by parameter in a single pair.
+	// Avoid attributing an inferred value to an explicit choice by the author.
+	source := func(agent, provenance string) string {
+		if provenance == model.BindingProvenanceExtracted {
+			return "inferred from " + agent
+		}
+		return agent
+	}
 	params := make([]string, len(cols))
 	clauses := make([]string, len(cols))
 	for i, col := range cols {
 		params[i] = col.Parameter
 		clauses[i] = fmt.Sprintf("%s (%s: %q vs %s: %q)",
-			col.Parameter, agentA, col.Value, agentB, col.OtherValue)
+			col.Parameter, source(agentA, col.Provenance), col.Value, source(agentB, col.OtherProvenance), col.OtherValue)
 	}
-	question = fmt.Sprintf("the values of %s", strings.Join(params, ", "))
-	explanation = fmt.Sprintf(
-		"Conflicting parameter bindings: %s. Both decisions are current, so a reader has no way to know which values hold.",
-		strings.Join(clauses, "; "))
-	return question, explanation
+	if len(params) == 1 {
+		question = "the value of " + params[0]
+	} else {
+		question = "the values of " + strings.Join(params, ", ")
+	}
+	return question, strings.Join(clauses, ". ") + "."
 }
