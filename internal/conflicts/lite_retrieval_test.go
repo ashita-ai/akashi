@@ -44,6 +44,8 @@ func TestLiteRetrievalBeyondRecentWindow(t *testing.T) {
 	}{
 		{"toggle", "Enable invoice watermarking.", "Disable invoice watermarking.", true},
 		{"setting", "MAIL_QUOTA=15", "MAIL_QUOTA=12", true},
+		{"signed threshold", "drift >= -.5s", "drift < -500ms", true},
+		{"equivalent offset", "drift = -.25s", "drift = -250ms", false},
 		{"duration", "Set the spool timeout to 1 minute.", "Set the spool timeout to 61 seconds.", true},
 		{"modal", "Jobs must export summaries.", "Jobs must not export summaries.", true},
 		{"negated", "Do not collect addresses.", "Collect addresses.", true},

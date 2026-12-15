@@ -27,6 +27,14 @@ func TestLiteSettingScope(t *testing.T) {
 		{"plain statement", "It is running", "It is starting", false},
 		{"prohibit", "Permit anonymous downloads.", "Prohibit anonymous downloads.", true},
 		{"disallow", "Disallow logins.", "Allow logins.", true},
+		{"opposite signs", "offset=-1", "offset=1", true},
+		{"fractional threshold", "offset < -.5", "offset >= -0.50", true},
+		{"negative duration", "drift=-250ms", "drift=-.25s", false},
+		{"fractional duration", "drift=+.25s", "drift=25ms", true},
+		{"signed zero", "offset=-0", "offset=+0.0", false},
+		{"touching limits", "offset <= -.5", "offset >= -0.5", false},
+		{"different variables", "offset=-1", "delay=1", false},
+		{"signed units", "offset=-5%", "offset=-.5s", false},
 		{"literal setting", "cache.policy=lru", "cache.policy=fifo", true},
 		{"per instance", "Set connection limit to 3 per database instance — reduce load.", "Connection limit must be 6 per database instance — the pool needs headroom.", true},
 		{"different denominator", "Set export limit to 15 per guest account.", "Set export limit to 5 per employee account.", false},
@@ -103,5 +111,11 @@ func TestLiteSharedTopics(t *testing.T) {
 				assert.Equal(t, tc.want, meetsLiteThreshold(topic, div), "%s / %s (%s)", p[0], p[1], reason)
 			}
 		})
+	}
+}
+
+func TestRejectMalformedSignedSettings(t *testing.T) {
+	for _, s := range []string{"offset=--1", "offset=+-1", "offset=- 1", "offset=+.", "offset=.1234567", "offset=-1e6", "offset=+12345678901234567"} {
+		assert.Nil(t, parseSetting(s), s)
 	}
 }

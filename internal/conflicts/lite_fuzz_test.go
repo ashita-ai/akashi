@@ -6,6 +6,7 @@ import "testing"
 // scorer and the strict older-candidate check must agree in either order.
 func FuzzLiteConflictOrder(f *testing.F) {
 	f.Add("limit < 1h", "limit >= 60 minutes")
+	f.Add("drift < -.5s", "drift >= -500ms")
 	f.Add("Always publish results on commit.", "Do not publish results on every commit.")
 	f.Add("Reviewed billing: no issues found.", "Reviewed billing: found 1 bug.")
 	f.Add("DB_ENGINE=postgres", "DB_ENGINE=mysql")
