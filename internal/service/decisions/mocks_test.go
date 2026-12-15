@@ -2944,3 +2944,42 @@ func TestEnrichCheckScopesScoringWarning(t *testing.T) {
 	svc.EnrichCheck(t.Context(), uuid.Nil, &resp, nil)
 	assert.Equal(t, []uuid.UUID{id, winner}, db.filter.ScoringDecisionIDs)
 }
+
+type scopedRankStore struct {
+	hydrateStore
+	old, selected uuid.UUID
+}
+
+func (s *scopedRankStore) GetConflictSignalsBatchScoped(_ context.Context, _ []uuid.UUID, _ uuid.UUID, granted map[string]bool) (map[uuid.UUID]storage.ConflictSignals, error) {
+	visible := map[uuid.UUID]storage.ConflictSignals{s.selected: {Fate: model.ConflictFate{Won: 1}}}
+	if granted["third"] {
+		visible[s.old] = storage.ConflictSignals{Fate: model.ConflictFate{Lost: 1}}
+	}
+	return visible, nil
+}
+
+func TestSearchScoped_OnlyVisibleLossRemovesCitationBoost(t *testing.T) {
+	now := time.Now()
+	old, selected := uuid.New(), uuid.New()
+	db := &scopedRankStore{old: old, selected: selected}
+	db.decisions = map[uuid.UUID]model.Decision{
+		old:      {ID: old, ValidFrom: now, AgentID: "first"},
+		selected: {ID: selected, ValidFrom: now, AgentID: "second"},
+	}
+	db.signals = map[uuid.UUID]model.OutcomeSignals{
+		old:      {PrecedentCitationCount: 5, ConflictFate: model.ConflictFate{Lost: 1}},
+		selected: {ConflictFate: model.ConflictFate{Won: 1}},
+	}
+	engine := &mockSearcherForHydrate{results: []search.Result{{DecisionID: old, Score: 1}, {DecisionID: selected, Score: 1, QdrantRank: 1}}}
+	svc := New(db, &mockEmbedder{dims: 3}, engine, testLogger(), nil)
+	top := func(grants map[string]bool) uuid.UUID {
+		t.Helper()
+		found, err := svc.SearchScoped(t.Context(), uuid.Nil, "setting", true, model.QueryFilters{}, 1, grants)
+		require.NoError(t, err)
+		require.Len(t, found, 1)
+		return found[0].Decision.ID
+	}
+	assert.Equal(t, selected, top(nil))
+	assert.Equal(t, old, top(map[string]bool{"first": true, "second": true}))
+	assert.Equal(t, selected, top(map[string]bool{"first": true, "second": true, "third": true}))
+}

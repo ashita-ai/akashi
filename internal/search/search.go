@@ -90,6 +90,8 @@ type ReScoreOpts struct {
 //     It contributes 0 when no assessments exist — no phantom neutral score.
 //   - With a majority of incorrect verdicts only semantic relevance and
 //     recency remain. Historical popularity cannot undo a direct rejection.
+//   - After a visible review loss, neither citations nor agreement boost
+//     the score. A reference may document a departure from the old rule.
 //   - Citations use percentile normalization within the org when available (issue #264), falling
 //     back to a logarithmic cap when no percentile data exists. This makes the citation signal
 //     distribution-aware rather than saturating at an arbitrary count of 5.
@@ -137,7 +139,7 @@ func ReScore(results []Result, decisions map[uuid.UUID]model.Decision, limit int
 		}
 
 		// Conflict win rate: only contributes when conflict history exists.
-		// "Never contested" (no history) is neutral — it contributes 0 like a 50% win rate would.
+		// With no history the contribution is zero.
 		// A decision that won adjudicated conflicts earns a boost; one that lost doesn't.
 		conflictContrib := 0.0
 		wins := float64(d.ConflictFate.Won)
@@ -155,6 +157,9 @@ func ReScore(results []Result, decisions map[uuid.UUID]model.Decision, limit int
 			assessmentContrib = ((float64(a.Correct) + 0.5*float64(a.PartiallyCorrect)) / float64(a.Total)) * 0.40
 		}
 
+		if d.ConflictFate.Lost > 0 {
+			citationScore, agreementScore = 0, 0
+		}
 		if a := d.AssessmentSummary; a != nil && a.Incorrect > a.Total/2 {
 			assessmentContrib, citationScore, stabilityScore, agreementScore, conflictContrib = 0, 0, 0, 0, 0
 		}
