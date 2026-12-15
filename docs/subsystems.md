@@ -162,7 +162,17 @@ Created automatically on startup if missing. Configuration:
 | HNSW M | 16 |
 | HNSW ef_construct | 128 |
 
-**Payload indexes** (for filtered search): `org_id`, `agent_id`, `decision_type` (keyword); `confidence`, `completeness_score`, `valid_from_unix` (float).
+**Payload indexes** support filtered search. Keyword fields include
+`org_id`, `agent_id`, `decision_type`, `session_id`, `tool`, `model` and
+`project`. Float fields include `confidence`, `completeness_score` and
+`valid_from_unix`.
+
+At startup, Akashi checks the existing collection's payload schema and
+skips indexes with the expected type. It requests missing indexes. When a
+type differs, Akashi logs a warning and requests the expected type once.
+Qdrant can change the field's index type in response. If the schema lookup
+fails, Akashi requests all ten indexes. An index creation error still stops
+startup.
 
 Tenant isolation: every query includes `org_id` as a required filter.
 
