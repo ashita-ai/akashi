@@ -576,8 +576,32 @@ func (l *LiteDB) QueryDecisions(ctx context.Context, orgID uuid.UUID, req model.
 	if withBinding {
 		columns += storage.DeclaredBindingColumns
 		from += storage.DeclaredBindingJoin
-		where += " AND b.parameter_key = ? AND outcome <> ?"
-		whereArgs = append(whereArgs, req.DeclaredBindingKey, model.ErasedSentinel)
+		where += " AND b.parameter_key = ?"
+		whereArgs = append(whereArgs, req.DeclaredBindingKey)
+	}
+	if req.EvidencePath != "" {
+		// A decision can cite the same document more than once.
+		where += ` AND EXISTS (SELECT 1 FROM evidence e
+			WHERE e.org_id = decisions.org_id AND e.decision_id = decisions.id
+			AND e.source_type = 'document' AND e.source_uri = ?)`
+		whereArgs = append(whereArgs, req.EvidencePath)
+	}
+	if req.TaskReference != "" {
+		// The service accepts only uppercase ASCII keys, digits and a hyphen.
+		// Match the whole key, including at the edges of individual fields.
+		where += ` AND upper(' ' || outcome || ' ' || coalesce(reasoning,'') || ' ' ||
+            CASE WHEN json_valid(agent_context) THEN
+                CASE WHEN json_type(agent_context,'$.client.task') = 'text' THEN json_extract(agent_context,'$.client.task') ELSE '' END || ' ' ||
+                CASE WHEN json_type(agent_context,'$.task') = 'text' THEN json_extract(agent_context,'$.task') ELSE '' END || ' ' ||
+                CASE WHEN json_type(agent_context,'$.client.git_branch') = 'text' THEN json_extract(agent_context,'$.client.git_branch') ELSE '' END || ' ' ||
+                CASE WHEN json_type(agent_context,'$.server.git_branch') = 'text' THEN json_extract(agent_context,'$.server.git_branch') ELSE '' END || ' ' ||
+                CASE WHEN json_type(agent_context,'$.git_branch') = 'text' THEN json_extract(agent_context,'$.git_branch') ELSE '' END
+            ELSE '' END || ' ') GLOB ?`
+		whereArgs = append(whereArgs, "*[^A-Z0-9]"+req.TaskReference+"[^A-Z0-9]*")
+	}
+	if withBinding || req.EvidencePath != "" || req.TaskReference != "" {
+		where += " AND outcome <> ?"
+		whereArgs = append(whereArgs, model.ErasedSentinel)
 		order += ", id"
 	}
 

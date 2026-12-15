@@ -16,6 +16,77 @@ import (
 	"github.com/ashita-ai/akashi/internal/storage"
 )
 
+func TestTaskReferenceLookup(t *testing.T) {
+	for _, q := range []string{" A2-341 ", "BOOK-001", "QA-1"} {
+		fields := CheckInput{Query: q, Project: "desk", Limit: 3}.exactLookups(model.QueryFilters{})
+		require.Len(t, fields, 1)
+		assert.Equal(t, strings.TrimSpace(q), fields[0].TaskReference)
+	}
+	for _, q := range []string{"", "LIB-", "X-1", "lower-11", "2A-1", "BOOK-42 policy", "LIB-3*", "LIB-4.3", "LIB-12345678901", "LIB-42'"} {
+		for _, lookup := range (CheckInput{Query: q, Project: "desk"}).exactLookups(model.QueryFilters{}) {
+			assert.Empty(t, lookup.TaskReference, q)
+		}
+	}
+}
+
+func TestReferenceFallback(t *testing.T) {
+	for _, tc := range []struct{ query, near, exact string }{
+		{"BOOK-42", "BOOK-421", "(book-42)"},
+		{"BOOK-42", "NOTEBOOK-42", "BOOK-42."},
+		{"src/a.go", "old/src/a.go", "See src/a.go:70"},
+		{"src/a.go", "src/a.go.bak", "Open src/a.go. Next, read it."},
+		{"lib/[id].ts", "lib/[id].ts-test", "lib/[id].ts"},
+		{"目录/测试.md", "目录/测试.md2", "See 目录/测试.md"},
+	} {
+		valid := model.Decision{Outcome: tc.near, Reasoning: &tc.exact}
+		rows := []model.Decision{{Outcome: tc.near}, valid}
+		assert.Equal(t, []model.Decision{valid}, referenceFallback(tc.query, rows))
+	}
+}
+
+func TestTaskReferenceMissKeepsTechnicalSearch(t *testing.T) {
+	for _, query := range []string{"UTF-8", "SHA-256"} {
+		store := &checkStore{searchResults: []model.SearchResult{{
+			Decision:        model.Decision{ID: uuid.New(), Outcome: "Use the standard encoding."},
+			SimilarityScore: 0.95,
+		}}}
+		svc := New(store, fakeEmbedder{dims: 3}, nil, testLogger(), nil)
+		got, err := svc.Check(t.Context(), uuid.Nil, CheckInput{Project: "desk", Query: query})
+		require.NoError(t, err)
+		require.Len(t, got.Decisions, 1)
+		assert.True(t, got.PartialMatch)
+		assert.False(t, got.TaskReferenceMatch)
+		assert.NotContains(t, compact.CheckResult(got, true), "precedent_ref_hint")
+	}
+}
+
+func TestExactLookupsKeepSettingPrecedence(t *testing.T) {
+	input := CheckInput{Query: "src/read.go", Limit: 2}
+	assert.Empty(t, input.exactLookups(model.QueryFilters{}))
+	input.Project = "*"
+	assert.Empty(t, input.exactLookups(model.QueryFilters{}))
+	input.Project = "library"
+	filters := model.QueryFilters{Project: &input.Project, AgentIDs: []string{"reviewer"}}
+	assert.Equal(t, []model.QueryRequest{
+		{Filters: filters, Limit: 2, DeclaredBindingKey: "src.read.go"},
+		{Filters: filters, Limit: 2, EvidencePath: "src/read.go"},
+	}, input.exactLookups(filters))
+	input.Query = "S3API-42"
+	assert.Equal(t, []model.QueryRequest{
+		{Filters: filters, Limit: 2, DeclaredBindingKey: "s3.api.42"},
+		{Filters: filters, Limit: 2, TaskReference: "S3API-42"},
+	}, input.exactLookups(filters))
+}
+
+func TestRepositoryPath(t *testing.T) {
+	for _, name := range []string{"src/read.go", "docs/API Guide.md", "lib/my_file.ts", ".github/workflows/build.yml", "docs/設計.md"} {
+		assert.Equal(t, name, repositoryPath(" "+name+" "))
+	}
+	for _, query := range []string{"How do we handle read/write access", "Should we enable CI/CD?", "cache.ttl", "README.md", "/src/file", "../src/file", "src/../file", "a//b", "https://example.invalid/x", "src/*.go", "src/a?b", "src/test\nfile", `C:\src/file`, "a/" + strings.Repeat("x", 1024)} {
+		assert.Empty(t, repositoryPath(query), query)
+	}
+}
+
 func TestTaskTerms(t *testing.T) {
 	const prompt = "What should we use for Redis session replication"
 	for _, suffix := range []string{" -legacy", " NOT legacy", " without downtime", " \"read only\"", " after 10 minutes", " prod.session", " session_id", " v2", " no backup", strings.Repeat("x", 2048)} {

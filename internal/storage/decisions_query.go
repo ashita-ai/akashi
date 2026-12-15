@@ -5,6 +5,7 @@ package storage
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -52,10 +53,32 @@ func (db *DB) QueryDecisions(ctx context.Context, orgID uuid.UUID, req model.Que
 	if withBinding {
 		columns += DeclaredBindingColumns
 		from += DeclaredBindingJoin
-		args = append(args, req.DeclaredBindingKey, model.ErasedSentinel)
-		where += fmt.Sprintf(` AND b.parameter_key = $%d AND outcome <> $%d
+		args = append(args, req.DeclaredBindingKey)
+		where += fmt.Sprintf(" AND b.parameter_key = $%d", len(args))
+	}
+	if req.EvidencePath != "" {
+		// A decision can cite the same document more than once.
+		args = append(args, req.EvidencePath)
+		where += fmt.Sprintf(` AND EXISTS (SELECT 1 FROM evidence e
+			WHERE e.org_id = decisions.org_id AND e.decision_id = decisions.id
+			AND e.source_type = 'document' AND e.source_uri = $%d)`, len(args))
+	}
+	if req.TaskReference != "" {
+		// Search only the public decision text and known attribution fields.
+		// A separator on both sides keeps ABC-12 distinct from ABC-123.
+		args = append(args, "(^|[^a-zA-Z0-9])"+regexp.QuoteMeta(req.TaskReference)+"([^a-zA-Z0-9]|$)")
+		where += fmt.Sprintf(` AND concat_ws(' ', outcome, reasoning,
+            CASE WHEN jsonb_typeof(agent_context #> '{client,task}') = 'string' THEN agent_context #>> '{client,task}' END,
+            CASE WHEN jsonb_typeof(agent_context #> '{task}') = 'string' THEN agent_context #>> '{task}' END,
+            CASE WHEN jsonb_typeof(agent_context #> '{client,git_branch}') = 'string' THEN agent_context #>> '{client,git_branch}' END,
+            CASE WHEN jsonb_typeof(agent_context #> '{server,git_branch}') = 'string' THEN agent_context #>> '{server,git_branch}' END,
+            CASE WHEN jsonb_typeof(agent_context #> '{git_branch}') = 'string' THEN agent_context #>> '{git_branch}' END) ~* $%d`, len(args))
+	}
+	if withBinding || req.EvidencePath != "" || req.TaskReference != "" {
+		args = append(args, model.ErasedSentinel)
+		where += fmt.Sprintf(` AND outcome <> $%d
 			AND NOT EXISTS (SELECT 1 FROM decision_erasures e
-				WHERE e.org_id = decisions.org_id AND e.decision_id = decisions.id)`, len(args)-1, len(args))
+				WHERE e.org_id = decisions.org_id AND e.decision_id = decisions.id)`, len(args))
 		order += ", id"
 	}
 	limit, offset := clampPagination(req.Limit, req.Offset, 50, 1000)

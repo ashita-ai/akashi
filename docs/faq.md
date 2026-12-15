@@ -89,6 +89,24 @@ Verify scope and exceptions before relying on them. These results also
 omit citation hints. For precise lookup, use a short query with a concrete
 subject such as `Redis session replication`.
 
+For a work item, try `akashi_check(project="library", query="BOOK-42")`.
+Use an uppercase key. Akashi checks the recorded task, Git branch, outcome
+and rationale for the whole identifier, ignoring case. `BOOK-421` is
+not an exact match. Multiple choices can share the same work item, so verify
+which one applies before citing it.
+
+If you know the file, pass its project and exact repository-relative path,
+for example `akashi_check(project="library", query="internal/desk/reserve.go")`.
+Akashi looks for active decisions that cite this document, including paths
+recorded with `evidence_files`. Use the original spelling, with a directory
+and forward slashes. The first directory must contain no spaces.
+This lookup never reads the file. A reference can
+concern a different function, so these matches have `partial_match: true`
+and no suggested citation. If a declared setting also matches, it takes
+precedence. If exact lookup misses, Akashi drops substring matches like
+`reserve.go.bak` and marks remaining search results partial. Check the
+spelling before relying on them.
+
 For a setting, pass the project and the exact name, such as `cache.ttl`.
 Akashi looks for active decisions that explicitly declared that setting,
 even if the name never appears in their text. The concise result shows the
