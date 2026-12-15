@@ -248,7 +248,7 @@ func retireDecisionTx(ctx context.Context, tx *sql.Tx, orgID, supersededID, newD
 	if n == 0 {
 		return fmt.Errorf("sqlite: superseded decision %s not found (or already superseded): %w", supersededID, storage.ErrNotFound)
 	}
-	note := fmt.Sprintf("Auto-resolved: decision %s superseded by revision %s", supersededID, newDecisionID)
+	note := storage.RevisionNote(supersededID)
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE scored_conflicts
 		 SET status = 'resolved', resolved_by = 'system:revision', resolved_at = ?,

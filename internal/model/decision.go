@@ -238,6 +238,7 @@ type DecisionConflict struct {
 	ConfidenceWeight     *float64   `json:"confidence_weight,omitempty"`      // sqrt(confA * confB) scaling factor
 	TemporalDecay        *float64   `json:"temporal_decay,omitempty"`         // exp(-lambda * daysBetween) scaling factor
 	ResolutionDecisionID *uuid.UUID `json:"resolution_decision_id,omitempty"` // decision that resolved this conflict
+	ResolutionAgent      string     `json:"-"`                                // current replacement owner for access checks
 
 	// Winner (migration 046): which of the two decisions prevailed in resolution.
 	WinningDecisionID *uuid.UUID `json:"winning_decision_id,omitempty"`

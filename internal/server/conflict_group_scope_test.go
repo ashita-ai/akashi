@@ -5,6 +5,7 @@ package server_test
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"testing"
 
@@ -158,4 +159,66 @@ func TestDecisionFacetsFollowAgentGrants(t *testing.T) {
 	check(false)
 	reviewCall(t, "POST", "grants", map[string]any{"grantee_agent_id": reader, "resource_type": "agent_traces", "resource_id": actor, "permission": "read"}, 201, nil)
 	check(true)
+}
+
+func TestConflictReplacementVisibility(t *testing.T) {
+	ctx := t.Context()
+	_, ids, sides := seedConflictGroup(t)
+	replacement, _, _ := seedConflict(t)
+	// Historical revision notes also include the replacement ID. The reader
+	// may inspect both sides of the pair but not the third author's work.
+	_, err := testDB.Pool().Exec(ctx, `UPDATE scored_conflicts SET status='resolved', resolved_by='system:revision',
+        resolution_decision_id=$3, resolution_note='Auto-resolved: decision ' || decision_a_id::text || ' superseded by revision ' || $3::uuid::text
+        WHERE org_id=$1 AND id=$2`, uuid.Nil, ids[0], replacement)
+	require.NoError(t, err)
+	pair, err := testDB.GetConflict(ctx, ids[0], uuid.Nil)
+	require.NoError(t, err)
+	require.NotNil(t, pair)
+	actor := "pair-reader-" + uuid.NewString()[:8]
+	createAgent(testSrv.URL, adminToken, actor, "Pair reader", "reader", actor+"-key")
+	token := getToken(testSrv.URL, actor, actor+"-key")
+	grant := func(agent string) {
+		t.Helper()
+		reviewCall(t, "POST", "grants", map[string]any{"grantee_agent_id": actor, "resource_type": "agent_traces", "resource_id": agent, "permission": "read"}, 201, nil)
+	}
+	grant("alpha")
+	grant("beta")
+
+	check := func(key string, visible bool) {
+		t.Helper()
+		for _, path := range []string{
+			"conflicts/" + ids[0].String(),
+			"conflicts?status=resolved&decision_type=" + pair.DecisionTypeA,
+			"decisions/" + sides[0].String() + "/conflicts",
+			"runs/" + pair.RunA.String() + "?include=enrichments",
+		} {
+			resp, err := authedRequest("GET", testSrv.URL+"/v1/"+path, key, nil)
+			require.NoError(t, err)
+			data, err := io.ReadAll(resp.Body)
+			require.NoError(t, resp.Body.Close())
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, resp.StatusCode, path)
+			require.Contains(t, string(data), ids[0].String(), path)
+			if visible {
+				require.Contains(t, string(data), `"resolution_decision_id":"`+replacement.String()+`"`, path)
+			} else {
+				require.NotContains(t, string(data), replacement.String(), path)
+			}
+		}
+	}
+	check(token, false)
+	check(adminToken, true)
+	grant("admin")
+	check(token, true)
+	_, err = testDB.Pool().Exec(ctx, `UPDATE decisions SET valid_to=now() WHERE org_id=$1 AND id=$2`, uuid.Nil, replacement)
+	require.NoError(t, err)
+	check(adminToken, false)
+	check(token, false)
+	_, err = testDB.Pool().Exec(ctx, `UPDATE decisions SET valid_to=NULL WHERE org_id=$1 AND id=$2`, uuid.Nil, replacement)
+	require.NoError(t, err)
+	_, err = testDB.Pool().Exec(ctx, `INSERT INTO decision_erasures(decision_id,org_id,erased_by,original_hash,erased_hash)
+        VALUES($1,$2,'admin','old','erased')`, replacement, uuid.Nil)
+	require.NoError(t, err)
+	check(adminToken, false)
+	check(token, false)
 }

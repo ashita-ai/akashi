@@ -540,6 +540,8 @@ func TestSupersessionClosesOnlyOpenConflicts(t *testing.T) {
 			assert.Equal(t, &replacement.ID, got.ResolutionDecisionID)
 			assert.Nil(t, got.WinningDecisionID)
 			assert.Equal(t, strPtr("system:revision"), got.ResolvedBy)
+			require.NotNil(t, got.ResolutionNote)
+			assert.NotContains(t, *got.ResolutionNote, replacement.ID.String())
 			before, err := db.GetConflict(ctx, closed, org)
 			require.NoError(t, err)
 			require.NotNil(t, before)
