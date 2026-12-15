@@ -699,9 +699,8 @@ func (a *App) Shutdown(ctx context.Context) error {
 	if a.buf != nil {
 		bufCtx, bufCancel := contextWithOptionalTimeout(ctx, a.cfg.ShutdownBufferDrainTimeout)
 		if err := a.buf.Drain(bufCtx); err != nil {
-			a.logger.Error("event buffer drain incomplete — unflushed events will be lost",
+			a.logger.Error("event buffer drain incomplete, some writes are unconfirmed",
 				"error", err,
-				"remaining_events", a.buf.Len(),
 				"configured_timeout", a.cfg.ShutdownBufferDrainTimeout,
 			)
 			errs = append(errs, fmt.Errorf("buffer drain failed: %w", err))

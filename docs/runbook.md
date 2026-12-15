@@ -193,6 +193,27 @@ If entries reached ten attempts, check for [missing index points](#postgresqdran
 
 ---
 
+### Event recovery and shutdown
+
+A shutdown timeout means the last writes are unconfirmed. PostgreSQL may
+already have committed them. Check the run's events before resubmitting.
+If the event write-ahead log is enabled, preserve its directory and the
+checkpoint across restarts. A normal restart can replay events safely
+even after a commit whose acknowledgement never arrived.
+
+If startup logs `checkpoints paused until restart`, an earlier replay
+failed. New writes can still reach PostgreSQL. Akashi retains the log
+including later writes to avoid skipping the older events. Monitor free
+space on the WAL volume until recovery succeeds.
+
+1. Check the logged cause, PostgreSQL connectivity and access to the
+   configured `AKASHI_WAL_DIR`. Correct the underlying failure.
+2. Restart the same instance with its original volume. Avoid concurrent
+   writers on that directory. Leave the checkpoint and segments intact.
+3. Check for `recovered events from WAL` and verify the affected runs.
+   Duplicate skips are expected when a later batch already committed.
+   If replay fails again, preserve the volume and investigate the error.
+
 ### Idempotency Key Conflicts (409)
 
 **Symptoms**: `POST /v1/trace`, `POST /v1/runs`, or `POST /v1/runs/{run_id}/events` returns `409 CONFLICT` with a message about idempotency key mismatch or request already in progress.

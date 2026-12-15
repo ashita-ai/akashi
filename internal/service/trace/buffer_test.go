@@ -173,7 +173,7 @@ func TestBuffer_FlushOnInterval(t *testing.T) {
 	_, err := buf.Append(context.Background(), run.ID, run.AgentID, run.OrgID, makeEventInputs(2))
 	require.NoError(t, err)
 
-	// Wait for the interval to fire (flushTimeout=100ms, wait up to 500ms).
+	// Wait for the interval to fire (flushTimeout=100ms, wait up to 1s).
 	require.Eventually(t, func() bool {
 		got, err := testDB.GetEventsByRun(context.Background(), run.OrgID, run.ID, 0)
 		return err == nil && len(got) == 2
@@ -243,7 +243,7 @@ func TestBuffer_DrainTimeout(t *testing.T) {
 		"drain with an already-cancelled context should return immediately")
 
 	// Wait for the flush loop goroutine to exit so we don't leak it.
-	// Drain already cancelled the loop; the goroutine closes buf.done
+	// Drain signaled the loop. The goroutine closes buf.done
 	// after its final (failed) flush attempt.
 	select {
 	case <-buf.done:
@@ -828,40 +828,60 @@ func TestBuffer_StartWithWALRecoveryCheckpointFails(t *testing.T) {
 	_ = buf2.Drain(drainCtx)
 }
 
+// Hold the recovery path offline while ordinary COPY writes succeed.
+type unavailableReplayStore struct{ eventStore }
+
+func (unavailableReplayStore) InsertEventsIdempotent(context.Context, []model.AgentEvent) (int64, error) {
+	return 0, context.DeadlineExceeded
+}
+
 func TestBuffer_StartWithWALRecoveryFlushFails(t *testing.T) {
-	// Tests the Start path where WAL Recover succeeds but InsertEventsIdempotent
-	// fails. Events remain in WAL for next startup.
-	cfg := WALConfig{
-		Dir:            t.TempDir(),
-		SyncMode:       "none",
-		MaxSegmentSize: minSegmentSize,
-		MaxSegmentRecs: minSegmentRecords,
+	run := createTestRun(t)
+	cfg := testWALConfig(t)
+	open := func() *WAL {
+		t.Helper()
+		wal, err := NewWAL(testLogger(), cfg)
+		require.NoError(t, err)
+		return wal
 	}
-
-	// Write events directly to WAL (not through buffer).
-	wal1, err := NewWAL(testLogger(), cfg)
-	require.NoError(t, err)
-
-	events := testEvents(3)
-	_, err = wal1.Write(events)
-	require.NoError(t, err)
-	require.NoError(t, wal1.Close())
-
-	// Reopen WAL and start buffer. InsertEventsIdempotent will fail because
-	// the events have UUIDs not associated with any run in the DB.
-	wal2, err := NewWAL(testLogger(), cfg)
-	require.NoError(t, err)
-
-	buf := NewBuffer(testDB, testLogger(), 1000, 100*time.Millisecond, wal2)
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
+	// Previous process stopped before flushing.
+	initial := open()
+	prior := NewBuffer(testDB, testLogger(), 100, time.Hour, initial)
+	old, err := prior.Append(ctx, run.ID, run.AgentID, run.OrgID, makeEventInputs(2))
+	require.NoError(t, err)
+	require.NoError(t, initial.Close())
 
-	// Start recovers events but InsertEventsIdempotent fails (logged, not fatal).
+	// The next startup cannot replay, but a newer batch reaches PostgreSQL.
+	buf := NewBuffer(unavailableReplayStore{testDB}, testLogger(), 100, time.Hour, open())
 	buf.Start(ctx)
+	newer, err := buf.Append(ctx, run.ID, run.AgentID, run.OrgID, makeEventInputs(1))
+	require.NoError(t, err)
+	require.NoError(t, buf.Drain(ctx))
+	written, err := testDB.GetEventsByRun(ctx, run.OrgID, run.ID, 0)
+	require.NoError(t, err)
+	require.Len(t, written, 1)
+	assert.Equal(t, newer[0].ID, written[0].ID)
 
-	drainCtx, drainCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer drainCancel()
-	_ = buf.Drain(drainCtx)
+	// A successful restart must recover the old batch exactly once, even
+	// though the new one has already committed.
+	restarted := NewBuffer(testDB, testLogger(), 100, time.Hour, open())
+	restarted.Start(ctx)
+	require.NoError(t, restarted.Drain(ctx))
+	written, err = testDB.GetEventsByRun(ctx, run.OrgID, run.ID, 0)
+	require.NoError(t, err)
+	var got []uuid.UUID
+	for _, e := range written {
+		got = append(got, e.ID)
+	}
+	assert.ElementsMatch(t, []uuid.UUID{old[0].ID, old[1].ID, newer[0].ID}, got)
+
+	final := open()
+	defer closeWAL(t, final)
+	events, _, err := final.Recover()
+	require.NoError(t, err)
+	assert.Empty(t, events)
 }
 
 func TestBuffer_StartWithWALRecoveryError(t *testing.T) {
@@ -1068,33 +1088,27 @@ func TestBuffer_StartWithNilDB(t *testing.T) {
 	}
 }
 
-// TestBuffer_DrainContextChannelBusy verifies the fallback path in Drain when
-// the drainCh channel is already full. The buffer should still drain correctly
-// using the fallback timeout.
-func TestBuffer_DrainContextChannelBusy(t *testing.T) {
+// Concurrent callers share the final flush and all observe the result.
+func TestBuffer_ConcurrentDrain(t *testing.T) {
 	run := createTestRun(t)
-
 	buf := NewBuffer(testDB, testLogger(), 1000, 10*time.Minute, nil)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	buf.Start(ctx)
-
-	_, err := buf.Append(context.Background(), run.ID, run.AgentID, run.OrgID, makeEventInputs(2))
+	buf.Start(t.Context())
+	_, err := buf.Append(t.Context(), run.ID, run.AgentID, run.OrgID, makeEventInputs(2))
 	require.NoError(t, err)
 
-	// Fill the drainCh before calling Drain to exercise the sendCtx.Done() path.
-	buf.drainCh <- context.Background()
-
-	drainCtx, drainCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer drainCancel()
-	// Should not panic. Events may or may not be flushed depending on timing.
-	_ = buf.Drain(drainCtx)
-
-	select {
-	case <-buf.done:
-	case <-time.After(35 * time.Second):
-		t.Fatal("flush loop should exit even when drain channel was busy")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	results := make(chan error, 8)
+	for range cap(results) {
+		go func() { results <- buf.Drain(ctx) }()
 	}
+	for range cap(results) {
+		require.NoError(t, <-results)
+	}
+	got, err := testDB.GetEventsByRun(ctx, run.OrgID, run.ID, 0)
+	require.NoError(t, err)
+	assert.Len(t, got, 2)
+	assert.Empty(t, buf.drainCh)
 }
 
 func TestBuffer_AtCapacity(t *testing.T) {

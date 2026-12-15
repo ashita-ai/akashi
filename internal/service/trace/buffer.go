@@ -29,21 +29,29 @@ var (
 	ErrBufferAtCapacity = errors.New("trace: buffer at capacity")
 )
 
+type eventStore interface {
+	ReserveSequenceNums(context.Context, int) ([]int64, error)
+	InsertEventsWithAudit(context.Context, []model.AgentEvent, []storage.MutationAuditEntry) (int64, error)
+	InsertEventsIdempotent(context.Context, []model.AgentEvent) (int64, error)
+	InsertMutationAuditBatch(context.Context, []storage.MutationAuditEntry) error
+}
+
 // Buffer accumulates events in memory and flushes to the database
 // using COPY when either the buffer size or flush timeout is reached.
 // When a WAL is configured, events are written to disk before being
 // buffered in memory, providing crash durability.
 type Buffer struct {
-	db           *storage.DB
+	db           eventStore
 	logger       *slog.Logger
 	maxSize      int
 	flushTimeout time.Duration
 	wal          *WAL // nil when WAL is disabled
 
-	mu        sync.Mutex
-	events    []model.AgentEvent
-	audits    []storage.MutationAuditEntry // audit entries to flush atomically with events
-	walMaxLSN uint64                       // highest WAL LSN for buffered events (valid only when wal != nil)
+	mu              sync.Mutex
+	events          []model.AgentEvent
+	audits          []storage.MutationAuditEntry // audit entries to flush atomically with events
+	walReplayFailed atomic.Bool                  // keep earlier entries recoverable until the next restart
+	walMaxLSN       uint64                       // highest WAL LSN for buffered events (valid only when wal != nil)
 
 	flushMu sync.Mutex // serializes flushOnce calls to prevent concurrent prefix-trim corruption
 
@@ -55,12 +63,11 @@ type Buffer struct {
 	walCloseOnce sync.Once // ensures WAL.Close() runs at most once, strictly after flushLoop exits
 	flushCh      chan struct{}
 	done         chan struct{}
-	cancelLoop   context.CancelFunc   // cancels the flushLoop goroutine
 	drainCh      chan context.Context // carries the drain context to flushLoop for the final flush
 }
 
 // NewBuffer creates a new event buffer. Pass wal=nil to disable WAL (existing behavior).
-func NewBuffer(db *storage.DB, logger *slog.Logger, maxSize int, flushTimeout time.Duration, wal *WAL) *Buffer {
+func NewBuffer(db eventStore, logger *slog.Logger, maxSize int, flushTimeout time.Duration, wal *WAL) *Buffer {
 	return &Buffer{
 		db:           db,
 		logger:       logger,
@@ -87,15 +94,15 @@ func (b *Buffer) Start(ctx context.Context) {
 	if b.wal != nil {
 		recovered, maxLSN, err := b.wal.Recover()
 		if err != nil {
-			b.logger.Error("trace: wal recovery failed", "error", err)
-			// Continue without recovered events. They are not lost — the WAL
-			// files are intact and will be retried on next startup.
+			b.walReplayFailed.Store(true)
+			b.logger.Error("trace: wal recovery failed, checkpoints paused until restart", "error", err)
 		} else if len(recovered) > 0 {
 			// Flush recovered events through the idempotent path to handle
 			// the case where events were already COPYed before the crash.
 			inserted, err := b.db.InsertEventsIdempotent(ctx, recovered)
 			if err != nil {
-				b.logger.Error("trace: wal recovery flush failed, events remain in WAL for next startup",
+				b.walReplayFailed.Store(true)
+				b.logger.Error("trace: wal recovery flush failed, checkpoints paused until restart",
 					"error", err, "recovered_count", len(recovered))
 			} else {
 				b.logger.Info("trace: recovered events from WAL",
@@ -110,9 +117,7 @@ func (b *Buffer) Start(ctx context.Context) {
 		}
 	}
 
-	loopCtx, cancel := context.WithCancel(ctx)
-	b.cancelLoop = cancel
-	go b.flushLoop(loopCtx)
+	go b.flushLoop(ctx)
 }
 
 // Append adds events to the buffer, assigning server-side sequence numbers.
@@ -151,13 +156,14 @@ func (b *Buffer) AppendWithAudit(
 	inputs []model.EventInput,
 	auditFn func(events []model.AgentEvent) storage.MutationAuditEntry,
 ) ([]model.AgentEvent, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	// Check admission under the same lock used to snapshot a final batch.
 	if b.draining.Load() {
 		b.droppedEvents.Add(int64(len(inputs)))
 		return nil, fmt.Errorf("%w: rejecting %d new events", ErrBufferDraining, len(inputs))
 	}
-
-	b.mu.Lock()
-	defer b.mu.Unlock()
 
 	if len(b.events)+len(inputs) > maxBufferCapacity {
 		b.droppedEvents.Add(int64(len(inputs)))
@@ -225,45 +231,40 @@ func (b *Buffer) flushLoop(ctx context.Context) {
 	ticker := time.NewTicker(b.flushTimeout)
 	defer ticker.Stop()
 
-	for {
+	var drainCtx context.Context
+	for drainCtx == nil {
 		select {
+		case drainCtx = <-b.drainCh:
 		case <-ctx.Done():
-			// Final flush: prefer the drain context (sent by Drain via channel)
-			// so the final flush respects the caller's deadline.
-			var drainCtx context.Context
-			select {
-			case drainCtx = <-b.drainCh:
-			default:
-			}
-			if drainCtx != nil {
-				if err := b.flushUntilEmpty(drainCtx); err != nil {
-					b.logger.Warn("trace: final drain flush incomplete", "error", err, "remaining", b.Len())
-				}
-			} else {
-				// Fallback for direct cancellation without Drain (e.g., tests).
-				// 30s matches the outbox drain timeout — long enough to flush a
-				// full buffer batch even under transient DB pressure.
-				fallbackCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-				if err := b.flushUntilEmpty(fallbackCtx); err != nil {
-					b.logger.Warn("trace: fallback final flush incomplete", "error", err, "remaining", b.Len())
-				}
-				cancel()
-			}
-			// Close WAL only after the final flush finishes so WAL.Close() never
-			// races with flushOnce calling CheckpointLSN.
-			b.closeWAL()
-			close(b.done)
-			return
+			// Direct cancellation without Drain still gets a bounded final flush.
+			var cancel context.CancelFunc
+			drainCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancel()
 		case <-ticker.C:
 			b.flush(ctx)
 		case <-b.flushCh:
 			b.flush(ctx)
 		}
 	}
+	b.draining.Store(true)
+	if err := b.flushUntilEmpty(drainCtx); err != nil {
+		b.logger.Warn("trace: final drain flush incomplete", "error", err, "remaining", b.Len())
+	}
+	// No more checkpoints may run after closing the WAL.
+	b.closeWAL()
+	close(b.done)
 }
 
 func (b *Buffer) flush(ctx context.Context) {
-	_, _ = b.flushOnce(ctx)
+	if b.draining.Load() || ctx.Err() != nil {
+		return
+	}
+	// PostgreSQL can commit before the client receives its acknowledgement.
+	// Canceling COPY in that window would leave an already committed prefix
+	// queued for retry. Let this write finish on its own bounded deadline.
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	_, _ = b.flushOnce(writeCtx)
 }
 
 // FlushNow blocks until buffered events are durably written or ctx expires.
@@ -363,17 +364,10 @@ func (b *Buffer) flushOnce(ctx context.Context) (bool, error) {
 		return false, err
 	}
 
-	// Advance WAL checkpoint BEFORE trimming the in-memory buffer. This
-	// ordering matters for crash safety: if we trimmed first and then
-	// crashed before the checkpoint advanced, the WAL would replay
-	// already-persisted events on next startup. The idempotent recovery
-	// path handles duplicates, but the replay causes unnecessary write
-	// amplification — and if checkpoint writes fail persistently (e.g.
-	// filesystem full), WAL segments can never be reclaimed. By
-	// checkpointing first, a crash after checkpoint but before trim only
-	// causes the buffer to re-flush events that are already in Postgres
-	// (harmless: COPY into existing rows is a no-op via idempotency).
-	if b.wal != nil && batchWALLSN > 0 {
+	// A checkpoint acknowledges the entire prefix. If startup replay
+	// failed, this successful batch says nothing about the older events.
+	// Leave both on disk for idempotent recovery at the next startup.
+	if b.wal != nil && batchWALLSN > 0 && !b.walReplayFailed.Load() {
 		if err := b.wal.CheckpointLSN(batchWALLSN); err != nil {
 			// Non-fatal: events are durable in Postgres. We log and continue
 			// so the buffer trim still happens — otherwise the buffer grows
@@ -403,52 +397,40 @@ func (b *Buffer) flushOnce(ctx context.Context) (bool, error) {
 // Drain signals the background flush loop to stop, waits for it to complete
 // its final flush, and returns. The ctx parameter controls the maximum time
 // to wait for the goroutine to finish and is passed to the final flush so it
-// respects the caller's deadline. Drain is idempotent; subsequent calls return
-// the same result.
+// respects the caller's deadline. Only the first call initiates shutdown.
 //
-// Returns nil if all events were flushed, or an error if the drain context
-// expired with events still in the buffer (potential data loss).
+// If the deadline expires first, an in-flight write can still finish.
+// A later Drain can wait for that acknowledgement.
 func (b *Buffer) Drain(ctx context.Context) error {
 	if !b.started.Load() {
 		b.draining.Store(true)
 		b.closeWAL()
 		if remaining := b.Len(); remaining > 0 {
-			return fmt.Errorf("trace: drain incomplete, %d entries lost", remaining)
+			return fmt.Errorf("trace: drain incomplete, %d entries unconfirmed", remaining)
 		}
 		return nil
 	}
 
 	b.drainOnce.Do(func() {
 		b.draining.Store(true)
-		// Send the drain context to flushLoop via channel (race-free).
-		// Must be sent before cancelLoop so flushLoop can receive it on ctx.Done().
-		// Use a short timeout to avoid blocking if the channel is unexpectedly full.
-		sendCtx, sendCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-		select {
-		case b.drainCh <- ctx:
-		case <-sendCtx.Done():
-			b.logger.Warn("trace: drain context channel busy, flush will use fallback timeout")
-		}
-		sendCancel()
-		if b.cancelLoop != nil {
-			b.cancelLoop() // Signal flushLoop to exit; it does a final flush and closes WAL before closing b.done.
-		}
+		// The only sender runs once and the channel has one slot. A
+		// background write already in progress keeps its own deadline.
+		b.drainCh <- ctx
 	})
 	select {
 	case <-b.done:
-		// Belt-and-suspenders: flushLoop already closes the WAL before closing
-		// b.done, and closeWAL is guarded by walCloseOnce.
-		b.closeWAL()
 	case <-ctx.Done():
-		// Do NOT close b.wal here while flushLoop may still be running flushOnce
-		// and calling CheckpointLSN; flushLoop closes b.wal as soon as it exits.
-		b.logger.Error("trace: drain timed out — unflushed entries will be lost",
-			"remaining", b.Len(),
-		)
+		// Avoid taking b.mu on timeout. An append could still be waiting on
+		// the database while holding it. The loop owns WAL shutdown.
+		select {
+		case <-b.done:
+		default:
+			return fmt.Errorf("trace: drain incomplete: %w", ctx.Err())
+		}
 	}
 
 	if remaining := b.Len(); remaining > 0 {
-		return fmt.Errorf("trace: drain incomplete, %d entries lost", remaining)
+		return fmt.Errorf("trace: drain incomplete, %d entries unconfirmed", remaining)
 	}
 	return nil
 }
