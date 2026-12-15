@@ -89,6 +89,14 @@ Verify scope and exceptions before relying on them. These results also
 omit citation hints. For precise lookup, use a short query with a concrete
 subject such as `Redis session replication`.
 
+For a setting, pass the project and the exact name, such as `cache.ttl`.
+Akashi looks for active decisions that explicitly declared that setting,
+even if the name never appears in their text. The concise result shows the
+matching `bindings` entry for each decision. `cache_ttl` and `CacheTTL`
+find the same setting. If the limit hides other declarations or different
+values still need review, check `action_needed` before choosing. If there
+are no matching declarations, Akashi uses ordinary search.
+
 Suppose a reviewer chose a 15-minute cache lifetime over a newer 60-minute
 proposal. Both records remain searchable. While the conflict is open,
 neither gets a hint. After review, if both match and the winner is eligible,

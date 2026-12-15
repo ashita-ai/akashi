@@ -17,16 +17,17 @@ import (
 // identify the winning rule even when its search only finds the losing one.
 func TestLiteResolvedPrecedent(t *testing.T) {
 	ctx := t.Context()
-	db, svc, call := openLiteJourney(t, filepath.Join(t.TempDir(), "precedent.db"))
-	defer db.Close(ctx)
+	path := filepath.Join(t.TempDir(), "precedent.db")
+	db, svc, call := openLiteJourney(t, path)
+	defer func() { db.Close(ctx) }()
 	require.NoError(t, db.EnsureDefaultOrg(ctx))
 	trace := func(ttl string, confidence float64) uuid.UUID {
 		t.Helper()
 		raw := call(ctx, "akashi_trace", map[string]any{
 			"repo_url":      "https://example.invalid/org/inventory.git",
 			"decision_type": "architecture", "confidence": confidence,
-			"outcome":  "Set cache.ttl to " + ttl + " for inventory lookups.",
-			"bindings": `[{"parameter":"cache.ttl","value":"` + ttl + `"}]`,
+			"outcome":  "Keep inventory lookups for " + ttl + ".",
+			"bindings": `[{"parameter":"cache.ttl","value":"` + ttl + `"},{"parameter":"other.key","value":"private-detail"}]`,
 		})
 		require.NoError(t, svc.DrainAsync(ctx))
 		var result struct {
@@ -69,8 +70,24 @@ func TestLiteResolvedPrecedent(t *testing.T) {
 		require.NoError(t, json.Unmarshal([]byte(raw), &result))
 		return result
 	}
-	pending := check("cache.ttl", 2)
+	// The setting occurs only in the structured declaration. A prose
+	// mention in a later trace should not displace either declaration.
+	call(ctx, "akashi_trace", map[string]any{
+		"repo_url":      "https://example.invalid/org/inventory.git",
+		"decision_type": "testing", "outcome": "Test cache.ttl parsing.", "confidence": 0.7,
+	})
+	require.NoError(t, svc.DrainAsync(ctx))
+	pending := check("CacheTTL", 2)
 	require.Len(t, pending.Decisions, 2)
+	for _, d := range pending.Decisions {
+		require.Len(t, d.Bindings, 1)
+		assert.Equal(t, "cache.ttl", d.Bindings[0].Parameter)
+		assert.Equal(t, model.BindingProvenanceDeclared, d.Bindings[0].Provenance)
+		assert.Contains(t, d.Outcome, d.Bindings[0].Value)
+		assert.NotEmpty(t, d.Bindings[0].Value)
+		assert.Empty(t, d.Bindings[0].ParameterKey)
+	}
+	assert.True(t, pending.ActionNeeded)
 	assert.Nil(t, pending.Hint, "a reviewer has yet to choose between these rules")
 
 	open := list("open")
@@ -79,6 +96,9 @@ func TestLiteResolvedPrecedent(t *testing.T) {
 		"conflict_id": open.ID.String(), "winning_decision_id": winner.String(),
 		"status": "resolved", "resolution_note": note,
 	})
+	// A different agent resumes after the original session has ended.
+	db.Close(ctx)
+	db, svc, call = openLiteJourney(t, path)
 	closed := list("resolved")
 	assert.Equal(t, open.ID, closed.ID)
 	assert.Equal(t, winner, closed.Winner)
@@ -90,6 +110,10 @@ func TestLiteResolvedPrecedent(t *testing.T) {
 	assert.Equal(t, &winner, both.Hint)
 	assert.False(t, both.ActionNeeded)
 
+	truncated := check("cache_ttl", 1)
+	assert.Nil(t, truncated.Hint)
+	assert.True(t, truncated.ActionNeeded)
+	assert.Contains(t, truncated.Summary, "Increase the limit")
 	only := check("60m", 1)
 	require.Len(t, only.Decisions, 1)
 	assert.Equal(t, loser, only.Decisions[0].ID)

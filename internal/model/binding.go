@@ -65,6 +65,22 @@ var separatorRun = regexp.MustCompile(`[\s._\-/:]+`)
 // end of an acronym run ("HTTPServer" -> "http.server").
 var camelBoundary = regexp.MustCompile(`([a-z0-9])([A-Z])|([A-Z]+)([A-Z][a-z])`)
 
+var settingName = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9]*([._:/-][A-Za-z][A-Za-z0-9]*)*$`)
+
+// BindingSearchKey recognizes a single structured setting name. Reuse the
+// write path's normalization, but leave free text and search operators alone.
+func BindingSearchKey(query string) string {
+	query = strings.TrimSpace(query)
+	if len(query) > maxBindingParameterLen || !settingName.MatchString(query) {
+		return ""
+	}
+	key := canonicalParameterKey(query)
+	if !strings.Contains(key, ".") {
+		return ""
+	}
+	return key
+}
+
 // Canonicalize fills ParameterKey and ValueKey, and validates the binding.
 //
 // Canonicalization is deliberately shallow: case, surrounding whitespace, and

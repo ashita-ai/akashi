@@ -357,3 +357,12 @@ func TestBindingComparisonValueKey(t *testing.T) {
 		})
 	}
 }
+
+func TestBindingSearchKey(t *testing.T) {
+	for _, q := range []string{"cache.ttl", " CacheTTL ", "cache_ttl", "CACHE-TTL", "cache:ttl", "cache/ttl"} {
+		assert.Equal(t, "cache.ttl", BindingSearchKey(q), q)
+	}
+	for _, q := range []string{"", "cache", "cache ttl", "cache.ttl OR timeout", "-cache.ttl", "cache.ttl*", "cache.ttl?", "cache..ttl", "v1.2", strings.Repeat("x", 200) + ".y"} {
+		assert.Empty(t, BindingSearchKey(q), q)
+	}
+}

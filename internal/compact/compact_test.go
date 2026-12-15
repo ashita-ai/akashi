@@ -693,3 +693,30 @@ func TestNoAdviceForErasedOrIncompleteMatch(t *testing.T) {
 	assert.NotContains(t, out, "precedent_ref_hint")
 	assert.Contains(t, out["summary"], "Retry before citing")
 }
+
+func TestCheckedSettingNeedsAnUnambiguousValue(t *testing.T) {
+	row := func(v string) model.Decision {
+		b := model.Binding{Parameter: "cache.ttl", Value: v}
+		require.NoError(t, b.Canonicalize())
+		return model.Decision{ID: uuid.New(), Outcome: "Inventory policy.", Bindings: []model.Binding{b}}
+	}
+	resp := model.CheckResponse{HasPrecedent: true, DeclaredBindingKey: "cache.ttl", Decisions: []model.Decision{row("1"), row("-1")}}
+	result := compact.CheckResult(resp, true)
+	assert.NotContains(t, result, "precedent_ref_hint", "even before conflict detection runs")
+	assert.Equal(t, true, result["action_needed"])
+	assert.Contains(t, result["summary"], "Declared values differ")
+	resp.Decisions[1].ConflictFate.Lost = 1
+	resp.Decisions[1].ConflictFate.OverriddenBy = resp.Decisions[0].ID
+	result = compact.CheckResult(resp, true)
+	assert.Equal(t, resp.Decisions[0].ID.String(), result["precedent_ref_hint"])
+	resp.Decisions = append(resp.Decisions, row("3"))
+	assert.NotContains(t, compact.CheckResult(resp, true), "precedent_ref_hint", "third declaration still disagrees")
+	resp.Decisions = resp.Decisions[:1]
+	resp.BindingMatchesIncomplete = true
+	result = compact.CheckResult(resp, true)
+	assert.NotContains(t, result, "precedent_ref_hint")
+	assert.Contains(t, result["summary"], "Increase the limit")
+	resp.DeclaredBindingKey = ""
+	result = compact.CheckResult(resp, true)
+	assert.NotContains(t, result["decisions"].([]map[string]any)[0], "bindings")
+}
