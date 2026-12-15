@@ -6,14 +6,9 @@ import logging
 from typing import Any, Callable
 
 from akashi import AkashiSyncClient
-from akashi.types import TraceRequest
+from akashi.types import CheckResponse
 
-from akashi_crewai._hooks import (
-    AkashiCrewCallbacks,
-    _MAX_OUTCOME,
-    _MAX_QUERY,
-    _trunc,
-)
+from akashi_crewai._hooks import AkashiCrewCallbacks, run_with_akashi
 
 logger = logging.getLogger(__name__)
 
@@ -26,8 +21,8 @@ def _chain_callback(
 
     If *existing* is ``None``, returns *akashi_cb* directly.  Both
     callbacks receive the same positional argument (the CrewAI task or
-    step output).  Exceptions from *existing* propagate normally;
-    exceptions from *akashi_cb* are swallowed (fire-and-forget).
+    step output). Exceptions from *existing* propagate normally.
+    When chained, failures from *akashi_cb* are logged without details.
     """
     if existing is None:
         return akashi_cb
@@ -36,8 +31,8 @@ def _chain_callback(
         existing(output)
         try:
             akashi_cb(output)
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("akashi chained callback failed (non-fatal): %s", exc)
+        except Exception:  # noqa: BLE001
+            logger.debug("akashi chained callback failed (non-fatal)")
 
     return chained
 
@@ -54,6 +49,9 @@ class AkashiCrew:
        recording the crew's overall output as a single decision.
     3. Delegates all other attribute access to the underlying crew via
        ``__getattr__``.
+
+    The optional synchronous ``on_check`` observes successful checks before
+    kickoff and on tool steps. SDK calls and observers run inline.
 
     Usage::
 
@@ -73,6 +71,7 @@ class AkashiCrew:
         confidence: float = 0.7,
         check_before_step: bool = True,
         trace_task_output: bool = True,
+        on_check: Callable[[CheckResponse], None] | None = None,
     ) -> None:
         self._crew = crew
         self._client = client
@@ -85,6 +84,7 @@ class AkashiCrew:
             confidence=confidence,
             check_before_step=check_before_step,
             trace_task_output=trace_task_output,
+            on_check=on_check,
         )
 
         self._install_callbacks()
@@ -111,27 +111,14 @@ class AkashiCrew:
         Returns:
             The ``CrewOutput`` returned by ``crew.kickoff()``.
         """
-        query = _trunc(str(inputs), _MAX_QUERY) if inputs else None
-        try:
-            self._client.check(self._decision_type, query)
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("akashi check failed (non-fatal): %s", exc)
-
-        result = self._crew.kickoff(inputs=inputs)
-
-        try:
-            self._client.trace(
-                TraceRequest(
-                    decision_type=self._decision_type,
-                    outcome=_trunc(str(result), _MAX_OUTCOME),
-                    confidence=self._confidence,
-                    metadata={"inputs": str(inputs)[:200] if inputs else ""},
-                )
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("akashi trace failed (non-fatal): %s", exc)
-
-        return result
+        return run_with_akashi(
+            self._crew,
+            self._client,
+            inputs,
+            decision_type=self._decision_type,
+            confidence=self._confidence,
+            on_check=self._hooks.on_check,
+        )
 
     def __getattr__(self, name: str) -> Any:
         """Delegate attribute access to the underlying crew."""

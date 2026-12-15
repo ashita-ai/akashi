@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, call
 import pytest
 
 from akashi import AkashiSyncClient
-from akashi.types import TraceRequest
+from akashi.types import CheckResponse, TraceRequest
 from akashi_crewai import AkashiCrewCallbacks, make_hooks, run_with_akashi
 
 
@@ -202,9 +202,11 @@ class TestOnStep:
 
     def test_no_check_when_disabled(self) -> None:
         client = sync_client()
-        hooks = AkashiCrewCallbacks(client, check_before_step=False)
+        observer = MagicMock()
+        hooks = AkashiCrewCallbacks(client, check_before_step=False, on_check=observer)
         hooks.on_step(agent_action())
         client.check.assert_not_called()
+        observer.assert_not_called()
 
     def test_multiple_steps(self) -> None:
         client = sync_client()
@@ -224,8 +226,10 @@ class TestOnStep:
     def test_error_does_not_propagate(self) -> None:
         client = sync_client()
         client.check.side_effect = RuntimeError("down")
-        hooks = AkashiCrewCallbacks(client)
-        hooks.on_step(agent_action())  # must not raise
+        observer = MagicMock()
+        hooks = AkashiCrewCallbacks(client, on_check=observer)
+        hooks.on_step(agent_action())
+        observer.assert_not_called()
 
 
 # ===========================================================================
@@ -256,6 +260,18 @@ class TestMakeHooks:
         kwargs = make_hooks(client, confidence=0.8)
         kwargs["task_callback"](task_out())
         assert client.trace.call_args[0][0].confidence == 0.8
+
+    def test_observes_only_tool_steps(self) -> None:
+        client = sync_client()
+        response = CheckResponse(has_precedent=False, decisions=[])
+        client.check.return_value = response
+        seen = []
+        hooks = make_hooks(client, on_check=seen.append)
+        hooks["step_callback"](agent_action())
+        hooks["step_callback"](agent_finish())
+        hooks["task_callback"](task_out())
+        client.check.assert_called_once()
+        assert len(seen) == 1 and seen[0] is response
 
     def test_step_callback_triggers_check(self) -> None:
         client = sync_client()
@@ -349,11 +365,29 @@ class TestRunWithAkashi:
     def test_check_error_does_not_prevent_kickoff(self) -> None:
         client = sync_client()
         client.check.side_effect = RuntimeError("check failed")
+        observer = MagicMock()
         crew = MagicMock()
         crew.kickoff.return_value = "ok"
-        result = run_with_akashi(crew, client)
+        result = run_with_akashi(crew, client, on_check=observer)
+        observer.assert_not_called()
         crew.kickoff.assert_called_once()
         assert result == "ok"
+
+    def test_observer_failure_is_private_and_preserves_kickoff_and_trace(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        crew = MagicMock()
+        client = sync_client()
+        observer = MagicMock(side_effect=RuntimeError("private response"))
+        with caplog.at_level("DEBUG"):
+            result = run_with_akashi(crew, client, on_check=observer)
+        observer.assert_called_once_with(client.check.return_value)
+        client.check.assert_called_once()
+        crew.kickoff.assert_called_once()
+        assert result is crew.kickoff.return_value
+        client.trace.assert_called_once()
+        assert "on_check failed" in caplog.text
+        assert "private response" not in caplog.text
 
     def test_trace_error_does_not_swallow_result(self) -> None:
         client = sync_client()

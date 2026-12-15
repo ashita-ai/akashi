@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Any, Callable
 
 from akashi import AkashiSyncClient
-from akashi.types import TraceRequest
+from akashi.types import CheckResponse, TraceRequest
 
 logger = logging.getLogger(__name__)
 
@@ -20,6 +20,24 @@ def _trunc(value: Any, max_len: int) -> str:
     return s[:max_len] if len(s) > max_len else s
 
 
+def _check(
+    client: AkashiSyncClient,
+    decision_type: str,
+    query: str | None,
+    on_check: Callable[[CheckResponse], None] | None,
+) -> None:
+    try:
+        response = client.check(decision_type, query)
+    except Exception:  # noqa: BLE001
+        logger.debug("akashi check failed (non-fatal)")
+        return
+    if on_check is not None:
+        try:
+            on_check(response)
+        except Exception:  # noqa: BLE001
+            logger.debug("akashi on_check failed (non-fatal)")
+
+
 class AkashiCrewCallbacks:
     """Stateful callbacks for a CrewAI ``Crew``.
 
@@ -28,9 +46,8 @@ class AkashiCrewCallbacks:
 
     - ``on_task_complete``: Called by CrewAI after each task finishes.  Records
       an Akashi trace with the task output and the agent that completed it.
-    - ``on_step``: Called by CrewAI after each agent step (an individual tool use
-      or chain-of-thought cycle within a task). Calls Akashi ``check()`` when the
-      agent is choosing a tool.
+    - ``on_step``: Called by CrewAI after each agent step. Checks the reported
+      tool and input if the step includes a tool selection.
 
     Usage::
 
@@ -69,6 +86,7 @@ class AkashiCrewCallbacks:
         confidence: float = 0.7,
         check_before_step: bool = True,
         trace_task_output: bool = True,
+        on_check: Callable[[CheckResponse], None] | None = None,
     ) -> None:
         """
         Args:
@@ -79,28 +97,25 @@ class AkashiCrewCallbacks:
             check_before_step: If True, call ``check()`` when an agent step
                 contains a tool selection (the ``AgentAction`` case).
             trace_task_output: If True, call ``trace()`` when a task completes.
+            on_check: Optional synchronous observer for successful step checks.
+                SDK calls and observers run inline and can add latency.
         """
         self.client = client
         self.decision_type = decision_type
         self.confidence = confidence
         self.check_before_step = check_before_step
         self.trace_task_output = trace_task_output
+        self.on_check = on_check
 
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
 
-    def _check(self, query: str | None) -> None:
-        try:
-            self.client.check(self.decision_type, query)
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("akashi check failed (non-fatal): %s", exc)
-
     def _trace(self, req: TraceRequest) -> None:
         try:
             self.client.trace(req)
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("akashi trace failed (non-fatal): %s", exc)
+        except Exception:  # noqa: BLE001
+            logger.debug("akashi trace failed (non-fatal)")
 
     # ------------------------------------------------------------------
     # CrewAI callbacks
@@ -136,8 +151,7 @@ class AkashiCrewCallbacks:
 
         ``agent_output`` may be a LangChain ``AgentAction`` (the agent chose a
         tool and produced a log) or an ``AgentFinish`` (the agent is done with
-        its current task step). We check for precedents only on ``AgentAction``
-        because that is the moment of tool selection.
+        its current task step). Only steps with a tool trigger a check.
         """
         if not self.check_before_step:
             return
@@ -148,7 +162,7 @@ class AkashiCrewCallbacks:
         if tool is not None:
             tool_input = getattr(agent_output, "tool_input", "")
             query = f"tool={tool} input={_trunc(tool_input, _MAX_QUERY)}"
-            self._check(query)
+            _check(self.client, self.decision_type, query, self.on_check)
 
 
 def make_hooks(
@@ -158,6 +172,7 @@ def make_hooks(
     confidence: float = 0.7,
     check_before_step: bool = True,
     trace_task_output: bool = True,
+    on_check: Callable[[CheckResponse], None] | None = None,
 ) -> dict[str, Any]:
     """Return ``Crew`` kwargs that wire Akashi callbacks.
 
@@ -175,6 +190,7 @@ def make_hooks(
         confidence=confidence,
         check_before_step=check_before_step,
         trace_task_output=trace_task_output,
+        on_check=on_check,
     )
     return {
         "task_callback": hooks.on_task_complete,
@@ -189,6 +205,7 @@ def run_with_akashi(
     *,
     decision_type: str = "crew_run",
     confidence: float = 0.7,
+    on_check: Callable[[CheckResponse], None] | None = None,
 ) -> Any:
     """Run a ``Crew`` with Akashi check-before / trace-after semantics.
 
@@ -203,15 +220,14 @@ def run_with_akashi(
         inputs: Optional keyword inputs forwarded to ``crew.kickoff(inputs=...)``.
         decision_type: Decision type label for the crew-level trace.
         confidence: Confidence score for the crew-level trace.
+        on_check: Synchronous observer called after a successful check and
+            before kickoff. Its return value is ignored.
 
     Returns:
         The ``CrewOutput`` returned by ``crew.kickoff()``.
     """
     query = _trunc(str(inputs), _MAX_QUERY) if inputs else None
-    try:
-        client.check(decision_type, query)
-    except Exception as exc:  # noqa: BLE001
-        logger.debug("akashi check failed (non-fatal): %s", exc)
+    _check(client, decision_type, query, on_check)
 
     result = crew.kickoff(inputs=inputs)
 
@@ -224,7 +240,7 @@ def run_with_akashi(
                 metadata={"inputs": str(inputs)[:200] if inputs else ""},
             )
         )
-    except Exception as exc:  # noqa: BLE001
-        logger.debug("akashi trace failed (non-fatal): %s", exc)
+    except Exception:  # noqa: BLE001
+        logger.debug("akashi trace failed (non-fatal)")
 
     return result
