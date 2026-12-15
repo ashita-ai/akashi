@@ -131,6 +131,15 @@ func TestGenerateContextNote(t *testing.T) {
 		want string
 	}{
 		{
+			name: "visible win cannot endorse a blocked decision",
+			d:    model.Decision{ConflictCitationBlocked: true, ConflictFate: model.ConflictFate{Won: 1}},
+		},
+		{
+			name: "visible feedback still cautions about a blocked decision",
+			d:    model.Decision{ConflictCitationBlocked: true, AssessmentSummary: &model.AssessmentSummary{Total: 1, Incorrect: 1}},
+			want: "Assessed incorrect by 1 of 1 agent(s) — review carefully.",
+		},
+		{
 			name: "majority assessed correct",
 			d: model.Decision{
 				AssessmentSummary: &model.AssessmentSummary{Total: 3, Correct: 2},

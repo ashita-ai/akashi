@@ -153,8 +153,8 @@ func TestCheckNoRecencyCitation(t *testing.T) {
 
 type restrictedIndexStore struct{ hydrateStore }
 
-func (m *restrictedIndexStore) GetConflictSignalsBatchScoped(_ context.Context, _ []uuid.UUID, _ uuid.UUID, _ map[string]bool) (map[uuid.UUID]storage.ConflictSignals, error) {
-	return map[uuid.UUID]storage.ConflictSignals{}, nil
+func (m *restrictedIndexStore) GetConflictSignalsBatchScoped(_ context.Context, ids []uuid.UUID, _ uuid.UUID, _ map[string]bool) (map[uuid.UUID]storage.ConflictSignals, error) {
+	return map[uuid.UUID]storage.ConflictSignals{ids[0]: {BlockCitation: true}}, nil
 }
 
 func TestScopedSearchStaleOwnerAndHiddenSignals(t *testing.T) {
@@ -162,7 +162,7 @@ func TestScopedSearchStaleOwnerAndHiddenSignals(t *testing.T) {
 	index := &mockSearcherForHydrate{results: []search.Result{{DecisionID: hidden, Score: 1}, {DecisionID: owner, Score: 0.9}}}
 	db := &restrictedIndexStore{hydrateStore{decisions: map[uuid.UUID]model.Decision{
 		owner: {ID: owner, AgentID: "owner", ValidFrom: time.Now()}, hidden: {ID: hidden, AgentID: "peer", ValidFrom: time.Now()},
-	}, signals: map[uuid.UUID]model.OutcomeSignals{owner: {AgreementCount: 4, ConflictCount: 1, ConflictFate: model.ConflictFate{Won: 1}}}}}
+	}, signals: map[uuid.UUID]model.OutcomeSignals{owner: {PrecedentCitationCount: 3, AgreementCount: 4, ConflictCount: 1, ConflictFate: model.ConflictFate{Won: 1}}}}}
 	svc := New(db, &mockEmbedder{dims: 3}, index, testLogger(), nil)
 	got, err := svc.SearchScoped(t.Context(), uuid.Nil, "session", true, model.QueryFilters{}, 1, map[string]bool{"owner": true})
 	require.NoError(t, err)
@@ -171,6 +171,8 @@ func TestScopedSearchStaleOwnerAndHiddenSignals(t *testing.T) {
 	assert.Zero(t, got[0].Decision.ConflictCount)
 	assert.Zero(t, got[0].Decision.AgreementCount)
 	assert.Zero(t, got[0].Decision.ConflictFate)
+	assert.True(t, got[0].Decision.ConflictCitationBlocked)
+	assert.NotContains(t, compact.SearchResult(got[0]), "context_note")
 }
 
 func TestTaskMatchesDiscountSharedTemplate(t *testing.T) {

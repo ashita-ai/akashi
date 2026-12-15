@@ -122,6 +122,7 @@ type ConflictResolution struct {
 	WinningDecisionID uuid.UUID `json:"winning_decision_id"`
 	WinningAgent      string    `json:"winning_agent"`
 	WinningOutcome    string    `json:"winning_outcome"`
+	WinnerWarning     string    `json:"winner_warning,omitempty"`
 	LosingAgent       string    `json:"losing_agent"`
 	LosingOutcome     string    `json:"losing_outcome"`
 	Explanation       *string   `json:"explanation,omitempty"`
@@ -195,8 +196,8 @@ type CheckResponse struct {
 	// PriorResolutions contains recently resolved conflicts for the requested
 	// decision type. Each entry shows which approach was formally chosen
 	// (winning_outcome / winning_agent) and which was rejected
-	// (losing_outcome / losing_agent). Use winning_decision_id as precedent_ref
-	// in akashi_trace to build on the validated approach.
+	// (losing_outcome / losing_agent). A past winner can be disputed today.
+	// Check winner_warning before relying on the original ruling.
 	PriorResolutions []ConflictResolution `json:"prior_resolutions,omitempty"`
 	// SupersedesSuggestions are latent supersedes_id links the detector
 	// inferred for the returned decisions. Each entry names a probable

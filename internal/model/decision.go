@@ -113,8 +113,9 @@ type Decision struct {
 
 	// Explicit outcome feedback (Spec 29): assessment counts from agents who
 	// observed whether this decision turned out to be correct.
-	// Populated on GET /v1/decisions/{id}; nil in list responses.
 	AssessmentSummary *AssessmentSummary `json:"assessment_summary,omitempty"`
+	// A failed lookup must be distinguishable from no direct feedback.
+	AssessmentUnavailable bool `json:"assessment_unavailable,omitempty"`
 }
 
 // Alternative represents an option considered for a decision. Immutable.
@@ -401,6 +402,12 @@ type AssessmentSummary struct {
 	Correct          int `json:"correct"`
 	Incorrect        int `json:"incorrect"`
 	PartiallyCorrect int `json:"partially_correct"`
+}
+
+// NeedsReview keeps disputed and partial verdicts from endorsing the
+// whole decision. Unassessed decisions carry no feedback either way.
+func (summary *AssessmentSummary) NeedsReview() bool {
+	return summary != nil && summary.Total > 0 && summary.Correct <= summary.Total/2
 }
 
 // OutcomeScore gives half credit for a partially correct decision. No

@@ -76,6 +76,9 @@ func Decision(d model.Decision) map[string]any {
 		m["consensus_weight"] = *cw
 	}
 
+	if d.AssessmentUnavailable {
+		m["assessment_unavailable"] = true
+	}
 	// Assessment summary: explicit correctness feedback from agents.
 	if d.AssessmentSummary != nil && d.AssessmentSummary.Total > 0 {
 		a := d.AssessmentSummary
@@ -112,19 +115,27 @@ func GenerateContextNote(d model.Decision) string {
 		return "A conflict closed without a winner. Verify the applicable rule before using this decision."
 	}
 
+	if d.AssessmentUnavailable {
+		return "Feedback unavailable. Verify the decision before relying on it."
+	}
 	if a := d.AssessmentSummary; a != nil && a.Total > 0 {
 		switch {
 		case a.Incorrect > a.Total/2:
 			return fmt.Sprintf("Assessed incorrect by %d of %d agent(s) — review carefully.", a.Incorrect, a.Total)
 		case a.PartiallyCorrect == a.Total:
 			return "Assessed partially correct. Verify which parts still apply."
-		case feedbackNeedsReview(a):
+		case a.NeedsReview():
 			return "Feedback is mixed. Verify the disputed details before acting."
-		case a.Total >= 2:
+		case a.Total >= 2 && !d.ConflictCitationBlocked:
 			return fmt.Sprintf("Assessed correct by %d of %d agent(s).", a.Correct, a.Total)
 		}
 	}
 
+	// Keep warnings derived from visible evidence, but never describe a
+	// hidden pair or promote a decision whose citation is blocked.
+	if d.ConflictCitationBlocked {
+		return ""
+	}
 	switch {
 	case vel != nil && *vel < 48 && d.PrecedentCitationCount == 0:
 		return fmt.Sprintf("Revised within %.0fh and never cited as precedent — treat with caution.", *vel)
@@ -282,12 +293,6 @@ func GenerateCheckSummary(decisions []model.Decision, conflicts []model.Decision
 	return checkSummary(resp, precedentCandidate(resp))
 }
 
-// A partial verdict does not identify which part of a decision still holds.
-// Keep the result searchable but avoid recommending the whole decision.
-func feedbackNeedsReview(a *model.AssessmentSummary) bool {
-	return a != nil && a.Total > 0 && a.Correct <= a.Total/2
-}
-
 func describeTopMatch(resp model.CheckResponse, candidate *model.Decision) string {
 	// Semantic results are ranked by relevance, not necessarily by time.
 	d := resp.Decisions[0]
@@ -306,6 +311,8 @@ func describeTopMatch(resp model.CheckResponse, candidate *model.Decision) strin
 		return "Check the conflict history again before citing a decision."
 	case needsReview(resp, d):
 		return "The top match is under review. Check both sides before acting."
+	case d.AssessmentUnavailable:
+		return "Feedback on the top match is unavailable. Verify the rule before acting."
 	case d.ConflictCitationBlocked:
 		return "Verify that the top match still applies before relying on it."
 	case resp.BrowseOnly:
@@ -318,7 +325,7 @@ func describeTopMatch(resp model.CheckResponse, candidate *model.Decision) strin
 		return "Partial text match only. Verify that the decision covers this task before relying on it."
 	}
 
-	if a := d.AssessmentSummary; feedbackNeedsReview(a) {
+	if a := d.AssessmentSummary; a.NeedsReview() {
 		switch {
 		case a.Incorrect > a.Total/2:
 			return "The top match was assessed incorrect. Verify the current rule before acting."
@@ -424,6 +431,9 @@ func Resolution(r model.ConflictResolution) map[string]any {
 		"losing_outcome":      Truncate(r.LosingOutcome, MaxCompactReasoning),
 		"resolved_at":         r.ResolvedAt,
 	}
+	if r.WinnerWarning != "" {
+		m["winner_warning"] = r.WinnerWarning
+	}
 	if r.Explanation != nil && *r.Explanation != "" {
 		m["explanation"] = *r.Explanation
 	}
@@ -483,8 +493,10 @@ func CheckResult(resp model.CheckResponse, canSuggestPrecedent bool) map[string]
 		compactConfs[i] = Conflict(c, note)
 	}
 	compactResolutions := make([]map[string]any, len(resp.PriorResolutions))
+	var winnerWarning bool
 	for i, r := range resp.PriorResolutions {
 		compactResolutions[i] = Resolution(r)
+		winnerWarning = winnerWarning || r.WinnerWarning != ""
 	}
 
 	compactSuggestions := make([]map[string]any, len(resp.SupersedesSuggestions))
@@ -536,6 +548,9 @@ func CheckResult(resp model.CheckResponse, canSuggestPrecedent bool) map[string]
 		summary += fmt.Sprintf(" %d prior conflict(s) for this decision type were formally resolved. Check prior_resolutions for scope.", len(resp.PriorResolutions))
 	}
 
+	if winnerWarning {
+		summary += " Check winner_warning before relying on a past ruling."
+	}
 	if len(resp.SupersedesSuggestions) > 0 {
 		summary += fmt.Sprintf(" %d supersedes_id suggestion(s) pending review. Both decisions remain active. Confirm only if the proposed replacement covers the entire earlier decision.", len(resp.SupersedesSuggestions))
 	}
@@ -546,7 +561,7 @@ func CheckResult(resp model.CheckResponse, canSuggestPrecedent bool) map[string]
 	if len(resp.Decisions) > 0 && candidate == nil {
 		top := resp.Decisions[0]
 		verifyMatch = top.ConflictFate.Lost > 0 || (!resp.BrowseOnly && top.Outcome != model.ErasedSentinel &&
-			(top.ConflictFate.ResolvedNoWinner > 0 || feedbackNeedsReview(top.AssessmentSummary)))
+			(top.ConflictFate.ResolvedNoWinner > 0 || top.AssessmentUnavailable || top.AssessmentSummary.NeedsReview()))
 	}
 	result := map[string]any{
 		"supersedes_suggestions": compactSuggestions,
@@ -642,7 +657,7 @@ func precedentCandidate(resp model.CheckResponse) *model.Decision {
 		d.ConflictFate.Lost > 0 || d.ConflictCitationBlocked || needsReview(resp, *d) {
 		return nil
 	}
-	if feedbackNeedsReview(d.AssessmentSummary) {
+	if d.AssessmentUnavailable || d.AssessmentSummary.NeedsReview() {
 		return nil
 	}
 	// Limit generic suggestions for frequently cited decisions. For an
