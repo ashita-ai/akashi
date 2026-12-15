@@ -45,6 +45,19 @@ func (db *DB) QueryDecisions(ctx context.Context, orgID uuid.UUID, req model.Que
 		orderDir = "ASC"
 	}
 
+	order := orderBy + " " + orderDir
+	columns := decisionCols + ", COUNT(*) OVER()"
+	from := "decisions"
+	withBinding := req.DeclaredBindingKey != ""
+	if withBinding {
+		columns += DeclaredBindingColumns
+		from += DeclaredBindingJoin
+		args = append(args, req.DeclaredBindingKey, model.ErasedSentinel)
+		where += fmt.Sprintf(` AND b.parameter_key = $%d AND outcome <> $%d
+			AND NOT EXISTS (SELECT 1 FROM decision_erasures e
+				WHERE e.org_id = decisions.org_id AND e.decision_id = decisions.id)`, len(args)-1, len(args))
+		order += ", id"
+	}
 	limit, offset := clampPagination(req.Limit, req.Offset, 50, 1000)
 
 	// Use COUNT(*) OVER() window function to get the total count alongside data
@@ -53,8 +66,8 @@ func (db *DB) QueryDecisions(ctx context.Context, orgID uuid.UUID, req model.Que
 	offsetIdx := len(args) + 2
 	selectArgs := append(append([]any(nil), args...), limit, offset)
 	selectQuery := fmt.Sprintf(
-		`SELECT %s, COUNT(*) OVER() FROM decisions%s ORDER BY %s %s LIMIT $%d OFFSET $%d`,
-		decisionCols, where, orderBy, orderDir, limitIdx, offsetIdx,
+		`SELECT %s FROM %s%s ORDER BY %s LIMIT $%d OFFSET $%d`,
+		columns, from, where, order, limitIdx, offsetIdx,
 	)
 
 	rows, err := db.pool.Query(ctx, selectQuery, selectArgs...)
@@ -62,7 +75,7 @@ func (db *DB) QueryDecisions(ctx context.Context, orgID uuid.UUID, req model.Que
 		return nil, 0, fmt.Errorf("storage: query decisions: %w", err)
 	}
 
-	decisions, total, err := scanDecisionsWithTotal(rows)
+	decisions, total, err := scanDecisionsWithTotal(rows, withBinding)
 	rows.Close()
 	if err != nil {
 		return nil, 0, err
@@ -71,7 +84,7 @@ func (db *DB) QueryDecisions(ctx context.Context, orgID uuid.UUID, req model.Que
 	// COUNT(*) OVER() yields zero rows (so total == 0) when offset >= total.
 	// Run a lightweight fallback COUNT(*) only for empty non-zero-offset pages.
 	if len(decisions) == 0 && offset > 0 {
-		countQuery := "SELECT COUNT(*) FROM decisions" + where
+		countQuery := "SELECT COUNT(*) FROM " + from + where
 		if err := db.pool.QueryRow(ctx, countQuery, args...).Scan(&total); err != nil {
 			return nil, 0, fmt.Errorf("storage: count decisions fallback: %w", err)
 		}
@@ -335,7 +348,7 @@ func (db *DB) GetDecisionsByAgent(ctx context.Context, orgID uuid.UUID, agentID 
 		return nil, 0, fmt.Errorf("storage: get agent decisions: %w", err)
 	}
 
-	decisions, total, err := scanDecisionsWithTotal(rows)
+	decisions, total, err := scanDecisionsWithTotal(rows, false)
 	rows.Close()
 	if err != nil {
 		return nil, 0, err
@@ -744,15 +757,15 @@ func scanDecisions(rows pgx.Rows) ([]model.Decision, error) {
 	return decisions, rows.Err()
 }
 
-// scanDecisionsWithTotal scans rows that include a trailing COUNT(*) OVER()
-// column, returning the decisions and the total count in a single pass.
+// scanDecisionsWithTotal reads the decision columns followed by the total
+// and, for exact binding checks only, a single declared binding.
 // This avoids a separate COUNT query (double table scan) on paginated endpoints.
-func scanDecisionsWithTotal(rows pgx.Rows) ([]model.Decision, int, error) {
+func scanDecisionsWithTotal(rows pgx.Rows, withBinding bool) ([]model.Decision, int, error) {
 	decisions := make([]model.Decision, 0)
 	var total int
 	for rows.Next() {
 		var d model.Decision
-		if err := rows.Scan(
+		dest := []any{
 			&d.ID, &d.RunID, &d.AgentID, &d.OrgID, &d.DecisionType, &d.Outcome, &d.Confidence,
 			&d.Reasoning, &d.Metadata, &d.CompletenessScore, &d.OutcomeScore, &d.PrecedentRef,
 			&d.PrecedentReason, &d.SupersedesID, &d.ContentHash,
@@ -760,7 +773,11 @@ func scanDecisionsWithTotal(rows pgx.Rows) ([]model.Decision, int, error) {
 			&d.SessionID, &d.AgentContext, &d.APIKeyID,
 			&d.Tool, &d.Model, &d.Project,
 			&total,
-		); err != nil {
+		}
+		if withBinding {
+			dest = AppendDeclaredBindingDest(dest, &d)
+		}
+		if err := rows.Scan(dest...); err != nil {
 			return nil, 0, fmt.Errorf("storage: scan decision with total: %w", err)
 		}
 		decisions = append(decisions, d)

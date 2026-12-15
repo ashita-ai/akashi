@@ -569,6 +569,18 @@ func (l *LiteDB) QueryDecisions(ctx context.Context, orgID uuid.UUID, req model.
 		orderDir = "ASC"
 	}
 
+	order := orderCol + " " + orderDir
+	columns := decisionCols + ", COUNT(*) OVER()"
+	from := "decisions"
+	withBinding := req.DeclaredBindingKey != ""
+	if withBinding {
+		columns += storage.DeclaredBindingColumns
+		from += storage.DeclaredBindingJoin
+		where += " AND b.parameter_key = ? AND outcome <> ?"
+		whereArgs = append(whereArgs, req.DeclaredBindingKey, model.ErasedSentinel)
+		order += ", id"
+	}
+
 	limit := req.Limit
 	if limit <= 0 {
 		limit = 20
@@ -580,8 +592,8 @@ func (l *LiteDB) QueryDecisions(ctx context.Context, orgID uuid.UUID, req model.
 
 	// Use COUNT(*) OVER() window function to get the total count alongside data
 	// rows in a single query, eliminating a separate COUNT(*) table scan.
-	q := fmt.Sprintf("SELECT %s, COUNT(*) OVER() FROM decisions %s ORDER BY %s %s LIMIT ? OFFSET ?", //nolint:gosec // G201: interpolated values are sanitized constants
-		decisionCols, where, orderCol, orderDir)
+	q := fmt.Sprintf("SELECT %s FROM %s %s ORDER BY %s LIMIT ? OFFSET ?", //nolint:gosec // G201: interpolated values are sanitized constants
+		columns, from, where, order)
 	args := append(append([]any(nil), whereArgs...), limit, offset)
 
 	rows, err := l.db.QueryContext(ctx, q, args...)
@@ -589,7 +601,7 @@ func (l *LiteDB) QueryDecisions(ctx context.Context, orgID uuid.UUID, req model.
 		return nil, 0, fmt.Errorf("sqlite: query decisions: %w", err)
 	}
 
-	decisions, total, err := scanDecisionRowsWithTotal(rows)
+	decisions, total, err := scanDecisionRowsWithTotal(rows, withBinding)
 	_ = rows.Close()
 	if err != nil {
 		return nil, 0, err
@@ -598,7 +610,7 @@ func (l *LiteDB) QueryDecisions(ctx context.Context, orgID uuid.UUID, req model.
 	// COUNT(*) OVER() returns no rows (so total == 0) when offset >= total.
 	// Run a lightweight fallback COUNT(*) only for empty non-zero-offset pages.
 	if len(decisions) == 0 && offset > 0 {
-		countQ := "SELECT COUNT(*) FROM decisions " + where
+		countQ := "SELECT COUNT(*) FROM " + from + " " + where
 		if err := l.db.QueryRowContext(ctx, countQ, whereArgs...).Scan(&total); err != nil {
 			return nil, 0, fmt.Errorf("sqlite: count decisions fallback: %w", err)
 		}
@@ -1116,13 +1128,13 @@ func scanDecisionRows(rows *sql.Rows) ([]model.Decision, error) {
 	return decisions, nil
 }
 
-// scanDecisionRowsWithTotal scans rows that include a trailing COUNT(*) OVER()
-// column, returning the decisions and the total count in a single pass.
-func scanDecisionRowsWithTotal(rows *sql.Rows) ([]model.Decision, int, error) {
+// scanDecisionRowsWithTotal reads the decision columns followed by the total
+// and, for exact binding checks only, a single declared binding.
+func scanDecisionRowsWithTotal(rows *sql.Rows, withBinding bool) ([]model.Decision, int, error) {
 	decisions := make([]model.Decision, 0)
 	var total int
 	for rows.Next() {
-		d, t, err := scanOneDecisionWithTotal(rows)
+		d, t, err := scanOneDecisionWithTotal(rows, withBinding)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -1197,9 +1209,8 @@ func scanOneDecision(row rowScanner) (model.Decision, error) {
 	return d, nil
 }
 
-// scanOneDecisionWithTotal scans the 25-column decisionCols plus a trailing
-// COUNT(*) OVER() total from a row.
-func scanOneDecisionWithTotal(row rowScanner) (model.Decision, int, error) {
+// scanOneDecisionWithTotal reads a decision, count, and optional binding.
+func scanOneDecisionWithTotal(row rowScanner, withBinding bool) (model.Decision, int, error) {
 	var (
 		d            model.Decision
 		total        int
@@ -1220,13 +1231,16 @@ func scanOneDecisionWithTotal(row rowScanner) (model.Decision, int, error) {
 		modelStr     sql.NullString
 		project      sql.NullString
 	)
-	err := row.Scan(&idStr, &runIDStr, &d.AgentID, &orgIDStr, &d.DecisionType,
+	dest := []any{&idStr, &runIDStr, &d.AgentID, &orgIDStr, &d.DecisionType,
 		&d.Outcome, &d.Confidence, &d.Reasoning, &metaJSON, &d.CompletenessScore,
 		&d.OutcomeScore, &precedent, &d.PrecedentReason, &supersedes, &d.ContentHash,
 		&validFromStr, &validToStr, &txTimeStr, &createdStr,
 		&sessionStr, &ctxJSON, &apiKeyStr, &tool, &modelStr, &project,
-		&total)
-	if err != nil {
+		&total}
+	if withBinding {
+		dest = storage.AppendDeclaredBindingDest(dest, &d)
+	}
+	if err := row.Scan(dest...); err != nil {
 		return model.Decision{}, 0, fmt.Errorf("sqlite: scan decision with total: %w", err)
 	}
 

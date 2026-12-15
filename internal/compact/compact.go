@@ -519,7 +519,14 @@ func CheckResult(resp model.CheckResponse, canSuggestPrecedent bool) map[string]
 	}
 
 	candidate := precedentCandidate(resp)
+	bindingWarning := compactCheckedBindings(resp, compactDecs, candidate)
+	if bindingWarning != "" {
+		candidate = nil
+	}
 	summary := checkSummary(resp, candidate)
+	if bindingWarning != "" {
+		summary += " " + bindingWarning
+	}
 	if resp.ConflictsUnavailable {
 		summary += " ⚠ Conflict data unavailable due to a transient error — treat conflict list as incomplete."
 	}
@@ -541,7 +548,7 @@ func CheckResult(resp model.CheckResponse, canSuggestPrecedent bool) map[string]
 		"supersedes_suggestions": compactSuggestions,
 		"has_precedent":          resp.HasPrecedent,
 		"summary":                summary,
-		"action_needed":          ActionNeeded(resp.Conflicts) || resp.ConflictsUnavailable || verifyWinner,
+		"action_needed":          ActionNeeded(resp.Conflicts) || resp.ConflictsUnavailable || verifyWinner || bindingWarning != "",
 		"relevant_count":         len(resp.Decisions),
 		"decisions":              compactDecs,
 		"conflicts":              compactConfs,
@@ -560,6 +567,45 @@ func CheckResult(resp model.CheckResponse, canSuggestPrecedent bool) map[string]
 	}
 
 	return result
+}
+
+// compactCheckedBindings shows just the requested setting. Detection can
+// lag behind writes, so an empty conflict list alone cannot settle a choice
+// between different declarations. Require a direct, visible resolution.
+func compactCheckedBindings(resp model.CheckResponse, rows []map[string]any, candidate *model.Decision) string {
+	if resp.DeclaredBindingKey == "" {
+		return ""
+	}
+	var value string
+	var disagreement, incomplete bool
+	for i, d := range resp.Decisions {
+		if len(d.Bindings) != 1 || d.Bindings[0].ParameterKey != resp.DeclaredBindingKey ||
+			d.Bindings[0].Provenance != model.BindingProvenanceDeclared || d.Outcome == model.ErasedSentinel {
+			incomplete = true
+			continue
+		}
+		b := d.Bindings[0]
+		rows[i]["bindings"] = []map[string]string{{
+			"parameter": b.Parameter, "value": b.Value, "provenance": b.Provenance,
+		}}
+		if candidate != nil && d.ConflictFate.Lost == 1 && d.ConflictFate.OverriddenBy == candidate.ID {
+			continue
+		}
+		key := b.ComparisonValueKey()
+		if value != "" && key != value {
+			disagreement = true
+		}
+		value = key
+	}
+	switch {
+	case resp.BindingMatchesIncomplete:
+		return "More declarations match this setting. Increase the limit before choosing a value."
+	case incomplete:
+		return "Some declarations are unavailable. Verify the setting before use."
+	case disagreement:
+		return "Declared values differ. Verify which applies before acting."
+	}
+	return ""
 }
 
 // precedentCandidate follows at most one recorded resolution. Never substitute

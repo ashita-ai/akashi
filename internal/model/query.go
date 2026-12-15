@@ -30,6 +30,9 @@ type TimeRange struct {
 
 // QueryRequest is the request body for POST /v1/query.
 type QueryRequest struct {
+	// DeclaredBindingKey selects an exact canonical key for internal precedent checks.
+	DeclaredBindingKey string `json:"-"`
+
 	Filters  QueryFilters `json:"filters"`
 	Include  []string     `json:"include,omitempty"`
 	OrderBy  string       `json:"order_by,omitempty"`
@@ -158,6 +161,11 @@ type SupersedesSuggestion struct {
 
 // CheckResponse is the response for POST /v1/check.
 type CheckResponse struct {
+	// DeclaredBindingKey identifies an exact, project-scoped lookup.
+	// The compact reply includes only this setting and withholds citation
+	// advice if the limit left other declarations unseen.
+	DeclaredBindingKey       string `json:"-"`
+	BindingMatchesIncomplete bool   `json:"-"`
 	// BrowseOnly marks a recency-ordered page without a topic to match.
 	BrowseOnly bool `json:"-"`
 	// PartialMatch identifies topical context that needs verification before reuse.

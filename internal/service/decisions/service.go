@@ -983,12 +983,14 @@ func (s *Service) Check(ctx context.Context, orgID uuid.UUID, input CheckInput) 
 
 	// Run the three independent lookups concurrently.
 	var (
-		decisions   []model.Decision
-		searchErr   error
-		partial     bool
-		conflicts   []model.DecisionConflict
-		conflictErr error
-		resolutions []model.ConflictResolution
+		decisions         []model.Decision
+		searchErr         error
+		partial           bool
+		bindingKey        string
+		bindingIncomplete bool
+		conflicts         []model.DecisionConflict
+		conflictErr       error
+		resolutions       []model.ConflictResolution
 	)
 	var wg sync.WaitGroup
 
@@ -997,6 +999,22 @@ func (s *Service) Check(ctx context.Context, orgID uuid.UUID, input CheckInput) 
 	go func() {
 		defer wg.Done()
 		if input.Query != "" {
+			// A declared setting need not appear in the prose. Keep the same
+			// scope as search, including grants, before counting or limiting.
+			if key := model.BindingSearchKey(input.Query); input.Project != "" && key != "" {
+				rows, total, err := s.db.QueryDecisions(ctx, orgID, model.QueryRequest{
+					Filters: filters, DeclaredBindingKey: key, Limit: input.Limit,
+					OrderBy: "valid_from", OrderDir: "desc",
+				})
+				if err != nil {
+					searchErr = fmt.Errorf("check: declared binding: %w", err)
+					return
+				}
+				if len(rows) > 0 {
+					decisions, bindingKey, bindingIncomplete = rows, key, total > len(rows)
+					return
+				}
+			}
 			decisions, partial, searchErr = s.checkQueryMatches(ctx, orgID, input.Query, filters, input.Limit, input.Granted)
 		} else {
 			queried, _, err := s.db.QueryDecisions(ctx, orgID, model.QueryRequest{
@@ -1093,6 +1111,8 @@ func (s *Service) Check(ctx context.Context, orgID uuid.UUID, input CheckInput) 
 	resp := model.CheckResponse{
 		HasPrecedent:                len(decisions) > 0,
 		PartialMatch:                partial,
+		DeclaredBindingKey:          bindingKey,
+		BindingMatchesIncomplete:    bindingIncomplete,
 		BrowseOnly:                  strings.TrimSpace(input.Query) == "",
 		Decisions:                   decisions,
 		Conflicts:                   conflicts,

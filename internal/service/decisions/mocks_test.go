@@ -1789,6 +1789,31 @@ func TestCheck_QueryError(t *testing.T) {
 	assert.Contains(t, err.Error(), "check: query")
 }
 
+func TestCheck_DeclaredSettingLookup(t *testing.T) {
+	t.Parallel()
+	ms := &checkStore{queryDecisionsErr: fmt.Errorf("binding lookup failed"),
+		searchResults: []model.SearchResult{{Decision: model.Decision{Outcome: "Test cache.ttl parsing."}, FullTextMatch: true}},
+	}
+	svc := New(ms, fakeEmbedder{dims: 3}, nil, testLogger(), nil)
+	input := CheckInput{Project: "inventory", Query: "cache.ttl"}
+	_, err := svc.Check(t.Context(), uuid.Nil, input)
+	require.ErrorContains(t, err, "binding lookup failed")
+	assert.Empty(t, ms.textLookups, "do not substitute a prose mention for a failed lookup")
+
+	input.Project = ""
+	r, err := svc.Check(t.Context(), uuid.Nil, input)
+	require.NoError(t, err)
+	assert.Empty(t, r.DeclaredBindingKey)
+	require.Len(t, r.Decisions, 1)
+
+	ms.queryDecisionsErr = nil
+	input.Project = "inventory"
+	r, err = svc.Check(t.Context(), uuid.Nil, input)
+	require.NoError(t, err)
+	assert.Empty(t, r.DeclaredBindingKey)
+	require.Len(t, r.Decisions, 1, "preserve prose search when no declaration exists")
+}
+
 func TestCheck_ConflictListError(t *testing.T) {
 	t.Parallel()
 	ms := &checkStore{
