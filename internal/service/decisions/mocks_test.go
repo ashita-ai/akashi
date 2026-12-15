@@ -2015,7 +2015,7 @@ func (m *hydrateStore) GetDecisionsByIDs(_ context.Context, _ uuid.UUID, _ []uui
 	return m.decisions, m.decisionsErr
 }
 
-func (m *hydrateStore) GetDecisionOutcomeSignalsBatch(_ context.Context, _ []uuid.UUID, _ uuid.UUID) (map[uuid.UUID]model.OutcomeSignals, error) {
+func (m *hydrateStore) GetDecisionOutcomeSignalsBatch(_ context.Context, _ []uuid.UUID, _ uuid.UUID, _ map[string]bool) (map[uuid.UUID]model.OutcomeSignals, error) {
 	return m.signals, m.signalsErr
 }
 
@@ -2780,8 +2780,12 @@ func TestCheck_RetryFullTextAfterWeakVectors(t *testing.T) {
 		DecisionType: &input.DecisionType, AgentIDs: []string{input.AgentID}, Project: &input.Project,
 	}, input.Limit}
 	// Even a perfect vector match falls below 0.3 after the recency adjustment.
-	old := model.Decision{ID: uuid.New(), ValidFrom: time.Now().Add(-100 * 24 * time.Hour)}
-	recent := model.Decision{ID: uuid.New(), ValidFrom: time.Now()}
+	old := model.Decision{
+		ID: uuid.New(), ValidFrom: time.Now().Add(-100 * 24 * time.Hour),
+		AgentID: input.AgentID, Project: &input.Project, DecisionType: input.DecisionType,
+	}
+	recent := old
+	recent.ID, recent.ValidFrom = uuid.New(), time.Now()
 	weak := []search.Result{{DecisionID: old.ID, Score: 1}}
 	exact := model.SearchResult{Decision: old, FullTextMatch: true, SimilarityScore: 0.01}
 	loose := model.SearchResult{Decision: recent, SimilarityScore: 0.9}

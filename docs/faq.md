@@ -150,11 +150,23 @@ proposal sets `action_needed`, flags the override and leaves the hint out. Check
 `winning_decision_id` and `resolution_note`. Verify that the pair covers
 your decision before citing it.
 
+Closing a conflict without choosing a winner gives neither side approval.
+A check for either proposal asks for verification. Dismissing a false alarm
+leaves both decisions eligible. For a setting with two different declared
+values, a dismissal alone still cannot say which value to use.
+
+Akashi limits ordinary citation suggestions after five visible, active
+citations. An exact setting lookup can still recommend a reviewed winner
+when the losing declaration is also visible and all values are accounted
+for. New disputes, corrections and incomplete results still block that hint.
+
 For a decision with direct feedback, Akashi suggests a citation only when
 a majority of assessors marked it correct. A partial verdict may concern
 the exact detail you need. If the top match has only partial, negative or
 evenly split feedback, verify the relevant detail before acting. With no
 direct feedback, the usual checks for conflicts and replacements still apply.
+Both text and structured `akashi_query` history show the latest assessment
+per reviewer. The count excludes automatic feedback from citations.
 
 A typed search includes only prior resolutions involving a matched decision.
 If a specific search comes up empty, try fewer terms in the same project.

@@ -249,8 +249,9 @@ func (db *DB) assessmentSummaryBatch(ctx context.Context, orgID uuid.UUID, decis
 func (db *DB) GetPrecedentCitationCount(ctx context.Context, orgID uuid.UUID, decisionID uuid.UUID) (int, error) {
 	var count int
 	err := db.pool.QueryRow(ctx,
-		`SELECT COUNT(*) FROM decisions
-		 WHERE precedent_ref = $1 AND org_id = $2 AND valid_to IS NULL`,
+		`SELECT COUNT(*) FROM decisions d
+		 WHERE precedent_ref = $1 AND org_id = $2 AND valid_to IS NULL
+		   AND NOT EXISTS (SELECT 1 FROM decision_erasures e WHERE e.org_id = d.org_id AND e.decision_id = d.id)`,
 		decisionID, orgID,
 	).Scan(&count)
 	if err != nil {

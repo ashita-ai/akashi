@@ -202,3 +202,79 @@ func TestTaskMatchesRetainSharedTopic(t *testing.T) {
 	terms := taskTerms("How should we configure customer session audit when planning a failover?")
 	assert.Equal(t, []model.Decision{candidates[0].Decision}, taskMatches(candidates, terms, 2))
 }
+
+type staleProjectStore struct {
+	hydrateStore
+	fallback  []textLookup
+	signalIDs []uuid.UUID
+}
+
+func (m *staleProjectStore) SearchDecisionsByText(_ context.Context, org uuid.UUID, q string, f model.QueryFilters, limit int) ([]model.SearchResult, error) {
+	m.fallback = append(m.fallback, textLookup{org, q, f, limit})
+	return nil, nil
+}
+
+func (m *staleProjectStore) GetDecisionOutcomeSignalsBatch(_ context.Context, ids []uuid.UUID, _ uuid.UUID, _ map[string]bool) (map[uuid.UUID]model.OutcomeSignals, error) {
+	m.signalIDs = ids
+	return nil, nil
+}
+
+func TestSearchMovedProject(t *testing.T) {
+	billing, shipping := "billing", "shipping"
+	moved, keep := uuid.New(), uuid.New()
+	org := uuid.New()
+	for _, allStale := range []bool{false, true} {
+		index := &mockSearcherForHydrate{results: []search.Result{{DecisionID: moved, Score: 1}}}
+		db := &staleProjectStore{hydrateStore: hydrateStore{decisions: map[uuid.UUID]model.Decision{
+			moved: {ID: moved, OrgID: org, AgentID: "owner", Project: &shipping, ValidFrom: time.Now()},
+		}}}
+		if !allStale {
+			index.results = append(index.results, search.Result{DecisionID: keep, Score: 0.8})
+			db.decisions[keep] = model.Decision{ID: keep, OrgID: org, AgentID: "owner", Project: &billing, ValidFrom: time.Now()}
+		}
+		svc := New(db, &mockEmbedder{dims: 3}, index, testLogger(), nil)
+		f := model.QueryFilters{Project: &billing}
+		got, err := svc.Search(t.Context(), org, "retention", true, f, 1)
+		require.NoError(t, err)
+		if allStale {
+			assert.Empty(t, got)
+			assert.Empty(t, db.signalIDs)
+			assert.Equal(t, []textLookup{{org, "retention", f, 1}}, db.fallback)
+			continue
+		}
+		require.Len(t, got, 1)
+		assert.Equal(t, keep, got[0].Decision.ID)
+		assert.Equal(t, []uuid.UUID{keep}, db.signalIDs)
+		assert.Empty(t, db.fallback)
+	}
+}
+
+func TestCurrentRowSearchFilters(t *testing.T) {
+	now := time.Now()
+	tool, engine, project := "editor", "tiny", "billing"
+	session := uuid.New()
+	row := model.Decision{AgentID: "author", DecisionType: "policy", Confidence: 0.75, RunID: uuid.New(), Outcome: "Keep for 30 days.", Tool: &tool, Model: &engine, Project: &project, SessionID: &session, ValidFrom: now}
+	f := model.QueryFilters{
+		AgentIDs: []string{row.AgentID}, DecisionType: &row.DecisionType, ConfidenceMin: &row.Confidence, RunID: &row.RunID,
+		Outcome: &row.Outcome, Tool: &tool, Model: &engine, Project: &project, SessionID: &session, TimeRange: &model.TimeRange{From: &now, To: &now},
+	}
+	assert.True(t, matchesSearchFilters(row, f), "both time boundaries and the minimum are inclusive")
+	assert.True(t, matchesSearchFilters(model.Decision{}, model.QueryFilters{}))
+	for field, change := range map[string]func(*model.Decision){
+		"author":     func(d *model.Decision) { d.AgentID = "outside" },
+		"kind":       func(d *model.Decision) { d.DecisionType = "other" },
+		"confidence": func(d *model.Decision) { d.Confidence = 0.74 },
+		"run":        func(d *model.Decision) { d.RunID = uuid.New() },
+		"outcome":    func(d *model.Decision) { d.Outcome += " extra" },
+		"tool":       func(d *model.Decision) { d.Tool = nil },
+		"model":      func(d *model.Decision) { d.Model = nil },
+		"project":    func(d *model.Decision) { d.Project = nil },
+		"session":    func(d *model.Decision) { d.SessionID = nil },
+		"before":     func(d *model.Decision) { d.ValidFrom = now.Add(-time.Microsecond) },
+		"after":      func(d *model.Decision) { d.ValidFrom = now.Add(time.Microsecond) },
+	} {
+		d := row
+		change(&d)
+		assert.False(t, matchesSearchFilters(d, f), field)
+	}
+}

@@ -4024,7 +4024,7 @@ func TestGetConflictCountsBatch(t *testing.T) {
 	topicSim := 0.90
 	outcomeDiv := 0.80
 	sig := topicSim * outcomeDiv
-	_, err = testDB.InsertScoredConflict(ctx, model.DecisionConflict{
+	conflictID, err := testDB.InsertScoredConflict(ctx, model.DecisionConflict{
 		ConflictKind: model.ConflictKindCrossAgent, DecisionAID: dA.ID, DecisionBID: dB.ID,
 		OrgID: uuid.Nil, AgentA: agentA, AgentB: agentB,
 		DecisionTypeA: "ccb_test", DecisionTypeB: "ccb_test",
@@ -4055,6 +4055,21 @@ func TestGetConflictCountsBatch(t *testing.T) {
 	scoped, err = testDB.GetConflictSignalsBatchScoped(ctx, []uuid.UUID{dA.ID}, uuid.New(), grants)
 	require.NoError(t, err)
 	assert.Empty(t, scoped)
+
+	// Closing the hidden pair without a winner gives neither side a
+	// recommendation. Its status must still remain hidden.
+	_, err = testDB.UpdateConflictStatusWithAudit(ctx, conflictID, uuid.Nil, "resolved", "reviewer", nil, nil, nil, storage.MutationAuditEntry{})
+	require.NoError(t, err)
+	delete(grants, agentB)
+	scoped, err = testDB.GetConflictSignalsBatchScoped(ctx, []uuid.UUID{dA.ID}, uuid.Nil, grants)
+	require.NoError(t, err)
+	assert.Zero(t, scoped[dA.ID].Fate)
+	assert.True(t, scoped[dA.ID].BlockCitation)
+	grants[agentB] = true
+	scoped, err = testDB.GetConflictSignalsBatchScoped(ctx, []uuid.UUID{dA.ID}, uuid.Nil, grants)
+	require.NoError(t, err)
+	assert.Equal(t, 1, scoped[dA.ID].Fate.ResolvedNoWinner)
+	assert.False(t, scoped[dA.ID].BlockCitation)
 
 	// Empty batch.
 	emptyCounts, err := testDB.GetConflictCountsBatch(ctx, []uuid.UUID{}, uuid.Nil)
@@ -4778,7 +4793,7 @@ func TestGetDecisionOutcomeSignalsBatch(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	signals, err := testDB.GetDecisionOutcomeSignalsBatch(ctx, []uuid.UUID{d.ID}, uuid.Nil)
+	signals, err := testDB.GetDecisionOutcomeSignalsBatch(ctx, []uuid.UUID{d.ID}, uuid.Nil, nil)
 	require.NoError(t, err)
 	// The decision exists but may not have signals — just verify no error.
 	_ = signals
@@ -7013,7 +7028,7 @@ func TestFindSimilar_DefaultLimit(t *testing.T) {
 func TestGetDecisionOutcomeSignalsBatch_EmptySlice(t *testing.T) {
 	ctx := context.Background()
 
-	result, err := testDB.GetDecisionOutcomeSignalsBatch(ctx, []uuid.UUID{}, uuid.Nil)
+	result, err := testDB.GetDecisionOutcomeSignalsBatch(ctx, []uuid.UUID{}, uuid.Nil, nil)
 	require.NoError(t, err)
 	assert.Empty(t, result)
 }
@@ -7040,7 +7055,7 @@ func TestGetDecisionOutcomeSignalsBatch_WithSupersession(t *testing.T) {
 	}, nil)
 	require.NoError(t, err)
 
-	signals, err := testDB.GetDecisionOutcomeSignalsBatch(ctx, []uuid.UUID{original.ID}, uuid.Nil)
+	signals, err := testDB.GetDecisionOutcomeSignalsBatch(ctx, []uuid.UUID{original.ID}, uuid.Nil, nil)
 	require.NoError(t, err)
 	require.Contains(t, signals, original.ID)
 	assert.NotNil(t, signals[original.ID].SupersessionVelocityHours,
@@ -7062,8 +7077,9 @@ func TestGetDecisionOutcomeSignalsBatch_WithPrecedentCitations(t *testing.T) {
 	})
 	require.NoError(t, err)
 
+	var citing uuid.UUID
 	for i := range 2 {
-		_, err := testDB.CreateDecision(ctx, model.Decision{
+		row, err := testDB.CreateDecision(ctx, model.Decision{
 			RunID: run.ID, AgentID: agentID,
 			DecisionType: "cite_test",
 			Outcome:      fmt.Sprintf("cites_precedent_%d", i),
@@ -7072,13 +7088,30 @@ func TestGetDecisionOutcomeSignalsBatch_WithPrecedentCitations(t *testing.T) {
 			Metadata:     map[string]any{},
 		})
 		require.NoError(t, err)
+		citing = row.ID
 	}
 
-	signals, err := testDB.GetDecisionOutcomeSignalsBatch(ctx, []uuid.UUID{precedent.ID}, uuid.Nil)
+	signals, err := testDB.GetDecisionOutcomeSignalsBatch(ctx, []uuid.UUID{precedent.ID}, uuid.Nil, nil)
 	require.NoError(t, err)
 	require.Contains(t, signals, precedent.ID)
 	assert.Equal(t, 2, signals[precedent.ID].PrecedentCitationCount,
 		"should count 2 citations of the precedent")
+
+	for _, granted := range []map[string]bool{{}, {agentID: false}, {"another": true}} {
+		hidden, err := testDB.GetDecisionOutcomeSignalsBatch(ctx, []uuid.UUID{precedent.ID}, uuid.Nil, granted)
+		require.NoError(t, err)
+		assert.Zero(t, hidden[precedent.ID].PrecedentCitationCount)
+	}
+	_, err = testDB.EraseDecision(ctx, uuid.Nil, citing, "test cleanup", agentID, nil)
+	require.NoError(t, err)
+	for _, granted := range []map[string]bool{nil, {agentID: true}} {
+		visible, err := testDB.GetDecisionOutcomeSignalsBatch(ctx, []uuid.UUID{precedent.ID}, uuid.Nil, granted)
+		require.NoError(t, err)
+		assert.Equal(t, 1, visible[precedent.ID].PrecedentCitationCount)
+	}
+	n, err := testDB.GetPrecedentCitationCount(ctx, uuid.Nil, precedent.ID)
+	require.NoError(t, err)
+	assert.Equal(t, 1, n)
 }
 
 func TestGetDecisionOutcomeSignalsBatch_WithConflictFate(t *testing.T) {
@@ -7142,7 +7175,7 @@ func TestGetDecisionOutcomeSignalsBatch_WithConflictFate(t *testing.T) {
 	require.NoError(t, err)
 
 	signals, err := testDB.GetDecisionOutcomeSignalsBatch(ctx,
-		[]uuid.UUID{dA.ID, dB.ID}, uuid.Nil)
+		[]uuid.UUID{dA.ID, dB.ID}, uuid.Nil, nil)
 	require.NoError(t, err)
 
 	assert.Equal(t, 1, signals[dA.ID].ConflictFate.Won, "dA should have 1 conflict win")

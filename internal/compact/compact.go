@@ -108,6 +108,10 @@ func GenerateContextNote(d model.Decision) string {
 		return fmt.Sprintf("Overridden in %d conflict resolution(s).", d.ConflictFate.Lost)
 	}
 
+	if d.ConflictFate.ResolvedNoWinner > 0 {
+		return "A conflict closed without a winner. Verify the applicable rule before using this decision."
+	}
+
 	if a := d.AssessmentSummary; a != nil && a.Total > 0 {
 		switch {
 		case a.Incorrect > a.Total/2:
@@ -294,6 +298,8 @@ func describeTopMatch(resp model.CheckResponse, candidate *model.Decision) strin
 		return fmt.Sprintf("The top match was overridden. The recorded winner was %q.", strings.TrimSuffix(Truncate(candidate.Outcome, 100), "."))
 	case d.ConflictFate.Lost > 0:
 		return "The top match was overridden. Do not apply or cite it. Defer the choice until you verify the winner in the resolved conflict."
+	case d.ConflictFate.ResolvedNoWinner > 0:
+		return "A conflict involving the top match closed without a winner. Verify the rule before acting or citing it."
 	case resp.ScoringWarning != "":
 		return "Verify the top match before applying it."
 	case resp.ConflictsUnavailable:
@@ -539,7 +545,8 @@ func CheckResult(resp model.CheckResponse, canSuggestPrecedent bool) map[string]
 	verifyMatch := false
 	if len(resp.Decisions) > 0 && candidate == nil {
 		top := resp.Decisions[0]
-		verifyMatch = top.ConflictFate.Lost > 0 || (!resp.BrowseOnly && top.Outcome != model.ErasedSentinel && feedbackNeedsReview(top.AssessmentSummary))
+		verifyMatch = top.ConflictFate.Lost > 0 || (!resp.BrowseOnly && top.Outcome != model.ErasedSentinel &&
+			(top.ConflictFate.ResolvedNoWinner > 0 || feedbackNeedsReview(top.AssessmentSummary)))
 	}
 	result := map[string]any{
 		"supersedes_suggestions": compactSuggestions,
@@ -632,17 +639,30 @@ func precedentCandidate(resp model.CheckResponse) *model.Decision {
 		}
 	}
 	if d.ID == uuid.Nil || d.PendingReplacement || d.Outcome == model.ErasedSentinel || d.ValidTo != nil || d.SupersessionVelocityHours != nil ||
-		d.ConflictFate.Lost > 0 || d.ConflictCitationBlocked || needsReview(resp, *d) || d.PrecedentCitationCount >= 5 {
+		d.ConflictFate.Lost > 0 || d.ConflictCitationBlocked || needsReview(resp, *d) {
 		return nil
 	}
 	if feedbackNeedsReview(d.AssessmentSummary) {
+		return nil
+	}
+	// Limit generic suggestions for frequently cited decisions. For an
+	// exact setting, a direct win over another visible declaration still
+	// answers the question. compactCheckedBindings checks every other value.
+	if d.PrecedentCitationCount >= 5 {
+		if resp.DeclaredBindingKey != "" {
+			for _, other := range resp.Decisions {
+				if other.ConflictFate.Lost == 1 && other.ConflictFate.OverriddenBy == d.ID {
+					return d
+				}
+			}
+		}
 		return nil
 	}
 	return d
 }
 
 func needsReview(resp model.CheckResponse, d model.Decision) bool {
-	if d.ConflictCount > 0 {
+	if d.ConflictCount > 0 || d.ConflictFate.ResolvedNoWinner > 0 {
 		return true
 	}
 	for _, c := range resp.Conflicts {

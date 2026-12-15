@@ -212,12 +212,11 @@ func (db *DB) GetDecisionOutcomeSignals(ctx context.Context, id, orgID uuid.UUID
 	}
 
 	// Precedent citation count: how many live decisions cite this one as a precedent.
-	if err := db.pool.QueryRow(ctx, `
-		SELECT COUNT(*) FROM decisions
-		WHERE precedent_ref = $1 AND org_id = $2 AND valid_to IS NULL`,
-		id, orgID).Scan(&signals.PrecedentCitationCount); err != nil {
-		return signals, fmt.Errorf("storage: precedent citation count: %w", err)
+	count, err := db.GetPrecedentCitationCount(ctx, orgID, id)
+	if err != nil {
+		return signals, err
 	}
+	signals.PrecedentCitationCount = count
 
 	// Conflict fate: won/lost/no-winner counts across all resolved conflicts involving this decision.
 	if err := db.pool.QueryRow(ctx, `
@@ -240,10 +239,9 @@ func (db *DB) GetDecisionOutcomeSignals(ctx context.Context, id, orgID uuid.UUID
 	return signals, nil
 }
 
-// GetDecisionOutcomeSignalsBatch returns outcome signals for multiple decisions in three
-// batched queries (no N+1). Returns a map of decision ID → OutcomeSignals.
-// Decisions not found in the result have zero-value OutcomeSignals.
-func (db *DB) GetDecisionOutcomeSignalsBatch(ctx context.Context, ids []uuid.UUID, orgID uuid.UUID) (map[uuid.UUID]model.OutcomeSignals, error) {
+// GetDecisionOutcomeSignalsBatch counts references visible to the caller.
+// With non-nil grants, callers get conflict fate from GetConflictSignalsBatchScoped.
+func (db *DB) GetDecisionOutcomeSignalsBatch(ctx context.Context, ids []uuid.UUID, orgID uuid.UUID, granted map[string]bool) (map[uuid.UUID]model.OutcomeSignals, error) {
 	if len(ids) == 0 {
 		return map[uuid.UUID]model.OutcomeSignals{}, nil
 	}
@@ -258,7 +256,8 @@ func (db *DB) GetDecisionOutcomeSignalsBatch(ctx context.Context, ids []uuid.UUI
 		SELECT d.id, EXTRACT(EPOCH FROM (s.valid_from - d.valid_from)) / 3600
 		FROM decisions d
 		JOIN decisions s ON s.supersedes_id = d.id AND s.org_id = d.org_id
-		WHERE d.id = ANY($1) AND d.org_id = $2`, ids, orgID)
+		WHERE d.id = ANY($1) AND d.org_id = $2
+		  AND ($3::text[] IS NULL OR s.agent_id = ANY($3))`, ids, orgID, grantedAgentIDs(granted))
 	if err != nil {
 		return nil, fmt.Errorf("storage: batch supersession velocity: %w", err)
 	}
@@ -280,9 +279,11 @@ func (db *DB) GetDecisionOutcomeSignalsBatch(ctx context.Context, ids []uuid.UUI
 	// Batched precedent citation counts.
 	citeRows, err := db.pool.Query(ctx, `
 		SELECT precedent_ref, COUNT(*)::int
-		FROM decisions
+		FROM decisions d
 		WHERE precedent_ref = ANY($1) AND org_id = $2 AND valid_to IS NULL
-		GROUP BY precedent_ref`, ids, orgID)
+		  AND ($3::text[] IS NULL OR agent_id = ANY($3))
+		  AND NOT EXISTS (SELECT 1 FROM decision_erasures e WHERE e.org_id = d.org_id AND e.decision_id = d.id)
+		GROUP BY precedent_ref`, ids, orgID, grantedAgentIDs(granted))
 	if err != nil {
 		return nil, fmt.Errorf("storage: batch precedent citations: %w", err)
 	}
@@ -299,6 +300,10 @@ func (db *DB) GetDecisionOutcomeSignalsBatch(ctx context.Context, ids []uuid.UUI
 	}
 	if err := citeRows.Err(); err != nil {
 		return nil, fmt.Errorf("storage: batch precedent citations rows: %w", err)
+	}
+
+	if granted != nil {
+		return result, nil
 	}
 
 	// Batched conflict fate. Use UNION ALL so both sides of each conflict are correctly attributed.
@@ -359,8 +364,9 @@ func (db *DB) GetCitationPercentilesForOrg(ctx context.Context, orgID uuid.UUID)
 		       WITHIN GROUP (ORDER BY cnt)
 		FROM (
 			SELECT precedent_ref, COUNT(*)::int AS cnt
-			FROM decisions
+			FROM decisions d
 			WHERE org_id = $1 AND valid_to IS NULL AND precedent_ref IS NOT NULL
+			  AND NOT EXISTS (SELECT 1 FROM decision_erasures e WHERE e.org_id = d.org_id AND e.decision_id = d.id)
 			GROUP BY precedent_ref
 		) citation_counts`, orgID)
 

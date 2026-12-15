@@ -1620,9 +1620,19 @@ func (s *Server) handleQuery(ctx context.Context, request mcplib.CallToolRequest
 	if len(ids) == 0 {
 		return queryResponse([]any{}, total), nil
 	}
+	// Vector hits already received manual feedback before ranking.
+	// Structured and text pages must show the same direct corrections.
+	vector := len(hits) > 0 && hits[0].QdrantRank > 0
+	var feedback map[uuid.UUID]model.AssessmentSummary
+	if !vector {
+		feedback, err = s.db.GetManualAssessmentSummaryBatch(ctx, orgID, ids)
+		if err != nil {
+			return errorResult(fmt.Sprintf("assessment summaries failed: %v", err)), nil
+		}
+	}
 	// Restricted vector hits already received scoped signals before ranking.
 	var signals map[uuid.UUID]storage.ConflictSignals
-	if len(hits) == 0 || hits[0].QdrantRank == 0 || granted == nil {
+	if !vector || granted == nil {
 		signals, err = s.db.GetConflictSignalsBatchScoped(ctx, ids, orgID, granted)
 		if err != nil {
 			return errorResult(fmt.Sprintf("conflict signals failed: %v", err)), nil
@@ -1632,6 +1642,9 @@ func (s *Server) handleQuery(ctx context.Context, request mcplib.CallToolRequest
 	for i, d := range page {
 		if granted != nil && !granted[d.AgentID] {
 			continue
+		}
+		if summary, ok := feedback[d.ID]; ok {
+			d.AssessmentSummary = &summary
 		}
 		if signals != nil {
 			d.ConflictCount = signals[d.ID].Open
