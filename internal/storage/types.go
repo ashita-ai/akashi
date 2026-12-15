@@ -290,14 +290,15 @@ type ConfidenceDistribution struct {
 // OutcomeSignalsSummary holds org-level aggregate outcome signal counts
 // for the trace-health endpoint (Spec 35).
 type OutcomeSignalsSummary struct {
-	DecisionsTotal    int `json:"decisions_total"`
-	NeverSuperseded   int `json:"never_superseded"`
-	RevisedWithin48h  int `json:"revised_within_48h"`
-	NeverCited        int `json:"never_cited"`
-	CitedAtLeastOnce  int `json:"cited_at_least_once"`
-	ConflictsWon      int `json:"conflicts_won"`
-	ConflictsLost     int `json:"conflicts_lost"`
-	ConflictsNoWinner int `json:"conflicts_no_winner"`
+	DecisionsTotal    int               `json:"decisions_total"`
+	NeverSuperseded   int               `json:"never_superseded"`
+	RevisedWithin48h  int               `json:"revised_within_48h"`
+	NeverCited        int               `json:"never_cited"`
+	CitedAtLeastOnce  int               `json:"cited_at_least_once"`
+	ConflictsWon      int               `json:"conflicts_won"`
+	ConflictsLost     int               `json:"conflicts_lost"`
+	ConflictsNoWinner int               `json:"conflicts_no_winner"`
+	ReviewedCitations ReviewedCitations `json:"reviewed_citations"`
 }
 
 // HighConfOutcomeSignals holds behavioral outcome signals scoped to decisions
