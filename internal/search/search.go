@@ -134,7 +134,7 @@ func ReScore(results []Result, decisions map[uuid.UUID]model.Decision, limit int
 
 		// Stability: decisions superseded within 48h of creation were likely wrong.
 		stabilityScore := 1.0
-		if d.SupersessionVelocityHours != nil && *d.SupersessionVelocityHours < 48 {
+		if hours := d.SupersessionVelocityHours; hours != nil && *hours >= 0 && *hours < 48 {
 			stabilityScore = 0.0
 		}
 

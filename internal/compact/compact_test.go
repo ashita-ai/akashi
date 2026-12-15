@@ -154,6 +154,11 @@ func TestGenerateContextNote(t *testing.T) {
 			want: "Assessed incorrect by 2 of 3 agent(s) — review carefully.",
 		},
 		{
+			name: "backdated replacement is not a rapid revision",
+			d:    model.Decision{SupersessionVelocityHours: f64Ptr(-3)},
+			want: "The replacement has an earlier effective date. Check the revision history.",
+		},
+		{
 			name: "revised quickly and never cited",
 			d: model.Decision{
 				SupersessionVelocityHours: f64Ptr(12),

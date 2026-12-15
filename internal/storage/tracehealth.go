@@ -10,6 +10,18 @@ import (
 	"github.com/google/uuid"
 )
 
+// Collapse successors before joining so one decision contributes once.
+// The report window applies to the original decision, not its successor.
+const firstRevisionJoin = `
+    LEFT JOIN (
+        SELECT ds.org_id, ds.superseded_id, MIN(s.valid_from) AS revised_at` + effectiveSuccessors + `
+        WHERE ds.org_id = $1
+        GROUP BY ds.org_id, ds.superseded_id
+    ) rev ON rev.org_id = d.org_id AND rev.superseded_id = d.id`
+
+// A backdated revision has a signed velocity, but is outside this window.
+const revisedWithin48h = `rev.revised_at >= d.valid_from AND rev.revised_at < d.valid_from + interval '48 hours'`
+
 // GetOutcomeSignalsSummary returns org-level aggregate outcome signal counts
 // for use in GET /v1/trace-health.
 // When from/to are non-nil, only decisions with valid_from in [from, to) are included.
@@ -33,16 +45,8 @@ func (db *DB) GetOutcomeSignalsSummary(ctx context.Context, orgID uuid.UUID, fro
 	err := db.pool.QueryRow(ctx, `
 		SELECT
 		    COUNT(*)::int,
-		    COUNT(*) FILTER (WHERE NOT EXISTS (
-		        SELECT 1 FROM decisions sup
-		        WHERE sup.supersedes_id = d.id AND sup.org_id = d.org_id
-		    ))::int,
-		    COUNT(*) FILTER (WHERE EXISTS (
-		        SELECT 1 FROM decisions sup
-		        WHERE sup.supersedes_id = d.id
-		          AND sup.org_id = d.org_id
-		          AND EXTRACT(EPOCH FROM (sup.valid_from - d.valid_from)) / 3600 < 48
-		    ))::int,
+		    COUNT(*) FILTER (WHERE rev.revised_at IS NULL)::int,
+		    COUNT(*) FILTER (WHERE `+revisedWithin48h+`)::int,
 		    COUNT(*) FILTER (WHERE NOT EXISTS (
 		        SELECT 1 FROM decisions cit
 		        WHERE cit.precedent_ref = d.id AND cit.org_id = d.org_id AND cit.valid_to IS NULL
@@ -51,7 +55,7 @@ func (db *DB) GetOutcomeSignalsSummary(ctx context.Context, orgID uuid.UUID, fro
 		        SELECT 1 FROM decisions cit
 		        WHERE cit.precedent_ref = d.id AND cit.org_id = d.org_id AND cit.valid_to IS NULL
 		    ))::int
-		FROM decisions d
+		FROM decisions d`+firstRevisionJoin+`
 		WHERE d.org_id = $1`+timeFilter, args...).Scan(
 		&s.DecisionsTotal,
 		&s.NeverSuperseded,
@@ -212,12 +216,7 @@ func (db *DB) GetHighConfOutcomeSignals(ctx context.Context, orgID uuid.UUID, fr
 	err := db.pool.QueryRow(ctx, `
 		SELECT
 		    COUNT(*)::int,
-		    COUNT(*) FILTER (WHERE EXISTS (
-		        SELECT 1 FROM decisions sup
-		        WHERE sup.supersedes_id = d.id
-		          AND sup.org_id = d.org_id
-		          AND EXTRACT(EPOCH FROM (sup.valid_from - d.valid_from)) / 3600 < 48
-		    ))::int,
+		    COUNT(*) FILTER (WHERE `+revisedWithin48h+`)::int,
 		    COUNT(*) FILTER (WHERE EXISTS (
 		        SELECT 1 FROM scored_conflicts sc
 		        WHERE sc.org_id = d.org_id
@@ -228,7 +227,7 @@ func (db *DB) GetHighConfOutcomeSignals(ctx context.Context, orgID uuid.UUID, fr
 		    ))::int,
 		    COUNT(feedback.score)::int,
 		    COALESCE(AVG(feedback.score), 0)
-		FROM decisions d`+directAssessmentJoin+`
+		FROM decisions d`+firstRevisionJoin+directAssessmentJoin+`
 		WHERE d.org_id = $1 AND d.confidence >= 0.85`+timeFilter,
 		args...,
 	).Scan(&s.Total, &s.RevisedWithin48h, &s.ConflictsLost, &s.AssessedCount, &s.AvgOutcomeScore)
@@ -274,13 +273,8 @@ func (db *DB) GetConfidenceCalibration(ctx context.Context, orgID uuid.UUID, fro
 		            WHEN d.confidence >= 0.5  THEN 'mid'
 		            ELSE 'low'
 		        END AS tier,
-		        EXISTS (
-		            SELECT 1 FROM decisions sup
-		            WHERE sup.supersedes_id = d.id
-		              AND sup.org_id = d.org_id
-		              AND EXTRACT(EPOCH FROM (sup.valid_from - d.valid_from)) / 3600 < 48
-		        ) AS revised
-		    FROM decisions d`+directAssessmentJoin+`
+		        `+revisedWithin48h+` AS revised
+		    FROM decisions d`+firstRevisionJoin+directAssessmentJoin+`
 		    WHERE d.org_id = $1`+timeFilter+`
 		) sub
 		GROUP BY tier
@@ -326,15 +320,10 @@ func (db *DB) GetConfidenceCalibration(ctx context.Context, orgID uuid.UUID, fro
 		    d.agent_id,
 		    COUNT(*)::int,
 		    AVG(d.confidence),
-		    COUNT(*) FILTER (WHERE EXISTS (
-		        SELECT 1 FROM decisions sup
-		        WHERE sup.supersedes_id = d.id
-		          AND sup.org_id = d.org_id
-		          AND EXTRACT(EPOCH FROM (sup.valid_from - d.valid_from)) / 3600 < 48
-		    ))::int,
+		    COUNT(*) FILTER (WHERE `+revisedWithin48h+`)::int,
 		    COUNT(feedback.score)::int,
 		    AVG(feedback.score)
-		FROM decisions d`+directAssessmentJoin+`
+		FROM decisions d`+firstRevisionJoin+directAssessmentJoin+`
 		WHERE d.org_id = $1`+timeFilter+`
 		GROUP BY d.agent_id
 		ORDER BY AVG(d.confidence) DESC`, args...)

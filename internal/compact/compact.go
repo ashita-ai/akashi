@@ -137,6 +137,8 @@ func GenerateContextNote(d model.Decision) string {
 		return ""
 	}
 	switch {
+	case vel != nil && *vel < 0:
+		return "The replacement has an earlier effective date. Check the revision history."
 	case vel != nil && *vel < 48 && d.PrecedentCitationCount == 0:
 		return fmt.Sprintf("Revised within %.0fh and never cited as precedent — treat with caution.", *vel)
 

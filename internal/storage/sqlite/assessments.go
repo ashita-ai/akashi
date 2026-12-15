@@ -183,15 +183,13 @@ func (l *LiteDB) GetDecisionOutcomeSignalsBatch(ctx context.Context, ids []uuid.
 	}
 
 	// 1. Supersession velocity: hours between decision and its supersession.
-	sRows, err := l.db.QueryContext(ctx,
-		`SELECT d.id,
-		        (julianday(s.valid_from) - julianday(d.valid_from)) * 24.0 AS hours
-		 FROM decisions d
-		 JOIN decisions s ON s.supersedes_id = d.id AND s.org_id = d.org_id
+	const revisionHours = `SELECT d.id,
+		        (MIN(julianday(s.valid_from)) - julianday(d.valid_from)) * 24.0 AS hours` + storage.ConfirmedSuccessors + `
+		 JOIN decisions d ON d.org_id = ds.org_id AND d.id = ds.superseded_id
 		 WHERE d.id IN (SELECT value FROM json_each(?)) AND d.org_id = ?
-		   AND (?3 IS NULL OR s.agent_id IN (SELECT key FROM json_each(?3) WHERE value = 1))`,
-		idsJSON, uuidStr(orgID), owners,
-	)
+		   AND (?3 IS NULL OR s.agent_id IN (SELECT key FROM json_each(?3) WHERE value = 1))
+		 GROUP BY d.id, d.valid_from`
+	sRows, err := l.db.QueryContext(ctx, revisionHours, idsJSON, uuidStr(orgID), owners)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: supersession velocity: %w", err)
 	}

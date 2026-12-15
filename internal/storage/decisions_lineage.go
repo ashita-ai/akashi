@@ -193,13 +193,17 @@ func sortDecisionsByValidFrom(decisions []model.Decision) {
 	})
 }
 
-// Undo preserves the synthesis and its pointer for audit. Ignore only those
-// reversed edges. A subsequent revision of a real successor does not undo
-// the original supersession.
-const effectiveSupersessionSQL = `NOT EXISTS (
-	SELECT 1 FROM resolution_batches rb
-	WHERE rb.org_id = s.org_id AND rb.synthesis_id = s.id AND rb.undone_at IS NOT NULL
-)`
+// Undo preserves the synthesis and its edges for audit.
+const effectiveSuccessors = ConfirmedSuccessors + `
+    AND NOT EXISTS (
+        SELECT 1 FROM resolution_batches rb
+        WHERE rb.org_id = ds.org_id AND rb.synthesis_id = ds.superseding_id
+          AND rb.undone_at IS NOT NULL
+    )`
+
+// Use the earliest effective successor when old data has multiple links.
+const revisionHours = `EXTRACT(EPOCH FROM (MIN(s.valid_from) - d.valid_from)) / 3600` + effectiveSuccessors + `
+    JOIN decisions d ON d.org_id = ds.org_id AND d.id = ds.superseded_id`
 
 // GetDecisionOutcomeSignals returns temporal, graph, and fate outcome signals for a single decision.
 // All signals are computed at query time from existing schema columns; none are stored.
@@ -208,12 +212,9 @@ func (db *DB) GetDecisionOutcomeSignals(ctx context.Context, id, orgID uuid.UUID
 
 	// Supersession velocity: hours from this decision's valid_from to the superseding decision's valid_from.
 	if err := db.pool.QueryRow(ctx, `
-		SELECT EXTRACT(EPOCH FROM (s.valid_from - d.valid_from)) / 3600
-		FROM decisions d
-		JOIN decisions s ON s.supersedes_id = d.id AND s.org_id = d.org_id
+		SELECT `+revisionHours+`
 		WHERE d.id = $1 AND d.org_id = $2
-		  AND `+effectiveSupersessionSQL+`
-		LIMIT 1`, id, orgID).Scan(&signals.SupersessionVelocityHours); err != nil {
+		GROUP BY d.id, d.valid_from`, id, orgID).Scan(&signals.SupersessionVelocityHours); err != nil {
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return signals, fmt.Errorf("storage: supersession velocity: %w", err)
 		}
@@ -250,12 +251,10 @@ func (db *DB) GetDecisionOutcomeSignalsBatch(ctx context.Context, ids []uuid.UUI
 
 	// Batched supersession velocity.
 	velRows, err := db.pool.Query(ctx, `
-		SELECT d.id, EXTRACT(EPOCH FROM (s.valid_from - d.valid_from)) / 3600
-		FROM decisions d
-		JOIN decisions s ON s.supersedes_id = d.id AND s.org_id = d.org_id
+		SELECT d.id, `+revisionHours+`
 		WHERE d.id = ANY($1) AND d.org_id = $2
-		  AND `+effectiveSupersessionSQL+`
-		  AND ($3::text[] IS NULL OR s.agent_id = ANY($3))`, ids, orgID, grantedAgentIDs(granted))
+		  AND ($3::text[] IS NULL OR s.agent_id = ANY($3))
+		GROUP BY d.id, d.valid_from`, ids, orgID, grantedAgentIDs(granted))
 	if err != nil {
 		return nil, fmt.Errorf("storage: batch supersession velocity: %w", err)
 	}
