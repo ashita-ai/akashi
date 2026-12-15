@@ -541,6 +541,8 @@ func TestCompactConflict_WinningDecisionID(t *testing.T) {
 		OutcomeA:          "x",
 		OutcomeB:          "y",
 		Status:            "resolved",
+		DecisionAID:       winID,
+		DecisionBID:       uuid.New(),
 		WinningDecisionID: &winID,
 	}
 	m := compactConflict(c, "")
@@ -587,7 +589,7 @@ func TestGenerateCheckSummary_ResolvedConflicts(t *testing.T) {
 
 	t.Run("resolved with winner", func(t *testing.T) {
 		conflicts := []model.DecisionConflict{
-			{Status: "resolved", WinningDecisionID: &winID},
+			{Status: "resolved", DecisionAID: winID, DecisionBID: uuid.New(), WinningDecisionID: &winID},
 		}
 		s := generateCheckSummary(decs, conflicts)
 		assert.Contains(t, s, "1 conflict(s) resolved with winner declared")
@@ -658,7 +660,7 @@ func TestGenerateCheckSummary_OpenAndResolvedMixed(t *testing.T) {
 	}
 	conflicts := []model.DecisionConflict{
 		{Status: "open", Severity: &sev},
-		{Status: "resolved", WinningDecisionID: &winID},
+		{Status: "resolved", DecisionAID: winID, DecisionBID: uuid.New(), WinningDecisionID: &winID},
 	}
 	s := generateCheckSummary(decs, conflicts)
 	assert.Contains(t, s, "1 open conflict(s)")

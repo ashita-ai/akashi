@@ -28,7 +28,7 @@ const conflictGroupSelect = `SELECT sc.id, sc.conflict_kind, sc.decision_a_id, s
 		        sc.category, sc.severity, sc.status,
 		        sc.resolved_by, sc.resolved_at, sc.resolution_note,
 		        sc.relationship, sc.confidence_weight, sc.temporal_decay,
-		        replacement.id, COALESCE(replacement.agent_id, ''), sc.winning_decision_id, sc.group_id,
+		        replacement.id, COALESCE(replacement.agent_id, ''), ` + storage.ResolvedWinnerSQL + `, sc.group_id,
 		        sc.project_a, sc.project_b,
 		        da.run_id, db.run_id, da.confidence, db.confidence,
 		        da.reasoning, db.reasoning, da.valid_from, db.valid_from
@@ -212,6 +212,7 @@ func (l *LiteDB) ListCheckResolutions(ctx context.Context, orgID uuid.UUID, scop
 		     WHEN sc.winning_decision_id = sc.decision_a_id THEN sc.decision_b_id
 		     WHEN sc.winning_decision_id = sc.decision_b_id THEN sc.decision_a_id END
 		 WHERE sc.org_id = ?1 AND sc.status = 'resolved' AND winner.valid_to IS NULL
+		   AND sc.decision_a_id <> sc.decision_b_id
 		   AND LOWER(TRIM(?2)) IN (LOWER(TRIM(sc.decision_type_a)), LOWER(TRIM(sc.decision_type_b)))
 		   AND (?3 = '' OR sc.project_a = ?3 OR sc.project_b = ?3)
 		   AND (?5 IS NULL OR (winner.agent_id IN (SELECT value FROM json_each(?5))

@@ -565,10 +565,10 @@ func (db *DB) FindReopenedResolution(
 			JOIN decisions wd ON wd.id = sc.winning_decision_id AND wd.org_id = sc.org_id
 			JOIN decisions ld ON ld.id = CASE
 				WHEN sc.winning_decision_id = sc.decision_a_id THEN sc.decision_b_id
-				ELSE sc.decision_a_id END
+				WHEN sc.winning_decision_id = sc.decision_b_id THEN sc.decision_a_id END
 				AND ld.org_id = sc.org_id
 			WHERE sc.org_id = $1
-			  AND sc.status = 'resolved'
+			  AND sc.status = 'resolved' AND sc.decision_a_id <> sc.decision_b_id
 			  AND sc.winning_decision_id IS NOT NULL
 			  AND sc.resolved_at >= now() - interval '90 days'
 			  AND wd.valid_to IS NULL

@@ -153,6 +153,17 @@ func GenerateContextNote(d model.Decision) string {
 	return ""
 }
 
+// Only a resolved pair can establish a winner. Keep the same rule for
+// individual rows, flattened representatives and summary counts.
+func pairWinner(c *model.DecisionConflict) *uuid.UUID {
+	id := c.WinningDecisionID
+	if c.Status != "resolved" || id == nil || c.DecisionAID == c.DecisionBID ||
+		(*id != c.DecisionAID && *id != c.DecisionBID) {
+		return nil
+	}
+	return id
+}
+
 // Conflict returns a minimal representation of a conflict.
 // Drops scoring internals (topic_similarity, outcome_divergence, significance,
 // scoring_method, confidence_weight, temporal_decay) and full outcomes/reasoning.
@@ -184,7 +195,7 @@ func Conflict(c model.DecisionConflict, consensusNote string) map[string]any {
 	if c.DecisionBID != uuid.Nil {
 		m["decision_b_id"] = c.DecisionBID.String()
 	}
-	setIfPresent(m, "winning_decision_id", c.WinningDecisionID)
+	setIfPresent(m, "winning_decision_id", pairWinner(&c))
 
 	// Describe similar outcomes separately from the review result.
 	if consensusNote != "" {
@@ -251,7 +262,7 @@ func ConflictGroup(g model.ConflictGroup) map[string]any {
 		m["status"] = r.Status
 		// This is the result of the representative pair, not a group-wide vote.
 		if r.Status == "resolved" {
-			setIfPresent(m, "winning_decision_id", r.WinningDecisionID)
+			setIfPresent(m, "winning_decision_id", pairWinner(r))
 			setIfPresent(m, "resolution_decision_id", r.ResolutionDecisionID)
 			if r.ResolutionNote != nil && *r.ResolutionNote != "" {
 				m["resolution_note"] = Truncate(*r.ResolutionNote, MaxCompactReasoning)
@@ -392,7 +403,7 @@ func checkSummary(resp model.CheckResponse, candidate *model.Decision) string {
 				}
 			case "resolved", "false_positive":
 				resolved++
-				if c.WinningDecisionID != nil {
+				if pairWinner(&c) != nil {
 					resolvedWithWinner++
 				}
 			}

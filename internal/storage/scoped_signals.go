@@ -8,6 +8,14 @@ import (
 	"github.com/ashita-ai/akashi/internal/model"
 )
 
+// ResolvedWinnerSQL projects only a participant selected in a closed pair.
+// Legacy rows can retain a winner after dismissal or name an unrelated
+// decision. A malformed resolution counts as closed without a winner.
+const ResolvedWinnerSQL = `(CASE WHEN sc.status = 'resolved'
+    AND sc.decision_a_id <> sc.decision_b_id
+    AND sc.winning_decision_id IN (sc.decision_a_id, sc.decision_b_id)
+    THEN sc.winning_decision_id END)`
+
 // ConflictSignals includes only visible pairs. BlockCitation is internal:
 // a hidden pair can block a recommendation without revealing its status.
 type ConflictSignals struct {
@@ -21,17 +29,24 @@ type ConflictSignals struct {
 func (q ConflictGroupQuery) Signals(ids any) (string, []any) {
 	a := q.args()
 	batch := a.bind(ids)
-	org, source := "$1", "SELECT DISTINCT unnest("+batch+"::uuid[]) AS id"
+	org, matches := "$1", " = ANY("+batch+"::uuid[])"
 	if q.SQLite {
-		org, source = "?1", "SELECT DISTINCT value AS id FROM json_each("+batch+")"
+		org, matches = "?1", " IN (SELECT value FROM json_each("+batch+"))"
 	}
-	query := `WITH batch AS (` + source + `), pairs AS MATERIALIZED (
-		SELECT b.id, sc.status, sc.winning_decision_id AS winner,
-		       (sc.winning_decision_id IS NULL OR sc.winning_decision_id IN (sc.decision_a_id, sc.decision_b_id))
-		       ` + q.memberScope(a) + ` AS visible
-		FROM batch b JOIN scored_conflicts sc
-		  ON (sc.decision_a_id = b.id OR sc.decision_b_id = b.id)
+	// Select each side independently to preserve indexed batch lookups
+	// and avoid scanning an org's entire history for every requested ID.
+	visible := "TRUE" + q.memberScope(a)
+	side := func(column string) string {
+		return `SELECT ` + column + ` AS id, sc.status, ` + ResolvedWinnerSQL + ` AS winner,
+		       ` + visible + ` AS visible
+		FROM scored_conflicts sc
 		WHERE sc.org_id = ` + org + ` AND sc.status IN ('open', 'resolved')
+		  AND ` + column + matches
+	}
+	query := `WITH pairs AS MATERIALIZED (
+		` + side("sc.decision_a_id") + `
+		UNION ALL
+		` + side("sc.decision_b_id") + ` AND sc.decision_b_id <> sc.decision_a_id
 	)
 	SELECT id,
 	       COUNT(*) FILTER (WHERE visible AND status = 'open'),
