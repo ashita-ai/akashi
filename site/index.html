@@ -3,14 +3,14 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Akashi — Version Control for AI Decisions</title>
-  <meta name="description" content="Decision coordination layer for multi-agent AI. Every agent checks for precedents before deciding and records its full reasoning after. Open source." />
-  <meta property="og:title" content="Akashi — Version Control for AI Decisions" />
-  <meta property="og:description" content="Agents contradict each other, relitigate settled work, and leave no audit trail. Akashi is the coordination layer that fixes this." />
+  <title>Akashi — Decision history for AI agents</title>
+  <meta name="description" content="Give coding agents a shared record of what your team decided, why, and what changed. Check for conflicts and cite earlier decisions through MCP." />
+  <meta property="og:title" content="Akashi — Decision history for AI agents" />
+  <meta property="og:description" content="Give coding agents a shared record of what your team decided, why, and what changed. Check for conflicts and cite earlier decisions through MCP." />
   <meta property="og:type" content="website" />
   <meta name="twitter:card" content="summary_large_image" />
-  <meta name="twitter:title" content="Akashi — Version Control for AI Decisions" />
-  <meta name="twitter:description" content="Agents contradict each other, relitigate settled work, and leave no audit trail. Akashi is the coordination layer that fixes this." />
+  <meta name="twitter:title" content="Akashi — Decision history for AI agents" />
+  <meta name="twitter:description" content="Give coding agents a shared record of what your team decided, why, and what changed. Check for conflicts and cite earlier decisions through MCP." />
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100' fill='none' stroke='%233b82f6' stroke-linecap='square' stroke-linejoin='miter'><path d='M7 7 H93 V48' stroke-width='13'/><path d='M7 7 V93 H48' stroke-width='13'/><line x1='87' y1='52' x2='52' y2='87' stroke-width='13'/><line x1='66' y1='52' x2='94' y2='90' stroke-width='13'/></svg>" />
   <style>
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
@@ -347,7 +347,7 @@
       50% { opacity: 0.5; transform: scale(0.85); }
     }
 
-    .hero-h1 { animation: fadeUp 0.6s 0.1s ease both; }
+    .hero-h1 { font-weight: 300; animation: fadeUp 0.6s 0.1s ease both; }
     .hero-sub {
       margin-top: 1.5rem;
       font-size: 1.1rem;
@@ -363,20 +363,6 @@
       margin-top: 2.25rem;
       flex-wrap: wrap;
       animation: fadeUp 0.6s 0.3s ease both;
-    }
-
-    /* Logo watermark */
-    .hero-watermark {
-      position: absolute;
-      right: -6%;
-      top: 50%;
-      transform: translateY(-50%);
-      width: 420px;
-      height: 420px;
-      opacity: 0.055;
-      pointer-events: none;
-      animation: fadeIn 1.2s 0.5s ease both;
-      filter: drop-shadow(0 0 40px rgba(59,130,246,0.15));
     }
 
     /* ── TERMINAL ─────────────────────────────────────────────── */
@@ -421,55 +407,40 @@
 
     .terminal-body { padding: 1.25rem 1.4rem 1.4rem; }
 
-    .tl {
-      display: block;
-      opacity: 0;
-      transform: translateY(4px);
-      animation: lineIn 0.3s ease forwards;
+    .demo-question, .run strong {
+      font-family: var(--font-sans, system-ui, sans-serif);
+      font-size: 1.2rem;
+      line-height: 1.38;
+      letter-spacing: -0.02em;
     }
-    .tb { display: block; height: 0.7em; }
-
-    .tl-c0  { animation-delay: 0.7s; }
-    .tl-c1  { animation-delay: 0.9s; }
-    .tl-c2  { animation-delay: 1.05s; }
-    .tl-c3  { animation-delay: 1.2s; }
-    .tl-c4  { animation-delay: 1.35s; }
-    .tl-c5  { animation-delay: 1.5s; }
-    .tl-c6  { animation-delay: 1.65s; }
-    .tl-c7  { animation-delay: 1.9s; }
-    .tl-c8  { animation-delay: 2.05s; }
-    .tl-c9  { animation-delay: 2.2s; }
-    .tl-c10 { animation-delay: 2.35s; }
-    .tl-c11 { animation-delay: 2.5s; }
-    .tl-c12 { animation-delay: 2.65s; }
-    .tl-c13 { animation-delay: 3s; }
-
-    @keyframes lineIn {
-      to { opacity: 1; transform: translateY(0); }
+    .demo-label { margin: 1.25rem 0 0.5rem; color: var(--text-dim); }
+    .demo-options:not([hidden]) { display: flex; gap: 0.4rem; }
+    .demo-options button {
+      flex: 1;
+      cursor: pointer;
+      font: inherit;
+      padding: 0.4rem 0.1rem;
+      min-height: 44px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-hi);
+      color: var(--text);
+      border-radius: 7px;
     }
-
-    .tc  { color: var(--text-muted); }
-    .tf  { color: var(--accent-hi); }
-    .tk  { color: var(--purple); }
-    .ts  { color: #93c5fd; }
-    .tn  { color: #7dd3fc; }
-    .to  { color: var(--text-code); }
-    .tg  { color: var(--green); }
-    .tw  { color: var(--yellow); }
-
-    /* Blinking cursor */
-    .cursor {
-      display: inline-block;
-      width: 7px;
-      height: 0.9em;
-      background: var(--accent);
-      margin-left: 2px;
-      vertical-align: text-bottom;
-      animation: blink 1.1s step-end infinite, fadeIn 0s 3s forwards;
-      opacity: 0;
+    .demo-options button:hover { border-color: var(--accent-hi); }
+    .demo-options button[aria-pressed=true] { background: #bfdbfe; color: #0c1632; font-weight: 700; }
+    .demo-options button:focus-visible { outline: 2px solid var(--yellow); outline-offset: 3px; }
+    .run { margin-top: 1.2rem; padding-top: 1rem; border-top: 1px solid var(--border); }
+    .run p { color: var(--text-dim); }
+    .run code { display: block; margin: 0.35rem 0 1.1rem; font: inherit; font-size: 1rem; color: #bfdbfe; }
+    .run strong { display: block; color: var(--green); font-weight: 650; margin-bottom: 0.3rem; }
+    #open-rule strong { color: var(--yellow); }
+    .demo-link { display: inline-block; margin-top: 1rem; color: var(--accent-hi); }
+    #experiment { scroll-margin-top: 6rem; }
+    .demo-link:hover { text-decoration: underline; }
+    @media (max-width: 400px) {
+      .demo-options button { font-size: 0.7rem; }
+      .run code { font-size: 0.82rem; }
     }
-    @keyframes blink { 0%,100%{opacity:1} 50%{opacity:0} }
-    @keyframes fadeIn { to { opacity: 1; } }
 
     /* ── SECTION ANIMATIONS ──────────────────────────────────── */
     @keyframes fadeUp {
@@ -603,6 +574,7 @@
 
     .pipeline {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       gap: 0;
       margin-top: 2.5rem;
@@ -630,41 +602,6 @@
     }
 
     /* ── CONFLICTS ───────────────────────────────────────────── */
-    .formula-panel {
-      margin: 2rem 0;
-      padding: 1.75rem 2rem;
-      background: linear-gradient(135deg, rgba(59,130,246,0.04) 0%, var(--bg-code) 50%);
-      border: 1px solid rgba(59,130,246,0.12);
-      border-left: 3px solid var(--accent);
-      border-radius: var(--r-lg);
-      box-shadow: inset 0 1px 0 rgba(255,255,255,0.02);
-    }
-
-    .formula-eq {
-      font-family: var(--font-mono);
-      font-size: 0.93rem;
-      color: var(--text);
-      margin-bottom: 1.25rem;
-      line-height: 1.6;
-    }
-    .formula-eq .fv { color: var(--accent-hi); }
-    .formula-eq .fo { color: var(--text-muted); }
-
-    .formula-defs {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 0.45rem 2.5rem;
-    }
-
-    .fd {
-      display: flex;
-      gap: 0.65rem;
-      font-size: 0.8rem;
-      align-items: baseline;
-    }
-    .fd .fdk { color: var(--accent); font-family: var(--font-mono); white-space: nowrap; }
-    .fd span  { color: var(--text-muted); }
-
     .lifecycle {
       display: flex;
       align-items: center;
@@ -777,6 +714,7 @@
     .mcp-cell:nth-child(n+4) { border-bottom: none; }
 
     .mcp-name {
+      overflow-wrap: anywhere;
       font-family: var(--font-mono);
       font-size: 0.82rem;
       color: var(--accent-hi);
@@ -1024,81 +962,17 @@
     .pipeline .pa:nth-child(8)  { animation: arrowPulse 3.6s ease-in-out infinite 1.8s; }
     .pipeline .pa:nth-child(10) { animation: arrowPulse 3.6s ease-in-out infinite 2.4s; }
 
-    /* ── BEFORE/AFTER ────────────────────────────────────────── */
-    .before-after {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 1px;
-      margin-top: 3rem;
-      border: 1px solid var(--border);
-      border-radius: var(--r-lg);
-      overflow: hidden;
-    }
-
-    .ba-pane {
-      padding: 1.5rem 1.75rem;
-      background: var(--bg-card);
-    }
-
-    .ba-before { background: linear-gradient(135deg, rgba(248,113,113,0.05) 0%, var(--bg-card) 60%); }
-    .ba-after  { background: linear-gradient(135deg, rgba(52,211,153,0.05) 0%, var(--bg-card) 60%); }
-
-    .ba-pane + .ba-pane {
-      border-left: 1px solid var(--border);
-    }
-
-    .ba-label {
-      font-family: var(--font-mono);
-      font-size: 0.65rem;
-      font-weight: 700;
-      letter-spacing: 0.12em;
-      text-transform: uppercase;
-      margin-bottom: 1rem;
-      display: flex;
-      align-items: center;
-      gap: 0.5rem;
-    }
-
-    .ba-before .ba-label { color: var(--red); }
-    .ba-after  .ba-label { color: var(--green); }
-
-    .ba-label::before {
-      content: '';
-      display: block;
-      width: 6px;
-      height: 6px;
-      border-radius: 50%;
-      background: currentColor;
-      flex-shrink: 0;
-    }
-
-    .ba-lines {
-      font-family: var(--font-mono);
-      font-size: 0.78rem;
-      line-height: 1.9;
-      color: var(--text-code);
-    }
-
-    .ba-agent { color: var(--accent-hi); }
-    .ba-bad   { color: var(--red); }
-    .ba-good  { color: var(--green); }
-    .ba-muted { color: var(--text-muted); }
-
     @media (max-width: 600px) {
-      .before-after { grid-template-columns: 1fr; }
-      .ba-pane + .ba-pane { border-left: none; border-top: 1px solid var(--border); }
       .int-strip .container { gap: 1rem; }
     }
 
     /* ── RESPONSIVE ──────────────────────────────────────────── */
     @media (max-width: 860px) {
       .hero-grid     { grid-template-columns: 1fr; }
-      .hero-watermark { display: none; }
       .primitives    { grid-template-columns: 1fr; }
       .mcp-grid      { grid-template-columns: 1fr 1fr; }
       .fields-grid   { grid-template-columns: repeat(2, 1fr); }
       .sdk-row       { grid-template-columns: 1fr; }
-      .formula-defs  { grid-template-columns: 1fr; }
       nav            { padding: 0 1.25rem; }
       .container     { padding: 0 1.25rem; }
       section        { padding: 5rem 0; }
@@ -1110,9 +984,15 @@
       .mcp-grid    { grid-template-columns: 1fr; }
       .fields-grid { grid-template-columns: 1fr; }
       h1 { font-size: 2.2rem; }
+      #hero { padding: 2rem 0 3rem; }
+      .hero-sub { margin-top: 1rem; line-height: 1.55; font-size: 1rem; }
+      .hero-actions { margin-top: 1.5rem; }
+      .hero-grid { gap: 2rem; }
       .hero-badge { font-size: 0.65rem; }
+      .problem-row { grid-template-columns: 44px minmax(0, 1fr); }
+      .problem-content { padding: 1rem; overflow-wrap: anywhere; }
       .qs-tab { flex: 1; min-height: 44px; padding: 0.6rem 0.25rem; }
-      .formula-panel, .terminal-body, .ba-pane, pre { padding: 1rem; }
+      .terminal-body, pre { padding: 1rem; }
       .fd { flex-direction: column; gap: 0.1rem; }
       .fd + .fd { margin-top: 0.4rem; }
       pre { white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -1123,7 +1003,6 @@
     @media (prefers-reduced-motion: reduce) {
       html { scroll-behavior: auto; }
       *, *::before, *::after { animation: none !important; transition: none !important; }
-      .tl { opacity: 1; transform: none; }
     }
   </style>
 </head>
@@ -1164,9 +1043,9 @@
           <span class="live-dot"></span>
           Open source · Apache 2.0 · Go
         </div>
-        <h1 class="hero-h1">Version control<br/><span class="h1-accent">for AI decisions.</span></h1>
+        <h1 class="hero-h1">Keep AI agents <span class="h1-accent">in sync.</span></h1>
         <p class="hero-sub">
-          Multi-agent AI makes thousands of decisions. Akashi makes them visible, auditable, and coordinated — so agents build on prior work instead of contradicting it.
+          Akashi gives agents a shared history of your team’s decisions. Before writing code, a new agent can check what you agreed on, see why and cite the decision it followed.
         </p>
         <div class="hero-actions">
           <a href="#quick-start" class="btn btn-primary">Get started</a>
@@ -1178,39 +1057,42 @@
       </div>
 
       <div class="terminal-wrap" style="position:relative;">
-        <!-- Logo watermark behind terminal -->
-        <svg class="hero-watermark" viewBox="0 0 100 100" fill="none" stroke="white" stroke-linecap="square" stroke-linejoin="miter">
-          <path d="M7 7 H93 V48" stroke-width="13"/>
-          <path d="M7 7 V93 H48" stroke-width="13"/>
-          <line x1="87" y1="52" x2="52" y2="87" stroke-width="13"/>
-          <line x1="66" y1="52" x2="94" y2="90" stroke-width="13"/>
-        </svg>
-
         <div class="terminal">
           <div class="terminal-bar">
             <div class="td td-r"></div>
             <div class="td td-y"></div>
             <div class="td td-g"></div>
-            <span class="terminal-title">agent · decision workflow</span>
+            <span class="terminal-title">dispatch.py · recorded agent runs</span>
           </div>
           <div class="terminal-body">
-            <span class="tl tl-c0 tc"># Before deciding, check for precedents</span>
-            <span class="tl tl-c1"><span class="tf">akashi_check</span><span class="to">(</span><span class="tk">query</span><span class="to">=</span><span class="ts">"database for session state"</span><span class="to">)</span></span>
-            <span class="tb"></span>
-            <span class="tl tl-c2 to">&nbsp;&nbsp;has_precedent: <span class="tg">true</span></span>
-            <span class="tl tl-c3 to">&nbsp;&nbsp;decisions:</span>
-            <span class="tl tl-c4 tg">&nbsp;&nbsp;&nbsp;&nbsp;✓ "use Redis for session state" <span class="to">(conf: 0.88)</span></span>
-            <span class="tl tl-c5 to">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;agent: planner · 3 days ago</span>
-            <span class="tl tl-c6 to">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;reasoning: "sub-ms reads, TTL native..."</span>
-            <span class="tb"></span>
-            <span class="tl tl-c7 tc"># Align with precedent and record</span>
-            <span class="tl tl-c8"><span class="tf">akashi_trace</span><span class="to">(</span></span>
-            <span class="tl tl-c9 to">&nbsp;&nbsp;<span class="tk">decision_type</span>=<span class="ts">"architecture"</span>,</span>
-            <span class="tl tl-c9 to">&nbsp;&nbsp;<span class="tk">outcome</span>=<span class="ts">"use Redis, consistent with planner"</span>,</span>
-            <span class="tl tl-c10 to">&nbsp;&nbsp;<span class="tk">confidence</span>=<span class="tn">0.9</span>, <span class="tk">reasoning</span>=<span class="ts">"..."</span></span>
-            <span class="tl tl-c11 to">)</span>
-            <span class="tb"></span>
-            <span class="tl tl-c13 tg">&nbsp;&nbsp;✓ recorded · no conflicts detected<span class="cursor"></span></span>
+            <p class="demo-question">Can dispatch use a 30-minute-old arrival estimate?</p>
+            <p class="demo-label">Which cutoff did the team approve?</p>
+            <div class="demo-options" role="group" aria-label="Review outcome" hidden>
+              <button type="button" aria-pressed="true" aria-controls="short-rule">17 min</button>
+              <button type="button" aria-pressed="false" aria-controls="long-rule">43 min</button>
+              <button type="button" aria-pressed="false" aria-controls="open-rule">Undecided</button>
+            </div>
+            <div aria-live="polite" aria-atomic="true">
+              <div id="short-rule" class="run">
+                <p class="tl">17 min approved · protect freshness</p>
+                <code>return age_minutes &lt;= 17</code>
+                <strong>Reject the estimate</strong>
+                <p>101 inputs checked · cited the 17-minute decision</p>
+              </div>
+              <div id="long-rule" class="run">
+                <p class="tl">43 min approved · cover rural routes</p>
+                <code>return age_minutes &lt;= 43</code>
+                <strong>Use the estimate</strong>
+                <p>101 inputs checked · cited the 43-minute decision</p>
+              </div>
+              <div id="open-rule" class="run">
+                <p class="tl">Both proposals still open</p>
+                <code>raise NotImplementedError</code>
+                <strong>Ask for a decision</strong>
+                <p>File unchanged · no implementation recorded</p>
+              </div>
+            </div>
+            <a class="demo-link" href="#experiment">How we tested this ↓</a>
           </div>
         </div>
       </div>
@@ -1238,53 +1120,29 @@
 <section id="problem">
   <div class="container" style="position:relative;">
     <span class="sec-num">01</span>
-    <div class="eyebrow" data-reveal>The problem</div>
-    <h2 data-reveal data-reveal-delay="1">Multi-agent AI has a<br/>coordination problem.</h2>
+    <div class="eyebrow" data-reveal>One controlled example</div>
+    <h2 data-reveal data-reveal-delay="1" id="experiment">Did the decision change the code?</h2>
     <div class="problem-stack" data-reveal data-reveal-delay="2">
       <div class="problem-row">
         <div class="problem-num">01</div>
         <div class="problem-content">
-          <h3>Agents contradict each other</h3>
-          <p>A planner recommends microservices. A coder builds a monolith. Neither knows the other already decided. The conflict surfaces as a production bug, not a design discussion.</p>
+          <h3>Start with the same unfinished function</h3>
+          <p>Three coding agents got identical starter code and the same instruction to follow approved policy. Each had access to Akashi Lite through a local client. The function named a setting, <code>eta.max_age_minutes</code>, and left the number out.</p>
         </div>
       </div>
       <div class="problem-row">
         <div class="problem-num">02</div>
         <div class="problem-content">
-          <h3>Decisions evaporate</h3>
-          <p>Agents relitigate settled questions on every session. There's no shared memory of what's already been decided, why, and what alternatives were considered and rejected.</p>
+          <h3>Change only the review outcome</h3>
+          <p>We copied one synthetic decision history into three databases. We approved 17 minutes in one copy, 43 in another and left the third case open. Each agent found the two proposals by searching for the setting.</p>
         </div>
       </div>
       <div class="problem-row">
         <div class="problem-num">03</div>
         <div class="problem-content">
-          <h3>No audit trail</h3>
-          <p>When something goes wrong, nobody can answer: <em>who decided what, when, why, and what alternatives were considered?</em> Compliance asks. You have nothing.</p>
-        </div>
-      </div>
-    </div>
-
-    <div class="before-after" data-reveal data-reveal-delay="3">
-      <div class="ba-pane ba-before">
-        <div class="ba-label">Without Akashi</div>
-        <div class="ba-lines">
-          <div><span class="ba-agent">planner</span> → use microservices</div>
-          <div><span class="ba-agent">coder</span>&nbsp;&nbsp; → build a monolith</div>
-          <div class="ba-muted">  (neither knows the other decided)</div>
-          <div>&nbsp;</div>
-          <div><span class="ba-bad">✗ conflict surfaces in production</span></div>
-          <div class="ba-muted">  2 weeks later, after deploy</div>
-        </div>
-      </div>
-      <div class="ba-pane ba-after">
-        <div class="ba-label">With Akashi</div>
-        <div class="ba-lines">
-          <div><span class="ba-agent">planner</span> → use microservices <span class="ba-muted">(conf: 0.85)</span></div>
-          <div><span class="ba-agent">coder</span>&nbsp;&nbsp; → akashi_check()</div>
-          <div class="ba-muted">  ↳ precedent found: microservices</div>
-          <div>&nbsp;</div>
-          <div><span class="ba-good">✓ aligned before writing a line of code</span></div>
-          <div class="ba-muted">  conflict detected, not deployed</div>
+          <h3>Run the code and follow the citations</h3>
+          <p>We tested every whole minute from 0 to 100. Both implementations respected their approved cutoff, including the boundary. We reopened the databases and verified that each implementation cited the winning record. The third agent left the file alone and asked for approval.</p>
+          <p>These agents made four or five Akashi calls each. This example shows how a review can affect code. It cannot tell us how often agents will look up a decision on their own or how much time a team will save.</p>
         </div>
       </div>
     </div>
@@ -1298,43 +1156,43 @@
   <div class="container" style="position:relative;">
     <span class="sec-num">02</span>
     <div class="eyebrow" data-reveal>How it works</div>
-    <h2 data-reveal data-reveal-delay="1">Two primitives.<br/>Every agent. Every decision.</h2>
+    <h2 data-reveal data-reveal-delay="1">Check what changed.<br/>Record what you chose.</h2>
 
     <div class="primitives">
       <div class="primitive-card pc-check" data-reveal data-reveal-delay="2">
         <div class="primitive-fn">akashi_check</div>
-        <p>Before making a decision, an agent queries the audit trail. Akashi returns the most relevant past decisions — re-ranked by assessment outcomes, citation count, and recency — plus any active conflicts involving those precedents.</p>
+        <p>Search by task or setting within the project. A review can point to an older decision, even when a rejected proposal appears first.</p>
         <ul class="returns">
-          <li>Relevant precedents with full reasoning</li>
+          <li>Matching decisions and their rationale</li>
           <li>Active conflicts in the decision area</li>
-          <li>Resolved conflicts and their winning approach</li>
-          <li>Precedent reference to cite in the trace</li>
+          <li>Past reviews when the decision type is known</li>
+          <li>A suggested citation when the evidence supports it</li>
         </ul>
       </div>
       <div class="primitive-card pc-trace" data-reveal data-reveal-delay="3">
         <div class="primitive-fn" style="color:var(--green);">akashi_trace</div>
-        <p>After deciding, an agent records its full reasoning. Five things happen atomically: embeddings are computed, a completeness score is assigned, everything commits to the database, conflict detection runs asynchronously, and subscribers are notified.</p>
+        <p>Leave the next agent a clear decision. Include the reason, evidence and any setting the choice fixes. Cite an earlier decision only if it influenced this one.</p>
         <ul class="returns">
-          <li>Decision, confidence, and full reasoning</li>
-          <li>Rejected alternatives with scores</li>
+          <li>Decision, confidence and rationale</li>
+          <li>Rejected alternatives and tradeoffs</li>
           <li>Supporting evidence with provenance</li>
-          <li>Integrity proof (SHA-256 + Merkle batch)</li>
+          <li>Links to earlier decisions</li>
         </ul>
       </div>
     </div>
 
     <div class="pipeline" data-reveal data-reveal-delay="4">
-      <div class="ps">Agent decides</div>
+      <div class="ps">akashi_check</div>
       <div class="pa">→</div>
       <div class="ps">akashi_trace</div>
       <div class="pa">→</div>
-      <div class="ps">Embeddings</div>
+      <div class="ps">Review conflicts</div>
       <div class="pa">→</div>
-      <div class="ps">Conflict scoring</div>
+      <div class="ps">Next session</div>
       <div class="pa">→</div>
-      <div class="ps">LLM validation</div>
+      <div class="ps">akashi_check</div>
       <div class="pa">→</div>
-      <div class="ps">SSE notify</div>
+      <div class="ps">Verify outcome</div>
     </div>
   </div>
 </section>
@@ -1346,34 +1204,9 @@
   <div class="container" style="position:relative;">
     <span class="sec-num">03</span>
     <div class="eyebrow" data-reveal>Conflict detection</div>
-    <h2 data-reveal data-reveal-delay="1">Semantic, not syntactic.</h2>
-    <p class="intro-para" data-reveal data-reveal-delay="2">
-      Conflicts are detected semantically. A planner recommending microservices and a coder recommending a monolith for the same system will surface as a conflict — regardless of what <code style="font-family:var(--font-mono);font-size:0.85em;color:var(--text);">decision_type</code> either agent used.
-    </p>
-
-    <div class="formula-panel" data-reveal data-reveal-delay="3">
-      <div class="formula-eq">
-        <span class="fv">significance</span>
-        <span class="fo"> = </span>
-        <span class="fv">topic_similarity</span>
-        <span class="fo"> × </span>
-        <span class="fv">outcome_divergence</span>
-        <span class="fo"> × </span>
-        <span class="fv">confidence_weight</span>
-        <span class="fo"> × </span>
-        <span class="fv">temporal_decay</span>
-      </div>
-      <div class="formula-defs">
-        <div class="fd"><span class="fdk">topic_similarity</span><span>— semantic distance between decision embeddings</span></div>
-        <div class="fd"><span class="fdk">outcome_divergence</span><span>— stance divergence on the conclusion</span></div>
-        <div class="fd"><span class="fdk">confidence_weight</span><span>— low-confidence decisions contribute less</span></div>
-        <div class="fd"><span class="fdk">temporal_decay</span><span>— older decisions decay in significance</span></div>
-      </div>
-    </div>
-
-    <p style="font-size:0.875rem;color:var(--text-dim);margin-bottom:1.25rem;" data-reveal data-reveal-delay="3">
-      An optional LLM checks whether decisions contradict, supersede, or complement each other. Review each flagged pair alongside the original evidence and record a resolution or mark it as a false positive.
-    </p>
+    <h2 data-reveal data-reveal-delay="1">Which decision still applies?</h2>
+    <p class="intro-para" data-reveal data-reveal-delay="2">Two different values for the same setting can signal a conflict. They can also describe different environments, or a change the team intended. Review the scope and evidence before choosing a winner.</p>
+    <p class="intro-para" data-reveal data-reveal-delay="3">Lite checks text and explicit settings. The server can also use semantic search and an optional model to compare decisions. A match can miss an exception. A reviewer can choose a winner, replace both decisions with a new one or dismiss a false alarm.</p>
 
     <div class="lifecycle" data-reveal data-reveal-delay="4">
       <div class="lstate ls-open">open</div>
@@ -1446,7 +1279,7 @@ curl -fsS --retry 10 --retry-connrefused --retry-delay 3 http://localhost:8080/r
   <div class="container" style="position:relative;">
     <span class="sec-num">05</span>
     <div class="eyebrow" data-reveal>MCP integration</div>
-    <h2 data-reveal data-reveal-delay="1">One line to wire any<br/>MCP-compatible agent.</h2>
+    <h2 data-reveal data-reveal-delay="1">Nine tools. Start with a check.</h2>
 
     <div class="mcp-command" data-reveal data-reveal-delay="2">
       <pre><span class="c"># Claude Code with the local Docker stack</span>
@@ -1457,11 +1290,11 @@ curl -fsS --retry 10 --retry-connrefused --retry-delay 3 http://localhost:8080/r
     <div class="mcp-grid" data-reveal data-reveal-delay="3">
       <div class="mcp-cell">
         <div class="mcp-name">akashi_check</div>
-        <p>Semantic precedent lookup before deciding. Returns relevant past decisions, active conflicts, and winning approaches from resolved conflicts.</p>
+        <p>Find earlier decisions and disputes. Verify partial matches and follow the review when it applies.</p>
       </div>
       <div class="mcp-cell">
         <div class="mcp-name">akashi_trace</div>
-        <p>Record a decision with reasoning, alternatives, evidence, and confidence. Triggers embedding, conflict detection, and SSE notification.</p>
+        <p>Record a choice, its rationale and evidence. Cite a decision that influenced the choice.</p>
       </div>
       <div class="mcp-cell">
         <div class="mcp-name">akashi_assess</div>
@@ -1469,15 +1302,27 @@ curl -fsS --retry 10 --retry-connrefused --retry-delay 3 http://localhost:8080/r
       </div>
       <div class="mcp-cell">
         <div class="mcp-name">akashi_query</div>
-        <p>Filter decisions by type, agent, confidence range, or free-text semantic search. Structured or unstructured.</p>
+        <p>Resume a session by ID, filter by agent or decision type, or search by text.</p>
       </div>
       <div class="mcp-cell">
         <div class="mcp-name">akashi_conflicts</div>
         <p>List grouped conflicts between agents. Filter by severity, category, and status. Returns representative examples per conflict group.</p>
       </div>
       <div class="mcp-cell">
+        <div class="mcp-name">akashi_resolve</div>
+        <p>With review authority, choose a winner or mark a false alarm. Record why.</p>
+      </div>
+      <div class="mcp-cell">
+        <div class="mcp-name">akashi_pending_assessments</div>
+        <p>Find earlier decisions where you may now know whether the choice worked.</p>
+      </div>
+      <div class="mcp-cell">
+        <div class="mcp-name">akashi_stats</div>
+        <p>Inspect decision activity and trends across agents.</p>
+      </div>
+      <div class="mcp-cell">
         <div class="mcp-name">akashi_reconcile</div>
-        <p>Resolve a conflict by recording a synthesis decision that supersedes both originals. One call traces, supersedes, and closes — without forcing a binary winner.</p>
+        <p>Record a new decision that replaces both sides of a conflict and closes the dispute.</p>
       </div>
     </div>
   </div>
@@ -1490,8 +1335,8 @@ curl -fsS --retry 10 --retry-connrefused --retry-delay 3 http://localhost:8080/r
   <div class="container" style="position:relative;">
     <span class="sec-num">06</span>
     <div class="eyebrow" data-reveal>Audit trail</div>
-    <h2 data-reveal data-reveal-delay="1">Everything captured.<br/>Nothing inferred.</h2>
-    <p class="intro-para" data-reveal data-reveal-delay="2">Every decision trace records the full context at the moment of decision — not a summary reconstructed later.</p>
+    <h2 data-reveal data-reveal-delay="1">Follow a decision back to its source.</h2>
+    <p class="intro-para" data-reveal data-reveal-delay="2">A trace can link a choice to the session, evidence and alternatives behind it. The details depend on what the agent supplied.</p>
 
     <div class="fields-grid" data-reveal data-reveal-delay="3">
       <div class="field-cell">
@@ -1502,22 +1347,22 @@ curl -fsS --retry 10 --retry-connrefused --retry-delay 3 http://localhost:8080/r
       <div class="field-cell">
         <div class="field-tag">RSN</div>
         <h4>Reasoning</h4>
-        <p>Step-by-step logic explaining why this outcome was chosen over alternatives.</p>
+        <p>The reason the agent chose this approach and the constraints it considered.</p>
       </div>
       <div class="field-cell">
         <div class="field-tag">ALT</div>
         <h4>Rejected alternatives</h4>
-        <p>Every option considered — with scores, rationale, and why each was not selected.</p>
+        <p>Other approaches the agent recorded and why it set them aside.</p>
       </div>
       <div class="field-cell">
         <div class="field-tag">EVD</div>
         <h4>Supporting evidence</h4>
-        <p>What information backed the decision: URLs, analysis, observations — with source type and provenance.</p>
+        <p>Links, measurements and observations supporting the choice.</p>
       </div>
       <div class="field-cell">
         <div class="field-tag">CNF</div>
         <h4>Conflicts</h4>
-        <p>Semantically detected disagreements between agents on the same question, with severity and lifecycle state.</p>
+        <p>Potential disagreements and the status of each review.</p>
       </div>
       <div class="field-cell">
         <div class="field-tag">INT</div>
@@ -1532,7 +1377,7 @@ curl -fsS --retry 10 --retry-connrefused --retry-delay 3 http://localhost:8080/r
       <div class="field-cell">
         <div class="field-tag">AGT</div>
         <h4>Agent identity</h4>
-        <p>Session ID, tool, model, and repo context — automatically enriched from MCP session and HTTP headers.</p>
+        <p>The session, client, model and project when available.</p>
       </div>
     </div>
   </div>
@@ -1601,6 +1446,20 @@ curl -fsS --retry 10 --retry-connrefused --retry-delay 3 http://localhost:8080/r
 </footer>
 
 <script>
+  // Keep every recorded example readable if scripts are disabled.
+  const outcomes = document.querySelector('.demo-options');
+  const choices = Array.from(outcomes.querySelectorAll('button'));
+  function showRun(selected) {
+    for (const button of choices) {
+      const active = button === selected;
+      button.setAttribute('aria-pressed', String(active));
+      document.getElementById(button.getAttribute('aria-controls')).hidden = !active;
+    }
+  }
+  for (const button of choices) button.addEventListener('click', () => showRun(button));
+  showRun(choices[0]);
+  outcomes.hidden = false;
+
   // Without JavaScript every setup is a readable section with its own heading.
   const tabs = Array.from(document.querySelectorAll('.qs-tab'));
   function selectSetup(selected) {

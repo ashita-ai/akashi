@@ -60,12 +60,35 @@ test("small screens keep setup and SDK commands readable and copyable", async ({
   expect(await python.innerText()).toBe("pip install git+https://github.com/ashita-ai/akashi.git#subdirectory=sdk/python");
 });
 
+test("review outcome changes the recorded implementation, citation and result", async ({ page }) => {
+  await page.goto(site);
+  const demo = page.locator(".terminal-body");
+  const result = demo.locator(".run:visible");
+  for (const [choice, code, outcome, evidence] of [
+    ["17 min", "return age_minutes <= 17", "Reject the estimate", "cited the 17-minute decision"],
+    ["43 min", "return age_minutes <= 43", "Use the estimate", "cited the 43-minute decision"],
+    ["Undecided", "raise NotImplementedError", "Ask for a decision", "no implementation recorded"],
+  ]) {
+    const button = demo.getByRole("button", { name: choice });
+    await button.press("Enter");
+    await expect(button).toHaveAttribute("aria-pressed", "true");
+    await expect(demo.getByRole("button", { pressed: true })).toHaveCount(1);
+    await expect(result.locator("code")).toHaveText(code);
+    await expect(result).toContainText(outcome);
+    await expect(result).toContainText(evidence);
+  }
+  await demo.getByRole("link", { name: "How we tested this" }).click();
+  await expect(page.locator("#experiment")).toBeInViewport();
+});
+
 test.describe("static HTML fallback", () => {
   test.use({ javaScriptEnabled: false });
 
   test("all setups and documentation remain visible without JavaScript", async ({ page }) => {
     await page.goto(site);
     await expect(page.getByRole("tablist")).toHaveCount(0);
+    await expect(page.locator(".run:visible")).toHaveCount(3);
+    await expect(page.getByRole("group", { name: "Review outcome" })).toHaveCount(0);
     for (const name of ["Local MCP", "Complete stack", "Self-hosted"]) {
       await expect(page.getByRole("heading", { name })).toBeVisible();
     }
