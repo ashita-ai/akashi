@@ -77,7 +77,7 @@ const conflictGroupSelect = `SELECT sc.id, sc.conflict_kind, sc.decision_a_id, s
 		 sc.resolved_by, sc.resolved_at, sc.resolution_note,
 		 sc.relationship, sc.confidence_weight, sc.temporal_decay,
 		 replacement.id, COALESCE(replacement.agent_id, ''),
-		 sc.winning_decision_id, sc.group_id,
+		 ` + ResolvedWinnerSQL + `, sc.group_id,
 		 sc.claim_text_a, sc.claim_text_b, sc.disputed_question,
 		 sc.reopens_resolution_id,
 		 sc.project_a, sc.project_b,
@@ -638,7 +638,7 @@ func (db *DB) GetConflictResolution(ctx context.Context, id, orgID uuid.UUID) (*
 			WHEN sc.winning_decision_id=sc.decision_b_id THEN sc.decision_a_id END
 		WHERE sc.id = $1 AND sc.org_id = $2
 		  AND sc.status = 'resolved'
-		  AND sc.winning_decision_id IS NOT NULL
+		  AND sc.decision_a_id <> sc.decision_b_id
 		  AND NOT EXISTS (SELECT 1 FROM decision_erasures e
 		                  WHERE e.org_id = sc.org_id AND e.decision_id IN (sc.decision_a_id, sc.decision_b_id))`,
 		id, orgID,

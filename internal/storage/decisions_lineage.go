@@ -227,23 +227,11 @@ func (db *DB) GetDecisionOutcomeSignals(ctx context.Context, id, orgID uuid.UUID
 	}
 	signals.PrecedentCitationCount = count
 
-	// Conflict fate: won/lost/no-winner counts across all resolved conflicts involving this decision.
-	if err := db.pool.QueryRow(ctx, `
-		SELECT
-		    COUNT(*) FILTER (WHERE winning_decision_id = $1)::int,
-		    COUNT(*) FILTER (WHERE winning_decision_id IS NOT NULL AND winning_decision_id != $1)::int,
-		    COUNT(*) FILTER (WHERE winning_decision_id IS NULL AND status = 'resolved')::int
-		FROM scored_conflicts
-		WHERE org_id = $2
-		  AND status IN ('resolved', 'false_positive')
-		  AND (decision_a_id = $1 OR decision_b_id = $1)`,
-		id, orgID).Scan(
-		&signals.ConflictFate.Won,
-		&signals.ConflictFate.Lost,
-		&signals.ConflictFate.ResolvedNoWinner,
-	); err != nil {
+	conflicts, err := db.GetConflictSignalsBatchScoped(ctx, []uuid.UUID{id}, orgID, nil)
+	if err != nil {
 		return signals, fmt.Errorf("storage: conflict fate: %w", err)
 	}
+	signals.ConflictFate = conflicts[id].Fate
 
 	return signals, nil
 }
@@ -316,49 +304,14 @@ func (db *DB) GetDecisionOutcomeSignalsBatch(ctx context.Context, ids []uuid.UUI
 		return result, nil
 	}
 
-	// Batched conflict fate. Use UNION ALL so both sides of each conflict are correctly attributed.
-	fateRows, err := db.pool.Query(ctx, `
-		WITH sides AS (
-		    SELECT decision_a_id AS target_id, winning_decision_id, status
-		    FROM scored_conflicts
-		    WHERE org_id = $2
-		      AND status IN ('resolved', 'false_positive')
-		      AND decision_a_id = ANY($1)
-		    UNION ALL
-		    SELECT decision_b_id AS target_id, winning_decision_id, status
-		    FROM scored_conflicts
-		    WHERE org_id = $2
-		      AND status IN ('resolved', 'false_positive')
-		      AND decision_b_id = ANY($1)
-		)
-		SELECT
-		    target_id,
-		    COUNT(*) FILTER (WHERE winning_decision_id = target_id)::int,
-		    COUNT(*) FILTER (WHERE winning_decision_id IS NOT NULL AND winning_decision_id != target_id)::int,
-		    COUNT(*) FILTER (WHERE winning_decision_id IS NULL AND status = 'resolved')::int,
-		    MIN(winning_decision_id::text) FILTER (WHERE status = 'resolved' AND winning_decision_id <> target_id)
-		FROM sides
-		GROUP BY target_id`, ids, orgID)
+	conflicts, err := db.GetConflictSignalsBatchScoped(ctx, ids, orgID, nil)
 	if err != nil {
 		return nil, fmt.Errorf("storage: batch conflict fate: %w", err)
 	}
-	defer fateRows.Close()
-	for fateRows.Next() {
-		var id uuid.UUID
-		var won, lost, noWinner int
-		var winner uuid.NullUUID
-		if err := fateRows.Scan(&id, &won, &lost, &noWinner, &winner); err != nil {
-			return nil, fmt.Errorf("storage: scan batch conflict fate: %w", err)
-		}
+	for id, conflict := range conflicts {
 		s := result[id]
-		s.ConflictFate = model.ConflictFate{Won: won, Lost: lost, ResolvedNoWinner: noWinner}
-		if lost == 1 && winner.Valid {
-			s.ConflictFate.OverriddenBy = winner.UUID
-		}
+		s.ConflictFate = conflict.Fate
 		result[id] = s
-	}
-	if err := fateRows.Err(); err != nil {
-		return nil, fmt.Errorf("storage: batch conflict fate rows: %w", err)
 	}
 
 	return result, nil

@@ -103,7 +103,7 @@ func (db *DB) ListCheckResolutions(ctx context.Context, orgID uuid.UUID, scope R
 		    WHEN sc.winning_decision_id = sc.decision_a_id THEN sc.decision_b_id
 		    WHEN sc.winning_decision_id = sc.decision_b_id THEN sc.decision_a_id END
 		WHERE sc.org_id = $1 AND winner.valid_to IS NULL
-		  AND sc.status = 'resolved'
+		  AND sc.status = 'resolved' AND sc.decision_a_id <> sc.decision_b_id
 		  AND NOT EXISTS (SELECT 1 FROM decision_erasures e WHERE e.org_id = sc.org_id
 		                  AND e.decision_id IN (sc.decision_a_id, sc.decision_b_id))
 		  AND LOWER(TRIM($2)) IN (LOWER(TRIM(sc.decision_type_a)), LOWER(TRIM(sc.decision_type_b)))

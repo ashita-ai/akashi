@@ -241,7 +241,7 @@ func TestConflict(t *testing.T) {
 	assert.Equal(t, "Which cache backend should service sessions?", m["disputed_question"])
 	assert.Equal(t, "use Redis", m["outcome_a"])
 	assert.Equal(t, "use Memcached", m["outcome_b"])
-	assert.Equal(t, winID, m["winning_decision_id"])
+	assert.NotContains(t, m, "winning_decision_id", "an open pair cannot name a winner")
 	assert.Equal(t, left.String(), m["decision_a_id"])
 	assert.Equal(t, right.String(), m["decision_b_id"])
 	assert.Equal(t, "Decision A has 3 corroborating decisions.", m["consensus_note"])
@@ -265,6 +265,35 @@ func TestConflict(t *testing.T) {
 	assert.False(t, hasExpl)
 	assert.False(t, hasDQ)
 	assert.False(t, hasNote)
+}
+
+func TestCompactPairWinner(t *testing.T) {
+	a, b, other := uuid.New(), uuid.New(), uuid.New()
+	for _, tc := range []struct {
+		status string
+		winner uuid.UUID
+		valid  bool
+	}{
+		{"resolved", a, true},
+		{"resolved", b, true},
+		{"resolved", other, false},
+		{"open", a, false},
+		{"false_positive", b, false},
+	} {
+		c := model.DecisionConflict{Status: tc.status, DecisionAID: a, DecisionBID: b, WinningDecisionID: &tc.winner}
+		pair := compact.Conflict(c, "")
+		group := compact.ConflictGroup(model.ConflictGroup{Representative: &c})
+		summary := compact.GenerateCheckSummary(nil, []model.DecisionConflict{c})
+		if tc.valid {
+			assert.Equal(t, tc.winner, pair["winning_decision_id"])
+			assert.Equal(t, tc.winner, group["winning_decision_id"])
+			assert.Contains(t, summary, "winner declared")
+		} else {
+			assert.NotContains(t, pair, "winning_decision_id")
+			assert.NotContains(t, group, "winning_decision_id")
+			assert.NotContains(t, summary, "winner declared")
+		}
+	}
 }
 
 func TestConflictGroup(t *testing.T) {
@@ -466,7 +495,7 @@ func TestGenerateCheckSummaryAndHelpers(t *testing.T) {
 			},
 		}
 		conflicts := []model.DecisionConflict{
-			{Status: "resolved", WinningDecisionID: &winID},
+			{Status: "resolved", DecisionAID: winID, DecisionBID: uuid.New(), WinningDecisionID: &winID},
 		}
 		summary := compact.GenerateCheckSummary(decs, conflicts)
 		assert.Contains(t, summary, "2 prior decisions across 2 types.")

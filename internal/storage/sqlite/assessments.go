@@ -244,60 +244,15 @@ func (l *LiteDB) GetDecisionOutcomeSignalsBatch(ctx context.Context, ids []uuid.
 		return result, nil
 	}
 
-	// 3. Conflict fate.
-	cRows, err := l.db.QueryContext(ctx,
-		`WITH sides AS (
-		     SELECT decision_a_id AS target_id, winning_decision_id, status
-		     FROM scored_conflicts
-		     WHERE org_id = ? AND status IN ('resolved', 'false_positive')
-		       AND decision_a_id IN (SELECT value FROM json_each(?))
-		     UNION ALL
-		     SELECT decision_b_id AS target_id, winning_decision_id, status
-		     FROM scored_conflicts
-		     WHERE org_id = ? AND status IN ('resolved', 'false_positive')
-		       AND decision_b_id IN (SELECT value FROM json_each(?))
-		 )
-		 SELECT target_id,
-		     SUM(CASE WHEN winning_decision_id = target_id THEN 1 ELSE 0 END),
-		     SUM(CASE WHEN winning_decision_id IS NOT NULL AND winning_decision_id != target_id THEN 1 ELSE 0 END),
-		     SUM(CASE WHEN winning_decision_id IS NULL AND status = 'resolved' THEN 1 ELSE 0 END),
-		     MIN(CASE WHEN status = 'resolved' AND winning_decision_id <> target_id THEN winning_decision_id END)
-		 FROM sides
-		 GROUP BY target_id`,
-		uuidStr(orgID), idsJSON, uuidStr(orgID), idsJSON,
-	)
+	// Read open counts and reviewed outcomes in a single snapshot.
+	conflicts, err := l.GetConflictSignalsBatchScoped(ctx, ids, orgID, nil)
 	if err != nil {
-		return nil, fmt.Errorf("sqlite: conflict fate: %w", err)
+		return nil, fmt.Errorf("sqlite: conflict signals: %w", err)
 	}
-	defer cRows.Close() //nolint:errcheck
-	for cRows.Next() {
-		var idStr string
-		var won, lost, noWinner int
-		var winner uuid.NullUUID
-		if err := cRows.Scan(&idStr, &won, &lost, &noWinner, &winner); err != nil {
-			return nil, fmt.Errorf("sqlite: scan conflict fate: %w", err)
-		}
-		id := parseUUID(idStr)
+	for id, conflict := range conflicts {
 		sig := result[id]
-		sig.ConflictFate = model.ConflictFate{Won: won, Lost: lost, ResolvedNoWinner: noWinner}
-		if lost == 1 && winner.Valid {
-			sig.ConflictFate.OverriddenBy = winner.UUID
-		}
-		result[id] = sig
-	}
-	if err := cRows.Err(); err != nil {
-		return nil, fmt.Errorf("sqlite: conflict fate rows: %w", err)
-	}
-
-	// 4. Count open conflicts. A complementary pair (even from the
-	// same author) does not establish that anyone agrees with a decision.
-	counts, err := l.GetConflictCountsBatch(ctx, ids, orgID)
-	if err != nil {
-		return nil, fmt.Errorf("sqlite: conflict counts: %w", err)
-	}
-	for id, count := range counts {
-		sig := result[id]
-		sig.ConflictCount = count
+		sig.ConflictFate = conflict.Fate
+		sig.ConflictCount = conflict.Open
 		result[id] = sig
 	}
 	return result, nil
