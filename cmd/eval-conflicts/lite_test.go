@@ -67,6 +67,22 @@ func TestLitePairsOffline(t *testing.T) {
 	require.Empty(t, saved.Forward[2].AlertBasis)
 }
 
+func TestLitePairsSaveFailure(t *testing.T) {
+	t.Chdir(t.TempDir())
+	pair := `{"a":"Keep private notes.","b":"Delete private notes.","conflict":true}`
+	require.NoError(t, os.WriteFile("pairs.jsonl", []byte(pair), 0o600))
+	// The output path already belongs to a file. Even a successful
+	// evaluation must fail the command if its report cannot be saved.
+	require.NoError(t, os.WriteFile("eval-results", []byte("existing data"), 0o600))
+	code, out := runPairCLI(t, "--mode=lite", "--pairs=pairs.jsonl", "--save")
+	require.Equal(t, 1, code, out)
+	require.Contains(t, out, "failed to save evaluation results")
+	require.NotContains(t, out, "private notes")
+	data, err := os.ReadFile("eval-results")
+	require.NoError(t, err)
+	require.Equal(t, "existing data", string(data))
+}
+
 func TestLitePairsRejectInvalidInput(t *testing.T) {
 	valid := `{"a":"A","b":"B","conflict":false}`
 	for _, bad := range []string{
