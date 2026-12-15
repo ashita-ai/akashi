@@ -217,7 +217,7 @@ is not.
 
 - **Assessment (primary, 40%)**: Explicit correctness feedback from `akashi_assess`. Contributes 0 when no assessments exist.
 - **Citations (25%)**: Percentile-normalized within the org when percentile data is available; falls back to a logarithmic cap (saturating at 5 citations) when it is not.
-- **Stability (15%)**: Decisions superseded within 48h of creation score 0.
+- **Stability (15%)**: Each predecessor scores zero for stability if its first confirmed replacement takes effect from zero to less than 48 hours later. A backdated replacement keeps its signed delay and falls outside that interval. Suggestions and undone reviews do not count.
 - **Agreement (10%) / conflict win rate (10%)**: Minor boosts based on consensus signals. Win rate contributes 0 when there is no conflict history.
 - **Recency decay**: `1 / (1 + age_days/90)` — halved at 90 days, but hyperbolic rather than exponential, so it keeps flattening rather than halving again (one third at 180 days, not one quarter).
 - **Completeness**: not a factor. It was removed deliberately — a thoroughly filled-out trace is not a correct one.

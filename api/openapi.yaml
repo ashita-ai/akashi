@@ -4151,9 +4151,10 @@ components:
           format: float
           nullable: true
           description: |
-            Hours between this decision's valid_from and the superseding
-            decision's valid_from. Null when the decision has not been
-            superseded. Computed at query time; not stored.
+            Signed hours from this decision's valid_from to the earliest
+            visible confirmed successor's valid_from. Negative for backdated
+            replacements. Null without such a successor. Excludes suggestions
+            and undone reviews. Computed at query time.
         precedent_citation_count:
           type: integer
           description: |

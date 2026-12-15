@@ -53,6 +53,17 @@ func TestReScore_CitationsOutrankHighCompleteness(t *testing.T) {
 // TestReScore_StabilityZeroForFastSupersession verifies that decisions superseded within 48h
 // receive stability_score = 0.0 and rank lower.
 func TestReScore_StabilityZeroForFastSupersession(t *testing.T) {
+	// Signed velocity can be negative for a backdated replacement.
+	id := uuid.New()
+	for _, tc := range []struct{ delay, expected float64 }{{-1, 0.575}, {0, 0.5}, {47, 0.5}, {48, 0.575}} {
+		decisions := map[uuid.UUID]model.Decision{
+			id: {ID: id, ValidFrom: time.Now(), SupersessionVelocityHours: &tc.delay},
+		}
+		got := ReScore([]Result{{DecisionID: id, Score: 1}}, decisions, 1, nil)
+		require.Len(t, got, 1)
+		assert.InDelta(t, tc.expected, got[0].SimilarityScore, 0.001, "hours: %g", tc.delay)
+	}
+
 	now := time.Now()
 	fastRevision := uuid.New()
 	slowRevision := uuid.New()

@@ -168,20 +168,26 @@ func (l *LiteDB) GetFalsePositiveRate(ctx context.Context, orgID uuid.UUID) (sto
 	return r, nil
 }
 
+// Collapse successors before joining so one decision contributes once.
+// The report window applies to the original decision, not its successor.
+const firstRevisionJoin = `
+    LEFT JOIN (
+        SELECT ds.org_id, ds.superseded_id, MIN(julianday(s.valid_from)) AS revised_at` + storage.ConfirmedSuccessors + `
+        WHERE ds.org_id = ?1
+        GROUP BY ds.org_id, ds.superseded_id
+    ) rev ON rev.org_id = d.org_id AND rev.superseded_id = d.id`
+
+// A backdated revision has a signed velocity, but is outside this window.
+const revisedWithin48h = `rev.revised_at >= julianday(d.valid_from) AND rev.revised_at < julianday(d.valid_from) + 2`
+
 // GetOutcomeSignalsSummary returns aggregate outcome signal metrics for an org.
 // When from/to are non-nil, only decisions with valid_from in [from, to) are included.
 func (l *LiteDB) GetOutcomeSignalsSummary(ctx context.Context, orgID uuid.UUID, from, to *time.Time) (storage.OutcomeSignalsSummary, error) {
 	var os storage.OutcomeSignalsSummary
 	q := `SELECT
 		     COUNT(*),
-		     COALESCE(SUM(CASE WHEN NOT EXISTS (
-		         SELECT 1 FROM decisions sup WHERE sup.supersedes_id = d.id AND sup.org_id = d.org_id
-		     ) THEN 1 ELSE 0 END), 0),
-		     COALESCE(SUM(CASE WHEN EXISTS (
-		         SELECT 1 FROM decisions sup
-		         WHERE sup.supersedes_id = d.id AND sup.org_id = d.org_id
-		           AND (julianday(sup.valid_from) - julianday(d.valid_from)) * 24.0 < 48
-		     ) THEN 1 ELSE 0 END), 0),
+		     COALESCE(SUM(CASE WHEN rev.revised_at IS NULL THEN 1 ELSE 0 END), 0),
+		     COALESCE(SUM(CASE WHEN ` + revisedWithin48h + ` THEN 1 ELSE 0 END), 0),
 		     COALESCE(SUM(CASE WHEN NOT EXISTS (
 		         SELECT 1 FROM decisions cite
 		         WHERE cite.precedent_ref = d.id AND cite.org_id = d.org_id AND cite.valid_to IS NULL
@@ -205,7 +211,7 @@ func (l *LiteDB) GetOutcomeSignalsSummary(ctx context.Context, orgID uuid.UUID, 
 		         WHERE (sc.decision_a_id = d.id OR sc.decision_b_id = d.id)
 		           AND sc.status = 'resolved' AND sc.winning_decision_id IS NULL
 		     ) THEN 1 ELSE 0 END), 0)
-		 FROM decisions d WHERE d.org_id = ?`
+		 FROM decisions d` + firstRevisionJoin + ` WHERE d.org_id = ?1`
 	args := []any{uuidStr(orgID)}
 	if from != nil {
 		q += " AND d.valid_from >= ?"
@@ -289,13 +295,8 @@ func (l *LiteDB) GetConfidenceCalibration(ctx context.Context, orgID uuid.UUID, 
 		            WHEN d.confidence >= 0.5  THEN 'mid'
 		            ELSE 'low'
 		        END AS tier,
-		        CASE WHEN EXISTS (
-		            SELECT 1 FROM decisions sup
-		            WHERE sup.supersedes_id = d.id
-		              AND sup.org_id = d.org_id
-		              AND (julianday(sup.valid_from) - julianday(d.valid_from)) * 24.0 < 48
-		        ) THEN 1 ELSE 0 END AS revised
-		    FROM decisions d` + directAssessmentJoin + `
+		        CASE WHEN ` + revisedWithin48h + ` THEN 1 ELSE 0 END AS revised
+		    FROM decisions d` + firstRevisionJoin + directAssessmentJoin + `
 		    WHERE d.org_id = ?1` + timeFilter + //nolint:gosec // G202: timeFilter contains only parameterized time-range clauses
 		`) sub
 		GROUP BY tier
@@ -341,15 +342,10 @@ func (l *LiteDB) GetConfidenceCalibration(ctx context.Context, orgID uuid.UUID, 
 		    d.agent_id,
 		    COUNT(*),
 		    AVG(d.confidence),
-		    COALESCE(SUM(CASE WHEN EXISTS (
-		        SELECT 1 FROM decisions sup
-		        WHERE sup.supersedes_id = d.id
-		          AND sup.org_id = d.org_id
-		          AND (julianday(sup.valid_from) - julianday(d.valid_from)) * 24.0 < 48
-		    ) THEN 1 ELSE 0 END), 0),
+		    COALESCE(SUM(CASE WHEN ` + revisedWithin48h + ` THEN 1 ELSE 0 END), 0),
 		    COUNT(feedback.score),
 		    AVG(feedback.score)
-		FROM decisions d` + directAssessmentJoin + `
+		FROM decisions d` + firstRevisionJoin + directAssessmentJoin + `
 		WHERE d.org_id = ?1` + timeFilter + //nolint:gosec // G202: timeFilter contains only parameterized time-range clauses
 		` GROUP BY d.agent_id
 		ORDER BY AVG(d.confidence) DESC`
@@ -512,11 +508,7 @@ func (l *LiteDB) GetHighConfOutcomeSignals(ctx context.Context, orgID uuid.UUID,
 	var s storage.HighConfOutcomeSignals
 	q := `SELECT
 	         COUNT(*),
-	         COALESCE(SUM(CASE WHEN EXISTS (
-	             SELECT 1 FROM decisions sup
-	             WHERE sup.supersedes_id = d.id AND sup.org_id = d.org_id
-	               AND (julianday(sup.valid_from) - julianday(d.valid_from)) * 24.0 < 48
-	         ) THEN 1 ELSE 0 END), 0),
+	         COALESCE(SUM(CASE WHEN ` + revisedWithin48h + ` THEN 1 ELSE 0 END), 0),
 	         COALESCE(SUM(CASE WHEN EXISTS (
 	             SELECT 1 FROM scored_conflicts sc
 	             WHERE sc.org_id = d.org_id
@@ -527,7 +519,7 @@ func (l *LiteDB) GetHighConfOutcomeSignals(ctx context.Context, orgID uuid.UUID,
 	         ) THEN 1 ELSE 0 END), 0),
 	         COUNT(feedback.score),
 	         COALESCE(AVG(feedback.score), 0)
-	     FROM decisions d` + directAssessmentJoin + `
+	     FROM decisions d` + firstRevisionJoin + directAssessmentJoin + `
 	     WHERE d.org_id = ?1 AND d.confidence >= 0.85`
 	args := []any{uuidStr(orgID), storage.ErasedSentinel}
 	if from != nil {
