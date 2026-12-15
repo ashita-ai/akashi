@@ -73,8 +73,9 @@ func (db *DB) ListChanges(ctx context.Context, orgID uuid.UUID, from, to time.Ti
           AND resolved_at >= $2 AND resolved_at < $3
         UNION ALL
         SELECT 0, relationship, recorded_at, superseding_id, superseded_id, NULL, NULL
-        FROM decision_supersedes
+        FROM decision_supersedes ds
         WHERE org_id=$1 AND relationship='suggested' AND recorded_at >= $2 AND recorded_at < $3
+          AND ` + SuggestionScopeSQL + `
         UNION ALL
         SELECT 1, s.relationship, greatest(a.transaction_time,b.valid_to), a.id, b.id, NULL, NULL
         FROM decision_supersedes s

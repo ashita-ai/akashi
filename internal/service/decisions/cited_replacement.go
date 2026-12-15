@@ -35,6 +35,10 @@ func declaresReplacement(text string, cited uuid.UUID) bool {
 	return strings.TrimPrefix(target, "decision ") == cited.String()
 }
 
+func sameCitedProject(a, b *string) bool {
+	return a != nil && b != nil && strings.TrimSpace(*a) != "" && *a == *b
+}
+
 // suggestCitedReplacement needs no search index or remote judge. The citation
 // identifies a candidate, never permission to retire it. Leave normal scoring
 // enabled so a pending hint cannot silently suppress a disagreement.
@@ -58,12 +62,12 @@ func (s *Service) suggestCitedReplacement(ctx context.Context, orgID, decisionID
 	current, foundCurrent := pair[decisionID]
 	prior, foundPrior := pair[cited]
 	if !foundCurrent || !foundPrior || current.AgentID != prior.AgentID || current.DecisionType != prior.DecisionType ||
-		current.Project == nil || strings.TrimSpace(*current.Project) == "" || prior.Project == nil || *current.Project != *prior.Project {
+		!sameCitedProject(current.Project, prior.Project) {
 		return
 	}
 	_, err = s.db.InsertSupersedesSuggestion(ctx, storage.SupersedesSuggestionInsert{
 		OrgID: orgID, SupersedingID: decisionID, SupersededID: cited,
-		SuggestedBy: "detector:cited_replacement",
+		SuggestedBy: storage.CitedReplacementSource,
 		Reason:      "The same author cited this decision and described a replacement. Check that it covers the entire earlier decision.",
 	})
 	if err != nil {
