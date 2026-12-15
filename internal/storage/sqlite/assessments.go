@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -14,40 +15,28 @@ import (
 	"github.com/ashita-ai/akashi/internal/storage"
 )
 
-// CreateAssessment records an outcome assessment for a decision.
-// Returns storage.ErrNotFound if the decision does not exist in orgID or has been superseded.
+// CreateAssessment appends a verdict and refreshes the all-source score atomically.
+// Returns storage.ErrNotFound for missing, foreign, superseded or erased decisions.
 func (l *LiteDB) CreateAssessment(ctx context.Context, orgID uuid.UUID, a model.DecisionAssessment) (model.DecisionAssessment, error) {
-	// Verify the decision belongs to the org and is active before inserting,
-	// matching PostgreSQL CreateAssessment semantics.
-	var exists bool
-	if err := l.db.QueryRowContext(ctx,
-		`SELECT EXISTS(SELECT 1 FROM decisions WHERE id = ? AND org_id = ? AND valid_to IS NULL)`,
-		uuidStr(a.DecisionID), uuidStr(orgID),
-	).Scan(&exists); err != nil {
-		return model.DecisionAssessment{}, fmt.Errorf("sqlite: assess: verify decision: %w", err)
+	tx, err := l.db.BeginTx(ctx, nil)
+	if err != nil {
+		return model.DecisionAssessment{}, fmt.Errorf("sqlite: assess: begin: %w", err)
 	}
-	if !exists {
-		return model.DecisionAssessment{}, storage.ErrNotFound
-	}
+	defer func() { _ = tx.Rollback() }()
 
 	if a.ID == uuid.Nil {
 		a.ID = uuid.New()
 	}
-	source := a.Source
-	if source == "" {
-		source = model.AssessmentSourceManual
+	if a.Source == "" {
+		a.Source = model.AssessmentSourceManual
 	}
-	row := l.db.QueryRowContext(ctx,
+	row := tx.QueryRowContext(ctx,
 		`INSERT INTO decision_assessments (id, decision_id, org_id, assessor_agent_id, outcome, notes, source)
-		 VALUES (?, ?, ?, ?, ?, ?, ?)
+		 SELECT ?, id, org_id, ?, ?, ?, ? FROM decisions
+		 WHERE id = ? AND org_id = ? AND valid_to IS NULL AND outcome <> ?
 		 RETURNING id, decision_id, org_id, assessor_agent_id, outcome, notes, source, created_at`,
-		uuidStr(a.ID),
-		uuidStr(a.DecisionID),
-		uuidStr(orgID),
-		a.AssessorAgentID,
-		string(a.Outcome),
-		a.Notes,
-		source,
+		uuidStr(a.ID), a.AssessorAgentID, string(a.Outcome), a.Notes, a.Source,
+		uuidStr(a.DecisionID), uuidStr(orgID), storage.ErasedSentinel,
 	)
 
 	var (
@@ -59,9 +48,31 @@ func (l *LiteDB) CreateAssessment(ctx context.Context, orgID uuid.UUID, a model.
 		sourceStr    string
 		createdAtStr string
 	)
-	err := row.Scan(&idStr, &decIDStr, &orgIDStr, &a.AssessorAgentID, &outcome, &notes, &sourceStr, &createdAtStr)
+	err = row.Scan(&idStr, &decIDStr, &orgIDStr, &a.AssessorAgentID, &outcome, &notes, &sourceStr, &createdAtStr)
+	if errors.Is(err, sql.ErrNoRows) {
+		return model.DecisionAssessment{}, storage.ErrNotFound
+	}
 	if err != nil {
 		return model.DecisionAssessment{}, fmt.Errorf("sqlite: create assessment: %w", err)
+	}
+
+	summary, err := assessmentSummary(ctx, tx.QueryContext, orgID, a.DecisionID)
+	if err != nil {
+		return model.DecisionAssessment{}, err
+	}
+	result, err := tx.ExecContext(ctx, updateOutcomeScoreSQL, summary.OutcomeScore(), uuidStr(a.DecisionID), uuidStr(orgID), storage.ErasedSentinel)
+	if err != nil {
+		return model.DecisionAssessment{}, fmt.Errorf("sqlite: assess: update outcome score: %w", err)
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return model.DecisionAssessment{}, fmt.Errorf("sqlite: assess: rows affected: %w", err)
+	}
+	if n != 1 {
+		return model.DecisionAssessment{}, storage.ErrNotFound
+	}
+	if err := tx.Commit(); err != nil {
+		return model.DecisionAssessment{}, fmt.Errorf("sqlite: assess: commit: %w", err)
 	}
 
 	a.ID = parseUUID(idStr)
@@ -76,12 +87,12 @@ func (l *LiteDB) CreateAssessment(ctx context.Context, orgID uuid.UUID, a model.
 	return a, nil
 }
 
-// UpdateOutcomeScore sets the outcome_score on a decision row.
+const updateOutcomeScoreSQL = `UPDATE decisions SET outcome_score = ?
+	WHERE id = ? AND org_id = ? AND valid_to IS NULL AND outcome <> ?`
+
+// UpdateOutcomeScore sets the cached score directly. CreateAssessment maintains it automatically.
 func (l *LiteDB) UpdateOutcomeScore(ctx context.Context, orgID, decisionID uuid.UUID, score *float32) error {
-	_, err := l.db.ExecContext(ctx,
-		`UPDATE decisions SET outcome_score = ? WHERE id = ? AND org_id = ? AND valid_to IS NULL`,
-		score, uuidStr(decisionID), uuidStr(orgID),
-	)
+	_, err := l.db.ExecContext(ctx, updateOutcomeScoreSQL, score, uuidStr(decisionID), uuidStr(orgID), storage.ErasedSentinel)
 	if err != nil {
 		return fmt.Errorf("sqlite: update outcome score: %w", err)
 	}
@@ -298,7 +309,15 @@ func (l *LiteDB) GetDecisionOutcomeSignalsBatch(ctx context.Context, ids []uuid.
 // GetAssessmentSummary returns aggregated outcome counts for a decision,
 // counting only the latest assessment from each assessor.
 func (l *LiteDB) GetAssessmentSummary(ctx context.Context, orgID, decisionID uuid.UUID) (model.AssessmentSummary, error) {
-	rows, err := l.db.QueryContext(ctx,
+	return assessmentSummary(ctx, l.db.QueryContext, orgID, decisionID)
+}
+
+func assessmentSummary(
+	ctx context.Context,
+	query func(context.Context, string, ...any) (*sql.Rows, error),
+	orgID, decisionID uuid.UUID,
+) (model.AssessmentSummary, error) {
+	rows, err := query(ctx,
 		`SELECT outcome, COUNT(*) FROM (
 		     SELECT outcome,
 		            ROW_NUMBER() OVER (PARTITION BY assessor_agent_id ORDER BY created_at DESC, rowid DESC) AS rn
@@ -348,7 +367,7 @@ func (l *LiteDB) GetPrecedentCitationCount(ctx context.Context, orgID uuid.UUID,
 	return count, nil
 }
 
-// ListPendingAssessments returns active decisions whose valid_from is older
+// ListPendingAssessments returns active, unerased decisions whose valid_from is older
 // than their per-type assessment window AND have no recorded assessment from
 // any source. Mirrors the PostgreSQL implementation; see its doc comment for
 // the full design rationale.
@@ -365,12 +384,12 @@ func (l *LiteDB) ListPendingAssessments(ctx context.Context, orgID uuid.UUID, op
 
 	// Build dynamic VALUES (?, ?), (?, ?), ... for the windows CTE.
 	values := make([]string, len(opts.Windows))
-	args := make([]any, 0, len(opts.Windows)*2+4)
+	args := make([]any, 0, len(opts.Windows)*2+5)
 	for i, w := range opts.Windows {
 		values[i] = "(?, ?)"
 		args = append(args, w.DecisionType, w.Cutoff.UTC().Format(time.RFC3339Nano))
 	}
-	args = append(args, uuidStr(orgID))
+	args = append(args, uuidStr(orgID), storage.ErasedSentinel)
 
 	// The interpolated segment is literal "(?, ?)" placeholders only — never
 	// user-controlled text. Every (decision_type, cutoff) value goes through
@@ -386,7 +405,7 @@ func (l *LiteDB) ListPendingAssessments(ctx context.Context, orgID uuid.UUID, op
 		LEFT JOIN decision_assessments a
 		    ON a.decision_id = d.id AND a.org_id = d.org_id
 		WHERE d.org_id = ?
-		  AND d.valid_to IS NULL
+		  AND d.valid_to IS NULL AND d.outcome <> ?
 		  AND a.id IS NULL`
 
 	if opts.Project != nil {

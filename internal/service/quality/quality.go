@@ -568,14 +568,3 @@ func subtractConfidence(score float32, penalty float64) float32 {
 	decimal, _ := strconv.ParseFloat(text, 64) // FormatFloat always emits a valid number.
 	return float32(decimal - penalty)
 }
-
-// ComputeOutcomeScore computes an outcome score (0.0-1.0) from assessment counts.
-// Formula: (correct + 0.5 * partially_correct) / total.
-// Returns nil when total == 0 (no assessments).
-func ComputeOutcomeScore(summary model.AssessmentSummary) *float32 {
-	if summary.Total == 0 {
-		return nil
-	}
-	score := float32(float64(summary.Correct)+0.5*float64(summary.PartiallyCorrect)) / float32(summary.Total)
-	return &score
-}

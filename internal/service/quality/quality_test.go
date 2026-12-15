@@ -487,45 +487,6 @@ func TestDefaultStandardDecisionTypes_ExcludesUnknown(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// ComputeOutcomeScore tests
-// ---------------------------------------------------------------------------
-
-func TestComputeOutcomeScore_NoAssessments(t *testing.T) {
-	s := model.AssessmentSummary{Total: 0}
-	assert.Nil(t, ComputeOutcomeScore(s), "no assessments should return nil")
-}
-
-func TestComputeOutcomeScore_AllCorrect(t *testing.T) {
-	s := model.AssessmentSummary{Total: 3, Correct: 3}
-	score := ComputeOutcomeScore(s)
-	assert.NotNil(t, score)
-	assert.InDelta(t, float32(1.0), *score, 0.001)
-}
-
-func TestComputeOutcomeScore_AllIncorrect(t *testing.T) {
-	s := model.AssessmentSummary{Total: 2, Incorrect: 2}
-	score := ComputeOutcomeScore(s)
-	assert.NotNil(t, score)
-	assert.InDelta(t, float32(0.0), *score, 0.001)
-}
-
-func TestComputeOutcomeScore_Mixed(t *testing.T) {
-	// 1 correct + 1 partial + 1 incorrect = (1 + 0.5) / 3 = 0.5
-	s := model.AssessmentSummary{Total: 3, Correct: 1, PartiallyCorrect: 1, Incorrect: 1}
-	score := ComputeOutcomeScore(s)
-	assert.NotNil(t, score)
-	assert.InDelta(t, float32(0.5), *score, 0.001)
-}
-
-func TestComputeOutcomeScore_AllPartial(t *testing.T) {
-	// 4 partial = (0 + 0.5*4) / 4 = 0.5
-	s := model.AssessmentSummary{Total: 4, PartiallyCorrect: 4}
-	score := ComputeOutcomeScore(s)
-	assert.NotNil(t, score)
-	assert.InDelta(t, float32(0.5), *score, 0.001)
-}
-
-// ---------------------------------------------------------------------------
 // Completeness profile tests (profiles drive tips, not scoring)
 // ---------------------------------------------------------------------------
 

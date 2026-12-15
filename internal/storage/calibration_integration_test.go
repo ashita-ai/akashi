@@ -12,7 +12,10 @@ import (
 )
 
 func TestPostgresDirectCalibration(t *testing.T) {
-	checkDirectCalibration(t, testDB, isolatedTestOrg(t), isolatedTestOrg(t))
+	checkDirectCalibration(t, testDB, isolatedTestOrg(t), isolatedTestOrg(t), func(d model.Decision) {
+		_, err := testDB.EraseDecision(t.Context(), d.OrgID, d.ID, "test", "operator", nil)
+		require.NoError(t, err)
+	})
 }
 
 func TestPostgresCalibrationIgnoresTombstoneAndForeignAssessment(t *testing.T) {
@@ -39,6 +42,10 @@ func TestPostgresCalibrationIgnoresTombstoneAndForeignAssessment(t *testing.T) {
 	_, err = testDB.Pool().Exec(ctx, `INSERT INTO decision_erasures(decision_id,org_id,erased_by,original_hash,erased_hash)
 		VALUES($1,$2,'operator','old','erased')`, d.ID, org)
 	require.NoError(t, err)
+	_, err = testDB.CreateAssessment(ctx, org, model.DecisionAssessment{
+		DecisionID: d.ID, AssessorAgentID: "reviewer", Outcome: model.AssessmentIncorrect,
+	})
+	require.ErrorIs(t, err, storage.ErrNotFound)
 	cal, err = testDB.GetConfidenceCalibration(ctx, org, nil, nil)
 	require.NoError(t, err)
 	require.False(t, cal.HasOutcomeData)

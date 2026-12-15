@@ -6,13 +6,10 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/google/uuid"
-
 	"github.com/ashita-ai/akashi/internal/auth"
 	"github.com/ashita-ai/akashi/internal/authz"
 	"github.com/ashita-ai/akashi/internal/model"
 	"github.com/ashita-ai/akashi/internal/service/pendingassess"
-	"github.com/ashita-ai/akashi/internal/service/quality"
 	"github.com/ashita-ai/akashi/internal/storage"
 )
 
@@ -83,17 +80,6 @@ func (h *Handlers) HandleAssessDecision(w http.ResponseWriter, r *http.Request) 
 		}
 		h.writeInternalError(w, r, "failed to save assessment", err)
 		return
-	}
-
-	// Recompute outcome_score from the latest assessment summary.
-	summary, err := h.db.GetAssessmentSummaryBatch(r.Context(), orgID, []uuid.UUID{decisionID})
-	if err == nil {
-		if s, ok := summary[decisionID]; ok {
-			outcomeScore := quality.ComputeOutcomeScore(s)
-			if updateErr := h.db.UpdateOutcomeScore(r.Context(), orgID, decisionID, outcomeScore); updateErr != nil {
-				h.logger.Error("failed to update outcome score", "decision_id", decisionID, "err", updateErr)
-			}
-		}
 	}
 
 	if payloadBytes, err := json.Marshal(map[string]string{

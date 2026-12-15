@@ -19,7 +19,6 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/ashita-ai/akashi/internal/model"
-	"github.com/ashita-ai/akashi/internal/service/quality"
 )
 
 // CitationThreshold is the number of precedent citations required to trigger
@@ -29,8 +28,6 @@ const CitationThreshold = 3
 // Store is the subset of storage.Store used by the auto-assessor.
 type Store interface {
 	CreateAssessment(ctx context.Context, orgID uuid.UUID, a model.DecisionAssessment) (model.DecisionAssessment, error)
-	UpdateOutcomeScore(ctx context.Context, orgID, decisionID uuid.UUID, score *float32) error
-	GetAssessmentSummary(ctx context.Context, orgID, decisionID uuid.UUID) (model.AssessmentSummary, error)
 	HasAssessmentFromSource(ctx context.Context, orgID, decisionID uuid.UUID, source string) (bool, error)
 	IsDuplicateKey(err error) bool
 }
@@ -109,16 +106,4 @@ func (a *Assessor) assess(ctx context.Context, orgID, decisionID uuid.UUID, outc
 		return
 	}
 
-	// Update the outcome score on the decision.
-	summary, err := a.db.GetAssessmentSummary(ctx, orgID, decisionID)
-	if err != nil {
-		a.logger.Warn("autoassess: failed to get assessment summary",
-			"decision_id", decisionID, "error", err)
-		return
-	}
-	score := quality.ComputeOutcomeScore(summary)
-	if err := a.db.UpdateOutcomeScore(ctx, orgID, decisionID, score); err != nil {
-		a.logger.Warn("autoassess: failed to update outcome score",
-			"decision_id", decisionID, "error", err)
-	}
 }

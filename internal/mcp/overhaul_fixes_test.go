@@ -53,10 +53,7 @@ type mcpMockStore struct {
 	adjudicateErr         error
 	createTraceDecision   *model.Decision
 	lastTraceParams       storage.CreateTraceParams
-	assessmentSummary     model.AssessmentSummary
-	updatedOutcomeScore   *float32
-	updateOutcomeCalled   bool
-	updateOutcomeErr      error
+	createAssessmentErr   error
 	resolveTypeAlias      map[string]string
 	hasAnyProjects        bool
 	projectExists         map[string]bool
@@ -209,19 +206,12 @@ func (m *mcpMockStore) ResolveConflictGroup(_ context.Context, _, _ uuid.UUID, _
 }
 
 func (m *mcpMockStore) CreateAssessment(_ context.Context, _ uuid.UUID, a model.DecisionAssessment) (model.DecisionAssessment, error) {
+	if m.createAssessmentErr != nil {
+		return model.DecisionAssessment{}, m.createAssessmentErr
+	}
 	a.ID = uuid.New()
 	a.CreatedAt = time.Now().UTC()
 	return a, nil
-}
-
-func (m *mcpMockStore) GetAssessmentSummary(_ context.Context, _, _ uuid.UUID) (model.AssessmentSummary, error) {
-	return m.assessmentSummary, nil
-}
-
-func (m *mcpMockStore) UpdateOutcomeScore(_ context.Context, _, _ uuid.UUID, score *float32) error {
-	m.updateOutcomeCalled = true
-	m.updatedOutcomeScore = score
-	return m.updateOutcomeErr
 }
 
 func (m *mcpMockStore) IsDuplicateKey(_ error) bool { return false }
@@ -555,16 +545,11 @@ func TestHandleConflicts_AuthzDeniesNilRepresentative(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// 3. handleAssess updates decisions.outcome_score
+// 3. A receipt requires a committed assessment and outcome score
 // ---------------------------------------------------------------------------
 
-func TestHandleAssess_UpdatesOutcomeScore(t *testing.T) {
+func TestHandleAssess_RequiresCommittedScore(t *testing.T) {
 	ms := newMCPMockStore()
-	ms.assessmentSummary = model.AssessmentSummary{
-		Total:            2,
-		Correct:          1,
-		PartiallyCorrect: 1,
-	}
 	srv, _ := newUnitMCPServer(ms)
 
 	res, err := srv.handleAssess(unitClaimsCtx("agent-1", model.RoleAgent), mcplib.CallToolRequest{
@@ -575,12 +560,8 @@ func TestHandleAssess_UpdatesOutcomeScore(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.False(t, res.IsError)
-	assert.True(t, ms.updateOutcomeCalled, "handleAssess must update decisions.outcome_score")
-	require.NotNil(t, ms.updatedOutcomeScore)
-	assert.InDelta(t, 0.75, float64(*ms.updatedOutcomeScore), 0.001, "(1 + 0.5*1)/2 = 0.75")
-
-	// Non-fatal failure on UpdateOutcomeScore must not fail the already-committed assessment.
-	ms.updateOutcomeErr = fmt.Errorf("transient db hiccup")
+	assert.Contains(t, toolResultText(t, res), "assessment_id")
+	ms.createAssessmentErr = fmt.Errorf("score write failed")
 	res2, err := srv.handleAssess(unitClaimsCtx("agent-1", model.RoleAgent), mcplib.CallToolRequest{
 		Params: mcplib.CallToolParams{Arguments: map[string]any{
 			"decision_id": uuid.New().String(),
@@ -588,7 +569,8 @@ func TestHandleAssess_UpdatesOutcomeScore(t *testing.T) {
 		}},
 	})
 	require.NoError(t, err)
-	require.False(t, res2.IsError)
+	require.True(t, res2.IsError)
+	assert.NotContains(t, toolResultText(t, res2), "assessment_id")
 }
 
 // ---------------------------------------------------------------------------

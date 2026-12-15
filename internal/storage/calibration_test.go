@@ -23,10 +23,14 @@ func TestSQLiteDirectCalibration(t *testing.T) {
 	other := uuid.New()
 	_, err = db.RawDB().ExecContext(ctx, "INSERT INTO organizations(id,name,slug) VALUES(?, 'other', 'other')", other.String())
 	require.NoError(t, err)
-	checkDirectCalibration(t, db, uuid.Nil, other)
+	checkDirectCalibration(t, db, uuid.Nil, other, func(d model.Decision) {
+		_, err := db.RawDB().ExecContext(ctx, "UPDATE decisions SET outcome = ? WHERE id = ? AND org_id = ?",
+			model.ErasedSentinel, d.ID.String(), d.OrgID.String())
+		require.NoError(t, err)
+	})
 }
 
-func checkDirectCalibration(t *testing.T, db storage.Store, org, other uuid.UUID) {
+func checkDirectCalibration(t *testing.T, db storage.Store, org, other uuid.UUID, erase func(model.Decision)) {
 	t.Helper()
 	ctx := t.Context()
 	from := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -75,7 +79,13 @@ func checkDirectCalibration(t *testing.T, db storage.Store, org, other uuid.UUID
 	assess(first, "observer", model.AssessmentSourceManual, model.AssessmentPartiallyCorrect)
 	second := add(org, from, "Invalidate on write")
 	assess(second, "reviewer", model.AssessmentSourceManual, model.AssessmentCorrect)
-	assess(add(org, from, model.ErasedSentinel), "reviewer", model.AssessmentSourceManual, model.AssessmentCorrect)
+	erased := add(org, from, "Retire this cache")
+	assess(erased, "reviewer", model.AssessmentSourceManual, model.AssessmentCorrect)
+	erase(erased)
+	_, err = db.CreateAssessment(ctx, org, model.DecisionAssessment{
+		DecisionID: erased.ID, AssessorAgentID: "reviewer", Outcome: model.AssessmentIncorrect,
+	})
+	require.ErrorIs(t, err, storage.ErrNotFound)
 	assess(add(org, to, "Outside window"), "reviewer", model.AssessmentSourceManual, model.AssessmentCorrect)
 	assess(add(other, from, "Other tenant"), "reviewer", model.AssessmentSourceManual, model.AssessmentCorrect)
 
