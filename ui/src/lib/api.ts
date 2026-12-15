@@ -101,6 +101,7 @@ async function request<T>(
 // This helper fetches without unwrapping so callers can reshape to their
 // named-collection types (decisions, conflicts, grants, results, etc.).
 interface ListEnvelope<T> {
+  scoring_warning?: string;
   data: T[];
   total: number;
   has_more: boolean;
@@ -332,6 +333,7 @@ export async function listConflictGroups(params?: {
   );
   return {
     conflict_groups: env.data,
+    scoring_warning: env.scoring_warning,
     has_more: env.has_more,
     total: env.total,
     limit: env.limit,

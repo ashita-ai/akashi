@@ -221,9 +221,6 @@ func TestBeforeDecisionPrompt_VariousTypes(t *testing.T) {
 
 			tc, ok := result.Messages[0].Content.(mcplib.TextContent)
 			require.True(t, ok)
-			// The decision_type should appear 3 times in the template (once in
-			// the check instruction, once in the make-decision section, once in
-			// the trace instruction).
 			assert.Contains(t, tc.Text, dt)
 		})
 	}

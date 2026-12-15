@@ -766,3 +766,16 @@ func TestCitationRequiresMajorityCorrectWhenAssessed(t *testing.T) {
 		})
 	}
 }
+
+func TestUnfinishedScoringWithholdsCitation(t *testing.T) {
+	d := model.Decision{ID: uuid.New(), Outcome: "Set the deadline to 10s"}
+	response := model.CheckResponse{HasPrecedent: true, Decisions: []model.Decision{d}}
+	assert.Equal(t, d.ID.String(), compact.CheckResult(response, true)["precedent_ref_hint"])
+	response.ScoringWarning = "Comparison pending."
+	result := compact.CheckResult(response, true)
+	assert.Equal(t, true, result["action_needed"])
+	assert.Equal(t, true, result["has_precedent"])
+	assert.Equal(t, response.ScoringWarning, result["scoring_warning"])
+	assert.NotContains(t, result, "precedent_ref_hint")
+	assert.Contains(t, result["summary"], "Verify the top match")
+}

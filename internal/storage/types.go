@@ -137,6 +137,9 @@ type FalsePositiveRate struct {
 
 // ConflictGroupFilters holds optional filters for conflict group queries.
 type ConflictGroupFilters struct {
+	// ScoringDecisionIDs restricts the retry diagnostic to pairs involving
+	// a proposed precedent. Nil keeps the entire visible group scope.
+	ScoringDecisionIDs []uuid.UUID `json:"-"`
 	// Granted is supplied by the caller after authorization. An empty set
 	// denies all groups. Nil is unrestricted within the organization.
 	Granted      map[string]bool `json:"-"`

@@ -5102,6 +5102,11 @@ components:
           description: >
             The search returned topical context only. Verify applicability
             before acting. Concise checks omit citation hints for these rows.
+        scoring_warning:
+          type: string
+          description: >
+            A comparison for the leading match or its visible winner is
+            unfinished or could not be checked. Verify before relying on it.
         conflicts_unavailable:
           type: boolean
           description: >
@@ -7094,13 +7099,20 @@ components:
           type: integer
 
     APIResponse_ConflictGroupList:
-      type: object
-      required: [data, meta]
-      properties:
-        data:
-          $ref: "#/components/schemas/ConflictGroupList"
-        meta:
-          $ref: "#/components/schemas/ResponseMeta"
+      allOf:
+        - $ref: "#/components/schemas/ConflictGroupList"
+        - type: object
+          required: [meta]
+          properties:
+            meta:
+              $ref: "#/components/schemas/ResponseMeta"
+            scoring_warning:
+              type: string
+              description: |
+                Advisory for open or unfiltered lists when a visible decision pair
+                has an unfinished check or its status is unavailable. Scoped to the
+                project, owners, decision type and kind before severity, category
+                or detection date. Absence does not guarantee exhaustive detection.
 
     # ── Project Links ────────────────────────────────────────────────
     ProjectLink:

@@ -309,6 +309,7 @@ export interface ConflictGroup {
 }
 
 export interface ConflictGroupsList {
+  scoring_warning?: string;
   conflict_groups: ConflictGroup[];
   // Totals may be withheld when access checks filter the current page.
   total?: number | null;

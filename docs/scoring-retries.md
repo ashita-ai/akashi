@@ -53,6 +53,66 @@ decisions. Repeating the command while the pair is pending has no effect.
 Check the listing again after the sweep. An absent row normally means the
 work completed. A completed pair need not produce a conflict.
 
+## Why an empty queue can be incomplete
+
+A green health check verifies the running service. It cannot establish that
+the configured models still accept requests. An empty list says there are
+no recorded conflicts matching the caller’s filters and grants. Discovery
+can finish while selected pairs still await validation.
+
+On open or unfiltered conflict lists, `akashi_conflicts` and
+`GET /v1/conflict-groups` return `scoring_warning` if an accessible pair
+has an unfinished retry, exhausted attempt or overdue lease without a later
+completion. The check covers both owners, project, decision type and kind.
+A failed comparison has no severity, category or detection date yet. The
+warning can therefore appear even when those filters exclude all results.
+An unavailable diagnostic also returns a warning. Neither warning reveals
+pair IDs or provider responses.
+
+On `akashi_check` and HTTP checks, the warning applies to the leading
+match or its visible reviewed winner. Concise replies set `action_needed`
+and omit `precedent_ref_hint`. Verify the rule before relying on it.
+Successful recovery clears the warning. An absent warning cannot prove
+that every possible pair was selected.
+
+For `model_unavailable`, check the model named in the server log and the
+provider account’s access. Check both `AKASHI_CONFLICT_SCREEN_MODEL` and
+`AKASHI_CONFLICT_OPENAI_MODEL`. Setting extraction also uses the screen
+model unless `AKASHI_CONFLICT_BINDING_MODEL` overrides it. Older versions
+may record this error as `validation`.
+
+## Replay after replacing a model
+
+Each scorer consumes only its own version. First stop workers using the
+retired configuration. Verify the new provider with a known disagreement
+and a compatible pair. Get `TARGET_VERSION` from the replacement worker’s
+`conflict scoring: retry worker configured` startup log. Use the old row’s
+version for `SCORER_VERSION`. Start with one previously failed pair.
+
+```sh
+psql -X "$DATABASE_URL" -v org_id="$ORG_ID" \
+  -v decision_a_id="$DECISION_A_ID" -v decision_b_id="$DECISION_B_ID" \
+  -v scorer_version="$SCORER_VERSION" -v target_version="$TARGET_VERSION" \
+  -v replay=on -f scripts/scoring-retries.sql
+```
+
+`INSERT 0 1` schedules the same input direction under the new version.
+This authorizes up to five attempts. The source row must be in `retry` or
+`exhausted` with at least one previous attempt and two active, unerased
+decisions. Repeating the command leaves existing target work untouched.
+The old row stays visible for audit. Look for `complete` on the target
+version before scheduling more work. Model replacement does not backfill
+settings that extraction missed at write time.
+
+```sql
+SELECT scorer_version, status, attempts, last_error, updated_at
+FROM conflict_scoring_pairs
+WHERE org_id = :'org_id'::uuid
+  AND decision_a_id = :'decision_a_id'::uuid
+  AND decision_b_id = :'decision_b_id'::uuid
+ORDER BY updated_at DESC;
+```
+
 ## Version and delivery guarantees
 
 The key combines organization, ordered decision IDs and a version digest.
@@ -62,8 +122,8 @@ scoring thresholds and implementation revision. A custom scorer may implement
 type identifies it. Change that version when the underlying judge changes.
 
 Each worker only consumes its own version's retries. Changing versions does
-not automatically revalidate historical decisions. Restore a compatible
-worker before replaying old work. A forced global rescore clears the current
+not automatically revalidate historical decisions. Use a compatible worker or explicitly
+schedule a failed pair under the replacement version. A forced global rescore clears the current
 version's ledger and can incur new charges across organizations.
 
 The lease prevents concurrent claims. The default five-minute

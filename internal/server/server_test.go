@@ -5031,6 +5031,26 @@ func TestHandleListConflictGroups_HappyPath(t *testing.T) {
 	assert.NotNil(t, result.Data)
 }
 
+func TestHandleListConflictGroupsScoringWarning(t *testing.T) {
+	a, b, _ := seedConflict(t)
+	pair := storage.ScoringPair{OrgID: uuid.Nil, SourceID: a, CandidateID: b, Version: uuid.NewString()}
+	claim, err := testDB.BeginScoringPair(t.Context(), pair, false, 0)
+	require.NoError(t, err)
+	require.NotNil(t, claim)
+	_, err = testDB.FinishScoringPair(t.Context(), claim, "timeout")
+	require.NoError(t, err)
+	for _, project := range []string{"test-project", uuid.NewString()} {
+		resp, err := authedRequest("GET", testSrv.URL+"/v1/conflict-groups?status=open&project="+project, adminToken, nil)
+		require.NoError(t, err)
+		var result model.ListResponse
+		err = json.NewDecoder(resp.Body).Decode(&result)
+		_ = resp.Body.Close()
+		require.NoError(t, err)
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+		assert.Equal(t, project == "test-project", result.ScoringWarning != "")
+	}
+}
+
 func TestHandleListConflictGroups_WithFilters(t *testing.T) {
 	tests := []struct {
 		name  string

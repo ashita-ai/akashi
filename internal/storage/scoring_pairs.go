@@ -207,3 +207,35 @@ func (db *DB) FinishScoringPair(ctx context.Context, a *ScoringAttempt, failure 
 	}
 	return status, nil
 }
+
+// HasUnfinishedScoring looks for a failed attempt without a later completion,
+// including recovery by a different scorer version. A failure has no severity,
+// category or detection date. The warning describes the decision scope only.
+func (db *DB) HasUnfinishedScoring(ctx context.Context, orgID uuid.UUID, f ConflictGroupFilters) (bool, error) {
+	var pending bool
+	err := db.pool.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM conflict_scoring_pairs p
+			JOIN decisions a ON a.org_id = p.org_id AND a.id = p.decision_a_id
+			JOIN decisions b ON b.org_id = p.org_id AND b.id = p.decision_b_id
+			WHERE p.org_id = $1 AND a.valid_to IS NULL AND b.valid_to IS NULL
+			  AND (p.status IN ('retry', 'exhausted')
+			       OR (p.status = 'running' AND (p.last_error IS NOT NULL OR p.next_attempt_at <= now())))
+			  AND ($2::text[] IS NULL OR (a.agent_id = ANY($2) AND b.agent_id = ANY($2)))
+			  AND ($3::text IS NULL OR a.project = $3 OR b.project = $3)
+			  AND ($4::text IS NULL OR a.agent_id = $4 OR b.agent_id = $4)
+			  AND ($5::text IS NULL OR LOWER(TRIM(a.decision_type)) = LOWER(TRIM($5))
+			                        OR LOWER(TRIM(b.decision_type)) = LOWER(TRIM($5)))
+			  AND ($6::text IS NULL OR ($6 = 'cross_agent' AND a.agent_id <> b.agent_id)
+			                       OR ($6 = 'self_contradiction' AND a.agent_id = b.agent_id))
+			  AND ($7::uuid[] IS NULL OR p.decision_a_id = ANY($7) OR p.decision_b_id = ANY($7))
+			  AND NOT EXISTS (SELECT 1 FROM decision_erasures e
+			                  WHERE e.org_id = p.org_id AND e.decision_id IN (a.id,b.id))
+			  AND NOT EXISTS (
+			      SELECT 1 FROM conflict_scoring_pairs done
+			      WHERE done.org_id = p.org_id AND done.decision_a_id = p.decision_a_id
+			        AND done.decision_b_id = p.decision_b_id AND done.status = 'complete'
+			        AND done.updated_at >= p.updated_at)
+		)`, orgID, grantedAgentIDs(f.Granted), f.Project, f.AgentID, f.DecisionType, f.ConflictKind, f.ScoringDecisionIDs).Scan(&pending)
+	return pending, err
+}

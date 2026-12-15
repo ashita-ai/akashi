@@ -78,12 +78,12 @@ func TestScoringRetryDoesNotChargeSiblings(t *testing.T) {
 	require.NoError(t, testDB.Pool().QueryRow(ctx, `
 		SELECT status,last_error FROM conflict_scoring_pairs
 		WHERE org_id=$1 AND scorer_version=$2 AND (decision_a_id=$3 OR decision_b_id=$3)`,
-		orgID, scorer.scoringVersion(), failed).Scan(&status, &reason))
+		orgID, scorer.ScoringVersion(), failed).Scan(&status, &reason))
 	assert.Equal(t, "retry", status)
 	assert.Equal(t, "timeout", reason)
 	tag, err := testDB.Pool().Exec(ctx, `
 		UPDATE conflict_scoring_pairs SET next_attempt_at=now()
-		WHERE org_id=$1 AND scorer_version=$2 AND status='retry'`, orgID, scorer.scoringVersion())
+		WHERE org_id=$1 AND scorer_version=$2 AND status='retry'`, orgID, scorer.ScoringVersion())
 	require.NoError(t, err)
 	require.EqualValues(t, 1, tag.RowsAffected())
 
@@ -115,7 +115,7 @@ func TestScoringRetriesRecheckScopeAndRetirements(t *testing.T) {
 			source, candidate, orgID := seedDisjointResourcePair(t, ctx)
 			judge := &retryJudge{version: source.String(), calls: map[uuid.UUID]int{}}
 			scorer := NewScorer(testDB, slog.Default(), 0.1, nil, 1, 0).WithPairwiseScorer(judge)
-			pair := storage.ScoringPair{OrgID: orgID, SourceID: source, CandidateID: candidate, Version: scorer.scoringVersion()}
+			pair := storage.ScoringPair{OrgID: orgID, SourceID: source, CandidateID: candidate, Version: scorer.ScoringVersion()}
 			attempt, err := testDB.BeginScoringPair(ctx, pair, false, 0)
 			require.NoError(t, err)
 			require.NotNil(t, attempt)
@@ -151,7 +151,7 @@ func TestForcedRescoreInvalidatesCurrentLedgerAndDiscovery(t *testing.T) {
 	source, candidate, orgID := seedDisjointResourcePair(t, ctx)
 	judge := &retryJudge{version: source.String(), calls: map[uuid.UUID]int{}}
 	scorer := NewScorer(testDB, slog.Default(), 0.1, nil, 1, 0).WithPairwiseScorer(judge)
-	pair := storage.ScoringPair{OrgID: orgID, SourceID: source, CandidateID: candidate, Version: scorer.scoringVersion()}
+	pair := storage.ScoringPair{OrgID: orgID, SourceID: source, CandidateID: candidate, Version: scorer.ScoringVersion()}
 	different := pair
 	different.Version = uuid.NewString()
 	for _, key := range []storage.ScoringPair{pair, different} {
@@ -181,7 +181,7 @@ func TestScoringRetryOnFailedSupersessionWrite(t *testing.T) {
 	ctx := t.Context()
 	src, cand, org := seedDisjointResourcePair(t, ctx)
 	scorer := NewScorer(testDB, slog.Default(), 0.1, &scorerMockValidator{}, 1, 0)
-	pair := storage.ScoringPair{OrgID: org, SourceID: src, CandidateID: cand, Version: scorer.scoringVersion()}
+	pair := storage.ScoringPair{OrgID: org, SourceID: src, CandidateID: cand, Version: scorer.ScoringVersion()}
 	attempt, err := testDB.BeginScoringPair(ctx, pair, false, 0)
 	require.NoError(t, err)
 	require.NotNil(t, attempt)

@@ -1490,7 +1490,7 @@ func TestScoreForDecision_LLMError(t *testing.T) {
 		SELECT status='retry' AND attempts=1 AND next_attempt_at > now()
 		FROM conflict_scoring_pairs WHERE org_id=$1 AND decision_a_id=LEAST($2::uuid,$3::uuid)
 		AND decision_b_id=GREATEST($2::uuid,$3::uuid) AND scorer_version=$4`,
-		orgID, dA.ID, dB.ID, scorer.scoringVersion()).Scan(&delayed))
+		orgID, dA.ID, dB.ID, scorer.ScoringVersion()).Scan(&delayed))
 	require.True(t, delayed)
 
 	// Simulate passage of the first delay and an application restart. The
@@ -1498,7 +1498,7 @@ func TestScoreForDecision_LLMError(t *testing.T) {
 	_, err = testDB.Pool().Exec(ctx, `
 		UPDATE conflict_scoring_pairs SET next_attempt_at=now() WHERE org_id=$1
 		AND decision_a_id=LEAST($2::uuid,$3::uuid) AND decision_b_id=GREATEST($2::uuid,$3::uuid)
-		AND scorer_version=$4`, orgID, dA.ID, dB.ID, scorer.scoringVersion())
+		AND scorer_version=$4`, orgID, dA.ID, dB.ID, scorer.ScoringVersion())
 	require.NoError(t, err)
 	recovered := &mockValidator{result: ValidationResult{Relationship: "contradiction", SharedQuestion: "Which RPC protocol?"}}
 	restarted := NewScorer(testDB, logger, 0.1, recovered, 1, 0).WithBackfillWindow(time.Nanosecond)

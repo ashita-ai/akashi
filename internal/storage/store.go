@@ -248,3 +248,26 @@ type Store interface {
 	// 23505 for Postgres, SQLITE_CONSTRAINT_UNIQUE for SQLite).
 	IsDuplicateKey(err error) bool
 }
+
+// ConflictScoringWarning reports gaps only for backends with a retry ledger.
+// Returning results even if this diagnostic fails keeps known conflicts usable.
+// No provider messages, IDs or counts are sent to the caller.
+func ConflictScoringWarning(ctx context.Context, db Store, orgID uuid.UUID, f ConflictGroupFilters) string {
+	if f.Status != nil && *f.Status != "open" {
+		return ""
+	}
+	ledger, ok := db.(interface {
+		HasUnfinishedScoring(context.Context, uuid.UUID, ConflictGroupFilters) (bool, error)
+	})
+	if !ok {
+		return ""
+	}
+	pending, err := ledger.HasUnfinishedScoring(ctx, orgID, f)
+	if err != nil {
+		return "Akashi could not check for unfinished comparisons. Verify the relevant decisions before relying on this list."
+	}
+	if pending {
+		return "Some visible decisions still need comparison after a failed check. Verify the relevant decisions before relying on this list."
+	}
+	return ""
+}

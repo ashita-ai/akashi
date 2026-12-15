@@ -6,6 +6,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/ashita-ai/akashi/internal/model"
+	"github.com/ashita-ai/akashi/internal/storage"
 )
 
 // EnrichCheck adds signals after grant filtering. Missing resolution or open
@@ -54,4 +55,20 @@ func (s *Service) EnrichCheck(ctx context.Context, orgID uuid.UUID, resp *model.
 			d.AssessmentSummary = &assessment
 		}
 	}
+
+	// Citation advice can follow one reviewed winner within the visible
+	// results. Failures involving unrelated hits must not block that advice.
+	top := resp.Decisions[0]
+	affected := []uuid.UUID{top.ID}
+	if winner := top.ConflictFate.OverriddenBy; winner != uuid.Nil {
+		for _, id := range ids {
+			if id == winner {
+				affected = append(affected, id)
+				break
+			}
+		}
+	}
+	resp.ScoringWarning = storage.ConflictScoringWarning(ctx, s.db, orgID, storage.ConflictGroupFilters{
+		Granted: granted, ScoringDecisionIDs: affected,
+	})
 }

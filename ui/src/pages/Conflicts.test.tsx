@@ -242,7 +242,54 @@ describe("Conflicts page", () => {
     await waitFor(() => expect(Object.fromEntries(requests.at(-1)!)).toEqual({ status: "open", limit: "25" }));
   });
 
-  it("shows error state with retry instead of green empty state when API fails", async () => {
+  it("includes closed conflicts on request without dropping the other filters", async () => {
+    const user = userEvent.setup();
+    const requests: URLSearchParams[] = [];
+    const pair = makeConflict({ status: "resolved", project_a: "alpha", agent_a: "worker", scoring_method: "binding_v1" });
+    const closed: ConflictGroup = {
+      id: "g1", agent_a: pair.agent_a, agent_b: pair.agent_b, conflict_kind: pair.conflict_kind,
+      decision_type: pair.decision_type, first_detected_at: pair.detected_at, last_detected_at: pair.detected_at,
+      conflict_count: 1, open_count: 0, representative: pair,
+    };
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (url.includes("/v1/conflict-groups")) {
+        const params = new URL(url, "http://localhost").searchParams;
+        requests.push(params);
+        if (!params.has("status")) return Response.json({ data: [closed] });
+      }
+      return Response.json({ data: [] });
+    }));
+    renderWithProviders(<Conflicts />, {
+      initialEntries: ["/conflicts?project=alpha&severity=high&agent=worker"],
+    });
+
+    expect(await screen.findByText("No conflicts match the current filters")).toBeVisible();
+    expect(screen.queryByText("No open conflicts")).not.toBeInTheDocument();
+    expect(screen.getByText(/only when you can view both decisions/)).toBeVisible();
+    const scope = { limit: "25", project: "alpha", severity: "high", agent_id: "worker" };
+    expect(requests.map(params => Object.fromEntries(params))).toEqual([{ ...scope, status: "open" }]);
+
+    await user.click(screen.getByRole("button", { name: "Include closed conflicts" }));
+    expect(await screen.findByText("Exact binding")).toBeVisible();
+    expect(screen.getByRole("link", { name: "Details" })).toHaveAttribute("href", "/conflicts/c1");
+    expect(Object.fromEntries(requests.at(-1)!)).toEqual(scope);
+    expect(screen.getByRole("combobox", { name: "Status" })).toHaveValue("all");
+    expect(screen.queryByRole("button", { name: "Include closed conflicts" })).not.toBeInTheDocument();
+  });
+
+  it("keeps the failed comparison warning visible when the queue is empty", async () => {
+    const warning = "Some visible decisions still need comparison after a failed check.";
+    vi.stubGlobal("fetch", vi.fn(async (url: string) =>
+      Response.json(url.includes("/v1/conflict-groups")
+        ? { data: [], scoring_warning: warning }
+        : { data: [] })));
+    renderWithProviders(<Conflicts />);
+    expect(await screen.findByText("No open conflicts")).toBeVisible();
+    expect(screen.getByRole("alert")).toHaveTextContent(warning);
+    expect(screen.getByRole("button", { name: "Include closed conflicts" })).toBeEnabled();
+  });
+
+  it("distinguishes a failed request from an empty queue and explains detection limits after retry", async () => {
     const user = userEvent.setup();
     let callCount = 0;
 
@@ -287,15 +334,14 @@ describe("Conflicts page", () => {
     });
     expect(screen.getByText("Failed to load conflicts")).toBeInTheDocument();
     expect(screen.getByText("Database unavailable")).toBeInTheDocument();
-    expect(
-      screen.queryByText("No detected conflicts are waiting for review."),
-    ).not.toBeInTheDocument();
+    expect(screen.queryByText("No open conflicts")).not.toBeInTheDocument();
 
     // Clicking Retry refetches and recovers.
     await user.click(screen.getByRole("button", { name: /Retry/i }));
-    await waitFor(() => {
-      expect(screen.getByText("No detected conflicts are waiting for review.")).toBeInTheDocument();
-    });
+    expect(await screen.findByText("No open conflicts")).toBeVisible();
+    expect(screen.getByText(/checks selected pairs and can miss disagreements/)).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Include closed conflicts" }));
+    expect(await screen.findByText("No recorded conflicts")).toBeVisible();
   });
 
   it("guards invalid ?page= query params from producing NaN or negative offsets", async () => {
