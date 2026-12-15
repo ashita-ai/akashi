@@ -195,11 +195,11 @@ export default function Agents() {
               <div className="space-y-4 py-4">
                 <div className="space-y-2">
                   <Label htmlFor="agent_id">Agent ID</Label>
-                  <Input id="agent_id" name="agent_id" required placeholder="my-agent" />
+                  <Input id="agent_id" name="agent_id" required placeholder="build-agent" />
                 </div>
                 <div className="space-y-2">
                   <Label htmlFor="name">Name</Label>
-                  <Input id="name" name="name" required placeholder="My Agent" />
+                  <Input id="name" name="name" required placeholder="Build Agent" />
                 </div>
                 <div className="space-y-2">
                   <Label htmlFor="role">Role</Label>

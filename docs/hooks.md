@@ -1,8 +1,8 @@
 # IDE hooks for Claude Code and Cursor
 
-Use hooks with the Akashi HTTP server to see recent decisions, check for
-precedents before editing and record commits. The standalone SQLite MCP
-binary uses stdio and has no HTTP hook endpoints.
+Run Akashi [with services](../README.md#with-services) to use HTTP hooks for
+recent decisions, precedent checks and commit records. The self-contained
+binary uses MCP over stdio and has no HTTP hook endpoints.
 
 ## Choose a setup
 
@@ -44,7 +44,7 @@ by recreating the Akashi service from the same checkout.
 docker compose -f docker-compose.complete.yml up -d --no-deps --force-recreate akashi
 ```
 
-For the binary-only stack, use `docker-compose.yml` in that command.
+If Compose runs only the Akashi server, use `docker-compose.yml` in that command.
 For a server run directly on the host, restart the process with the new
 environment. A 403 means the endpoint rejected the request. Verify the
 destination, key and running service. The hook denies edits on this error.

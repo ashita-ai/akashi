@@ -228,7 +228,7 @@ test.describe("Conflicts page", () => {
     await expect(refresh).toBeInViewport();
     await expect(submit).toBeDisabled();
     await refresh.click();
-    const acknowledge = modal.getByRole("button", { name: "I reviewed the changes" });
+    const acknowledge = modal.getByRole("button", { name: "Acknowledge updated preview" });
     await expect(acknowledge).toBeVisible();
     await expect(modal.getByRole("heading", { name: "Reconcile Conflict" })).toBeInViewport({ ratio: 1 });
     await expect(submit).toBeDisabled();

@@ -112,10 +112,10 @@ jobs:
       # -tags lite and so excludes every !lite file. Without this step the lite
       # build rots silently when shared code starts referencing a cloud-only
       # symbol (it did, undetected, until the conflicts/storage relocation).
-      - name: Build lite (akashi-local)
+      - name: Build the self-contained executable (akashi-local)
         run: go build -tags lite -o /dev/null ./cmd/akashi-local
 
-      - name: Verify the Lite conflict journey
+      - name: Verify conflict review with SQLite
         run: go test -race -count=1 -tags lite ./internal/journey
 
       - name: Lint

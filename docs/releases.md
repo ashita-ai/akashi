@@ -37,14 +37,14 @@ the chart version and app version, and compares each archive's `BUILDINFO`
 to the expected revision, version, operating system and architecture.
 A successful check prints the nine public checksums. Pick the archive for
 your operating system (`linux` or `darwin`) and architecture (`amd64` or `arm64`).
-`akashi` serves the embedded dashboard and needs PostgreSQL.
-`akashi-local` speaks MCP over stdio and stores data in SQLite.
+To run Akashi self-contained, use `akashi-local` for MCP over stdio with SQLite.
+To run with services, use `akashi` for HTTP and the dashboard with PostgreSQL.
 See [self-hosting](self-hosting.md) and the [chart guide](../charts/akashi/README.md).
 
 Each Linux runner boots its own server image against disposable TimescaleDB,
 checks migrations, login, UI assets and a conflict review, and exercises the
-archived Lite executable across two restarts. Lite must resolve both opposing
-text instructions and a [settings conflict](conflicts.md#settings-in-lite)
+archived `akashi-local` executable across two restarts. It must resolve both opposing
+text instructions and a [settings conflict](conflicts.md#declared-settings-with-sqlite)
 from declarations made in separate processes. The Linux server comes from that
 image. macOS binaries are cross-compiled. All eight binaries must pass
 `govulncheck`. The source audit also blocks on findings in test code. The Go integration

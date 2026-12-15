@@ -74,18 +74,20 @@ Verify snapshot identity separately. Counts alone cannot establish provenance.
 Use `--mode calibration` on another corpus for all positives and up to 387 negatives.
 This measures the historical rater against the adjudicated human reference.
 
-### Lite
+<a name="lite"></a>
+
+### Self-contained setup
 
 ```sh
 python3 scripts/conflict_study.py prepare --lite "$LITE_DB" --org "$ORG" \
   --project core --seed lite-v1 --out "$W/lite"
 ```
 
-Lite opens one project read-only and evaluates recorded `text_claims`,
+The script opens one SQLite project read-only and evaluates recorded `text_claims`,
 `binding_v1` and `binding_extracted_v1` detections. The report separates
 these as `lite`, `declared` and `extracted`. A collision that depends on any
 inferred binding counts as extracted. Recorded methods take precedence over
-a reconstruction. Earlier Lite databases without bindings still support the
+a reconstruction. Earlier SQLite databases without bindings still support the
 text study.
 
 For a later decision with bindings the study estimates up to 100 prior
@@ -113,11 +115,12 @@ The study does not repeat the instruction parser or reconstruct the early stop,
 so the retrieval funnel can overstate the number of pairs examined. The study
 uses the current windows even on historical snapshots. It cannot recover actual
 processing order, scorer versions or past changes to scope and lineage. Treat
-first misses as estimates and keep Lite results separate.
+first misses as estimates and report self-contained results separately.
 
 ## Collect human labels
 
-Set `D` to the study, calibration or Lite directory. Keep `study.json` private.
+Set `D` to the output directory for the study, calibration or self-contained
+run. Keep `study.json` private.
 This manifest connects a blind pair ID to both source IDs for internal audit.
 Give one reviewer only `a.json`, and a different reviewer only `b.json`. Neither
 packet discloses old labels, detector results, sampling strata or reviewer answers.
@@ -166,7 +169,8 @@ python3 scripts/conflict_study.py adjudicate "$D/study.json" "$D/a.json" "$D/b.j
 
 The ratings file retains individual judgments and rationales. Reviewers self-identify.
 Checksums detect accidental edits. Control access and verify identities separately.
-For calibration or Lite, run `python3 scripts/conflict_study.py report "$D/study.json" "$D/ratings.json" --out "$D/report.json"`.
+For calibration or a self-contained run, use
+`python3 scripts/conflict_study.py report "$D/study.json" "$D/ratings.json" --out "$D/report.json"`.
 
 ## Replay one intervention
 

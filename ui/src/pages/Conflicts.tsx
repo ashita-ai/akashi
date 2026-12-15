@@ -215,7 +215,7 @@ const PAGE_SIZE = 25;
 const tabs = [
   { id: "conflicts", label: "Conflict Groups", short: "Groups" },
   { id: "supersedes", label: "Supersedes Suggestions", short: "Suggestions" },
-  { id: "reviews", label: "My reviews", short: "My reviews" },
+  { id: "reviews", label: "Your reviews", short: "Your reviews" },
 ] as const;
 type ConflictsTab = typeof tabs[number]["id"];
 

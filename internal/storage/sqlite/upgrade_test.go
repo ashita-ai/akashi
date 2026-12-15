@@ -212,7 +212,7 @@ func TestUpgradeRejectsFutureSchema(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, db.Close())
 	_, err = New(t.Context(), path, slog.Default())
-	require.ErrorContains(t, err, "unsupported Lite schema version 99")
+	require.ErrorContains(t, err, "unsupported SQLite schema version 99")
 }
 
 func checkScalar(t *testing.T, db *sql.DB, query, want string) {

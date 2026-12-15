@@ -154,7 +154,7 @@ export function ReviewImpact({ review }: { review: ReturnType<typeof useReview> 
       {recovery === "review" && (
         <div className="border-t p-3">
           <Button type="button" size="sm" variant="outline" onClick={review.acknowledge}>
-            I reviewed the changes
+            Acknowledge updated preview
           </Button>
         </div>
       )}

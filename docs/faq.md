@@ -4,11 +4,15 @@
 
 ### What is Akashi?
 
-Akashi is a decision coordination layer for multi-agent AI systems. It gives agents shared memory of what's already been decided — so they stop contradicting each other, stop relitigating settled questions, and leave a trail when things go wrong. Every decision is recorded with its reasoning, alternatives, and confidence, then made searchable and auditable. When agents diverge, Akashi detects it semantically.
+Akashi gives agents a shared record of decisions. Before choosing a course
+of action, an agent can check what the team decided, why and whether another
+decision conflicts with it.
 
 ### How is this different from a log aggregator?
 
-Logs capture what happened. Akashi captures *why* — structured decision records with reasoning, alternatives, confidence, and evidence. Decisions are semantically indexed (precedent search by meaning, not keyword) and compared across agents to detect genuine contradictions. Log aggregators don't do either of those things.
+A decision record links an outcome to its rationale, alternatives, confidence
+and evidence. An agent can cite that record in a later decision or look up
+how a reviewer settled a disagreement.
 
 ### Is Akashi open source?
 
@@ -24,29 +28,41 @@ Akashi is agent-agnostic. Any agent that can make HTTP calls or use MCP (Model C
 
 ### What are the deployment options?
 
-Three modes, from most to least infrastructure:
+| Run Akashi | Connect through | Store decisions in |
+| --- | --- | --- |
+| [Self-contained](../README.md#self-contained) | MCP over stdio with `akashi-local` | SQLite |
+| [With services](../README.md#with-services) | MCP over HTTP, REST or the dashboard with `akashi` | PostgreSQL |
 
-| Mode | Infrastructure | Status |
-|------|---------------|--------|
-| **Complete local stack** | Docker Compose with TimescaleDB, Qdrant, Ollama | Available |
-| **Binary only** | Bring your own PostgreSQL (with pgvector + TimescaleDB) | Available |
-| **Local-lite** | Zero-dependency binary with SQLite | Available (`make build-local`; see ADR-009) |
+Both setups support full-text search and can flag conflicting values
+for a declared setting.
 
-### How do I get started quickly?
+### Is Qdrant required?
+
+Both setups work without Qdrant. For example, pass the project and
+`cache.ttl` to `akashi_check` to find decisions that declare that setting.
+To search by meaning or check similar decisions for conflicts, run Akashi
+with services and configure Qdrant and embeddings from Ollama or OpenAI.
+
+### What is the quickest way to get started?
+
+For a local MCP client, follow the [self-contained setup](../README.md#self-contained).
+To run Akashi with services on the same machine, use Docker Compose.
 
 ```bash
 docker compose -f docker-compose.complete.yml up -d
 ```
 
-This starts everything — database, vector search, embedding model, LLM for conflict validation, and the Akashi server. No API keys or external accounts needed. First launch takes 15–25 minutes to download models; subsequent starts take seconds.
+Ollama downloads the embedding and conflict validation models in the
+background. The stack needs no external accounts or model API keys.
 
 ### What are the system requirements?
 
-For the complete local stack: Docker with at least 8GB of available memory (the Ollama models need RAM). The server itself is a single Go binary (~50MB container image) and is lightweight. PostgreSQL 18 with pgvector and TimescaleDB extensions is required for the binary-only deployment.
+Allow at least 8 GB of memory for Docker when running Ollama alongside Akashi.
+For a separate database, use PostgreSQL 18+ with pgvector and TimescaleDB.
+The initial migration also enables `pg_trgm`. See the
+[self-hosting guide](self-hosting.md).
 
-### How do I connect my AI agent to Akashi?
-
-Three options, from easiest to most flexible:
+### How can an agent connect to Akashi?
 
 1. **MCP** — zero code changes. See [MCP integration](../README.md#mcp-integration) in the README.
 2. **SDK** — Go, Python, or TypeScript clients. See [SDKs](#which-sdks-are-available) below.
@@ -71,12 +87,10 @@ Decisions are immutable once recorded. Revisions create new records that superse
 
 ### What does "check before deciding, trace after deciding" mean?
 
-This is the core workflow:
-
 1. **Before** making a decision, the agent calls `akashi_check` with a description of what it is about to decide. Akashi returns any relevant precedents and known conflicts, so the agent can avoid contradicting prior work.
-2. **After** making a decision, the agent calls `akashi_trace` with the full decision record. Akashi stores it, computes embeddings, runs conflict detection, and makes it searchable for future agents.
+2. **After** making a decision, the agent calls `akashi_trace` with the full decision record. Akashi stores it, checks for conflicts and makes it searchable for future agents.
 
-### Which result should my agent cite?
+### Which result should an agent cite?
 
 In a concise `akashi_check` response, `has_precedent` means the search found
 history. Only pass `precedent_ref_hint` to `akashi_trace` if that decision
@@ -137,7 +151,9 @@ A typed search includes only prior resolutions involving a matched decision.
 If a specific search comes up empty, try fewer terms in the same project.
 If `conflicts_unavailable` is true, retry before relying on the result.
 
-### How can an agent resume a Lite session?
+<a name="how-can-an-agent-resume-a-lite-session"></a>
+
+### How can an agent resume a session over stdio?
 
 Each new stdio connection gets its own session ID. Read `akashi://session/current`
 for that connection. To pick up earlier work, pass the `session_id` from a
@@ -147,14 +163,14 @@ connection and may span several tasks.
 
 ### How does conflict detection work?
 
-When a new decision is traced, Akashi:
+Akashi can flag two current decisions that declare different values for
+the same setting. The self-contained setup also compares outcome text
+within a project and decision type.
 
-1. Finds ~20 semantically similar past decisions via vector search
-2. Computes a significance score for each pair based on topic similarity, outcome divergence, confidence levels, and temporal decay
-3. Optionally validates candidates with an LLM to classify the relationship (contradiction, supersession, refinement, complementary, or unrelated)
-4. Stores genuine contradictions and supersessions as conflicts
-
-Conflicts have a lifecycle: `open` → `resolved` (with a declared winner) or `false_positive`. They can be resolved via the API, the dashboard, or automatically when a decision is revised.
+With Qdrant and embeddings, the server finds similar decisions and scores
+how much their outcomes diverge. An optional language model can distinguish
+contradictions from refinements or replacements. Reviewers can choose a winner
+or mark a false positive. See [conflict detection](conflicts.md).
 
 ### What is the bi-temporal model?
 
@@ -163,7 +179,7 @@ Every decision has two time dimensions:
 - **Business time** (`valid_from` / `valid_to`) — when the decision was valid in the real world. Active decisions have `valid_to IS NULL`. When a decision is revised, the old record gets a `valid_to` timestamp and a new record is created.
 - **System time** (`transaction_time`) — when the decision was recorded in Akashi. This never changes.
 
-This lets you answer both "what was the active decision at time T?" and "what did we know when we recorded this?"
+These timestamps distinguish the decision in effect at a given time from the history available to an agent on that date.
 
 ### What is a completeness score?
 
@@ -248,11 +264,31 @@ Yes. Decisions can be erased via tombstone erasure, which scrubs the content but
 
 ### What happens if Qdrant goes down?
 
-Akashi degrades gracefully. Semantic vector search falls back to PostgreSQL full-text search (`tsvector`/`tsquery` with `ts_rank`, plus ILIKE matching). Decisions are still stored and queryable — you lose semantic similarity ranking until Qdrant recovers. Failed Qdrant syncs retry with exponential backoff and dead-letter after 10 attempts.
+Leave `QDRANT_URL` unset to run without Qdrant. When set, the server must
+reach Qdrant and initialize its collection at startup.
+
+If Qdrant fails later, `/readyz` returns 503. Requests that still reach
+the server can record decisions, run full-text searches and check declared
+settings. Similarity checks pause. The outbox retries failed index updates
+and marks them as dead letters after ten attempts. See the [runbook](runbook.md).
+
+### Which index returned these search results?
+
+Check the `X-Search-Backend` response header on `POST /v1/search`.
+The value `qdrant` indicates vector matches. The value `text` covers
+explicit text searches and text fallback, including an empty result.
+Each vector hit also carries a one-based `qdrant_rank` before reranking.
 
 ### What happens if the embedding provider is unavailable?
 
-Akashi tries providers in order: Ollama → OpenAI → noop. If all are unavailable, decisions are still stored but without embeddings. Semantic search and conflict detection are disabled until a provider recovers.
+With `AKASHI_EMBEDDING_PROVIDER=auto`, the server picks a provider once
+at startup. It tries Ollama first, then OpenAI if a key is present.
+If neither is available, it selects `noop`. Restart with a working provider
+to enable embeddings.
+
+If the selected provider fails during a request, the server can save a
+decision without its embedding and use text search. Declared settings
+still get checked. The server retries missing embeddings in the background.
 
 ### Where are the operational docs?
 
@@ -273,11 +309,11 @@ Akashi tries providers in order: Ollama → OpenAI → noop. If all are unavaila
 
 All three cover the same core workflow — `check`, `trace`, `assess`, `query`, `search`, `recent` — and each carries roughly 75 methods spanning conflicts, agents, grants, runs, retention, and admin endpoints. Coverage is close but not identical across languages, and neither is a complete mapping of the OpenAPI spec; check the SDK source for the method you need.
 
-### Can I use Akashi without an SDK?
+### Can an agent use Akashi without an SDK?
 
 Yes. The HTTP API at `/v1/...` is fully documented in the OpenAPI spec served at `/openapi.yaml`. Any HTTP client works.
 
-### How do I use Akashi with Claude Code?
+### How does Claude Code connect to Akashi?
 
 See the [MCP integration](../README.md#mcp-integration) section of the README. Optionally run `make install-hooks` to enforce the check-before/trace-after workflow via IDE hooks (see [IDE Hooks](hooks.md)).
 
@@ -291,7 +327,10 @@ Go compiles to a single static binary, has excellent concurrency primitives for 
 
 ### Why PostgreSQL instead of a dedicated event store?
 
-PostgreSQL with pgvector and TimescaleDB provides event storage (hypertables), vector search (pgvector), and relational queries in a single dependency. This avoids the operational cost of running separate systems for each concern. Qdrant is optional and additive. See [ADR-002](../adrs/ADR-002-unified-postgres-storage.md).
+PostgreSQL stores decisions, evidence, review history and embeddings.
+TimescaleDB partitions events by time and pgvector supplies the vector
+columns. The server uses PostgreSQL for full-text search and Qdrant for
+nearest-neighbor search. See [ADR-002](../adrs/ADR-002-unified-postgres-storage.md).
 
 ### Why Ed25519 for JWTs instead of RS256?
 

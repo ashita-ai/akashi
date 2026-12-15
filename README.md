@@ -32,52 +32,86 @@ make fewer mistakes with fewer calls and less context.
 
 See [Conflict Detection](docs/conflicts.md) and [Subsystems](docs/subsystems.md) for internals.
 
-## Try it in 60 seconds
+## Run Akashi
 
-No Docker, no database, no API keys. `akashi-local` is a single binary that speaks MCP over
-stdio and stores everything in SQLite (see [ADR-009](adrs/ADR-009-distribution-local-lite-and-cloud-mcp.md)):
+Run Akashi [self-contained](#self-contained) for a local MCP client or
+[with services](#with-services) for a shared HTTP endpoint and dashboard.
+
+<a name="try-it-in-60-seconds"></a>
+
+### Self-contained
+
+`akashi-local` speaks MCP over stdio and stores decisions in SQLite.
+It needs no Docker, database server, Qdrant or API keys.
+See [ADR-009](adrs/ADR-009-distribution-local-lite-and-cloud-mcp.md).
 
 ```bash
 make build-local
 ./bin/akashi-local          # database created at ~/.akashi/local.db
 ```
 
-Point an MCP client at it — for Claude Code:
+For Claude Code, register the binary as an MCP server.
 
 ```bash
 claude mcp add akashi -- /absolute/path/to/bin/akashi-local
 ```
 
-`akashi_check` and `akashi_trace` work immediately. Lite detects conflicting
-[explicit settings](docs/conflicts.md#settings-in-lite) and compares outcome text. See [Conflict Detection](docs/conflicts.md) for its scope.
+`akashi_check` and `akashi_trace` work immediately. Akashi compares outcome
+text and flags conflicting [declared settings](docs/conflicts.md#declared-settings-with-sqlite).
 
-**Before upgrading Lite**, stop all clients and back up the database with SQLite's
-`.backup` command. On first open, the binary upgrades earlier
-Lite schemas in a transaction. It preserves decision history, review notes and
+**Before upgrading `akashi-local`**, stop all clients and back up the database
+with SQLite’s `.backup` command. On first open, the binary upgrades earlier
+SQLite schemas in a transaction. It preserves decision history, review notes and
 confirmed revision links. Schema version 2 separates new conflict groups by
 project. Keep the backup if you need to roll back to an older binary.
 If the upgrade fails, keep the original database
 and check the reported error. You can try the upgrade on your backup copy
 by setting `AKASHI_DB_PATH` to the copy's absolute path.
 
-## Quick start (full stack)
+<a name="quick-start-full-stack"></a>
+
+### With services
+
+Run `akashi` with [PostgreSQL alone](docs/self-hosting.md#1-postgresql-only)
+or start PostgreSQL, Qdrant and Ollama together with Docker Compose.
 
 ```bash
 docker compose -f docker-compose.complete.yml up -d
 ```
 
-Everything runs locally — TimescaleDB, Qdrant, Ollama, and the Akashi server. No API keys, no external accounts. First launch downloads models (~15–25 min); subsequent starts take seconds.
+This command runs all services locally. On first launch, Ollama downloads
+models in the background. Text search works during the download. No external
+accounts or model API keys are required.
 
 ```bash
 curl http://localhost:8080/health       # verify
 open http://localhost:8080              # audit dashboard
 ```
 
-Other deployment options: [Self-Hosting Guide](docs/self-hosting.md). All env vars: [Configuration](docs/configuration.md).
+## When is Qdrant needed?
+
+Both setups support text search and can flag conflicting values for the same
+declared setting. The server needs **Qdrant and embeddings** to search by meaning and
+find potential conflicts between similar decisions.
+
+```mermaid
+flowchart LR
+    client[Agent] -->|MCP over stdio| local[Self-contained] --> sqlite[(SQLite)]
+    client -->|MCP or REST over HTTP| server[With services] --> pg[(PostgreSQL)]
+    server -. embeddings .-> model[Ollama or OpenAI]
+    server -. vector search .-> index[(Qdrant)]
+```
+
+The dashed lines show the optional services. PostgreSQL stores the server's
+decision history and requires pgvector and TimescaleDB even for text search
+alone. See the [self-hosting guide](docs/self-hosting.md) and
+[configuration reference](docs/configuration.md).
 
 ## MCP integration
 
-Your agent gains decision tracing with zero code changes. **`ApiKey` auth is recommended** — it never expires and survives restarts.
+For the [self-contained setup](#self-contained), register `akashi-local` with
+your client. When running with services, use the HTTP endpoint below.
+An `ApiKey` survives server restarts.
 
 ### Claude Code
 
@@ -128,7 +162,7 @@ claude mcp add --transport http --scope user akashi http://localhost:8080/mcp \
 | | |
 |---|---|
 | [FAQ](docs/faq.md) | Setup, concepts, auth, integrity, SDKs, architecture |
-| [Self-Hosting](docs/self-hosting.md) | Postgres-only through full stack with Qdrant and Ollama |
+| [Self-Hosting](docs/self-hosting.md) | Run Akashi with PostgreSQL and optional Qdrant and Ollama |
 | [Releases](docs/releases.md) | Download CI builds, verify archives and publish stable versions |
 | [Configuration](docs/configuration.md) | Every environment variable |
 | [Daily Changes](docs/changes.md) | Catch up on a project, compare replacements and review unresolved changes |

@@ -1,4 +1,4 @@
-"""Offline conflict study. The only database access here is a read-only Lite snapshot."""
+"""Offline conflict study. Database access is limited to a read-only SQLite snapshot."""
 
 import argparse
 import json
@@ -261,10 +261,13 @@ def population(data, docs, mode, holdouts):
     hits = {}
     for a, b, *method in data.get("hits", []):
         # Older snapshots contain only the two IDs for text hits.
-        check(not method or (len(method) == 1 and method[0] in LITE_METHODS), "invalid Lite method")
+        check(
+            not method or (len(method) == 1 and method[0] in LITE_METHODS),
+            "invalid scoring method in SQLite snapshot",
+        )
         channel = LITE_METHODS[method[0]] if method else "lite"
         ids = pair(a, b)
-        check(ids not in hits or hits[ids] == channel, "ambiguous Lite scoring method")
+        check(ids not in hits or hits[ids] == channel, "ambiguous scoring method in SQLite snapshot")
         hits[ids] = channel
     neighbors = {key: set(d["neighbors"]) for key, d in docs.items()}
     bindings = {key: index_bindings(d["bindings"]) for key, d in docs.items()}
@@ -791,7 +794,7 @@ def main():
     sample = commands.add_parser("prepare", help="create a private study and two independent blind packets")
     source = sample.add_mutually_exclusive_group(required=True)
     source.add_argument("--snapshot")
-    source.add_argument("--lite")
+    source.add_argument("--lite", metavar="PATH", help="SQLite snapshot from akashi-local")
     sample.add_argument("--org")
     sample.add_argument("--project")
     sample.add_argument("--mode", choices=["adr019", "calibration", "shadow"], default="shadow")
@@ -835,7 +838,7 @@ def main():
     try:
         if args.action == "prepare":
             if args.lite:
-                check(args.org and args.project, "Lite requires --org and --project")
+                check(args.org and args.project, "--lite requires --org and --project")
                 data = lite_snapshot(args.lite, args.org, args.project)
                 holdouts = [args.project]
             else:

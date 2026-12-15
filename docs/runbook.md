@@ -1,6 +1,6 @@
 # Akashi Operator's Runbook
 
-Production operations guide for the Akashi decision trace server.
+This guide covers running Akashi [with services](../README.md#with-services).
 
 For lifecycle-specific retention, archival, and reconciliation procedures, see:
 `docs/operations/data-lifecycle.md`.
@@ -50,7 +50,8 @@ Three status values:
 - **`degraded`** (HTTP 200) — Postgres connected, but buffer above 75% capacity (`buffer_status: "critical"`).
 - **`unhealthy`** (HTTP 503) — PostgreSQL is unreachable.
 
-The endpoint returns 503 if and only if PostgreSQL is unreachable. Qdrant being down does NOT cause a 503 -- the system degrades to text search.
+`/health` returns 503 only when PostgreSQL is unreachable. For traffic routing,
+use `/readyz`, which also returns 503 if a configured Qdrant instance is down.
 
 The `qdrant` field is omitted entirely when Qdrant is not configured (no `QDRANT_URL`).
 The `sse_broker` field is omitted when SSE/NOTIFY is disabled.
@@ -146,7 +147,7 @@ Akashi logs JSON to stdout. Key log messages to monitor:
 2. Outbox worker will automatically sync accumulated entries on next poll cycle.
 3. Verify: `SELECT count(*) FROM search_outbox WHERE attempts < 10;` should trend to 0.
 
-**No operator intervention required** once Qdrant is restored.
+If entries reached ten attempts, check for [missing index points](#postgresqdrant-reconciliation).
 
 ---
 
@@ -276,7 +277,8 @@ When Akashi runs behind a load balancer, set `AKASHI_TRUST_PROXY=true` so IP-bas
 - Ollama is down or unreachable (check `OLLAMA_URL` if using Ollama)
 - Embedding dimension mismatch between `AKASHI_EMBEDDING_DIMENSIONS` and model output
 
-**Recovery**: Fix the provider, then restart the server. The startup backfill job will embed any decisions that have `embedding IS NULL`.
+After the provider recovers, the server retries missing embeddings every five
+minutes. If startup selected `noop`, configure a provider and restart the server.
 
 ---
 
@@ -580,7 +582,11 @@ In-process `OnConflictDetected` hooks share a durable lease per event. Register 
 
 The worker attempts each callback even if an earlier callback returns an error or panics. It acknowledges the event only when all callbacks succeed. A failed attempt or interrupted acknowledgment can cause **every callback** to run again, including those that succeeded. Retries start after one minute with exponential backoff up to one hour while the event remains eligible and retained. Deduplicate each side effect using the destination and `akashi.ConflictEventID(ctx)`.
 
-Run the disposable regression journeys with Docker available for the full build. The full test launches TimescaleDB and Qdrant, uses a deterministic validator, and checks authenticated HTTP requests and live SSE IDs. Lite invokes the MCP tools against a temporary SQLite database. Both builds check audit records, review, history, recurrence and project isolation.
+Run both regression tests on disposable data. The test with services launches
+TimescaleDB and Qdrant in Docker, uses a deterministic validator and checks
+authenticated HTTP requests and live SSE IDs. The self-contained test invokes
+MCP tools against a temporary SQLite database. Both tests check audit records,
+review, history, recurrence and project isolation.
 
 ```sh
 go test -race -count=1 -tags integration ./internal/journey
@@ -907,8 +913,7 @@ This is useful for verifying that threshold changes don't break the scorer's abi
 7. Re-run the scorer eval after the model change, and after any embedding change, to catch
    regressions.
 
-To go further than "how noisy is my queue" — comparing judges, measuring majority-class
-false-positive rate, or choosing an operating point against your own miss:false-alarm cost
-ratio — build a blind-labelled corpus and use `--mode=gold`. The procedure, including what an
-outside contributor can offer without access to the maintainer's corpus, is in
-[conflict-detection.md §3](conflict-detection.md).
+Build a blind-labelled corpus and use `--mode=gold` to compare judges,
+measure the false-positive rate or weigh the cost of misses against false
+alarms. See the [evaluation guide](conflict-detection.md) for the procedure
+and options for contributors without access to the private corpus.

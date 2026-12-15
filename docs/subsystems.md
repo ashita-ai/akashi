@@ -1,6 +1,8 @@
 # Subsystem Reference
 
-Internals of embedding, rate limiting, and Qdrant search. See also: [decisions.md](decisions.md), [conflicts.md](conflicts.md), [configuration.md](configuration.md), [runbook.md](runbook.md).
+This reference covers embeddings, rate limiting and Qdrant search when running
+Akashi [with services](../README.md#with-services). See [decisions](decisions.md),
+[conflicts](conflicts.md), [configuration](configuration.md) and the [runbook](runbook.md).
 
 ---
 
@@ -21,7 +23,7 @@ AKASHI_EMBEDDING_PROVIDER=auto (default)
     │  ├─ Set → OpenAIProvider
     │  └─ Empty ↓
     │
-    └─ NoopProvider (zero vectors, semantic search disabled)
+    └─ NoopProvider (skips embedding generation)
 ```
 
 Set `AKASHI_EMBEDDING_PROVIDER` to `ollama`, `openai`, or `noop` to skip auto-detection.
@@ -81,7 +83,7 @@ On startup, after the main embedding backfill, the server also backfills `outcom
 
 ### Failure Behavior
 
-If embedding fails for a decision (provider error, timeout, etc.), the decision is stored with `embedding = NULL`. It remains queryable via SQL filters and full-text search, but is invisible to semantic (vector) search. The backfill job on next restart will attempt to embed it again.
+If embedding fails for a decision (provider error, timeout, etc.), the decision is stored with `embedding = NULL`. It remains queryable via SQL filters and full-text search, but is invisible to semantic (vector) search. The server retries missing embeddings at startup and every five minutes.
 
 ---
 
