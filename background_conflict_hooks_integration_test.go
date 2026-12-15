@@ -160,6 +160,24 @@ func TestConflictHookDispatch(t *testing.T) {
 		require.Equal(t, []hookDelivery{want, want, want, want}, seen)
 	})
 
+	t.Run("failed payload read does not strand a lease", func(t *testing.T) {
+		org := hookOrg(t, db)
+		want := publishHookConflict(t, db, org)
+		// Infinity is valid in PostgreSQL but cannot be scanned into time.Time.
+		// Fail after the lease update, then retry without advancing the clock.
+		_, err := db.Pool().Exec(ctx, `UPDATE scored_conflicts SET detected_at='infinity' WHERE org_id=$1 AND id=$2`, org, want.conflict)
+		require.NoError(t, err)
+		_, _, err = db.ClaimConflictHook(ctx, org)
+		require.ErrorContains(t, err, "scan conflict")
+		_, err = db.Pool().Exec(ctx, `UPDATE scored_conflicts SET detected_at=now() WHERE org_id=$1 AND id=$2`, org, want.conflict)
+		require.NoError(t, err)
+		event, claimed, err := db.ClaimConflictHook(ctx, org)
+		require.NoError(t, err)
+		require.NotNil(t, claimed)
+		require.Equal(t, want.event, event)
+		require.NoError(t, db.CompleteConflictHook(ctx, org, event))
+	})
+
 	t.Run("two instances race then restart", func(t *testing.T) {
 		org := hookOrg(t, db)
 		other := hookOrg(t, db)

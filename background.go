@@ -262,7 +262,15 @@ func (a *App) conflictRefreshLoop(ctx context.Context) {
 				case <-opCtx.Done():
 					return
 				}
-				eventID, c, err := a.db.ClaimConflictHook(opCtx, orgID)
+				// Stop admitting work at the refresh deadline, but allow an
+				// admitted claim time to commit even at the end of a short tick.
+				if opCtx.Err() != nil {
+					<-hookSem
+					return
+				}
+				claimCtx, stopClaim := context.WithTimeout(ctx, 5*time.Second)
+				eventID, c, err := a.db.ClaimConflictHook(claimCtx, orgID)
+				stopClaim()
 				if err != nil || c == nil {
 					<-hookSem
 					if err != nil {
