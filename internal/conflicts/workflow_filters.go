@@ -180,3 +180,18 @@ func isPrecedentLinked(d, cand model.Decision) bool {
 func isDirectionalWorkflowPair(earlierType, laterType string) bool {
 	return reviewTypes[strings.ToLower(earlierType)] && implementationTypes[strings.ToLower(laterType)]
 }
+
+// isRepeatedDecision compares the entire instruction and rationale verbatim.
+// A single changed digit, punctuation mark or scope can change the rule.
+// This check never collapses stored history or substitutes one citation for another.
+func isRepeatedDecision(a, b model.Decision) bool {
+	return a.AgentID != "" && a.AgentID == b.AgentID && a.OrgID == b.OrgID &&
+		a.DecisionType == b.DecisionType && a.Outcome != "" && a.Outcome == b.Outcome &&
+		derefString(a.Reasoning) == derefString(b.Reasoning) &&
+		derefString(a.Project) == derefString(b.Project) &&
+		agentContextString(a.AgentContext, "task") == agentContextString(b.AgentContext, "task") &&
+		extractGitBranch(a.AgentContext) == extractGitBranch(b.AgentContext) &&
+		uuidString(a.SessionID) == uuidString(b.SessionID) &&
+		uuidString(a.PrecedentRef) == uuidString(b.PrecedentRef) &&
+		uuidString(a.SupersedesID) == uuidString(b.SupersedesID)
+}

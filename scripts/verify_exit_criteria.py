@@ -24,20 +24,13 @@ import time
 from pathlib import Path
 from typing import Any
 
+if __package__:
+    from .reconcile_qdrant import run_psql
+else:
+    from reconcile_qdrant import run_psql
+
 
 ROOT = Path(__file__).resolve().parent.parent
-
-
-def run_psql(database_url: str, sql: str) -> str:
-    result = subprocess.run(
-        ["psql", database_url, "-At", "-v", "ON_ERROR_STOP=1", "-c", sql],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if result.returncode != 0:
-        raise RuntimeError(result.stderr.strip() or "psql failed")
-    return result.stdout.strip()
 
 
 def run_reconcile_script(env: dict[str, str]) -> dict[str, Any]:
@@ -56,8 +49,8 @@ def run_reconcile_script(env: dict[str, str]) -> dict[str, Any]:
     except json.JSONDecodeError:
         payload = None
     if not isinstance(payload, dict) or any(
-        type(payload.get(key)) is not int
-        for key in ("missing_in_qdrant", "extra_in_qdrant")
+        type(payload.get(key)) is not int or payload[key] < 0
+        for key in ("missing_in_qdrant", "extra_in_qdrant", "stale_in_qdrant")
     ):
         payload = {}
     return {
@@ -188,7 +181,8 @@ def main() -> int:
             payload = recon["payload"]
             missing = payload.get("missing_in_qdrant")
             extra = payload.get("extra_in_qdrant")
-            passed = recon["returncode"] == 0 and missing == 0 and extra == 0
+            stale = payload.get("stale_in_qdrant")
+            passed = recon["returncode"] == 0 and missing == extra == stale == 0
             checks.append(
                 {
                     "name": "qdrant_reconciliation",
@@ -196,6 +190,7 @@ def main() -> int:
                     "details": {
                         "missing_in_qdrant": missing,
                         "extra_in_qdrant": extra,
+                        "stale_in_qdrant": stale,
                         "returncode": recon["returncode"],
                         "stderr": recon["stderr"],
                     },

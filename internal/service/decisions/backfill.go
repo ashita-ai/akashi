@@ -153,13 +153,14 @@ func (s *Service) backfillBatch(ctx context.Context, batchSize int, spec backfil
 }
 
 // BackfillClaims generates sentence-level claim embeddings for decisions that
-// have embeddings but no claims yet. Returns the number of decisions processed.
+// have embeddings but no claims yet. Count decisions completed, including
+// durable empty results, so a full page of short outcomes can drain.
 func (s *Service) BackfillClaims(ctx context.Context, batchSize int) (int, error) {
 	if s.isNoopEmbedder() {
 		return 0, nil
 	}
 
-	refs, err := s.db.FindDecisionIDsMissingClaims(ctx, batchSize)
+	refs, err := s.db.FindDecisionIDsMissingClaims(ctx, batchSize, s.claimExtractionVersion())
 	if err != nil {
 		return 0, fmt.Errorf("backfill claims: find: %w", err)
 	}
@@ -167,7 +168,7 @@ func (s *Service) BackfillClaims(ctx context.Context, batchSize int) (int, error
 		return 0, nil
 	}
 
-	var backfilled int
+	var backfilled, inserted int
 	for _, ref := range refs {
 		select {
 		case <-ctx.Done():
@@ -180,17 +181,32 @@ func (s *Service) BackfillClaims(ctx context.Context, batchSize int) (int, error
 			s.logger.Warn("backfill claims: get decision failed", "decision_id", ref.ID, "error", err)
 			continue
 		}
-		if err := s.generateClaims(ctx, ref.ID, ref.OrgID, d.Outcome); err != nil {
-			s.logger.Warn("backfill claims: generate failed", "decision_id", ref.ID, "error", err)
+		n, err := s.generateClaims(ctx, ref.ID, ref.OrgID, d.Outcome)
+		if err != nil {
+			if ctx.Err() != nil {
+				return backfilled, ctx.Err()
+			}
+			if !errors.Is(err, storage.ErrNotFound) {
+				s.recordClaimFailure(ctx, ref.ID, ref.OrgID, 1, err)
+			}
 			continue
 		}
+		inserted += n
 		backfilled++
 	}
 
 	if backfilled > 0 {
-		s.logger.Info("backfill: claims generated", "count", backfilled, "batch", len(refs))
+		s.logger.Info("backfill: claim extraction", "decisions_completed", backfilled, "claims_inserted", inserted, "batch", len(refs))
 	}
 	return backfilled, nil
+}
+
+func (s *Service) recordClaimFailure(ctx context.Context, decisionID, orgID uuid.UUID, attempt int, err error) {
+	s.logger.Warn("claim generation failed", "decision_id", decisionID, "attempt", attempt, "error", err)
+	s.claimEmbeddingFailures.Add(ctx, 1, metric.WithAttributes(attribute.Int("attempt_number", attempt)))
+	if markErr := s.db.MarkClaimEmbeddingFailed(ctx, decisionID, orgID); markErr != nil {
+		s.logger.Error("failed to mark claim embedding failure", "decision_id", decisionID, "error", markErr)
+	}
 }
 
 // RetryFailedClaimEmbeddings re-attempts claim embedding generation for decisions
@@ -225,13 +241,12 @@ func (s *Service) RetryFailedClaimEmbeddings(ctx context.Context, batchSize, max
 			continue
 		}
 
-		if err := s.generateClaims(ctx, ref.ID, ref.OrgID, d.Outcome); err != nil {
-			s.logger.Warn("retry claims: generate failed", "decision_id", ref.ID, "error", err)
-			s.claimEmbeddingFailures.Add(ctx, 1, metric.WithAttributes(
-				attribute.Int("attempt_number", ref.Attempts+1),
-			))
-			if markErr := s.db.MarkClaimEmbeddingFailed(ctx, ref.ID, ref.OrgID); markErr != nil {
-				s.logger.Error("retry claims: failed to mark failure", "decision_id", ref.ID, "error", markErr)
+		if _, err := s.generateClaims(ctx, ref.ID, ref.OrgID, d.Outcome); err != nil {
+			if ctx.Err() != nil {
+				return retried, ctx.Err()
+			}
+			if !errors.Is(err, storage.ErrNotFound) {
+				s.recordClaimFailure(ctx, ref.ID, ref.OrgID, ref.Attempts+1, err)
 			}
 			continue
 		}

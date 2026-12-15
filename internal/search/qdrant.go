@@ -190,6 +190,23 @@ func candidateProjectCondition(projects []string) *qdrant.Condition {
 // a nil/empty project matches only points where the project payload field is absent.
 // This prevents cross-project conflict contamination when decisions share an org.
 func (q *QdrantIndex) FindSimilar(ctx context.Context, orgID uuid.UUID, embedding []float32, excludeID uuid.UUID, projects []string, limit int) ([]Result, error) {
+	return q.FindSimilarInWindow(ctx, orgID, embedding, excludeID, projects, limit, nil)
+}
+
+// candidateTimeCondition uses the same whole seconds stored by Upsert.
+// Keep legacy points without a timestamp eligible for the exact SQL recheck.
+func candidateTimeCondition(window *CandidateWindow) *qdrant.Condition {
+	return qdrant.NewFilterAsCondition(&qdrant.Filter{Should: []*qdrant.Condition{
+		qdrant.NewRange("valid_from_unix", &qdrant.Range{
+			Gte: qdrant.PtrOf(float64(window.From.Unix())),
+			Lte: qdrant.PtrOf(float64(window.To.Unix())),
+		}),
+		qdrant.NewIsEmpty("valid_from_unix"),
+	}})
+}
+
+// FindSimilarInWindow applies temporal eligibility inside the scoped ANN query.
+func (q *QdrantIndex) FindSimilarInWindow(ctx context.Context, orgID uuid.UUID, embedding []float32, excludeID uuid.UUID, projects []string, limit int, window *CandidateWindow) ([]Result, error) {
 	if limit <= 0 {
 		limit = 50
 	}
@@ -197,6 +214,9 @@ func (q *QdrantIndex) FindSimilar(ctx context.Context, orgID uuid.UUID, embeddin
 	must := []*qdrant.Condition{
 		qdrant.NewMatch("org_id", orgID.String()),
 		candidateProjectCondition(projects),
+	}
+	if window != nil {
+		must = append(must, candidateTimeCondition(window))
 	}
 
 	// Over-fetch by 1 to absorb the excludeID removal.

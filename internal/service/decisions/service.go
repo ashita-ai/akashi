@@ -867,15 +867,12 @@ func (s *Service) postTraceAsync(ctx context.Context, orgID uuid.UUID, input Tra
 			}
 			claimCtx, cancelClaims := context.WithTimeout(s.shutdownCtx, 60*time.Second)
 			defer cancelClaims()
-			if err := s.generateClaims(claimCtx, decision.ID, orgID, input.Decision.Outcome); err != nil {
-				s.logger.Warn("trace: claim generation failed", "decision_id", decision.ID, "error", err)
-				s.claimEmbeddingFailures.Add(claimCtx, 1, metric.WithAttributes(
-					attribute.Int("attempt_number", 1),
-				))
-				markCtx, markCancel := context.WithTimeout(s.shutdownCtx, 5*time.Second)
-				if markErr := s.db.MarkClaimEmbeddingFailed(markCtx, decision.ID, orgID); markErr != nil {
-					s.logger.Error("trace: failed to mark claim embedding failure", "decision_id", decision.ID, "error", markErr)
+			if _, err := s.generateClaims(claimCtx, decision.ID, orgID, input.Decision.Outcome); err != nil {
+				if errors.Is(err, storage.ErrNotFound) {
+					return
 				}
+				markCtx, markCancel := context.WithTimeout(s.shutdownCtx, 5*time.Second)
+				s.recordClaimFailure(markCtx, decision.ID, orgID, 1, err)
 				markCancel()
 			}
 			if s.conflictScorer != nil {

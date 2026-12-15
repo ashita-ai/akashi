@@ -2940,7 +2940,7 @@ func TestFindDecisionIDsMissingClaims(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	refs, err := testDB.FindDecisionIDsMissingClaims(ctx, 1000)
+	refs, err := testDB.FindDecisionIDsMissingClaims(ctx, 1000, "regex-v1")
 	require.NoError(t, err)
 
 	foundMissing := false
@@ -2953,18 +2953,37 @@ func TestFindDecisionIDsMissingClaims(t *testing.T) {
 		assert.NotEqual(t, dHas.ID, r.ID,
 			"decision with existing claims should not appear in missing list")
 	}
-	assert.True(t, foundMissing, "decision with embedding but no claims should appear")
+	require.True(t, foundMissing, "decision with embedding but no claims should appear")
+
+	// Another organization cannot mark this extraction complete or add claims.
+	other := uuid.New()
+	require.ErrorIs(t, testDB.MarkClaimExtractionEmpty(ctx, dMissing.ID, other, "regex-v1"), storage.ErrNotFound)
+	require.ErrorIs(t, testDB.InsertClaims(ctx, []storage.Claim{
+		{DecisionID: dMissing.ID, OrgID: dMissing.OrgID, ClaimIdx: 0, ClaimText: "must roll back"},
+		{DecisionID: dMissing.ID, OrgID: other, ClaimIdx: 1, ClaimText: "wrong owner"},
+	}), storage.ErrNotFound)
+	has, err := testDB.HasClaimsForDecision(ctx, dMissing.ID, dMissing.OrgID)
+	require.NoError(t, err)
+	assert.False(t, has)
+	require.NoError(t, testDB.MarkClaimExtractionEmpty(ctx, dMissing.ID, dMissing.OrgID, "regex-v1"))
+	ref := storage.DecisionRef{ID: dMissing.ID, OrgID: dMissing.OrgID}
+	refs, err = testDB.FindDecisionIDsMissingClaims(ctx, 1000, "regex-v1")
+	require.NoError(t, err)
+	assert.NotContains(t, refs, ref)
+	refs, err = testDB.FindDecisionIDsMissingClaims(ctx, 1000, "llm-v1")
+	require.NoError(t, err)
+	assert.Contains(t, refs, ref)
 }
 
 func TestFindDecisionIDsMissingClaims_DefaultLimit(t *testing.T) {
 	ctx := context.Background()
 
 	// Zero or negative limit should default to 500 and not error.
-	refs, err := testDB.FindDecisionIDsMissingClaims(ctx, 0)
+	refs, err := testDB.FindDecisionIDsMissingClaims(ctx, 0, "regex-v1")
 	require.NoError(t, err)
 	_ = refs // may or may not be empty; just verify no error
 
-	refs, err = testDB.FindDecisionIDsMissingClaims(ctx, -1)
+	refs, err = testDB.FindDecisionIDsMissingClaims(ctx, -1, "regex-v1")
 	require.NoError(t, err)
 	_ = refs
 }
@@ -4580,7 +4599,7 @@ func TestClaimEmbeddingFailureLifecycle(t *testing.T) {
 	require.NoError(t, err)
 
 	// The decision should no longer appear in missing claims (it's failed, not missing).
-	refs, err := testDB.FindDecisionIDsMissingClaims(ctx, 1000)
+	refs, err := testDB.FindDecisionIDsMissingClaims(ctx, 1000, "regex-v1")
 	require.NoError(t, err)
 	for _, r := range refs {
 		assert.NotEqual(t, d.ID, r.ID, "failed decision should not appear in missing claims")
@@ -4591,7 +4610,7 @@ func TestClaimEmbeddingFailureLifecycle(t *testing.T) {
 	require.NoError(t, err)
 
 	// After clearing, it should appear in missing claims again.
-	refs2, err := testDB.FindDecisionIDsMissingClaims(ctx, 1000)
+	refs2, err := testDB.FindDecisionIDsMissingClaims(ctx, 1000, "regex-v1")
 	require.NoError(t, err)
 	found := false
 	for _, r := range refs2 {
@@ -5041,6 +5060,12 @@ func TestEraseDecision(t *testing.T) {
 	assert.NotContains(t, beforeJSON, "sensitive outcome")
 	assert.NotContains(t, beforeJSON, "sensitive data here")
 	assert.Contains(t, beforeJSON, `"erased": true`)
+
+	// A claim worker can have finished extraction before the erase committed.
+	require.ErrorIs(t, testDB.InsertClaims(ctx, []storage.Claim{
+		{DecisionID: d.ID, OrgID: d.OrgID, ClaimIdx: 2, ClaimText: "delayed sensitive claim"},
+	}), storage.ErrNotFound)
+	require.ErrorIs(t, testDB.MarkClaimExtractionEmpty(ctx, d.ID, d.OrgID, "regex-v1"), storage.ErrNotFound)
 
 	// Verify claims are scrubbed (claim_text replaced, embedding nulled).
 	claims, err := testDB.FindClaimsByDecision(ctx, d.ID, uuid.Nil)

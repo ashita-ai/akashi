@@ -745,9 +745,20 @@ func (s *Scorer) fetchCandidatesWithStore(
 		projects = append(projects, linked...)
 	}
 
-	qdrantResults, err := s.finder.FindSimilar(ctx, orgID, d.Embedding.Slice(), decisionID, projects, s.candidateLimit)
+	// Apply the same inclusive interval used by exceedsMaxGap before top-K.
+	// Otherwise older near-duplicates can occupy every slot during backfill.
+	var (
+		qdrantResults []search.Result
+		err           error
+	)
+	if finder, ok := s.finder.(search.WindowedCandidateFinder); ok && s.maxGap > 0 {
+		window := &search.CandidateWindow{From: d.ValidFrom.Add(-s.maxGap), To: d.ValidFrom.Add(s.maxGap)}
+		qdrantResults, err = finder.FindSimilarInWindow(ctx, orgID, d.Embedding.Slice(), decisionID, projects, s.candidateLimit, window)
+	} else {
+		qdrantResults, err = s.finder.FindSimilar(ctx, orgID, d.Embedding.Slice(), decisionID, projects, s.candidateLimit)
+	}
 	if err != nil {
-		s.logger.Warn("conflict scorer: qdrant find similar failed", "decision_id", decisionID, "error", err)
+		s.logger.Warn("conflict scorer: candidate lookup failed", "decision_id", decisionID, "error", err)
 		return nil, false
 	}
 
@@ -885,6 +896,12 @@ func (s *Scorer) scoreAndRankCandidates(
 		if _, hasBinding := bindingCollided[cand.ID]; hasBinding {
 			s.logger.Debug("conflict scorer: skipping LLM scoring for binding-collided pair",
 				"decision_a", d.ID, "decision_b", cand.ID)
+			continue
+		}
+		// Binding comparisons have already run, even for identical prose.
+		// A repeated trace can otherwise pay for several claim comparisons
+		// and a model call without introducing any different instruction.
+		if s.pairwiseScorer == nil && isRepeatedDecision(d, cand) {
 			continue
 		}
 		if revisionChain[cand.ID] {

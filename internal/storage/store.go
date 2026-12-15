@@ -126,7 +126,8 @@ type Store interface {
 
 	HasClaimsForDecision(ctx context.Context, decisionID, orgID uuid.UUID) (bool, error)
 	InsertClaims(ctx context.Context, claims []Claim) error
-	FindDecisionIDsMissingClaims(ctx context.Context, limit int) ([]DecisionRef, error)
+	MarkClaimExtractionEmpty(ctx context.Context, decisionID, orgID uuid.UUID, version string) error
+	FindDecisionIDsMissingClaims(ctx context.Context, limit int, version string) ([]DecisionRef, error)
 	MarkClaimEmbeddingFailed(ctx context.Context, decisionID, orgID uuid.UUID) error
 	ClearClaimEmbeddingFailure(ctx context.Context, decisionID, orgID uuid.UUID) error
 	FindRetriableClaimFailures(ctx context.Context, maxAttempts, limit int) ([]ClaimRetryRef, error)

@@ -32,9 +32,29 @@ calibration design and [the quality plan](quality-plan.md) for rollout criteria.
 search over decision embeddings (`internal/search/qdrant.go`), capped at the top 20 nearest
 neighbours (`AKASHI_CONFLICT_CANDIDATE_LIMIT`, default `20`).
 
-**This cap is the single largest recall limit in the system.** Top-20 retrieval generates
-87,570 candidate pairs across the corpus. Only 2,802 ever reached `scored_conflicts`;
-33,151 unscored candidates sit above the 0.70 similarity floor and were never examined.
+When `AKASHI_CONFLICT_MAX_GAP` is positive, the built-in Qdrant and PostgreSQL
+candidate finders restrict neighbors to the interval around the source decision's
+`valid_from` before applying the limit. For example, a 72-hour gap includes
+exactly 72 hours earlier and later, even when backfilling a decision from last
+year. This keeps older near-duplicates from filling all 20 slots. More eligible
+neighbors can reach validation, so monitor call volume after an upgrade.
+
+Akashi checks declared settings before comparing text. Two traces by the same
+agent with verbatim outcome and rationale skip semantic comparison when
+their project, type, task, branch, session and lineage also match. Different
+declared values can still open a review, even with identical prose. This
+shortcut preserves both records and does not apply to external pair scorers.
+
+Qdrant stores whole seconds. It includes points with a missing timestamp for
+compatibility. The scorer checks exact PostgreSQL timestamps after retrieval,
+including for recent writes and custom finders without window support. A missing
+or rounded timestamp can still use a slot. The gap defaults to zero (disabled)
+and never restricts exact setting checks. The backfill window controls which
+source decisions get processed independently of the allowed gap between pairs.
+
+**Historical measurement before windowed retrieval.** Top-20 retrieval generated
+87,570 candidate pairs across the corpus. Only 2,802 reached `scored_conflicts`.
+Another 33,151 candidates exceeded the 0.70 similarity floor and were never examined.
 Blind-labelling 200 of those unscored candidates found a 1.0% contradiction rate (2/200),
 which projects to roughly 332 contradictions never surfaced against 93 found — true funnel
 recall of about 22% (95% CI 7%–70%, wide because the sample found only two positives).

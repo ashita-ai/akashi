@@ -48,6 +48,21 @@ type CandidateFinder interface {
 	FindSimilar(ctx context.Context, orgID uuid.UUID, embedding []float32, excludeID uuid.UUID, projects []string, limit int) ([]Result, error)
 }
 
+// CandidateWindow bounds valid_from on both sides of a source decision,
+// including both endpoints. A nil window leaves the search unbounded.
+type CandidateWindow struct {
+	From time.Time
+	To   time.Time
+}
+
+// WindowedCandidateFinder applies the time window before limiting neighbors.
+// Custom finders can keep implementing CandidateFinder alone. The scorer
+// always checks the precise timestamps after hydration.
+type WindowedCandidateFinder interface {
+	CandidateFinder
+	FindSimilarInWindow(ctx context.Context, orgID uuid.UUID, embedding []float32, excludeID uuid.UUID, projects []string, limit int, window *CandidateWindow) ([]Result, error)
+}
+
 // ReScoreOpts holds optional parameters for ReScore.
 // When nil is passed as opts, ReScore uses default behavior (no percentile normalization, no metrics).
 type ReScoreOpts struct {

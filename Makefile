@@ -144,7 +144,7 @@ verify-restore: ## Run post-restore DB verification checks (requires DATABASE_UR
 reconcile-qdrant: ## Detect Postgres vs Qdrant drift (requires DATABASE_URL, QDRANT_URL)
 	python3 scripts/reconcile_qdrant.py
 
-reconcile-qdrant-repair: ## Enqueue missing Postgres decisions into outbox for Qdrant repair
+reconcile-qdrant-repair: ## Queue missing or stale Qdrant points for reindexing
 	python3 scripts/reconcile_qdrant.py --repair
 
 archive-events-dry-run: ## Archive candidate agent_events window without purging

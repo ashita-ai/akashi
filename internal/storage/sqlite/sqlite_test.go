@@ -628,10 +628,20 @@ func TestClaimsRoundTrip(t *testing.T) {
 	require.NoError(t, db.EnsureDefaultOrg(ctx))
 	orgID := uuid.Nil
 
-	decisionID := uuid.New()
+	createTestAgent(t, db, orgID, "roundtrip")
+	decisionID := createTestDecision(t, db, orgID, "roundtrip", "claim source").ID
 
 	// No claims yet.
 	has, err := db.HasClaimsForDecision(ctx, decisionID, orgID)
+	require.NoError(t, err)
+	assert.False(t, has)
+
+	// A mixed-tenant batch must leave no partial writes.
+	require.ErrorIs(t, db.InsertClaims(ctx, []storage.Claim{
+		{DecisionID: decisionID, OrgID: orgID, ClaimIdx: 0, ClaimText: "first claim"},
+		{DecisionID: decisionID, OrgID: uuid.New(), ClaimIdx: 1, ClaimText: "wrong tenant"},
+	}), storage.ErrNotFound)
+	has, err = db.HasClaimsForDecision(ctx, decisionID, orgID)
 	require.NoError(t, err)
 	assert.False(t, has)
 
@@ -1055,7 +1065,7 @@ func TestFindDecisionIDsMissingClaims(t *testing.T) {
 	require.NoError(t, db.EnsureDefaultOrg(ctx))
 
 	// With no decisions, should return nil/empty.
-	refs, err := db.FindDecisionIDsMissingClaims(ctx, 10)
+	refs, err := db.FindDecisionIDsMissingClaims(ctx, 10, "regex-v1")
 	require.NoError(t, err)
 	assert.Empty(t, refs)
 }
@@ -2186,7 +2196,7 @@ func TestFindDecisionIDsMissingClaims_WithData(t *testing.T) {
 	emb := pgvector.NewVector([]float32{0.1, 0.2, 0.3})
 	require.NoError(t, db.BackfillEmbedding(ctx, d.ID, orgID, emb))
 
-	refs, err := db.FindDecisionIDsMissingClaims(ctx, 10)
+	refs, err := db.FindDecisionIDsMissingClaims(ctx, 10, "regex-v1")
 	require.NoError(t, err)
 
 	found := false
@@ -2202,7 +2212,7 @@ func TestFindDecisionIDsMissingClaims_WithData(t *testing.T) {
 		{DecisionID: d.ID, OrgID: orgID, ClaimIdx: 0, ClaimText: "test claim"},
 	}))
 
-	refs, err = db.FindDecisionIDsMissingClaims(ctx, 10)
+	refs, err = db.FindDecisionIDsMissingClaims(ctx, 10, "regex-v1")
 	require.NoError(t, err)
 	for _, r := range refs {
 		assert.NotEqual(t, d.ID, r.ID, "decision with claims should not appear")
@@ -3394,7 +3404,7 @@ func TestFindDecisionIDsMissingClaims_WithEmbeddedDecision(t *testing.T) {
 	err = db.BackfillEmbedding(ctx, dec.ID, orgID, emb)
 	require.NoError(t, err)
 
-	refs, err := db.FindDecisionIDsMissingClaims(ctx, 10)
+	refs, err := db.FindDecisionIDsMissingClaims(ctx, 10, "regex-v1")
 	require.NoError(t, err)
 	found := false
 	for _, ref := range refs {
@@ -3454,7 +3464,7 @@ func TestClaimEmbeddingFailureRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 
 	// After clearing, FindDecisionIDsMissingClaims should find it again.
-	missingRefs, err := db.FindDecisionIDsMissingClaims(ctx, 10)
+	missingRefs, err := db.FindDecisionIDsMissingClaims(ctx, 10, "regex-v1")
 	require.NoError(t, err)
 	found := false
 	for _, ref := range missingRefs {
@@ -5332,7 +5342,7 @@ func TestFindDecisionIDsMissingClaims_NewDecision(t *testing.T) {
 	emb := pgvector.NewVector([]float32{0.1, 0.2, 0.3})
 	require.NoError(t, db.BackfillEmbedding(ctx, dec.ID, orgID, emb))
 
-	missing, err := db.FindDecisionIDsMissingClaims(ctx, 10)
+	missing, err := db.FindDecisionIDsMissingClaims(ctx, 10, "regex-v1")
 	require.NoError(t, err)
 	var foundMissing bool
 	for _, ref := range missing {

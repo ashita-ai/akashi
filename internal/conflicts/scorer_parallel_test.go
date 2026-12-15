@@ -416,3 +416,111 @@ func TestFetchCandidatesRechecksProjectAfterANN(t *testing.T) {
 	require.Len(t, rows, 1)
 	assert.Nil(t, rows[0].Project)
 }
+
+type windowFinder struct {
+	mockCandidateFinder
+	window           *search.CandidateWindow
+	projects         []string
+	limit            int
+	orgID, excludeID uuid.UUID
+}
+
+func (f *windowFinder) FindSimilarInWindow(_ context.Context, orgID uuid.UUID, _ []float32, excludeID uuid.UUID, projects []string, limit int, window *search.CandidateWindow) ([]search.Result, error) {
+	f.window, f.projects, f.limit, f.orgID, f.excludeID = window, projects, limit, orgID, excludeID
+	return f.results, f.err
+}
+
+func TestFetchCandidatesUsesDecisionTimeBeforeRanking(t *testing.T) {
+	const gap = 72 * time.Hour
+	anchor := time.Unix(1700000000, 500_000_000).UTC()
+	vec := pgvector.NewVector([]float32{1, 0})
+	own := "billing"
+	d := model.Decision{ID: uuid.New(), OrgID: uuid.New(), ValidFrom: anchor, Project: &own, Embedding: &vec, OutcomeEmbedding: &vec, Confidence: 0.9}
+	finder := &windowFinder{}
+	store := &mockCandidateFetchStore{linkedProjects: []string{"billing-worker"}, candMap: make(map[uuid.UUID]model.Decision), embMap: make(map[uuid.UUID][2]pgvector.Vector)}
+	for _, delta := range []time.Duration{-gap, gap, -gap - time.Microsecond, gap + time.Microsecond} {
+		id := uuid.New()
+		store.candMap[id] = model.Decision{ID: id, Project: &own, ValidFrom: anchor.Add(delta), Confidence: 0.9}
+		store.embMap[id] = [2]pgvector.Vector{vec, vec}
+		finder.results = append(finder.results, search.Result{DecisionID: id})
+	}
+	scorer := NewScorer(nil, slog.Default(), 0.3, NoopValidator{}, 1, 0).WithCandidateFinder(finder).WithCandidateLimit(4)
+	fetch := func() ([]model.Decision, bool) {
+		return scorer.fetchCandidatesWithStore(t.Context(), store, d, d.ID, d.OrgID, anchor.Add(365*24*time.Hour))
+	}
+	rows, ok := fetch()
+	require.True(t, ok)
+	assert.Len(t, rows, 4)
+	assert.Nil(t, finder.window, "disabled gap uses the original finder")
+
+	scorer.WithMaxGap(gap)
+	rows, ok = fetch()
+	require.True(t, ok)
+	assert.Equal(t, &search.CandidateWindow{From: anchor.Add(-gap), To: anchor.Add(gap)}, finder.window)
+	assert.Equal(t, []string{own, "billing-worker"}, finder.projects)
+	assert.Equal(t, d.OrgID, finder.orgID)
+	assert.Equal(t, d.ID, finder.excludeID)
+	assert.Equal(t, 4, finder.limit)
+	assertBoundaries := func(rows []model.Decision) {
+		t.Helper()
+		// Qdrant stores whole seconds, so each boundary may include a point
+		// that exceeds the exact window by a microsecond.
+		ranked, _ := scorer.scoreAndRankCandidates(t.Context(), d, d.OrgID, rows, nil, nil, nil)
+		require.Len(t, ranked, 2)
+		assert.ElementsMatch(t, []time.Time{anchor.Add(-gap), anchor.Add(gap)}, []time.Time{ranked[0].cand.ValidFrom, ranked[1].cand.ValidFrom})
+	}
+	assertBoundaries(rows)
+
+	finder.err = errors.New("window query failed")
+	_, ok = fetch()
+	assert.False(t, ok, "failed retrieval should leave the decision available for retry")
+	scorer.WithCandidateFinder(&mockCandidateFinder{results: finder.results})
+	rows, ok = fetch()
+	require.True(t, ok, "custom finders still use the original contract")
+	assertBoundaries(rows)
+}
+
+type repetitionOverride struct{}
+
+func (repetitionOverride) ScorePair(context.Context, model.Decision, model.Decision) (float32, string, error) {
+	return 0, "", nil
+}
+
+func TestRepeatedDecisionDoesNotReachSemanticScoring(t *testing.T) {
+	t.Parallel()
+	v := pgvector.NewVector([]float32{1, 0})
+	d := model.Decision{ID: uuid.New(), OrgID: uuid.New(), AgentID: "runner", DecisionType: "policy",
+		Confidence: 0.9, Outcome: "Use a 15m cache.", Embedding: &v, OutcomeEmbedding: &v, ValidFrom: time.Now()}
+	rep := d
+	rep.ID = uuid.New()
+	rep.ValidFrom = d.ValidFrom.Add(time.Hour)
+	s := NewScorer(nil, slog.Default(), 0.1, nil, 1, 0)
+	rank := func() int {
+		scored, _ := s.scoreAndRankCandidates(t.Context(), d, d.OrgID, []model.Decision{rep}, nil, nil, nil)
+		return len(scored)
+	}
+	assert.True(t, isRepeatedDecision(d, rep))
+	assert.Zero(t, rank())
+	s.WithPairwiseScorer(repetitionOverride{})
+	assert.Equal(t, 1, rank(), "custom scorer sees repetitions")
+	id := uuid.New()
+	other := "other"
+	for name, mutate := range map[string]func(*model.Decision){
+		"value":     func(x *model.Decision) { x.Outcome = "Use a 16m cache." },
+		"negation":  func(x *model.Decision) { x.Outcome = "Do not use a 15m cache." },
+		"reason":    func(x *model.Decision) { x.Reasoning = &other },
+		"actor":     func(x *model.Decision) { x.AgentID = other },
+		"project":   func(x *model.Decision) { x.Project = &other },
+		"type":      func(x *model.Decision) { x.DecisionType = other },
+		"branch":    func(x *model.Decision) { x.AgentContext = map[string]any{"git_branch": other} },
+		"task":      func(x *model.Decision) { x.AgentContext = map[string]any{"client": map[string]any{"task": other}} },
+		"session":   func(x *model.Decision) { x.SessionID = &id },
+		"precedent": func(x *model.Decision) { x.PrecedentRef = &id },
+		"revision":  func(x *model.Decision) { x.SupersedesID = &id },
+	} {
+		changed := rep
+		mutate(&changed)
+		assert.False(t, isRepeatedDecision(d, changed), name)
+		assert.False(t, isRepeatedDecision(changed, d), name)
+	}
+}
