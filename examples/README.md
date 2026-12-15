@@ -2,6 +2,36 @@
 
 Working examples demonstrating the Akashi Python, TypeScript, and Go SDKs.
 
+## Check a proposed setting before editing
+
+[The Python example](python/setting_guard.py) checks one integer setting
+using the standard library. The host application supplies a fresh, trusted
+concise result from `akashi_check(project="library", query="cache.ttl")`.
+The agent proposes an integer and the ID of the decision it used.
+Pass the decoded JSON from the MCP client separately from the proposal.
+
+```python
+from setting_guard import checked_setting
+
+proposal = {"value": 17, "precedent_ref": "8cda51c7-08ff-4977-bbaf-cd676e998a38"}
+accepted = checked_setting(check, proposal, project="library", parameter="cache.ttl")
+if accepted is None:
+    print("Leave the setting unchanged and verify the current rule.")
+else:
+    print(accepted.value, accepted.precedent_ref)
+```
+
+The check requires an exact declared value and a matching citation hint.
+A result marked for review, a missing hint, a declaration from another
+project or a proposal with the wrong ID returns `None`. Even an equivalent
+alias or a different unit requires review. The example makes no further
+requests and performs no edits. Apply normal permission, scope and freshness
+checks before acting. If an edit actually uses the decision, include
+`accepted.precedent_ref` in the next trace.
+
+Run `python3 -m unittest discover -s scripts -p test_setting_guard.py` from
+the repository root to replay synthetic checks without starting a server.
+
 ## Prerequisites
 
 1. Start the local stack:

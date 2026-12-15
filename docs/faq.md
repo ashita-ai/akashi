@@ -95,6 +95,15 @@ Decisions are immutable once recorded. Revisions create new records that superse
 In a concise `akashi_check` response, `has_precedent` means the search found
 history. Only pass `precedent_ref_hint` to `akashi_trace` if that decision
 actually informed your choice. A missing hint is a valid result.
+The [setting example](../examples/python/setting_guard.py) shows how a host
+can compare an integer proposal and its citation to that reply.
+
+Concise topic checks group repeated statements with matching author,
+rationale and context. `occurrences` counts the rows represented on this
+page, including the one shown. The first ranked ID stays available for
+citation. `relevant_count` counts the displayed rows. Use `format="full"`
+for individual records. A repeat does not count as independent approval.
+Browse, exact setting, ticket and file lookups retain individual matches.
 
 A check without a query shows recent activity and omits citation hints.
 If you paste a task and strict matching misses, Akashi can return up to

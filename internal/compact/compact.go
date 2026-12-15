@@ -455,6 +455,9 @@ func Truncate(s string, maxLen int) string {
 // CheckResult builds the concise check response map from full decision and conflict data.
 // This is shared between the MCP tool layer and the HTTP API format=concise path.
 func CheckResult(resp model.CheckResponse, canSuggestPrecedent bool) map[string]any {
+	originalCount := len(resp.Decisions)
+	rows, repeats := groupRepeatedStatements(resp)
+	resp.Decisions = rows
 	// Build agreement count lookup for consensus note generation.
 	agreementCounts := make(map[[16]byte]int, len(resp.Decisions))
 	for _, d := range resp.Decisions {
@@ -464,6 +467,9 @@ func CheckResult(resp model.CheckResponse, canSuggestPrecedent bool) map[string]
 	compactDecs := make([]map[string]any, len(resp.Decisions))
 	for i, d := range resp.Decisions {
 		compactDecs[i] = Decision(d)
+		if n := repeats[d.ID]; n > 0 {
+			compactDecs[i]["occurrences"] = n + 1
+		}
 	}
 	compactConfs := make([]map[string]any, len(resp.Conflicts))
 	for i, c := range resp.Conflicts {
@@ -504,6 +510,13 @@ func CheckResult(resp model.CheckResponse, canSuggestPrecedent bool) map[string]
 		candidate = nil
 	}
 	summary := checkSummary(resp, candidate)
+	if omitted := originalCount - len(rows); omitted > 0 {
+		word := "repeats"
+		if omitted == 1 {
+			word = "repeat"
+		}
+		summary += fmt.Sprintf(" Grouped %d %s on this page. Use full format for individual IDs.", omitted, word)
+	}
 	if bindingWarning != "" {
 		summary += " " + bindingWarning
 	}
