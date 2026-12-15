@@ -1995,7 +1995,7 @@ func (m *hydrateStore) GetDecisionOutcomeSignalsBatch(_ context.Context, _ []uui
 	return m.signals, m.signalsErr
 }
 
-func (m *hydrateStore) GetAssessmentSummaryBatch(_ context.Context, _ uuid.UUID, _ []uuid.UUID) (map[uuid.UUID]model.AssessmentSummary, error) {
+func (m *hydrateStore) GetManualAssessmentSummaryBatch(_ context.Context, _ uuid.UUID, _ []uuid.UUID) (map[uuid.UUID]model.AssessmentSummary, error) {
 	return m.assessments, m.assessmentsErr
 }
 

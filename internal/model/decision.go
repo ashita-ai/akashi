@@ -402,6 +402,16 @@ type AssessmentSummary struct {
 	PartiallyCorrect int `json:"partially_correct"`
 }
 
+// OutcomeScore gives half credit for a partially correct decision. No
+// assessment is distinct from an observed score of zero.
+func (summary AssessmentSummary) OutcomeScore() *float32 {
+	if summary.Total == 0 {
+		return nil
+	}
+	score := float32(float64(summary.Correct)+0.5*float64(summary.PartiallyCorrect)) / float32(summary.Total)
+	return &score
+}
+
 // AssessRequest is the request body for POST /v1/decisions/{id}/assess.
 type AssessRequest struct {
 	Outcome AssessmentOutcome `json:"outcome"`

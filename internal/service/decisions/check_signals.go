@@ -30,7 +30,7 @@ func (s *Service) EnrichCheck(ctx context.Context, orgID uuid.UUID, resp *model.
 		resp.ConflictsUnavailable = true
 		s.logger.Warn("check: incomplete conflict history", "counts", countErr, "outcomes", signalErr)
 	}
-	assessments, err := s.db.GetAssessmentSummaryBatch(ctx, orgID, ids)
+	assessments, err := s.db.GetManualAssessmentSummaryBatch(ctx, orgID, ids)
 	if err != nil {
 		resp.PrecedentSignalsUnavailable = true
 		s.logger.Warn("check: assessment summaries", "error", err)
@@ -49,6 +49,7 @@ func (s *Service) EnrichCheck(ctx context.Context, orgID uuid.UUID, resp *model.
 		} else {
 			resp.ConflictsUnavailable = true
 		}
+		d.AssessmentSummary = nil
 		if assessment, ok := assessments[d.ID]; ok {
 			d.AssessmentSummary = &assessment
 		}

@@ -65,7 +65,14 @@ var separatorRun = regexp.MustCompile(`[\s._\-/:]+`)
 // end of an acronym run ("HTTPServer" -> "http.server").
 var camelBoundary = regexp.MustCompile(`([a-z0-9])([A-Z])|([A-Z]+)([A-Z][a-z])`)
 
-var settingName = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9]*([._:/-][A-Za-z][A-Za-z0-9]*)*$`)
+// Match a literal path, optionally ending in a bracketed scope. A template
+// segment such as <region> matches only that spelling, never an actual region.
+const (
+	settingSegment = `[._:/-](?:[A-Za-z0-9]+|<[A-Za-z][A-Za-z0-9]*>)`
+	settingScope   = `\[[A-Za-z0-9]+(?:[._:/-][A-Za-z0-9]+)*\]`
+)
+
+var settingName = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9]*(?:` + settingSegment + `)*(?:` + settingScope + `)?$`)
 
 // BindingSearchKey recognizes a single structured setting name. Reuse the
 // write path's normalization, but leave free text and search operators alone.
@@ -75,7 +82,9 @@ func BindingSearchKey(query string) string {
 		return ""
 	}
 	key := canonicalParameterKey(query)
-	if !strings.Contains(key, ".") {
+	// Keep version strings like v1.2.3 on the ordinary search path.
+	_, suffix, _ := strings.Cut(key, ".")
+	if !strings.ContainsAny(suffix, "abcdefghijklmnopqrstuvwxyz") {
 		return ""
 	}
 	return key

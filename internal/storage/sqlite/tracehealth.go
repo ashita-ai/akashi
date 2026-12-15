@@ -226,15 +226,40 @@ func (l *LiteDB) GetOutcomeSignalsSummary(ctx context.Context, orgID uuid.UUID, 
 	return os, nil
 }
 
+// Only the latest explicit verdict per assessor contributes to a decision's
+// score. SQLite timestamps have second precision, so break ties by insert
+// order. Keep tombstones in historical counts without scoring them.
+const directAssessmentJoin = `
+	LEFT JOIN (
+	    SELECT org_id, decision_id,
+	           AVG(CASE outcome
+	               WHEN 'correct' THEN 1.0
+	               WHEN 'partially_correct' THEN 0.5
+	               WHEN 'incorrect' THEN 0.0
+	           END) AS score
+	    FROM (
+	        SELECT org_id, decision_id, outcome,
+	               ROW_NUMBER() OVER (
+	                   PARTITION BY decision_id, assessor_agent_id
+	                   ORDER BY created_at DESC, rowid DESC
+	               ) AS rn
+	        FROM decision_assessments
+	        WHERE org_id = ?1 AND source = 'manual'
+	    ) latest
+	    WHERE rn = 1
+	    GROUP BY org_id, decision_id
+	) feedback ON feedback.org_id = d.org_id AND feedback.decision_id = d.id
+	    AND d.outcome <> ?2`
+
 // GetConfidenceCalibration returns per-tier and per-agent calibration signals
-// correlating declared confidence with revision rates and assessment outcomes.
+// correlating declared confidence with revision rates and direct assessment outcomes.
 // When from/to are non-nil, only decisions with valid_from in [from, to) are included.
 func (l *LiteDB) GetConfidenceCalibration(ctx context.Context, orgID uuid.UUID, from, to *time.Time) (storage.ConfidenceCalibration, error) {
 	var cal storage.ConfidenceCalibration
 
 	// Build optional time-range clause.
 	timeFilter := ""
-	args := []any{uuidStr(orgID)}
+	args := []any{uuidStr(orgID), storage.ErasedSentinel}
 	if from != nil {
 		args = append(args, from.UTC().Format(time.RFC3339Nano))
 		timeFilter += " AND d.valid_from >= ?"
@@ -248,14 +273,13 @@ func (l *LiteDB) GetConfidenceCalibration(ctx context.Context, orgID uuid.UUID, 
 	tierQuery := `SELECT` + //nolint:gosec // G202: timeFilter contains only parameterized time-range clauses
 		`
 		    tier,
-		    COUNT(*)                                                            AS total,
-		    COALESCE(SUM(CASE WHEN revised = 1 THEN 1 ELSE 0 END), 0)         AS revised_count,
-		    COALESCE(SUM(CASE WHEN outcome_score IS NOT NULL THEN 1 ELSE 0 END), 0) AS assessed_count,
-		    AVG(CASE WHEN outcome_score IS NOT NULL THEN outcome_score END)
+		    COUNT(*) AS total,
+		    SUM(revised) AS revised_count,
+		    COUNT(score) AS assessed_count,
+		    AVG(score)
 		FROM (
 		    SELECT
-		        d.id,
-		        d.outcome_score,
+		        feedback.score,
 		        CASE
 		            WHEN d.confidence >= 0.85 THEN 'high'
 		            WHEN d.confidence >= 0.5  THEN 'mid'
@@ -267,8 +291,8 @@ func (l *LiteDB) GetConfidenceCalibration(ctx context.Context, orgID uuid.UUID, 
 		              AND sup.org_id = d.org_id
 		              AND (julianday(sup.valid_from) - julianday(d.valid_from)) * 24.0 < 48
 		        ) THEN 1 ELSE 0 END AS revised
-		    FROM decisions d
-		    WHERE d.org_id = ?` + timeFilter + //nolint:gosec // G202: timeFilter contains only parameterized time-range clauses
+		    FROM decisions d` + directAssessmentJoin + `
+		    WHERE d.org_id = ?1` + timeFilter + //nolint:gosec // G202: timeFilter contains only parameterized time-range clauses
 		`) sub
 		GROUP BY tier
 		ORDER BY tier`
@@ -319,10 +343,10 @@ func (l *LiteDB) GetConfidenceCalibration(ctx context.Context, orgID uuid.UUID, 
 		          AND sup.org_id = d.org_id
 		          AND (julianday(sup.valid_from) - julianday(d.valid_from)) * 24.0 < 48
 		    ) THEN 1 ELSE 0 END), 0),
-		    COALESCE(SUM(CASE WHEN d.outcome_score IS NOT NULL THEN 1 ELSE 0 END), 0),
-		    AVG(CASE WHEN d.outcome_score IS NOT NULL THEN d.outcome_score END)
-		FROM decisions d
-		WHERE d.org_id = ?` + timeFilter + //nolint:gosec // G202: timeFilter contains only parameterized time-range clauses
+		    COUNT(feedback.score),
+		    AVG(feedback.score)
+		FROM decisions d` + directAssessmentJoin + `
+		WHERE d.org_id = ?1` + timeFilter + //nolint:gosec // G202: timeFilter contains only parameterized time-range clauses
 		` GROUP BY d.agent_id
 		ORDER BY AVG(d.confidence) DESC`
 	agentRows, err := l.db.QueryContext(ctx, agentQuery, args...)
@@ -478,8 +502,8 @@ func (l *LiteDB) GetConfidenceDistribution(ctx context.Context, orgID uuid.UUID,
 }
 
 // GetHighConfOutcomeSignals returns behavioral outcome signals scoped to
-// decisions with confidence >= 0.85. When from/to are non-nil, only decisions
-// with valid_from in [from, to) are included.
+// decisions with confidence >= 0.85, using only direct assessments for outcomes.
+// When from/to are non-nil, only decisions with valid_from in [from, to) are included.
 func (l *LiteDB) GetHighConfOutcomeSignals(ctx context.Context, orgID uuid.UUID, from, to *time.Time) (storage.HighConfOutcomeSignals, error) {
 	var s storage.HighConfOutcomeSignals
 	q := `SELECT
@@ -497,11 +521,11 @@ func (l *LiteDB) GetHighConfOutcomeSignals(ctx context.Context, orgID uuid.UUID,
 	               AND sc.winning_decision_id IS NOT NULL
 	               AND sc.winning_decision_id != d.id
 	         ) THEN 1 ELSE 0 END), 0),
-	         COALESCE(SUM(CASE WHEN d.outcome_score IS NOT NULL THEN 1 ELSE 0 END), 0),
-	         COALESCE(AVG(CASE WHEN d.outcome_score IS NOT NULL THEN d.outcome_score END), 0)
-	     FROM decisions d
-	     WHERE d.org_id = ? AND d.confidence >= 0.85`
-	args := []any{uuidStr(orgID)}
+	         COUNT(feedback.score),
+	         COALESCE(AVG(feedback.score), 0)
+	     FROM decisions d` + directAssessmentJoin + `
+	     WHERE d.org_id = ?1 AND d.confidence >= 0.85`
+	args := []any{uuidStr(orgID), storage.ErasedSentinel}
 	if from != nil {
 		q += " AND d.valid_from >= ?"
 		args = append(args, from.UTC().Format("2006-01-02T15:04:05.999999999Z"))

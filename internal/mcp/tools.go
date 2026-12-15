@@ -1999,20 +1999,6 @@ func (s *Server) handleAssess(ctx context.Context, request mcplib.CallToolReques
 		return errorResult(fmt.Sprintf("failed to save assessment: %v", err)), nil
 	}
 
-	// Recompute and persist decisions.outcome_score so aggregate calibration
-	// and search re-scoring reflect this assessment immediately. Non-fatal on
-	// failure since the assessment row is already committed.
-	if summary, sumErr := s.db.GetAssessmentSummary(ctx, orgID, decisionID); sumErr != nil {
-		s.logger.Warn("mcp: akashi_assess: failed to get assessment summary for outcome_score update",
-			"decision_id", decisionID, "error", sumErr)
-	} else {
-		score := quality.ComputeOutcomeScore(summary)
-		if updErr := s.db.UpdateOutcomeScore(ctx, orgID, decisionID, score); updErr != nil {
-			s.logger.Warn("mcp: akashi_assess: failed to update outcome_score",
-				"decision_id", decisionID, "error", updErr)
-		}
-	}
-
 	// Return compact confirmation.
 	resultData, _ := json.MarshalIndent(map[string]any{
 		"assessment_id": result.ID,

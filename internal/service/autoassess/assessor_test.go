@@ -18,17 +18,8 @@ import (
 type fakeStore struct {
 	assessments     []model.DecisionAssessment
 	createErr       error
-	summary         model.AssessmentSummary
-	summaryErr      error
-	scoreErr        error
 	existingSources map[string]bool // "decisionID:source" → true
 
-	updateScoreCalls []updateScoreCall
-}
-
-type updateScoreCall struct {
-	DecisionID uuid.UUID
-	Score      *float32
 }
 
 func (f *fakeStore) CreateAssessment(_ context.Context, _ uuid.UUID, a model.DecisionAssessment) (model.DecisionAssessment, error) {
@@ -52,15 +43,6 @@ func (f *fakeStore) HasAssessmentFromSource(_ context.Context, _ uuid.UUID, deci
 	return f.existingSources[decisionID.String()+":"+source], nil
 }
 
-func (f *fakeStore) GetAssessmentSummary(_ context.Context, _ uuid.UUID, _ uuid.UUID) (model.AssessmentSummary, error) {
-	return f.summary, f.summaryErr
-}
-
-func (f *fakeStore) UpdateOutcomeScore(_ context.Context, _ uuid.UUID, decisionID uuid.UUID, score *float32) error {
-	f.updateScoreCalls = append(f.updateScoreCalls, updateScoreCall{decisionID, score})
-	return f.scoreErr
-}
-
 func (f *fakeStore) IsDuplicateKey(err error) bool {
 	if err == nil {
 		return false
@@ -75,7 +57,7 @@ func testLogger() *slog.Logger {
 }
 
 func TestOnSuperseded(t *testing.T) {
-	store := &fakeStore{summary: model.AssessmentSummary{Total: 1, PartiallyCorrect: 1}}
+	store := &fakeStore{}
 	a := New(store, testLogger())
 
 	supersededID := uuid.New()
@@ -90,12 +72,10 @@ func TestOnSuperseded(t *testing.T) {
 	assert.Equal(t, "system:supersession", assess.AssessorAgentID)
 	assert.Contains(t, *assess.Notes, newID.String())
 
-	require.Len(t, store.updateScoreCalls, 1)
-	assert.Equal(t, supersededID, store.updateScoreCalls[0].DecisionID)
 }
 
 func TestOnConflictResolved(t *testing.T) {
-	store := &fakeStore{summary: model.AssessmentSummary{Total: 1, Correct: 1}}
+	store := &fakeStore{}
 	a := New(store, testLogger())
 
 	winnerID := uuid.New()
@@ -124,7 +104,7 @@ func TestOnCitationThreshold_BelowThreshold(t *testing.T) {
 }
 
 func TestOnCitationThreshold_AtThreshold(t *testing.T) {
-	store := &fakeStore{summary: model.AssessmentSummary{Total: 1, Correct: 1}}
+	store := &fakeStore{}
 	a := New(store, testLogger())
 
 	decisionID := uuid.New()
@@ -137,7 +117,7 @@ func TestOnCitationThreshold_AtThreshold(t *testing.T) {
 }
 
 func TestOnCitationThreshold_AboveThreshold(t *testing.T) {
-	store := &fakeStore{summary: model.AssessmentSummary{Total: 1, Correct: 1}}
+	store := &fakeStore{}
 	a := New(store, testLogger())
 
 	decisionID := uuid.New()
@@ -148,7 +128,7 @@ func TestOnCitationThreshold_AboveThreshold(t *testing.T) {
 }
 
 func TestOnCitationThreshold_Idempotent(t *testing.T) {
-	store := &fakeStore{summary: model.AssessmentSummary{Total: 1, Correct: 1}}
+	store := &fakeStore{}
 	a := New(store, testLogger())
 
 	decisionID := uuid.New()
@@ -163,7 +143,7 @@ func TestOnCitationThreshold_Idempotent(t *testing.T) {
 }
 
 func TestOnSuperseded_Idempotent(t *testing.T) {
-	store := &fakeStore{summary: model.AssessmentSummary{Total: 1, PartiallyCorrect: 1}}
+	store := &fakeStore{}
 	a := New(store, testLogger())
 
 	supersededID := uuid.New()
@@ -184,7 +164,6 @@ func TestAssess_CreateError_LogsAndContinues(t *testing.T) {
 	// Should not panic.
 	a.OnSuperseded(context.Background(), uuid.Nil, uuid.New(), uuid.New())
 	assert.Empty(t, store.assessments)
-	assert.Empty(t, store.updateScoreCalls, "should not update score on create failure")
 }
 
 func TestAssess_DuplicateKey_TreatedAsNoOp(t *testing.T) {
@@ -196,14 +175,4 @@ func TestAssess_DuplicateKey_TreatedAsNoOp(t *testing.T) {
 	// Should not panic or log a warning — the race winner already handled it.
 	a.OnSuperseded(context.Background(), uuid.Nil, uuid.New(), uuid.New())
 	assert.Empty(t, store.assessments)
-	assert.Empty(t, store.updateScoreCalls, "race loser should not update score")
-}
-
-func TestAssess_SummaryError_LogsAndContinues(t *testing.T) {
-	store := &fakeStore{summaryErr: fmt.Errorf("summary query failed")}
-	a := New(store, testLogger())
-
-	a.OnSuperseded(context.Background(), uuid.Nil, uuid.New(), uuid.New())
-	require.Len(t, store.assessments, 1, "assessment should still be created")
-	assert.Empty(t, store.updateScoreCalls, "should not update score on summary failure")
 }

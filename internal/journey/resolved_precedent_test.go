@@ -122,3 +122,31 @@ func TestLiteResolvedPrecedent(t *testing.T) {
 	assert.Contains(t, strings.ToLower(only.Summary), "overridden")
 	assert.Contains(t, only.Summary, "Do not apply or cite it")
 }
+
+func TestLiteScopedSetting(t *testing.T) {
+	ctx := t.Context()
+	db, svc, call := openLiteJourney(t, filepath.Join(t.TempDir(), "scope.db"))
+	defer db.Close(ctx)
+	require.NoError(t, db.EnsureDefaultOrg(ctx))
+	const bindings = `[{"parameter":"shard.7.ttl[zone.2]","value":"15m"},{"parameter":"shard.7.ttl[zone.3]","value":"60m"},{"parameter":"shard.<n>.ttl","value":"5m"}]`
+	call(ctx, "akashi_trace", map[string]any{
+		"repo_url":      "https://example.invalid/org/inventory.git",
+		"decision_type": "architecture", "confidence": 0.72,
+		"outcome": "Use independent inventory refresh schedules.", "bindings": bindings,
+	})
+	require.NoError(t, svc.DrainAsync(ctx))
+	for key, value := range map[string]string{"shard.7.ttl[zone.2]": "15m", "shard.7.ttl[zone.3]": "60m", "shard.<n>.ttl": "5m", "shard.7.ttl[zone.4]": "", "shard.8.ttl": ""} {
+		raw := call(ctx, "akashi_check", map[string]any{"query": key, "project": "inventory"})
+		var result model.CheckResponse
+		require.NoError(t, json.Unmarshal([]byte(raw), &result))
+		if value == "" {
+			assert.Empty(t, result.Decisions, key)
+			continue
+		}
+		require.Len(t, result.Decisions, 1, key)
+		b := result.Decisions[0].Bindings
+		require.Len(t, b, 1)
+		assert.Equal(t, key, b[0].Parameter)
+		assert.Equal(t, value, b[0].Value)
+	}
+}

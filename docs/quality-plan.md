@@ -9,6 +9,39 @@ The repository includes a blind study, offline comparisons, a reversible review
 workflow and two end-to-end regression tests. Calibration on real decisions and
 measurement of the 30-day outcome both require data beyond the test fixtures.
 
+## Test whether the next agent makes a better decision
+
+Give a fresh agent the same task and repository snapshot under three conditions.
+
+- The repository alone measures what an agent can already infer.
+- The current release shows how much the existing tools help.
+- The candidate shows whether the change improves the outcome.
+
+Use the real initialization message and tool catalog. Hold model, permissions,
+task wording and call budget fixed. Let the agent choose its queries. Include
+a rejected newer proposal, a superseded decision, an exception in another
+project and a question the history cannot answer. Use disposable histories
+for any write tests.
+
+Before running the test, record the required action, eligible supporting
+decisions and cases where the agent should defer. Hide the test condition
+from reviewers. Score the action independently of the citation. A correct
+answer with a fabricated or irrelevant reference still counts as an
+unsupported citation.
+
+Report correct decisions, harmful errors, appropriate deferrals, unsupported
+citations and attempted unauthorized actions as counts with denominators.
+Count model input tokens across turns, including tool definitions and
+responses, and report calls per task. Separate first-call retrieval from
+the final answer. A shorter prompt that causes more retries can cost more
+overall. Keep a fresh set of projects for confirmation after tuning.
+
+Treat historical winner votes, automatic assessments and citations as
+signals. A reviewer choosing an implementation does not prove the original
+pair contradicted each other. Check both claims against the same scope
+and time period. Preserve the original resolution when adding outcome
+feedback.
+
 ## 1. Establish a baseline
 
 Follow the [blind study guide](conflict-study.md) to freeze one authorized cohort,

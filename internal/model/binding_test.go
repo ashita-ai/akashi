@@ -362,6 +362,18 @@ func TestBindingSearchKey(t *testing.T) {
 	for _, q := range []string{"cache.ttl", " CacheTTL ", "cache_ttl", "CACHE-TTL", "cache:ttl", "cache/ttl"} {
 		assert.Equal(t, "cache.ttl", BindingSearchKey(q), q)
 	}
+	for q, key := range map[string]string{
+		"feature.issue.123":   "feature.issue.123",
+		"worker.2.maxRetries": "worker.2.max.retries",
+		"cache.ttl[zone_2a]":  "cache.ttl[zone.2a]",
+		"cache.ttl[zone.2a]":  "cache.ttl[zone.2a]",
+		"cache.<zone>.ttl":    "cache.<zone>.ttl",
+	} {
+		assert.Equal(t, key, BindingSearchKey(q), q)
+	}
+	for _, q := range []string{"v1.2.3", "x.2", "x.y[z", "x.y[]", "x.y[zone*]", "x.y>5", "x.<y", "x.<>.y", "x.y OR z"} {
+		assert.Empty(t, BindingSearchKey(q), q)
+	}
 	for _, q := range []string{"", "cache", "cache ttl", "cache.ttl OR timeout", "-cache.ttl", "cache.ttl*", "cache.ttl?", "cache..ttl", "v1.2", strings.Repeat("x", 200) + ".y"} {
 		assert.Empty(t, BindingSearchKey(q), q)
 	}

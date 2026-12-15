@@ -4,60 +4,85 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/ashita-ai/akashi/internal/model"
 )
 
-// CreateAssessment appends an outcome assessment for a decision.
-// Append-only: each call creates a new row regardless of prior assessments
-// from the same assessor. An assessor changing their verdict is itself an
-// auditable event — we never overwrite prior rows.
-// Returns ErrNotFound if decision_id does not exist in the org.
+// CreateAssessment appends a verdict and refreshes the all-source score atomically.
+// Returns ErrNotFound for missing, foreign, superseded or erased decisions.
 func (db *DB) CreateAssessment(ctx context.Context, orgID uuid.UUID, a model.DecisionAssessment) (model.DecisionAssessment, error) {
-	// Verify the decision belongs to the org before inserting.
-	var exists bool
-	err := db.pool.QueryRow(ctx,
-		`SELECT EXISTS(SELECT 1 FROM decisions WHERE id = $1 AND org_id = $2 AND valid_to IS NULL)`,
-		a.DecisionID, orgID,
-	).Scan(&exists)
-	if err != nil {
-		return model.DecisionAssessment{}, fmt.Errorf("storage: assess: verify decision: %w", err)
-	}
-	if !exists {
-		return model.DecisionAssessment{}, ErrNotFound
-	}
-
-	source := a.Source
-	if source == "" {
-		source = model.AssessmentSourceManual
+	if a.Source == "" {
+		a.Source = model.AssessmentSourceManual
 	}
 	var out model.DecisionAssessment
-	err = db.pool.QueryRow(ctx, `
-		INSERT INTO decision_assessments (decision_id, org_id, assessor_agent_id, outcome, notes, source)
-		VALUES ($1, $2, $3, $4, $5, $6)
-		RETURNING id, decision_id, org_id, assessor_agent_id, outcome, notes, source, created_at`,
-		a.DecisionID, orgID, a.AssessorAgentID, string(a.Outcome), a.Notes, source,
-	).Scan(
-		&out.ID, &out.DecisionID, &out.OrgID, &out.AssessorAgentID,
-		&out.Outcome, &out.Notes, &out.Source, &out.CreatedAt,
-	)
+	err := db.WithTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		// Serialize writers and erasure on the decision. Subsequent statements
+		// see any assessments committed while this transaction waited.
+		var id uuid.UUID
+		err := tx.QueryRow(ctx, `
+			SELECT id FROM decisions
+			WHERE id = $1 AND org_id = $2 AND valid_to IS NULL AND outcome <> $3
+			FOR NO KEY UPDATE`, a.DecisionID, orgID, ErasedSentinel).Scan(&id)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("storage: assess: lock decision: %w", err)
+		}
+
+		// NOW() is the transaction start, which can predate the previous
+		// writer. Timestamp after locking and break clock ties in write order.
+		err = tx.QueryRow(ctx, `
+			INSERT INTO decision_assessments (decision_id, org_id, assessor_agent_id, outcome, notes, source, created_at)
+			SELECT $1, $2, $3, $4, $5, $6, GREATEST(clock_timestamp(), (
+				SELECT MAX(created_at) + interval '1 microsecond' FROM decision_assessments
+				WHERE decision_id = $1 AND org_id = $2 AND assessor_agent_id = $3
+			))
+			WHERE NOT EXISTS (SELECT 1 FROM decision_erasures WHERE decision_id = $1 AND org_id = $2)
+			RETURNING id, decision_id, org_id, assessor_agent_id, outcome, notes, source, created_at`,
+			id, orgID, a.AssessorAgentID, string(a.Outcome), a.Notes, a.Source,
+		).Scan(
+			&out.ID, &out.DecisionID, &out.OrgID, &out.AssessorAgentID,
+			&out.Outcome, &out.Notes, &out.Source, &out.CreatedAt,
+		)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("storage: assess: insert: %w", err)
+		}
+		summary, err := assessmentSummary(ctx, tx.Query, orgID, id)
+		if err != nil {
+			return err
+		}
+		tag, err := tx.Exec(ctx, updateOutcomeScoreSQL, summary.OutcomeScore(), id, orgID, ErasedSentinel)
+		if err != nil {
+			return fmt.Errorf("storage: assess: update outcome score: %w", err)
+		}
+		if tag.RowsAffected() != 1 {
+			return ErrNotFound
+		}
+		return nil
+	})
 	if err != nil {
-		return model.DecisionAssessment{}, fmt.Errorf("storage: assess: insert: %w", err)
+		return model.DecisionAssessment{}, err
 	}
 	return out, nil
 }
 
-// UpdateOutcomeScore sets the outcome_score on a decision row.
-// Called after recording an assessment to reflect the latest ground-truth feedback.
+const updateOutcomeScoreSQL = `UPDATE decisions SET outcome_score = $1
+	WHERE id = $2 AND org_id = $3 AND valid_to IS NULL AND outcome <> $4
+	AND NOT EXISTS (SELECT 1 FROM decision_erasures WHERE decision_id = $2 AND org_id = $3)`
+
+// UpdateOutcomeScore sets the cached score directly. CreateAssessment maintains it automatically.
 func (db *DB) UpdateOutcomeScore(ctx context.Context, orgID, decisionID uuid.UUID, score *float32) error {
-	_, err := db.pool.Exec(ctx,
-		`UPDATE decisions SET outcome_score = $1 WHERE id = $2 AND org_id = $3 AND valid_to IS NULL`,
-		score, decisionID, orgID,
-	)
+	_, err := db.pool.Exec(ctx, updateOutcomeScoreSQL, score, decisionID, orgID, ErasedSentinel)
 	if err != nil {
 		return fmt.Errorf("storage: update outcome score: %w", err)
 	}
@@ -85,7 +110,7 @@ func (db *DB) ListAssessments(ctx context.Context, orgID, decisionID uuid.UUID) 
 		SELECT id, decision_id, org_id, assessor_agent_id, outcome, notes, source, created_at
 		FROM decision_assessments
 		WHERE decision_id = $1 AND org_id = $2
-		ORDER BY created_at DESC`,
+		ORDER BY created_at DESC, id DESC`,
 		decisionID, orgID,
 	)
 	if err != nil {
@@ -117,14 +142,22 @@ func (db *DB) ListAssessments(ctx context.Context, orgID, decisionID uuid.UUID) 
 // ListAssessments but does not skew the current-state count.
 // Returns a zero-value summary (all counts 0) if no assessments exist.
 func (db *DB) GetAssessmentSummary(ctx context.Context, orgID, decisionID uuid.UUID) (model.AssessmentSummary, error) {
-	rows, err := db.pool.Query(ctx, `
+	return assessmentSummary(ctx, db.pool.Query, orgID, decisionID)
+}
+
+func assessmentSummary(
+	ctx context.Context,
+	query func(context.Context, string, ...any) (pgx.Rows, error),
+	orgID, decisionID uuid.UUID,
+) (model.AssessmentSummary, error) {
+	rows, err := query(ctx, `
 		SELECT outcome, COUNT(*)
 		FROM (
 			SELECT DISTINCT ON (assessor_agent_id)
 				outcome
 			FROM decision_assessments
 			WHERE decision_id = $1 AND org_id = $2
-			ORDER BY assessor_agent_id, created_at DESC
+			ORDER BY assessor_agent_id, created_at DESC, id DESC
 		) latest
 		GROUP BY outcome`,
 		decisionID, orgID,
@@ -157,6 +190,17 @@ func (db *DB) GetAssessmentSummary(ctx context.Context, orgID, decisionID uuid.U
 // GetAssessmentSummaryBatch returns latest-per-assessor outcome counts for
 // multiple decisions. Decisions with no assessments are omitted from the map.
 func (db *DB) GetAssessmentSummaryBatch(ctx context.Context, orgID uuid.UUID, decisionIDs []uuid.UUID) (map[uuid.UUID]model.AssessmentSummary, error) {
+	return db.assessmentSummaryBatch(ctx, orgID, decisionIDs, "")
+}
+
+// GetManualAssessmentSummaryBatch returns direct feedback for ranking and
+// citation advice. Counting a citation or conflict as a second, independent
+// assessment would amplify the same signal twice.
+func (db *DB) GetManualAssessmentSummaryBatch(ctx context.Context, orgID uuid.UUID, decisionIDs []uuid.UUID) (map[uuid.UUID]model.AssessmentSummary, error) {
+	return db.assessmentSummaryBatch(ctx, orgID, decisionIDs, model.AssessmentSourceManual)
+}
+
+func (db *DB) assessmentSummaryBatch(ctx context.Context, orgID uuid.UUID, decisionIDs []uuid.UUID, source string) (map[uuid.UUID]model.AssessmentSummary, error) {
 	if len(decisionIDs) == 0 {
 		return nil, nil
 	}
@@ -166,11 +210,11 @@ func (db *DB) GetAssessmentSummaryBatch(ctx context.Context, orgID uuid.UUID, de
 			SELECT DISTINCT ON (decision_id, assessor_agent_id)
 				decision_id, outcome
 			FROM decision_assessments
-			WHERE decision_id = ANY($1) AND org_id = $2
-			ORDER BY decision_id, assessor_agent_id, created_at DESC
+			WHERE decision_id = ANY($1) AND org_id = $2 AND ($3::text = '' OR source = $3)
+			ORDER BY decision_id, assessor_agent_id, created_at DESC, id DESC
 		) latest
 		GROUP BY decision_id, outcome`,
-		decisionIDs, orgID,
+		decisionIDs, orgID, source,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("storage: assessment summary batch: %w", err)
@@ -232,7 +276,7 @@ func (db *DB) HasAssessmentFromSource(ctx context.Context, orgID, decisionID uui
 	return exists, nil
 }
 
-// ListPendingAssessments returns active decisions whose valid_from is older
+// ListPendingAssessments returns active, unerased decisions whose valid_from is older
 // than their per-type assessment window AND have no recorded assessment from
 // any source (manual, supersession, conflict, or citation).
 //
@@ -262,10 +306,8 @@ func (db *DB) ListPendingAssessments(ctx context.Context, orgID uuid.UUID, opts 
 		cutoffs[i] = w.Cutoff
 	}
 
-	// Argument layout: $1 org_id, $2 type[], $3 cutoff[], then optional
-	// project ($4) and agent set; the index of agent_ids depends on whether
-	// project was added.
-	args := []any{orgID, types, cutoffs}
+	// Optional project and agent filters follow the fixed arguments.
+	args := []any{orgID, types, cutoffs, ErasedSentinel}
 	q := `WITH windows(decision_type, cutoff) AS (
 		SELECT * FROM unnest($2::text[], $3::timestamptz[])
 	)
@@ -276,7 +318,8 @@ func (db *DB) ListPendingAssessments(ctx context.Context, orgID uuid.UUID, opts 
 	LEFT JOIN decision_assessments a
 	    ON a.decision_id = d.id AND a.org_id = d.org_id
 	WHERE d.org_id = $1
-	  AND d.valid_to IS NULL
+	  AND d.valid_to IS NULL AND d.outcome <> $4
+	  AND NOT EXISTS (SELECT 1 FROM decision_erasures e WHERE e.org_id = d.org_id AND e.decision_id = d.id)
 	  AND a.id IS NULL`
 	if opts.Project != nil {
 		args = append(args, *opts.Project)

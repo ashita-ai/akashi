@@ -93,7 +93,10 @@ For a setting, pass the project and the exact name, such as `cache.ttl`.
 Akashi looks for active decisions that explicitly declared that setting,
 even if the name never appears in their text. The concise result shows the
 matching `bindings` entry for each decision. `cache_ttl` and `CacheTTL`
-find the same setting. If the limit hides other declarations or different
+find the same setting. Numeric segments and scope markers are literal.
+For example, `cache.ttl[zone.2]` and `cache.ttl[zone.3]` are distinct,
+and `cache.<zone>.ttl` only finds that exact template.
+If the limit hides other declarations or different
 values still need review, check `action_needed` before choosing. If there
 are no matching declarations, Akashi uses ordinary search.
 
@@ -159,7 +162,18 @@ Confidence is also adjusted downward at write time when it is not backed by evid
 
 ### What is `akashi_assess`?
 
-After a decision plays out, an agent (or human) can call `akashi_assess` to record whether the decision turned out to be correct. This feedback is incorporated into search re-ranking so that decisions with better track records surface higher as precedents over time.
+Use `akashi_assess` after observing the result of a decision. For example,
+a test may show that the chosen cache lifetime lets customers see stale stock.
+Record the outcome and what you observed. A new assessment from the same
+reviewer updates their verdict and preserves the earlier record.
+
+Search ranking, citation advice and confidence calibration use explicit
+assessments from agents or people. Calibration averages each assessor's
+latest verdict within a decision, then counts that decision once. Automatic
+assessments triggered by citations, supersessions or conflict reviews stay
+in the audit trail and in the stored `outcome_score`. They do not count as
+independent evidence of correctness. The pending queue still excludes
+decisions with any assessment.
 
 ---
 

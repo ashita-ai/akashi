@@ -29,7 +29,7 @@ type setting struct {
 // infer a setting from arbitrary numbers in a decision or its rationale.
 var symbolicBound = regexp.MustCompile(`^([a-z_][a-z0-9_.-]*) *(<=|>=|<|>) *(.+)$`)
 var namedAssignment = regexp.MustCompile(`^([a-z_][a-z0-9_.-]*) *= *([a-z_][a-z0-9_.-]*)$`)
-var scalarSetting = regexp.MustCompile(`^(at least |at most |more than |less than )?([0-9]{1,16}(?:\.[0-9]{1,6})?) ?(%|ms|s|m|h|milliseconds?|seconds?|minutes?|hours?|days?|weeks?)?( per [a-z][a-z-]*(?: [a-z][a-z-]*){0,2}?)?( minimum| maximum)?$`)
+var scalarSetting = regexp.MustCompile(`^(at least |at most |more than |less than )?([+-]?(?:[0-9]{1,16}(?:\.[0-9]{1,6})?|\.[0-9]{1,6})) ?(%|ms|s|m|h|milliseconds?|seconds?|minutes?|hours?|days?|weeks?)?( per [a-z][a-z-]*(?: [a-z][a-z-]*){0,2}?)?( minimum| maximum)?$`)
 
 func parseSetting(text string) *setting {
 	body := strings.TrimPrefix(strings.TrimPrefix(text, "set "), "configure ")
@@ -81,6 +81,7 @@ func numericSetting(key, value, op string) *setting {
 		return nil
 	}
 	number, unit := match[2], match[3]
+	// Keep signs and leading decimal points (e.g. "-.5") on the value.
 	// Exact decimal comparison avoids rounding both fractional durations
 	// and counters larger than 2^53. The regexp bounds parsing work.
 	n, ok := new(big.Rat).SetString(number)

@@ -305,7 +305,9 @@ do not estimate performance on a real review queue. In particular, Lite
 misses many paraphrases that require interpreting intent.
 
 Lite compares explicit values and bounds, including strict inequalities,
-duration units and per-account limits. It can also recognize opposing access
+duration units, signed decimals and per-account limits. For example,
+`drift >= -.5s` conflicts with `drift < -500ms`. This comparison is for
+instructions in prose. Declared bindings still require consistent units. It can also recognize opposing access
 rules and some conflicting review findings for the same subject. Different
 rubrics, qualified verdicts and unrelated environments can change the result.
 For long lists it indexes shared words without truncating the claim set.

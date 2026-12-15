@@ -304,8 +304,8 @@ type HighConfOutcomeSignals struct {
 	Total            int     `json:"total"`              // total high-confidence decisions in the window
 	RevisedWithin48h int     `json:"revised_within_48h"` // count revised by a successor within 48 hours
 	ConflictsLost    int     `json:"conflicts_lost"`     // count that lost a resolved/false_positive conflict
-	AssessedCount    int     `json:"assessed_count"`     // count that have a non-NULL outcome_score
-	AvgOutcomeScore  float64 `json:"avg_outcome_score"`  // mean outcome_score where outcome_score IS NOT NULL; 0 if none
+	AssessedCount    int     `json:"assessed_count"`     // decisions with direct feedback
+	AvgOutcomeScore  float64 `json:"avg_outcome_score"`  // mean direct score, zero if absent
 }
 
 // ---------------------------------------------------------------------------
@@ -318,8 +318,8 @@ type ConfidenceTier struct {
 	Tier          string   `json:"tier"`           // "low" (<0.5), "mid" (0.5–0.85), "high" (>=0.85)
 	Total         int      `json:"total"`          // decisions in this tier
 	RevisionRate  float64  `json:"revision_rate"`  // % revised within 48h
-	AvgOutcome    *float64 `json:"avg_outcome"`    // avg outcome_score (nil if no assessments)
-	AssessedCount int      `json:"assessed_count"` // decisions with outcome_score
+	AvgOutcome    *float64 `json:"avg_outcome"`    // mean direct score (nil without direct feedback)
+	AssessedCount int      `json:"assessed_count"` // decisions with direct feedback
 }
 
 // AgentCalibration holds per-agent calibration signals.
@@ -345,7 +345,7 @@ type ConfidenceCalibration struct {
 	// CalibrationBasis is why Calibrated holds the value it does: "outcome",
 	// "revision_rate", "non_monotonic", or "insufficient_evidence".
 	CalibrationBasis string `json:"calibration_basis"`
-	HasOutcomeData   bool   `json:"has_outcome_data"` // true if any outcome_score IS NOT NULL
+	HasOutcomeData   bool   `json:"has_outcome_data"` // true if any direct assessment exists
 }
 
 // ---------------------------------------------------------------------------

@@ -164,14 +164,37 @@ func (db *DB) GetConfidenceDistribution(ctx context.Context, orgID uuid.UUID, fr
 	return d, nil
 }
 
+// Filter to explicit assessments before selecting each assessor's latest
+// verdict. Average once per decision so extra reviewers cannot overweight it.
+// Retain historical decisions for revision counts, but never score tombstones.
+const directAssessmentJoin = `
+	LEFT JOIN (
+	    SELECT org_id, decision_id,
+	           AVG(CASE outcome
+	               WHEN 'correct' THEN 1.0
+	               WHEN 'partially_correct' THEN 0.5
+	               WHEN 'incorrect' THEN 0.0
+	           END) AS score
+	    FROM (
+	        SELECT DISTINCT ON (decision_id, assessor_agent_id) org_id, decision_id, outcome
+	        FROM decision_assessments
+	        WHERE org_id = $1 AND source = 'manual'
+	        ORDER BY decision_id, assessor_agent_id, created_at DESC, id DESC
+	    ) latest
+	    GROUP BY org_id, decision_id
+	) feedback ON feedback.org_id = d.org_id AND feedback.decision_id = d.id
+	    AND d.outcome <> $2
+	    AND NOT EXISTS (SELECT 1 FROM decision_erasures e
+	                    WHERE e.org_id = d.org_id AND e.decision_id = d.id)`
+
 // GetHighConfOutcomeSignals returns behavioral outcome signals scoped to
-// current decisions with confidence >= 0.85 for an org.
+// decisions with confidence >= 0.85, using only direct assessments for outcomes.
 // When from/to are non-nil, only decisions with valid_from in [from, to) are included.
 func (db *DB) GetHighConfOutcomeSignals(ctx context.Context, orgID uuid.UUID, from, to *time.Time) (HighConfOutcomeSignals, error) {
 	var s HighConfOutcomeSignals
 
 	timeFilter := ""
-	args := []any{orgID}
+	args := []any{orgID, ErasedSentinel}
 	if from != nil {
 		args = append(args, *from)
 		timeFilter += fmt.Sprintf(" AND d.valid_from >= $%d", len(args))
@@ -198,9 +221,9 @@ func (db *DB) GetHighConfOutcomeSignals(ctx context.Context, orgID uuid.UUID, fr
 		          AND sc.winning_decision_id IS NOT NULL
 		          AND sc.winning_decision_id != d.id
 		    ))::int,
-		    COUNT(*) FILTER (WHERE d.outcome_score IS NOT NULL)::int,
-		    COALESCE(AVG(d.outcome_score) FILTER (WHERE d.outcome_score IS NOT NULL), 0)
-		FROM decisions d
+		    COUNT(feedback.score)::int,
+		    COALESCE(AVG(feedback.score), 0)
+		FROM decisions d`+directAssessmentJoin+`
 		WHERE d.org_id = $1 AND d.confidence >= 0.85`+timeFilter,
 		args...,
 	).Scan(&s.Total, &s.RevisedWithin48h, &s.ConflictsLost, &s.AssessedCount, &s.AvgOutcomeScore)
@@ -212,14 +235,14 @@ func (db *DB) GetHighConfOutcomeSignals(ctx context.Context, orgID uuid.UUID, fr
 
 // GetConfidenceCalibration returns per-tier and per-agent calibration signals.
 // It correlates declared confidence with revision rates (temporal proxy) and
-// assessment outcome scores (ground truth, when available).
+// direct assessment scores, including explicit agent feedback.
 // When from/to are non-nil, only decisions with valid_from in [from, to) are included.
 func (db *DB) GetConfidenceCalibration(ctx context.Context, orgID uuid.UUID, from, to *time.Time) (ConfidenceCalibration, error) {
 	var cal ConfidenceCalibration
 
 	// Build optional time-range clause.
 	timeFilter := ""
-	args := []any{orgID}
+	args := []any{orgID, ErasedSentinel}
 	if from != nil {
 		args = append(args, *from)
 		timeFilter += fmt.Sprintf(" AND d.valid_from >= $%d", len(args))
@@ -230,18 +253,17 @@ func (db *DB) GetConfidenceCalibration(ctx context.Context, orgID uuid.UUID, fro
 	}
 
 	// Per-tier: group decisions into low/mid/high confidence bands and compute
-	// revision rate + avg outcome_score for each.
+	// revision rate and average direct score for each.
 	rows, err := db.pool.Query(ctx, `
 		SELECT
 		    tier,
-		    COUNT(*)::int                                                          AS total,
-		    COUNT(*) FILTER (WHERE revised)::int                                   AS revised_count,
-		    COUNT(*) FILTER (WHERE outcome_score IS NOT NULL)::int                 AS assessed_count,
-		    AVG(outcome_score) FILTER (WHERE outcome_score IS NOT NULL)
+		    COUNT(*)::int AS total,
+		    COUNT(*) FILTER (WHERE revised)::int AS revised_count,
+		    COUNT(score)::int AS assessed_count,
+		    AVG(score)
 		FROM (
 		    SELECT
-		        d.id,
-		        d.outcome_score,
+		        feedback.score,
 		        CASE
 		            WHEN d.confidence >= 0.85 THEN 'high'
 		            WHEN d.confidence >= 0.5  THEN 'mid'
@@ -253,7 +275,7 @@ func (db *DB) GetConfidenceCalibration(ctx context.Context, orgID uuid.UUID, fro
 		              AND sup.org_id = d.org_id
 		              AND EXTRACT(EPOCH FROM (sup.valid_from - d.valid_from)) / 3600 < 48
 		        ) AS revised
-		    FROM decisions d
+		    FROM decisions d`+directAssessmentJoin+`
 		    WHERE d.org_id = $1`+timeFilter+`
 		) sub
 		GROUP BY tier
@@ -305,9 +327,9 @@ func (db *DB) GetConfidenceCalibration(ctx context.Context, orgID uuid.UUID, fro
 		          AND sup.org_id = d.org_id
 		          AND EXTRACT(EPOCH FROM (sup.valid_from - d.valid_from)) / 3600 < 48
 		    ))::int,
-		    COUNT(*) FILTER (WHERE d.outcome_score IS NOT NULL)::int,
-		    AVG(d.outcome_score) FILTER (WHERE d.outcome_score IS NOT NULL)
-		FROM decisions d
+		    COUNT(feedback.score)::int,
+		    AVG(feedback.score)
+		FROM decisions d`+directAssessmentJoin+`
 		WHERE d.org_id = $1`+timeFilter+`
 		GROUP BY d.agent_id
 		ORDER BY AVG(d.confidence) DESC`, args...)
