@@ -13,6 +13,11 @@ type LegacyPart =
   | { type: "text-delta"; textDelta: string }
   | { type: "finish"; finishReason: string; usage: { promptTokens: number; completionTokens: number } };
 
+it("provides the literal middleware version required by AI SDK 6", () => {
+  const version: "v3" = createAkashiMiddleware(makeClient()).specificationVersion;
+  expect(version).toBe("v3");
+});
+
 function makeTextPrompt(text: string): Prompt {
   return [{ role: "user", content: [{ type: "text", text }] }];
 }

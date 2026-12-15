@@ -203,6 +203,9 @@ export function createAkashiMiddleware(
   } = options;
 
   return {
+    // SDK 6 requires a V3 tag. SDK 7 accepts an optional string,
+    // and earlier SDKs use the same hooks without consulting this tag.
+    specificationVersion: "v3" as const,
     async wrapGenerate<R extends Generation>({
       doGenerate,
       params,
