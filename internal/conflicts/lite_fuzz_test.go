@@ -5,6 +5,10 @@ import "testing"
 // A decision can arrive before or after its counterpart. Both the normal
 // scorer and the strict older-candidate check must agree in either order.
 func FuzzLiteConflictOrder(f *testing.F) {
+	f.Add("Set limit to between 2 and 5 minutes.", "limit < 120s")
+	f.Add("Keep weight between -.2 and .1.", "weight must be in (.1, .5]")
+	f.Add("Set the queue size to a value in [2, 4).", "queue size must be exactly 4.")
+	f.Add("minimum allowed buffer is 3", "maximum allowed buffer is 2")
 	f.Add("limit < 1h", "limit >= 60 minutes")
 	f.Add("drift < -.5s", "drift >= -500ms")
 	f.Add("Always publish results on commit.", "Do not publish results on every commit.")

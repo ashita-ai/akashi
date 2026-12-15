@@ -8,9 +8,10 @@ This document is about **tuning and evaluating** conflict detection quality. For
 mechanism reference — significance formula, claim extraction, metrics, admin endpoints —
 see [conflicts.md](conflicts.md).
 
-Everything numeric here was measured on the akashi production corpus: 4,389 decisions
-(4,127 with a project set), 44 projects, 70 agents, 2026-02-14 to 2026-08-10. Where a
-number is a projection rather than a direct count, it says so.
+The historical evaluation used 4,389 decisions (4,127 with a project set)
+across 44 projects and 70 agents from 2026-02-14 to 2026-08-10.
+Keep these measurements separate from synthetic regressions, projections and
+the results of running the current release on a different collection.
 
 **How to read the results.** The historical labels marked 3.35% of scored
 pairs as contradictions. The true prevalence remains uncertain. At 50.5% recall
@@ -329,7 +330,20 @@ detector misses many paraphrases that require interpreting intent.
 It compares explicit values and bounds, including strict inequalities,
 duration units, signed decimals and per-account limits. For example,
 `drift >= -.5s` conflicts with `drift < -500ms`. This comparison is for
-instructions in prose. Declared bindings still require consistent units. It can also recognize opposing access
+instructions in prose. Declared bindings still require consistent units.
+
+For a range, ask whether at least one value satisfies both rules for the
+same setting. `Keep retry_delay between 1 and 2 seconds` permits `2000ms`.
+It conflicts with `retry_delay > 2s`. In interval notation, `[1, 2)`
+excludes 2, so `[1, 2)` and `[2, 3]` are disjoint. Explicit units on both
+ends can differ if each is a duration. Use the same setting name and scope
+throughout. The parser does not infer that two different descriptions refer
+to the same quantity. A wording-only alert still needs review.
+
+To replay endpoint comparisons and SQLite scoring in both orders, run
+`go test -tags lite ./internal/conflicts -run 'TestIntervalEndpoints|TestBoundedSetting'`.
+
+The detector can also recognize opposing access
 rules and some conflicting review findings for the same subject. Different
 rubrics, qualified verdicts and unrelated environments can change the result.
 For long lists it indexes shared words without truncating the claim set.
@@ -634,7 +648,9 @@ your triage rota against that, not against the raw conflict count.
 
 ## 5. Known limitations, and how to measure them yourself
 
-**Funnel recall is ~22%.** Top-20 retrieval never shows the judge most of the corpus.
+**The historical funnel recall estimate was about 22%.** Only two positives
+in the sample supported this estimate (95% interval 7%–70%). Top-20 retrieval
+shows the judge a fraction of the corpus.
 To re-measure: sample unscored candidate pairs above the 0.70 similarity floor, label them
 blind, and compare the projected contradiction count against the 93 found. Raising
 `AKASHI_CONFLICT_CANDIDATE_LIMIT` increases LLM cost linearly and has not been evaluated
@@ -650,8 +666,8 @@ polynomial query complexity. Cuppens et al.
 ([arXiv:1912.07283](https://arxiv.org/abs/1912.07283)) give the concrete counterexample:
 rules R1 and R2 can be pairwise-consistent yet jointly shadow R3.
 
-**At most 27% of real contradictions are machine-checkable.** Classifying the 93 real
-contradictions (with `gpt-4.1`) by shape:
+**Parameter bindings accounted for 27% of the historical sample.**
+The `gpt-4.1` classification assigned these shapes to 93 labeled contradictions.
 
 | Shape | Share |
 |---|---|
@@ -660,9 +676,10 @@ contradictions (with `gpt-4.1`) by shape:
 | `parameter_binding` (a named parameter bound to two incompatible values) | 27% |
 | `incompatible_direction` | 8.6% |
 
-Only `parameter_binding` is decidable by a schema, SMT solver or decision diagram. **27% is
-the hard ceiling on any such approach** — which is roughly where declarative systems land
-in practice: Kubernetes server-side apply raises conflicts because identity is a
+This breakdown measures how often a label appeared in one sample. It sets
+no general limit on what deterministic rules can detect. Explicit opposing
+actions can also be checked when the subject and conditions match.
+Kubernetes server-side apply raises conflicts because identity is a
 [JSON field path](https://kubernetes.io/docs/reference/using-api/server-side-apply/); Open
 Policy Agent's conflict is a runtime per-input error ("complete rules must not produce
 multiple outputs") with
