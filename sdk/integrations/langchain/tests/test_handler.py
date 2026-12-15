@@ -29,7 +29,7 @@ def async_client() -> AsyncMock:
     return AsyncMock(spec=AkashiClient)
 
 
-def action(tool: str = "calculator", tool_input: str = "2+2", log: str = "Using calc") -> MagicMock:
+def action(tool: str = "calculator", tool_input: str | dict = "2+2", log: str = "Using calc") -> MagicMock:
     a = MagicMock()
     a.tool = tool
     a.tool_input = tool_input
@@ -621,3 +621,122 @@ class TestAsyncHandler:
         h = AsyncAkashiCallbackHandler(client, confidence=0.95)
         await h.on_agent_finish(finish(), run_id=uuid4())
         assert client.trace.call_args[0][0].confidence == 0.95
+
+
+def test_parallel_siblings_through_langchain() -> None:
+    from langchain_core.agents import AgentAction
+    from langchain_core.callbacks.manager import CallbackManager
+
+    c = sync_client()
+    h = AkashiCallbackHandler(c)
+    agent = CallbackManager.configure([h]).on_chain_start({"name": "agent"}, {})
+    for key in ["first", "second"]:
+        agent.on_agent_action(AgentAction(tool="read", tool_input={"key": key}, log=key))
+    children = [
+        agent.get_child().on_tool_start({"name": "read"}, str({"key": key}), inputs={"key": key})
+        for key in ["second", "first"]
+    ]
+    for child, value in zip(reversed(children), ["A", "B"]):
+        child.on_tool_end(value)
+    assert [(req.args[0].reasoning, req.args[0].outcome) for req in c.trace.call_args_list] == [
+        ("first", "used tool 'read': A"), ("second", "used tool 'read': B")
+    ]
+    assert agent.run_id not in h._pending
+
+
+@pytest.mark.parametrize("same_input", [True, False])
+def test_never_guess_between_unbound_actions(same_input: bool) -> None:
+    c = sync_client()
+    h = AkashiCallbackHandler(c, trace_final_answer=False)
+    parent = uuid4()
+    for key in ["a", "a" if same_input else "b"]:
+        h.on_agent_action(action("read", key), run_id=parent)
+    for _ in range(2):
+        child = uuid4()
+        if same_input:
+            h.on_tool_start({"name": "read"}, "a", run_id=child, parent_run_id=parent)
+        h.on_tool_end("ambiguous", run_id=child, parent_run_id=parent)
+    h.on_agent_finish(finish(), run_id=parent)
+    c.trace.assert_not_called()
+    assert parent not in h._pending
+
+
+def test_foreign_child_cannot_take_action() -> None:
+    c = sync_client()
+    h = AkashiCallbackHandler(c)
+    parent = uuid4()
+    h.on_agent_action(action("read", "sku"), run_id=parent)
+    for tool, value in [("other", "sku"), ("read", "different"), ("read", "sku")]:
+        child = uuid4()
+        h.on_tool_start({"name": tool}, value, run_id=child, parent_run_id=parent)
+        h.on_tool_end(tool + value, run_id=child, parent_run_id=parent)
+    c.trace.assert_called_once()
+    assert _trace_req(c).outcome == "used tool 'read': readsku"
+
+
+async def test_one_failed_child_preserves_other_sibling() -> None:
+    c = async_client()
+    h = AsyncAkashiCallbackHandler(c)
+    parent, first, second = uuid4(), uuid4(), uuid4()
+    for tool in ["read", "calculate"]:
+        await h.on_agent_action(action(tool, "x", tool), run_id=parent)
+    for tool, child in [("read", first), ("calculate", second)]:
+        await h.on_tool_start({"name": tool}, "x", run_id=child, parent_run_id=parent)
+    await h.on_tool_error(ValueError(), run_id=second, parent_run_id=parent)
+    await h.on_tool_end("a", run_id=first, parent_run_id=parent)
+    c.trace.assert_awaited_once()
+    assert _trace_req(c).reasoning == "read"
+    assert parent not in h._pending
+
+
+def test_no_tool_tracing_keeps_no_input() -> None:
+    h = AkashiCallbackHandler(sync_client(), trace_tool_use=False)
+    parent = uuid4()
+    h.on_agent_action(action(), run_id=parent)
+    assert parent not in h._pending
+
+
+async def test_chain_failure_or_end_clears_unfinished_tools() -> None:
+    c = async_client()
+    h = AsyncAkashiCallbackHandler(c)
+    for failed in [True, False]:
+        parent, child = uuid4(), uuid4()
+        await h.on_agent_action(action("read", "x"), run_id=parent)
+        await h.on_tool_start({"name": "read"}, "x", run_id=child, parent_run_id=parent)
+        if failed:
+            await h.on_chain_error(ValueError(), run_id=parent)
+        else:
+            await h.on_chain_end({}, run_id=parent)
+        await h.on_tool_end("late", run_id=child, parent_run_id=parent)
+        assert parent not in h._pending
+    c.trace.assert_not_called()
+
+
+def test_typed_arguments_are_distinct_even_when_equal_in_python() -> None:
+    c = sync_client()
+    h = AkashiCallbackHandler(c)
+    parent = uuid4()
+    for value in [True, 1]:
+        h.on_agent_action(action("read", {"key": value, "page": 2}, str(value)), run_id=parent)
+    for value in [1, True]:
+        child = uuid4()
+        h.on_tool_start(
+            {"name": "read"}, "", run_id=child, parent_run_id=parent,
+            inputs={"page": 2, "key": value},
+        )
+        h.on_tool_end(str(value), run_id=child, parent_run_id=parent)
+    assert [call.args[0].reasoning for call in c.trace.call_args_list] == ["1", "True"]
+
+
+def test_unserializable_inputs_are_not_associated_with_another_tool() -> None:
+    c = sync_client()
+    h = AkashiCallbackHandler(c)
+    parent = uuid4()
+    for args in [{"valid": "x"}, {"invalid": object()}]:
+        h.on_agent_action(action("read", args), run_id=parent)
+    child = uuid4()
+    h.on_tool_start({"name": "read"}, "", run_id=child, parent_run_id=parent, inputs=args)
+    h.on_tool_end("invalid", run_id=child, parent_run_id=parent)
+    h.on_chain_error(RuntimeError(), run_id=parent)
+    assert parent not in h._pending
+    c.trace.assert_not_called()

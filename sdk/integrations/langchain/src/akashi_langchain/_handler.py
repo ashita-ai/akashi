@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
 from inspect import isawaitable
+from threading import Lock
 from typing import Any
 from uuid import UUID
 
@@ -23,6 +26,75 @@ _MAX_QUERY = 200
 def _trunc(value: Any, max_len: int) -> str:
     s = str(value)
     return s[:max_len] if len(s) > max_len else s
+
+
+def _tool_key(tool: str | None, value: Any) -> tuple[str, str] | None:
+    # Preserve JSON types (True == 1 in Python) and ignore object key order.
+    if not tool:
+        return None
+    try:
+        return tool, json.dumps(value, sort_keys=True, allow_nan=False)
+    except (TypeError, ValueError, RecursionError):
+        return None
+
+
+@dataclass
+class _ToolBatch:
+    waiting: dict[tuple[str, str], Any] = field(default_factory=dict)
+    started: dict[UUID, Any] = field(default_factory=dict)
+
+
+class _PendingTools:
+    """Match sibling actions within one agent run, even across callback threads."""
+
+    def __init__(self) -> None:
+        self._runs: dict[UUID, _ToolBatch] = {}
+        self._lock = Lock()
+
+    def __contains__(self, parent: UUID) -> bool:
+        with self._lock:
+            return parent in self._runs
+
+    def add(self, parent: UUID, action: Any) -> None:
+        key = _tool_key(action.tool, action.tool_input)
+        if key is None:
+            return
+        with self._lock:
+            waiting = self._runs.setdefault(parent, _ToolBatch()).waiting
+            # Multiple identical actions can have different reasoning.
+            waiting[key] = None if key in waiting else action
+
+    def start(self, parent: UUID | None, child: UUID, tool: str | None, value: Any) -> None:
+        if parent is None:
+            return
+        key = _tool_key(tool, value)
+        with self._lock:
+            batch = self._runs.get(parent)
+            if batch is not None:
+                # Even an unmatched start suppresses the single-action fallback.
+                batch.started[child] = batch.waiting.pop(key, None) if key else None
+
+    def pop(self, parent: UUID | None, child: UUID) -> Any:
+        if parent is None:
+            return None
+        with self._lock:
+            batch = self._runs.get(parent)
+            if batch is None:
+                return None
+            if child in batch.started:
+                action = batch.started.pop(child)
+            elif not batch.started and len(batch.waiting) == 1:
+                # Older callers deliver only action and end callbacks.
+                _, action = batch.waiting.popitem()
+            else:
+                return None
+            if not batch.waiting and not batch.started:
+                del self._runs[parent]
+            return action
+
+    def clear(self, parent: UUID) -> None:
+        with self._lock:
+            self._runs.pop(parent, None)
 
 
 class AkashiCallbackHandler(BaseCallbackHandler):
@@ -88,8 +160,7 @@ class AkashiCallbackHandler(BaseCallbackHandler):
         self.trace_tool_use = trace_tool_use
         self.trace_final_answer = trace_final_answer
         self._on_check = on_check
-        # Maps agent run_id → AgentAction for pending tool calls.
-        self._pending: dict[UUID, Any] = {}
+        self._pending = _PendingTools()
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -126,10 +197,33 @@ class AkashiCallbackHandler(BaseCallbackHandler):
         **kwargs: Any,
     ) -> None:
         """The agent chose a tool — check for precedents before executing it."""
-        self._pending[run_id] = action
+        if self.trace_tool_use:
+            self._pending.add(run_id, action)
         if self.check_before_action:
             query = f"tool={action.tool} input={_trunc(action.tool_input, _MAX_QUERY)}"
             self._check(query)
+
+    def on_tool_start(
+        self,
+        serialized: dict[str, Any],
+        input_str: str,
+        *,
+        run_id: UUID,
+        parent_run_id: UUID | None = None,
+        inputs: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        if not self.trace_tool_use:
+            return
+        self._pending.start(
+            parent_run_id, run_id, serialized.get("name"), inputs if inputs is not None else input_str
+        )
+
+    def on_chain_error(self, error: BaseException, *, run_id: UUID, **kwargs: Any) -> None:
+        self._pending.clear(run_id)
+
+    def on_chain_end(self, outputs: Any, *, run_id: UUID, **kwargs: Any) -> None:
+        self._pending.clear(run_id)
 
     def on_tool_end(
         self,
@@ -142,8 +236,7 @@ class AkashiCallbackHandler(BaseCallbackHandler):
         """Tool completed — trace the tool-use decision."""
         if not self.trace_tool_use:
             return
-        # parent_run_id identifies the agent run that stored the action.
-        action = self._pending.pop(parent_run_id, None) if parent_run_id else None
+        action = self._pending.pop(parent_run_id, run_id)
         if action is None:
             return
         self._trace(
@@ -168,8 +261,7 @@ class AkashiCallbackHandler(BaseCallbackHandler):
         **kwargs: Any,
     ) -> None:
         """Clean up the pending action entry on tool failure."""
-        if parent_run_id:
-            self._pending.pop(parent_run_id, None)
+        self._pending.pop(parent_run_id, run_id)
 
     def on_agent_finish(
         self,
@@ -180,6 +272,7 @@ class AkashiCallbackHandler(BaseCallbackHandler):
         **kwargs: Any,
     ) -> None:
         """The agent produced its final answer — trace the decision."""
+        self._pending.clear(run_id)
         if not self.trace_final_answer:
             return
         output = finish.return_values.get("output", str(finish.return_values))
@@ -231,7 +324,7 @@ class AsyncAkashiCallbackHandler(AsyncCallbackHandler):
         self.trace_tool_use = trace_tool_use
         self.trace_final_answer = trace_final_answer
         self._on_check = on_check
-        self._pending: dict[UUID, Any] = {}
+        self._pending = _PendingTools()
 
     # ------------------------------------------------------------------
     # Async helpers
@@ -269,10 +362,33 @@ class AsyncAkashiCallbackHandler(AsyncCallbackHandler):
         parent_run_id: UUID | None = None,
         **kwargs: Any,
     ) -> None:
-        self._pending[run_id] = action
+        if self.trace_tool_use:
+            self._pending.add(run_id, action)
         if self.check_before_action:
             query = f"tool={action.tool} input={_trunc(action.tool_input, _MAX_QUERY)}"
             await self._check(query)
+
+    async def on_tool_start(
+        self,
+        serialized: dict[str, Any],
+        input_str: str,
+        *,
+        run_id: UUID,
+        parent_run_id: UUID | None = None,
+        inputs: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        if not self.trace_tool_use:
+            return
+        self._pending.start(
+            parent_run_id, run_id, serialized.get("name"), inputs if inputs is not None else input_str
+        )
+
+    async def on_chain_error(self, error: BaseException, *, run_id: UUID, **kwargs: Any) -> None:
+        self._pending.clear(run_id)
+
+    async def on_chain_end(self, outputs: Any, *, run_id: UUID, **kwargs: Any) -> None:
+        self._pending.clear(run_id)
 
     async def on_tool_end(
         self,
@@ -284,7 +400,7 @@ class AsyncAkashiCallbackHandler(AsyncCallbackHandler):
     ) -> None:
         if not self.trace_tool_use:
             return
-        action = self._pending.pop(parent_run_id, None) if parent_run_id else None
+        action = self._pending.pop(parent_run_id, run_id)
         if action is None:
             return
         await self._trace(
@@ -308,8 +424,7 @@ class AsyncAkashiCallbackHandler(AsyncCallbackHandler):
         parent_run_id: UUID | None = None,
         **kwargs: Any,
     ) -> None:
-        if parent_run_id:
-            self._pending.pop(parent_run_id, None)
+        self._pending.pop(parent_run_id, run_id)
 
     async def on_agent_finish(
         self,
@@ -319,6 +434,7 @@ class AsyncAkashiCallbackHandler(AsyncCallbackHandler):
         parent_run_id: UUID | None = None,
         **kwargs: Any,
     ) -> None:
+        self._pending.clear(run_id)
         if not self.trace_final_answer:
             return
         output = finish.return_values.get("output", str(finish.return_values))

@@ -96,7 +96,7 @@ Each `check()` query is `tool=<name> input=<input[:200]>`, giving the Akashi ser
 
 The `trace()` call for tool use sets `metadata={"tool": <name>, "tool_input": <input[:200]>}` so you can filter decisions by tool in the Akashi UI.
 
-The handler stores one pending action per `run_id` and uses `parent_run_id` to match a tool result. Parallel actions sharing a run ID can overwrite each other. Use a separate handler per invocation to keep review state independent.
+When parallel tools share a parent run, the handler uses the tool name and full input at `on_tool_start` to bind each action to its child run ID. Results can arrive in any order. Identical pending calls are ambiguous and skip tracing. Without a start callback, only a single pending action can be matched. Failures and completed runs release pending inputs.
 
 ## API
 
@@ -111,7 +111,7 @@ Synchronous handler. Pair with `AkashiSyncClient`.
 | `confidence` | `float` | `0.7` | Default confidence score for traces (0–1) |
 | `check_before_action` | `bool` | `True` | Call `check()` on each `on_agent_action` event |
 | `on_check` | `Callable[[CheckResponse], None]` | `None` | Receive each successful check response inline |
-| `trace_tool_use` | `bool` | `True` | Call `trace()` on each `on_tool_end` event |
+| `trace_tool_use` | `bool` | `True` | Trace each unambiguously matched tool result |
 | `trace_final_answer` | `bool` | `True` | Call `trace()` on each `on_agent_finish` event |
 
 ### `AsyncAkashiCallbackHandler(client, **options)`
