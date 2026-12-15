@@ -13,6 +13,7 @@ type directive struct {
 	subject   string
 	action    string
 	actor     string // include the modal so obligations and advice stay distinct
+	qualified bool
 	toggleBan bool
 	negative  bool
 	recurring bool
@@ -232,8 +233,26 @@ func parseDirective(text string) directive {
 		d.subject = strings.TrimPrefix(target, "the ")
 		return d
 	}
+	// Preserve the condition after an explicit state. A different
+	// condition may still overlap an opposing command, so do not rule
+	// out the ordinary scorer on the basis of spelling alone.
+	if m := stateInstruction.FindStringSubmatch(command); m != nil {
+		d.qualified = true
+		d.actor, d.action = actor, "enable"
+		if m[2] == "visible" || m[2] == "hidden" {
+			d.action = "show"
+		}
+		d.negative = d.negative != (m[2] == "disabled" || m[2] == "off" || m[2] == "hidden")
+		d.subject = strings.TrimPrefix(m[1], "the ") + m[3]
+		return d
+	}
 	verb, object, _ := strings.Cut(command, " ")
 	switch verb {
+	case "show", "display", "hide":
+		d.action = "show"
+		d.toggleBan = d.negative
+		d.negative = d.negative != (verb == "hide")
+		object = strings.TrimPrefix(object, "the ")
 	case "allow", "deny", "permit", "forbid", "prohibit", "disallow":
 		d.action = "allow"
 		d.negative = d.negative != (verb != "allow" && verb != "permit")
@@ -244,6 +263,11 @@ func parseDirective(text string) directive {
 	}
 	return d
 }
+
+// Move a trailing state into the verb, keeping the qualifier in the
+// object. "Keep X enabled during Y" and "disable X during Z" refer to
+// different scopes. Ignore ordinary prepositions such as "keep X on file".
+var stateInstruction = regexp.MustCompile(`^(?:keep|leave) (.+?) (enabled|disabled|on|off|visible|hidden)( (?:in|for|during|while|when|if|unless|on|at|to|by|before|after|outside|within|under|except) .+)?$`)
 
 // switchTarget recognizes both positions of the particle in phrasal verbs
 // ("turn on previews", "turn previews on") and explicit state commands.
@@ -314,14 +338,25 @@ func compareDirectives(a, b directive) (opposed, known bool) {
 	if a.actor == b.actor && a.subject == b.subject && (a.negative || b.negative || a.action != "") {
 		return a.negative != b.negative, true
 	}
+	// Two positive commands can still require mutually exclusive choices.
+	// Keep the overlap signal for those, including "only" on either side.
+	if a.action != "" && a.negative == b.negative && (exclusiveScope(a.subject) || exclusiveScope(b.subject)) {
+		return false, false
+	}
 	// A compound instruction can cover a narrower rule. Leave partial
 	// overlap to the regular scorer instead of assuming separate targets.
 	if a.action != "" && a.negative != b.negative &&
-		(compoundScope(a.subject) || compoundScope(b.subject)) {
+		(a.action == "show" || a.qualified || b.qualified || compoundScope(a.subject) || compoundScope(b.subject)) {
 		return false, false
 	}
 	// Both are explicit toggles or access rules with different targets.
 	return false, a.action != "" || a.recurring || b.recurring
+}
+
+func exclusiveScope(subject string) bool {
+	return strings.HasPrefix(subject, "only ") || strings.HasSuffix(subject, " only") ||
+		strings.Contains(subject, " only ") || strings.Contains(subject, " instead of ") ||
+		strings.Contains(subject, " rather than ") || strings.Contains(subject, " but not ")
 }
 
 func compoundScope(subject string) bool {
