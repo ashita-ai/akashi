@@ -17,6 +17,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/ashita-ai/akashi/internal/compact"
 	"github.com/ashita-ai/akashi/internal/conflicts"
 	"github.com/ashita-ai/akashi/internal/ctxutil"
 	"github.com/ashita-ai/akashi/internal/model"
@@ -2097,7 +2098,7 @@ func TestHydrateAndReScore_AssessmentErrorNonFatal(t *testing.T) {
 	decID := uuid.New()
 	ms := &hydrateStore{
 		decisions:      map[uuid.UUID]model.Decision{decID: {ID: decID, Outcome: "test"}},
-		signals:        map[uuid.UUID]model.OutcomeSignals{},
+		signals:        map[uuid.UUID]model.OutcomeSignals{decID: {PrecedentCitationCount: 3}},
 		assessmentsErr: fmt.Errorf("assessments unavailable"),
 	}
 	srch := &mockSearcherForHydrate{
@@ -2107,7 +2108,11 @@ func TestHydrateAndReScore_AssessmentErrorNonFatal(t *testing.T) {
 
 	results, err := svc.Search(context.Background(), uuid.Nil, "test", true, model.QueryFilters{}, 10)
 	require.NoError(t, err, "assessment error should be non-fatal")
-	assert.NotEmpty(t, results)
+	require.Len(t, results, 1)
+	row := compact.SearchResult(results[0])
+	assert.Equal(t, true, row["assessment_unavailable"])
+	assert.Contains(t, row["context_note"], "unavailable")
+	assert.NotContains(t, row["context_note"], "Cited")
 }
 
 func TestHydrateAndReScore_WithSignalsAndAssessments(t *testing.T) {
@@ -2861,6 +2866,22 @@ func TestEnrichCheckUnavailableHistory(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestEnrichCheckHistoryOnly(t *testing.T) {
+	winner := uuid.New()
+	db := &hydrateStore{assessments: map[uuid.UUID]model.AssessmentSummary{
+		winner: {Total: 2, Correct: 1, Incorrect: 1},
+	}}
+	svc := newTestService(db, nil, nil)
+	resp := model.CheckResponse{PriorResolutions: []model.ConflictResolution{{WinningDecisionID: winner}}}
+	svc.EnrichCheck(t.Context(), uuid.Nil, &resp, nil)
+	assert.Contains(t, resp.PriorResolutions[0].WinnerWarning, "mixed")
+	assert.False(t, resp.PrecedentSignalsUnavailable)
+	db.assessmentsErr = errors.New("unavailable")
+	svc.EnrichCheck(t.Context(), uuid.Nil, &resp, nil)
+	assert.Contains(t, resp.PriorResolutions[0].WinnerWarning, "unavailable")
+	assert.True(t, resp.PrecedentSignalsUnavailable)
 }
 
 type unfinishedScoringStore struct {

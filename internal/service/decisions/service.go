@@ -1405,24 +1405,25 @@ func (s *Service) hydrateAndReScore(ctx context.Context, orgID uuid.UUID, result
 		for id, d := range decisions {
 			d.ConflictFate = visible[id].Fate
 			d.ConflictCount = visible[id].Open
+			d.ConflictCitationBlocked = visible[id].BlockCitation
 			d.AgreementCount = 0
 			decisions[id] = d
 		}
 	}
 
-	// Enrich with assessment summaries for ReScore (explicit correctness signal).
-	// Non-fatal: a missing batch is just treated as no assessments.
+	// Keep search available on failure, but distinguish unchecked hits
+	// from decisions that have no direct feedback.
 	assessments, aErr := s.db.GetManualAssessmentSummaryBatch(ctx, orgID, ids)
 	if aErr != nil {
 		s.logger.Warn("search: assessment summaries batch", "error", aErr)
-	} else {
-		for id, sum := range assessments {
-			if d, ok := decisions[id]; ok {
-				cp := sum
-				d.AssessmentSummary = &cp
-				decisions[id] = d
-			}
+	}
+	for id, d := range decisions {
+		d.AssessmentSummary = nil
+		d.AssessmentUnavailable = aErr != nil
+		if sum, ok := assessments[id]; ok && aErr == nil {
+			d.AssessmentSummary = &sum
 		}
+		decisions[id] = d
 	}
 
 	// Build ReScore options: percentile normalization + signal contribution metrics.

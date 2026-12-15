@@ -157,6 +157,21 @@ func TestQueryHandoffAcrossSessions(t *testing.T) {
 	}
 	require.NotEqual(t, uuid.Nil, winner)
 	require.Zero(t, checkCounts(peer, 1, 0).Decisions[0].ConflictFate)
+	// An otherwise positive context note could endorse the losing rule.
+	// Keep visible feedback, without describing an inaccessible pair.
+	for _, agent := range []string{"peer", "owner"} {
+		_, err := db.CreateAssessment(ctx, uuid.Nil, model.DecisionAssessment{
+			DecisionID: solo.Decisions[0].ID, AssessorAgentID: agent, Outcome: model.AssessmentCorrect,
+		})
+		require.NoError(t, err)
+	}
+	for _, args := range []map[string]any{{"session_id": session}, {"query": "inventory"}} {
+		rows := query(peer, args).Decisions
+		require.Len(t, rows, 1)
+		assert.Contains(t, rows[0], "assessment_summary")
+		assert.NotContains(t, rows[0], "context_note")
+		assert.NotContains(t, rows[0], "conflict_citation_blocked")
+	}
 	for _, format := range []string{"full", "concise"} {
 		body := check(peer, format)
 		assert.NotContains(t, body, winner.String())

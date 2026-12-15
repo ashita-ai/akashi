@@ -144,6 +144,41 @@ func TestLiteResolvedPrecedent(t *testing.T) {
 	blocked := check("cache.ttl", 2)
 	assert.True(t, blocked.ActionNeeded)
 	assert.Nil(t, blocked.Hint)
+
+	// A typed search can return only the loser while the history names
+	// the winner. Keep the original ruling and flag its current feedback.
+	history := func(format string, corrected bool) {
+		t.Helper()
+		raw := call(ctx, "akashi_check", map[string]any{
+			"project": "inventory", "query": "60m", "decision_type": "architecture", "limit": 1, "format": format,
+		})
+		var page struct {
+			checkResult
+			History []struct {
+				pair
+				Warning string `json:"winner_warning"`
+			} `json:"prior_resolutions"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(raw), &page))
+		require.Len(t, page.Decisions, 1)
+		assert.Equal(t, loser, page.Decisions[0].ID)
+		assert.Nil(t, page.Hint)
+		require.Len(t, page.History, 1)
+		assert.Equal(t, winner, page.History[0].Winner)
+		assert.Equal(t, note, page.History[0].Note)
+		if corrected {
+			assert.Contains(t, page.History[0].Warning, "incorrect")
+			if format == "concise" {
+				assert.Contains(t, page.Summary, "winner_warning")
+			}
+		} else {
+			assert.Empty(t, page.History[0].Warning)
+		}
+	}
+	history("concise", true)
+	history("full", true)
+	call(ctx, "akashi_assess", map[string]any{"decision_id": winner.String(), "outcome": "correct"})
+	history("concise", false)
 }
 
 func TestLiteResolutionWithoutWinner(t *testing.T) {

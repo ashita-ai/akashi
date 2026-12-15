@@ -167,6 +167,13 @@ evenly split feedback, verify the relevant detail before acting. With no
 direct feedback, the usual checks for conflicts and replacements still apply.
 Both text and structured `akashi_query` history show the latest assessment
 per reviewer. The count excludes automatic feedback from citations.
+If a vector search returns `assessment_unavailable`, the feedback lookup
+failed. Verify the decision before acting on it.
+
+A prior resolution records what the reviewer chose at the time. A later
+assessment can challenge that choice. Check `winner_warning` even when
+the search only matched the losing decision. The original ruling stays
+in the history so the change is easy to follow.
 
 A typed search includes only prior resolutions involving a matched decision.
 If a specific search comes up empty, try fewer terms in the same project.

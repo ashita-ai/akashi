@@ -1649,6 +1649,7 @@ func (s *Server) handleQuery(ctx context.Context, request mcplib.CallToolRequest
 		if signals != nil {
 			d.ConflictCount = signals[d.ID].Open
 			d.ConflictFate = signals[d.ID].Fate
+			d.ConflictCitationBlocked = signals[d.ID].BlockCitation
 		}
 		switch {
 		case query != "" && full:
