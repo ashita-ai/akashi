@@ -957,6 +957,26 @@ type CheckInput struct {
 	Limit        int
 }
 
+// A slash can separate setting components as well as directories. Try
+// declarations first, then file or task references. Apply grants and
+// the project filter before counting or limiting.
+func (input CheckInput) exactLookups(filters model.QueryFilters) []model.QueryRequest {
+	if input.Project == "" || input.Project == "*" {
+		return nil
+	}
+	var requests []model.QueryRequest
+	if key := model.BindingSearchKey(input.Query); key != "" {
+		requests = append(requests, model.QueryRequest{Filters: filters, Limit: input.Limit, DeclaredBindingKey: key})
+	}
+	if name := repositoryPath(input.Query); name != "" {
+		requests = append(requests, model.QueryRequest{Filters: filters, Limit: input.Limit, EvidencePath: name})
+	}
+	if ref := strings.TrimSpace(input.Query); taskReference.MatchString(ref) {
+		requests = append(requests, model.QueryRequest{Filters: filters, Limit: input.Limit, TaskReference: ref})
+	}
+	return requests
+}
+
 // Check performs a precedent lookup by semantic search or structured query.
 func (s *Service) Check(ctx context.Context, orgID uuid.UUID, input CheckInput) (model.CheckResponse, error) {
 	if input.Limit <= 0 {
@@ -986,6 +1006,8 @@ func (s *Service) Check(ctx context.Context, orgID uuid.UUID, input CheckInput) 
 		decisions         []model.Decision
 		searchErr         error
 		partial           bool
+		fileMatch         bool
+		taskMatch         bool
 		bindingKey        string
 		bindingIncomplete bool
 		conflicts         []model.DecisionConflict
@@ -999,23 +1021,35 @@ func (s *Service) Check(ctx context.Context, orgID uuid.UUID, input CheckInput) 
 	go func() {
 		defer wg.Done()
 		if input.Query != "" {
-			// A declared setting need not appear in the prose. Keep the same
-			// scope as search, including grants, before counting or limiting.
-			if key := model.BindingSearchKey(input.Query); input.Project != "" && key != "" {
-				rows, total, err := s.db.QueryDecisions(ctx, orgID, model.QueryRequest{
-					Filters: filters, DeclaredBindingKey: key, Limit: input.Limit,
-					OrderBy: "valid_from", OrderDir: "desc",
-				})
+			for _, req := range input.exactLookups(filters) {
+				rows, total, err := s.db.QueryDecisions(ctx, orgID, req)
 				if err != nil {
-					searchErr = fmt.Errorf("check: declared binding: %w", err)
+					searchErr = fmt.Errorf("check: exact reference: %w", err)
 					return
 				}
 				if len(rows) > 0 {
-					decisions, bindingKey, bindingIncomplete = rows, key, total > len(rows)
+					decisions = rows
+					bindingKey = req.DeclaredBindingKey
+					bindingIncomplete = bindingKey != "" && total > len(rows)
+					fileMatch = req.EvidencePath != ""
+					taskMatch = req.TaskReference != ""
+					partial = fileMatch || taskMatch
 					return
 				}
 			}
-			decisions, partial, searchErr = s.checkQueryMatches(ctx, orgID, input.Query, filters, input.Limit, input.Granted)
+			// A newer .bak mention can crowd the actual file out of a
+			// short page. Filter a bounded candidate set before trimming.
+			limit := input.Limit
+			isReference := repositoryPath(input.Query) != "" || taskReference.MatchString(strings.TrimSpace(input.Query))
+			if isReference {
+				limit = max(limit, 20)
+			}
+			decisions, partial, searchErr = s.checkQueryMatches(ctx, orgID, input.Query, filters, limit, input.Granted)
+			if isReference && len(decisions) > 0 {
+				decisions = referenceFallback(input.Query, decisions)
+				decisions = decisions[:min(input.Limit, len(decisions))]
+				partial = len(decisions) > 0
+			}
 		} else {
 			queried, _, err := s.db.QueryDecisions(ctx, orgID, model.QueryRequest{
 				Filters:  filters,
@@ -1111,6 +1145,8 @@ func (s *Service) Check(ctx context.Context, orgID uuid.UUID, input CheckInput) 
 	resp := model.CheckResponse{
 		HasPrecedent:                len(decisions) > 0,
 		PartialMatch:                partial,
+		EvidencePathMatch:           fileMatch,
+		TaskReferenceMatch:          taskMatch,
 		DeclaredBindingKey:          bindingKey,
 		BindingMatchesIncomplete:    bindingIncomplete,
 		BrowseOnly:                  strings.TrimSpace(input.Query) == "",

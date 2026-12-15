@@ -309,6 +309,10 @@ func describeTopMatch(resp model.CheckResponse, candidate *model.Decision) strin
 		return "Verify that the top match still applies before relying on it."
 	case resp.BrowseOnly:
 		return "Ordered by recency. Cite only a decision that directly governs your task."
+	case resp.TaskReferenceMatch:
+		return "These decisions mention the identifier in their text, task or branch. Verify which one applies before citing it."
+	case resp.EvidencePathMatch:
+		return "These decisions reference this file. Verify which part of the code each decision covers before citing it."
 	case resp.PartialMatch:
 		return "Partial text match only. Verify that the decision covers this task before relying on it."
 	}

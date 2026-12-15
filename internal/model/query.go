@@ -30,6 +30,11 @@ type TimeRange struct {
 
 // QueryRequest is the request body for POST /v1/query.
 type QueryRequest struct {
+	// EvidencePath matches a document reference exactly for internal project checks.
+	EvidencePath string `json:"-"`
+	// TaskReference restricts internal checks to a whole work item identifier.
+	TaskReference string `json:"-"`
+
 	// DeclaredBindingKey selects an exact canonical key for internal precedent checks.
 	DeclaredBindingKey string `json:"-"`
 
@@ -166,6 +171,10 @@ type CheckResponse struct {
 	// advice if the limit left other declarations unseen.
 	DeclaredBindingKey       string `json:"-"`
 	BindingMatchesIncomplete bool   `json:"-"`
+	// EvidencePathMatch explains a partial match on a document reference.
+	EvidencePathMatch bool `json:"-"`
+	// TaskReferenceMatch identifies a whole identifier in text or attribution.
+	TaskReferenceMatch bool `json:"-"`
 	// BrowseOnly marks a recency-ordered page without a topic to match.
 	BrowseOnly bool `json:"-"`
 	// PartialMatch identifies topical context that needs verification before reuse.
