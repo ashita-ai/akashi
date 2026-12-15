@@ -1804,100 +1804,115 @@ func (s *Server) handleAssess(ctx context.Context, request mcplib.CallToolReques
 	}, nil
 }
 
-// handlePendingAssessments implements the akashi_pending_assessments tool
-// (issue #716). Returns decisions past their per-type assessment window that
-// have no recorded assessment from any source, so the agent can follow up
-// via akashi_assess. Default scope is the caller's agent_id; agent_id="*"
-// expands to the full grant set.
+type pendingDecision struct {
+	model.PendingAssessment
+	ConflictCount int    `json:"conflict_count,omitempty"`
+	ContextNote   string `json:"context_note,omitempty"`
+}
+
+// The queue defaults to the caller. Review context can include any
+// visible counterpart, even when the queue is limited to one author.
 func (s *Server) handlePendingAssessments(ctx context.Context, request mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
 	claims := ctxutil.ClaimsFromContext(ctx)
 	if claims == nil {
 		return errorResult("authentication required"), nil
 	}
-	orgID := ctxutil.OrgIDFromContext(ctx)
-
 	if s.pendingAssessor == nil {
-		// Tool is registered unconditionally so its description appears in
-		// tools/list, but ListPending requires the service to be wired up.
-		empty, _ := json.MarshalIndent(map[string]any{
-			"decisions": []any{},
-			"count":     0,
-			"hint":      "pending-assessment prompting is not configured on this server",
-		}, "", "  ")
-		return &mcplib.CallToolResult{
-			Content: []mcplib.Content{mcplib.TextContent{Type: "text", Text: string(empty)}},
-		}, nil
+		return mcplib.NewToolResultText(`{"decisions":[],"count":0,"hint":"pending-assessment prompting is not configured on this server"}`), nil
 	}
 
+	orgID := ctxutil.OrgIDFromContext(ctx)
 	requested := request.GetString("agent_id", "")
-	decisionType := strings.ToLower(strings.TrimSpace(request.GetString("decision_type", "")))
-	limit := request.GetInt("limit", 0) // 0 = use service default
-
-	agentIDs, err := resolveAgentScopeForMCP(ctx, s.db, claims, s.grantCache, requested)
-	if err != nil {
-		return errorResult(fmt.Sprintf("authorization check failed: %v", err)), nil
-	}
-
 	in := pendingassess.ListInput{
-		AgentIDs:     agentIDs,
-		DecisionType: decisionType,
-		Limit:        limit,
+		AgentIDs:     []string{claims.AgentID},
+		DecisionType: strings.ToLower(strings.TrimSpace(request.GetString("decision_type", ""))),
+		Limit:        request.GetInt("limit", 0),
 	}
-	if project := s.resolveProjectFilter(ctx, request); project != nil {
-		in.Project = project
+	var granted map[string]bool
+	var err error
+	if requested != "" {
+		granted, err = authz.LoadGrantedSet(ctx, s.db, claims, s.grantCache)
+		if err != nil {
+			s.logger.Warn("pending assessments: authorization", "error", err)
+			return errorResult("authorization check failed"), nil
+		}
+		var filter model.QueryFilters
+		if requested != "*" {
+			filter.AgentIDs = []string{requested}
+		}
+		if authz.ScopeAgents(&filter, granted) {
+			in.AgentIDs = filter.AgentIDs
+		} else {
+			in.AgentIDs = []string{} // nil would select every author
+		}
 	}
-
+	in.Project = s.resolveProjectFilter(ctx, request)
 	rows, err := s.pendingAssessor.ListPending(ctx, orgID, in)
 	if err != nil {
-		return errorResult(fmt.Sprintf("pending-assessment lookup failed: %v", err)), nil
-	}
-	if rows == nil {
-		rows = []model.PendingAssessment{}
+		s.logger.Warn("pending assessments: lookup", "error", err)
+		return errorResult("pending-assessment lookup failed"), nil
 	}
 
-	payload := map[string]any{
-		"decisions": rows,
-		"count":     len(rows),
-	}
+	var signals map[uuid.UUID]storage.ConflictSignals
 	if len(rows) > 0 {
-		payload["hint"] = "For each decision_id above, call akashi_assess with outcome=\"correct\"/\"partially_correct\"/\"incorrect\" and a short notes field describing what you observed."
+		// Reading the caller's own queue does not depend on reading grants.
+		if requested == "" {
+			granted, err = authz.LoadGrantedSet(ctx, s.db, claims, s.grantCache)
+		}
+		if err == nil {
+			ids := make([]uuid.UUID, len(rows))
+			for i, row := range rows {
+				ids[i] = row.DecisionID
+			}
+			signals, err = s.db.GetConflictSignalsBatchScoped(ctx, ids, orgID, granted)
+		}
+		if err != nil {
+			s.logger.Warn("pending assessments: conflict history", "error", err)
+		}
 	}
-	data, _ := json.MarshalIndent(payload, "", "  ")
-	return &mcplib.CallToolResult{
-		Content: []mcplib.Content{mcplib.TextContent{Type: "text", Text: string(data)}},
-	}, nil
+	return pendingAssessmentResult(rows, signals, err != nil), nil
 }
 
-// resolveAgentScopeForMCP mirrors the HTTP handler's agent_id resolution:
-// empty → caller-only, "*" → full grant set (nil for admin), specific id →
-// allow if accessible, deny-all empty slice otherwise.
-func resolveAgentScopeForMCP(ctx context.Context, db storage.Store, claims *auth.Claims, cache *authz.GrantCache, requested string) ([]string, error) {
-	switch requested {
-	case "":
-		return []string{claims.AgentID}, nil
-	case "*":
-		granted, err := authz.LoadGrantedSet(ctx, db, claims, cache)
-		if err != nil {
-			return nil, err
+func pendingAssessmentResult(rows []model.PendingAssessment, signals map[uuid.UUID]storage.ConflictSignals, unavailable bool) *mcplib.CallToolResult {
+	items := make([]pendingDecision, len(rows))
+	for i, row := range rows {
+		items[i].PendingAssessment = row
+		if !unavailable {
+			sig := signals[row.DecisionID]
+			items[i].ConflictCount = sig.Open
+			items[i].ContextNote = pendingReviewNote(sig)
 		}
-		if granted == nil {
-			return nil, nil
-		}
-		ids := make([]string, 0, len(granted))
-		for id := range granted {
-			ids = append(ids, id)
-		}
-		return ids, nil
-	default:
-		granted, err := authz.LoadGrantedSet(ctx, db, claims, cache)
-		if err != nil {
-			return nil, err
-		}
-		if granted == nil || granted[requested] {
-			return []string{requested}, nil
-		}
-		return []string{}, nil
 	}
+	payload := map[string]any{"decisions": items, "count": len(items)}
+	if len(items) > 0 {
+		hint := "Use akashi_assess only for observed outcomes. Describe the evidence in notes. A review alone is not evidence. Leave unknowns pending."
+		if unavailable {
+			payload["conflicts_unavailable"] = true
+			hint = "Conflict history unavailable. " + hint
+		}
+		payload["hint"] = hint
+	}
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return errorResult("could not encode pending assessments")
+	}
+	return mcplib.NewToolResultText(string(data))
+}
+
+// A review describes a choice. Only observed results can validate it.
+// Omit endorsements, hidden blockers and any counterpart identifiers.
+func pendingReviewNote(sig storage.ConflictSignals) string {
+	var notes []string
+	if sig.Fate.Lost > 0 {
+		notes = append(notes, "Overridden in review.")
+	}
+	if sig.Open > 0 {
+		notes = append(notes, "Open conflict.")
+	}
+	if sig.Fate.ResolvedNoWinner > 0 {
+		notes = append(notes, "A conflict closed without a winner.")
+	}
+	return strings.Join(notes, " ")
 }
 
 // cascadeSimilarityThreshold is the minimum cosine similarity for cascade resolution.
