@@ -162,7 +162,7 @@ export interface ChangeSource {
 }
 
 export interface Change {
-  kind: "recorded" | "supersedes" | "reconciles" | "suggested" | "conflict" | "resolved" | "false_positive";
+  kind: "recorded" | "retracted" | "supersedes" | "reconciles" | "suggested" | "conflict" | "resolved" | "false_positive";
   at: string;
   decision: ChangeSource;
   peer?: ChangeSource;

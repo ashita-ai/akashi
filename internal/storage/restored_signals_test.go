@@ -4,6 +4,7 @@ package storage_test
 
 import (
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -68,7 +69,21 @@ func TestRestoredDecisionSupersessionVelocity(t *testing.T) {
 		require.NoError(t, err)
 		return d.ID
 	}
-	revise(revise(a))
+	first := revise(a)
+	last := revise(first)
+	// Ending A's validity a second time must not resurrect the undone
+	// reconciliation in the digest. Include both real revisions.
+	now := time.Now().UTC()
+	day, err := testDB.ListChanges(ctx, org, now.Add(-time.Hour), now.Add(time.Hour), "", nil)
+	require.NoError(t, err)
+	var successors []uuid.UUID
+	for _, change := range day.Changes {
+		if change.Kind == "reconciles" || change.Kind == "supersedes" {
+			successors = append(successors, change.Decision.ID)
+		}
+	}
+	assert.ElementsMatch(t, []uuid.UUID{first, last}, successors)
+
 	batch, err := testDB.GetDecisionOutcomeSignalsBatch(ctx, []uuid.UUID{a}, org, map[string]bool{"first": true})
 	require.NoError(t, err)
 	require.NotNil(t, batch[a].SupersessionVelocityHours)

@@ -119,6 +119,18 @@ describe("Changes", () => {
     expect(await screen.findByText(/"decision":"d2"/)).toHaveTextContent("?date=2024-09-12&project=api%2Fv2");
   });
 
+  it("shows a retraction with only the withdrawn decision and no replacement", async () => {
+    mockChanges(() => snapshot([{ at, kind: "retracted", decision: other }]));
+    show();
+    const revisions = within(await screen.findByRole("region", { name: /Decision changes/ }));
+    expect(revisions.getByText("Retracted")).toBeVisible();
+    const source = revisions.getByRole("link");
+    expect(source).toHaveTextContent("Never retry");
+    expect(source).toHaveTextContent("Retired");
+    expect(source).toHaveAttribute("href", "/decisions/r2#decision-d2");
+    expect(revisions.queryByText("Replacement")).toBeNull();
+  });
+
   it("ties a winner to its decision and leaves automatic closures without a winner", async () => {
     mockChanges(() => snapshot([
       { ...pair, kind: "resolved", conflict_id: "resolved", winning_decision_id: other.id },

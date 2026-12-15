@@ -980,7 +980,7 @@ paths:
       description: |
         Requires reader access. Returns a snapshot of up to 100 items.
         Open conflicts and pending suggestions detected in the interval
-        come first, followed by confirmed transitions and closures, then
+        come first, followed by replacements, retractions and closures, then
         decisions recorded in the interval. Each group is newest first.
         A decision can appear in multiple items. Access, erasure and the
         optional project filter apply to both sources before truncation.
@@ -5729,16 +5729,17 @@ components:
       description: |
         For replacement and reconciliation links, decision is the successor
         and peer the predecessor. For conflict pairs the order is arbitrary.
-        Only a recorded item has no peer. A closure may have no winner.
+        Recorded and retracted items have no peer. A retracted decision
+        no longer applies. A closure may have no winner.
       properties:
         kind:
           type: string
-          enum: [recorded, supersedes, reconciles, suggested, conflict, resolved, false_positive]
+          enum: [recorded, retracted, supersedes, reconciles, suggested, conflict, resolved, false_positive]
         at:
           type: string
           format: date-time
           description: |
-            Recording, detection, suggestion or closure time. Confirmed
+            Recording, retraction, detection, suggestion or closure time. Confirmed
             replacements use the retirement time of the predecessor,
             no earlier than the recording time of its successor.
         decision:
