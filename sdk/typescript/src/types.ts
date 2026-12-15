@@ -43,6 +43,7 @@ export interface Decision {
   transaction_time: string;
   created_at: string;
   alternatives?: Alternative[];
+  bindings?: DecisionBinding[];
   evidence?: Evidence[];
   /** Consensus scoring: computed at query time. */
   agreement_count?: number;
@@ -53,8 +54,20 @@ export interface Decision {
   supersession_velocity_hours?: number | null;
   precedent_citation_count?: number;
   conflict_fate?: ConflictFate;
-  /** Assessment summary: populated on single-decision GET. */
+  /** Explicit feedback when the server includes assessment counts. */
   assessment_summary?: AssessmentSummary | null;
+  /** Feedback could not be loaded. A missing summary then says nothing about past reviews. */
+  assessment_unavailable?: boolean;
+}
+
+/** A returned setting may be declared by the author or extracted from text. */
+export interface DecisionBinding extends TraceBinding {
+  id?: string;
+  decision_id?: string;
+  org_id?: string;
+  parameter_key?: string;
+  value_key?: string;
+  provenance?: "declared" | "extracted";
 }
 
 /** An option considered for a decision. */
@@ -345,6 +358,13 @@ export interface TraceResponse {
   run_id: string;
   decision_id: string;
   event_count: number;
+  embedding_skipped?: boolean;
+  /** The trace was recorded. Review these messages in server order. */
+  warnings?: string[];
+  confidence_adjusted?: boolean;
+  original_confidence?: number;
+  stored_confidence?: number;
+  confidence_reasons?: string[];
 }
 
 /** Summarises a resolved conflict: which approach prevailed and which was rejected. */
@@ -354,6 +374,8 @@ export interface ConflictResolution {
   winning_decision_id: string;
   winning_agent: string;
   winning_outcome: string;
+  /** Verify the recorded winner before relying on the historical ruling. */
+  winner_warning?: string;
   losing_agent: string;
   losing_outcome: string;
   explanation?: string;
@@ -371,6 +393,8 @@ export interface ConflictResolution {
 export interface SupersedesSuggestion {
   superseding_id: string;
   superseded_id: string;
+  superseding_outcome?: string;
+  superseded_outcome?: string;
   suggested_by: string;
   confidence?: number;
   reason?: string;
@@ -383,6 +407,8 @@ export interface CheckResponse {
   conflicts?: DecisionConflict[];
   partial_match?: boolean;
   conflicts_unavailable?: boolean;
+  /** Conflict scoring is incomplete. Defer citation until the warning clears. */
+  scoring_warning?: string;
   prior_resolutions?: ConflictResolution[];
   supersedes_suggestions?: SupersedesSuggestion[];
 }

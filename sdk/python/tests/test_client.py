@@ -207,6 +207,62 @@ class TestCheck:
         assert len(resp.decisions) == 1
         assert resp.decisions[0].outcome == "approved"
         assert str(resp.decisions[0].id) == DECISION_ID
+        assert resp.scoring_warning is None
+        assert resp.decisions[0].assessment_unavailable is False
+        assert resp.decisions[0].bindings == []
+
+    @respx.mock
+    @pytest.mark.asyncio
+    async def test_full_check_keeps_feedback_and_resolution_warnings(self) -> None:
+        _mock_auth(respx)
+        resolution = {
+            "id": str(uuid.uuid4()),
+            "decision_type": "architecture",
+            "winning_decision_id": str(uuid.uuid4()),
+            "winning_agent": "planner",
+            "winning_outcome": "Cache for 15 minutes.",
+            "losing_agent": "coder",
+            "losing_outcome": "Cache for 60 minutes.",
+            "resolved_at": NOW,
+        }
+        warning = "The recorded winner was assessed incorrect."
+        binding = {
+            "id": str(uuid.uuid4()),
+            "decision_id": DECISION_ID,
+            "org_id": ORG_ID,
+            "parameter": "CacheTTL",
+            "value": "15m",
+            "parameter_key": "cache.ttl",
+            "value_key": "15m",
+            "provenance": "declared",
+        }
+        suggestion = {
+            "superseding_id": DECISION_ID,
+            "superseded_id": str(uuid.uuid4()),
+            "suggested_by": "detector",
+            "recorded_at": NOW,
+            "superseding_outcome": "Cache for 15 minutes.",
+            "superseded_outcome": "Cache for 10 minutes.",
+        }
+        data = {
+            "has_precedent": True,
+            "scoring_warning": "Some comparisons are incomplete.",
+            "decisions": [{**_decision_json(), "bindings": [binding], "assessment_unavailable": True}],
+            "prior_resolutions": [{**resolution, "winner_warning": warning}, resolution],
+            "supersedes_suggestions": [suggestion],
+        }
+        respx.post(f"{BASE_URL}/v1/check").respond(200, json={"data": data})
+        async with _make_async_client() as client:
+            resp = await client.check("architecture", query="cache.ttl", project="store", format="full")
+
+        assert resp.scoring_warning == data["scoring_warning"]
+        assert resp.decisions[0].assessment_unavailable is True
+        assert resp.decisions[0].assessment_summary is None
+        assert resp.prior_resolutions[0].winner_warning == warning
+        assert resp.prior_resolutions[1].winner_warning is None
+        assert resp.decisions[0].bindings[0].model_dump(mode="json") == binding
+        assert resp.supersedes_suggestions[0].superseding_outcome == suggestion["superseding_outcome"]
+        assert resp.supersedes_suggestions[0].superseded_outcome == suggestion["superseded_outcome"]
 
 
 class TestTrace:
@@ -249,6 +305,40 @@ class TestTrace:
         assert str(resp.run_id) == RUN_ID
         assert str(resp.decision_id) == DECISION_ID
         assert resp.event_count == 3
+        assert resp.embedding_skipped is False
+        assert resp.warnings == []
+        assert resp.confidence_adjusted is False
+        assert resp.original_confidence is None
+        assert resp.stored_confidence is None
+        assert resp.confidence_reasons == []
+
+    @respx.mock
+    @pytest.mark.asyncio
+    async def test_trace_preserves_all_server_feedback_in_order(self) -> None:
+        _mock_auth(respx)
+        data = {
+            "run_id": RUN_ID,
+            "decision_id": DECISION_ID,
+            "event_count": 3,
+            "embedding_skipped": True,
+            "warnings": ["High confidence without evidence.", "Missing reasoning."],
+            "confidence_adjusted": True,
+            "original_confidence": 0.95,
+            "stored_confidence": 0.7,
+            "confidence_reasons": ["No evidence", "No reasoning"],
+        }
+        respx.post(f"{BASE_URL}/v1/trace").respond(201, json={"data": data})
+        async with _make_async_client() as client:
+            resp = await client.trace(
+                TraceRequest(
+                    decision_type="architecture",
+                    outcome="Cache for 15 minutes.",
+                    confidence=0.95,
+                    context={"project": "store"},
+                )
+            )
+
+        assert resp.model_dump(mode="json", exclude_unset=True) == data
 
     @respx.mock
     def test_trace_sends_user_agent_and_session_headers(self) -> None:

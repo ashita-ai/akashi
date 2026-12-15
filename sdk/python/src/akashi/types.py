@@ -27,6 +27,19 @@ class AssessmentSummary(BaseModel):
     partially_correct: int = 0
 
 
+class DecisionBinding(BaseModel):
+    """A stored parameter value with its canonical keys and source."""
+
+    parameter: str
+    value: str
+    id: UUID | None = None
+    decision_id: UUID | None = None
+    org_id: UUID | None = None
+    parameter_key: str | None = None
+    value_key: str | None = None
+    provenance: str | None = None
+
+
 class Decision(BaseModel):
     """A recorded decision with bi-temporal modeling."""
 
@@ -56,6 +69,7 @@ class Decision(BaseModel):
     transaction_time: datetime
     created_at: datetime
     alternatives: list[Alternative] = Field(default_factory=list)
+    bindings: list[DecisionBinding] = Field(default_factory=list)
     evidence: list[Evidence] = Field(default_factory=list)
     agreement_count: int = 0
     conflict_count: int = 0
@@ -64,6 +78,7 @@ class Decision(BaseModel):
     precedent_citation_count: int = 0
     conflict_fate: ConflictFate = Field(default_factory=lambda: ConflictFate())
     assessment_summary: AssessmentSummary | None = None
+    assessment_unavailable: bool = False
 
 
 class Alternative(BaseModel):
@@ -384,6 +399,12 @@ class TraceResponse(BaseModel):
     run_id: UUID
     decision_id: UUID
     event_count: int = 0
+    embedding_skipped: bool = False
+    warnings: list[str] = Field(default_factory=list)
+    confidence_adjusted: bool = False
+    original_confidence: float | None = None
+    stored_confidence: float | None = None
+    confidence_reasons: list[str] = Field(default_factory=list)
 
 
 class ConflictResolution(BaseModel):
@@ -394,6 +415,7 @@ class ConflictResolution(BaseModel):
     winning_decision_id: UUID
     winning_agent: str
     winning_outcome: str
+    winner_warning: str | None = None
     losing_agent: str
     losing_outcome: str
     explanation: str | None = None
@@ -416,6 +438,8 @@ class SupersedesSuggestion(BaseModel):
     confidence: float | None = None
     reason: str = ""
     recorded_at: datetime
+    superseding_outcome: str | None = None
+    superseded_outcome: str | None = None
 
 
 class CheckResponse(BaseModel):
@@ -426,8 +450,18 @@ class CheckResponse(BaseModel):
     conflicts: list[DecisionConflict] = Field(default_factory=list)
     partial_match: bool = False
     conflicts_unavailable: bool = False
+    scoring_warning: str | None = None
     prior_resolutions: list[ConflictResolution] = Field(default_factory=list)
     supersedes_suggestions: list[SupersedesSuggestion] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _empty_decisions(cls, data: Any) -> Any:
+        # A search without matches can return a nil Go slice as JSON null.
+        match data:
+            case {"has_precedent": False, "decisions": None}:
+                return {**data, "decisions": []}
+        return data
 
 
 class QueryResponse(BaseModel):

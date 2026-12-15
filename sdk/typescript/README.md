@@ -49,6 +49,17 @@ In Node.js, `trace` uses the repository name from the working directory’s Git
 project. The SDK sends the name alone and caches the lookup until the working
 directory changes. Pass the matching `project` option to `check` to scope its results.
 
+## Check and trace feedback
+
+Inspect `scoring_warning`, `conflicts_unavailable` and each decision's
+`assessment_unavailable` before relying on a check. A `winner_warning`
+on a past ruling means the winner needs verification. A binding's
+`provenance` distinguishes a declaration from an inference.
+
+A successful trace can still return `warnings`. For example, a referenced
+decision may have been unavailable. If `confidence_adjusted` is true,
+read `stored_confidence` and `confidence_reasons` before using the score.
+
 ## API
 
 ### `new AkashiClient(config)`

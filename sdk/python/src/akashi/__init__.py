@@ -38,6 +38,7 @@ from akashi.types import (
     CreateHoldRequest,
     CreateRunRequest,
     Decision,
+    DecisionBinding,
     DecisionConflict,
     EventInput,
     Evidence,
@@ -84,6 +85,7 @@ __all__ = [
     "AkashiSyncMiddleware",
     # Types — domain
     "Decision",
+    "DecisionBinding",
     "Alternative",
     "Evidence",
     "DecisionConflict",

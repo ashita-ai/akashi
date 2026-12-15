@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from uuid import uuid4
+
 import pytest
 from pydantic import ValidationError
 
-from akashi.types import TraceEvidence
+from akashi.types import CheckResponse, TraceEvidence, TraceResponse
 
 
 class TestTraceEvidenceValidation:
@@ -70,3 +72,18 @@ class TestTraceEvidenceValidation:
         assert ev.source_uri is None
         assert ev.relevance_score is None
         assert ev.metrics is None
+
+
+def test_check_accepts_null_decisions_only_for_an_empty_search() -> None:
+    resp = CheckResponse.model_validate({"has_precedent": False, "decisions": None})
+    assert resp.decisions == []
+    with pytest.raises(ValidationError, match="decisions"):
+        CheckResponse.model_validate({"has_precedent": True, "decisions": None})
+    with pytest.raises(ValidationError, match="decisions"):
+        CheckResponse.model_validate({"has_precedent": False})
+
+
+def test_trace_distinguishes_zero_confidence_from_an_omitted_value() -> None:
+    resp = TraceResponse(run_id=uuid4(), decision_id=uuid4(), stored_confidence=0.0)
+    assert resp.stored_confidence == 0.0
+    assert resp.original_confidence is None

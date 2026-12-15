@@ -1885,6 +1885,8 @@ func TestCheck_PriorResolutionsError(t *testing.T) {
 	resp, err := svc.Check(context.Background(), uuid.Nil, CheckInput{DecisionType: "arch", Limit: 5})
 	require.NoError(t, err, "resolution error should be non-fatal")
 	assert.Nil(t, resp.PriorResolutions)
+	assert.True(t, resp.ConflictsUnavailable)
+	assert.NotNil(t, resp.Decisions, "empty checks must return an array")
 }
 
 func TestCheck_PriorResolutionsSuccess(t *testing.T) {

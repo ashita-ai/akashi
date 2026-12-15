@@ -76,6 +76,19 @@ Both `AkashiClient` (async) and `AkashiSyncClient` (sync) expose the same method
 | `search(query, limit?)` | Semantic similarity search |
 | `recent(limit?, agent_id?, decision_type?)` | Get recent decisions |
 
+### Reading server feedback
+
+Before citing a decision from a full `check()`, inspect `scoring_warning` for
+unfinished comparisons and `decision.assessment_unavailable` for failed
+feedback lookups. A `winner_warning` on a prior resolution means the historical
+ruling needs verification. A suggested replacement remains unconfirmed.
+Compare its `superseding_outcome` and `superseded_outcome` before acting.
+
+A successful `trace()` can still return `warnings` or mark `embedding_skipped`.
+If `confidence_adjusted` is true, inspect `original_confidence`,
+`stored_confidence` and `confidence_reasons`. These fields describe the
+recorded decision. A warning alone does not require another write.
+
 ## Middleware
 
 The middleware enforces the check-before/record-after pattern automatically. Your decision function receives precedents and returns a result that implements the `Traceable` protocol (i.e., has a `to_trace()` method).

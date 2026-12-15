@@ -51,6 +51,7 @@ export type {
   CreateProjectLinkRequest,
   CreateRunRequest,
   Decision,
+  DecisionBinding,
   DecisionConflict,
   EraseDecisionResponse,
   Evidence,

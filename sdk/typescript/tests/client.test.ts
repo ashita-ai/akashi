@@ -16,6 +16,7 @@ import type {
   CheckResponse,
   Decision,
   TraceRequest,
+  TraceResponse,
   AgentRun,
   Agent,
   Grant,
@@ -311,6 +312,68 @@ describe("AkashiClient", () => {
       );
     });
 
+    it("keeps scoring, assessment and winner warnings at their own scopes", async () => {
+      const decision = sampleDecision("planner");
+      const resolution = {
+        id: "pair-1",
+        decision_type: decision.decision_type,
+        winning_decision_id: decision.id,
+        winning_agent: decision.agent_id,
+        winning_outcome: decision.outcome,
+        losing_agent: "reviewer",
+        losing_outcome: "Use the local model",
+        resolved_at: decision.created_at,
+      };
+      const incomplete: CheckResponse = {
+        has_precedent: true,
+        scoring_warning: "Some comparisons are pending.",
+        decisions: [{ ...decision, assessment_unavailable: true }],
+        prior_resolutions: [{
+          ...resolution,
+          winner_warning: "Feedback unavailable. Verify the recorded winner before use.",
+        }],
+      };
+      const complete: CheckResponse = {
+        has_precedent: true,
+        decisions: [decision],
+        prior_resolutions: [resolution],
+      };
+      for (const data of [incomplete, complete]) {
+        mockFetch.mockResolvedValueOnce(Response.json({ data }));
+        const result = await client.check("model", "summarization", { format: "full" });
+        expect(result).toStrictEqual(data);
+      }
+    });
+
+    it("preserves binding provenance and both sides of a proposed replacement", async () => {
+      const decision = { ...sampleDecision("planner"), outcome: "Use the hosted model by default." };
+      const data: CheckResponse = {
+        has_precedent: true,
+        decisions: [{
+          ...decision,
+          bindings: [
+            {
+              id: "setting-1", decision_id: decision.id, org_id: decision.org_id,
+              parameter: "defaultModel", value: "Hosted", provenance: "declared",
+              parameter_key: "default.model", value_key: "hosted",
+            },
+            { parameter: "provider", value: "hosted", provenance: "extracted" },
+          ],
+        }],
+        supersedes_suggestions: [{
+          superseding_id: decision.id,
+          superseded_id: "dec-old",
+          superseding_outcome: decision.outcome,
+          superseded_outcome: "Use the local model",
+          suggested_by: "detector:same_agent_same_ticket",
+          recorded_at: decision.created_at,
+        }],
+      };
+      mockFetch.mockResolvedValueOnce(Response.json({ data }));
+      const result = await client.check("model", "hosted", { format: "full" });
+      expect(result).toStrictEqual(data);
+    });
+
     it("includes optional parameters in request body", async () => {
       mockFetch.mockResolvedValueOnce(
         mockResponse(200, { data: { has_precedent: false, decisions: [] } }),
@@ -335,9 +398,9 @@ describe("AkashiClient", () => {
     });
 
     it("records a decision trace", async () => {
-      const traceResponse = { run_id: "run-456", decision_id: "dec-789" };
+      const traceResponse: TraceResponse = { run_id: "run-456", decision_id: "dec-789", event_count: 3 };
       mockFetch.mockResolvedValueOnce(
-        mockResponse(200, { data: traceResponse }),
+        mockResponse(201, { data: traceResponse }),
       );
 
       const request: TraceRequest = {
@@ -356,7 +419,7 @@ describe("AkashiClient", () => {
 
       const result = await client.trace(request);
 
-      expect(result).toEqual(traceResponse);
+      expect(result).toStrictEqual(traceResponse);
 
       const lastCall = fetchCall();
       const body = JSON.parse(lastCall[1].body);
@@ -364,6 +427,29 @@ describe("AkashiClient", () => {
       expect(body.decision.decision_type).toBe("model_selection");
       expect(body.decision.alternatives).toEqual(request.alternatives);
       expect(body.decision.evidence).toHaveLength(1);
+    });
+
+    it("preserves ordered trace warnings independently of confidence adjustments", async () => {
+      const recorded: TraceResponse = {
+        run_id: "run-1", decision_id: "dec-1", event_count: 3,
+        warnings: ["High confidence without evidence.", "Missing rationale."],
+      };
+      const adjusted: TraceResponse = {
+        ...recorded,
+        run_id: "run-2", decision_id: "dec-2",
+        embedding_skipped: true,
+        confidence_adjusted: true,
+        original_confidence: 0.95,
+        stored_confidence: 0.65,
+        confidence_reasons: ["No evidence", "No alternatives"],
+      };
+      for (const data of [recorded, adjusted]) {
+        mockFetch.mockResolvedValueOnce(Response.json({ data }, { status: 201 }));
+        const result = await client.trace({
+          decisionType: "model", outcome: "Use the local model", confidence: 0.95,
+        });
+        expect(result).toStrictEqual(data);
+      }
     });
 
     it("sends User-Agent and X-Akashi-Session headers", async () => {
