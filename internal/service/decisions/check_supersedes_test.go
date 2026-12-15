@@ -148,3 +148,55 @@ func TestCheck_OnlySuggestsCurrentReplacements(t *testing.T) {
 	require.False(t, prior.Decisions[0].PendingReplacement, "a retired replacement cannot block a citation")
 	require.Equal(t, active.String(), compact.CheckResult(prior, true)["precedent_ref_hint"])
 }
+
+func TestCheck_MovedCitedReplacement(t *testing.T) {
+	ctx, org := t.Context(), uuid.Nil
+	db, err := sqlite.New(ctx, ":memory:", slog.Default())
+	require.NoError(t, err)
+	defer db.Close(ctx)
+	require.NoError(t, db.EnsureDefaultOrg(ctx))
+	store := &suggestionCheckStore{LiteDB: db}
+	svc := decisions.New(store, embedding.NewNoopProvider(1024), nil, slog.Default(), nil)
+	trace := func(outcome string) uuid.UUID {
+		t.Helper()
+		_, d, err := db.CreateTraceTx(ctx, storage.CreateTraceParams{
+			OrgID: org, AgentID: "owner", AgentContext: map[string]any{"project": "billing"},
+			Decision: model.Decision{DecisionType: "policy", Outcome: outcome, Confidence: .8},
+		})
+		require.NoError(t, err)
+		return d.ID
+	}
+	old, next := trace("Buffer locally"), trace("Export on demand")
+	_, err = db.InsertSupersedesSuggestion(ctx, storage.SupersedesSuggestionInsert{
+		OrgID: org, SupersedingID: next, SupersededID: old, SuggestedBy: "detector:cited_replacement",
+	})
+	require.NoError(t, err)
+	input := decisions.CheckInput{Project: "billing", Query: "Export"}
+	before, err := svc.Check(ctx, org, input)
+	require.NoError(t, err)
+	require.Len(t, before.SupersedesSuggestions, 1)
+
+	// Move the predecessor between reading the suggestion and hydrating its
+	// two endpoints. Neither direction should block citation after the move.
+	store.beforeLookup = func() {
+		_, err := db.RawDB().ExecContext(ctx, "UPDATE decisions SET project='inventory' WHERE org_id=? AND id=?", org.String(), old.String())
+		require.NoError(t, err)
+	}
+	after, err := svc.Check(ctx, org, input)
+	require.NoError(t, err)
+	require.Len(t, after.Decisions, 1)
+	require.Empty(t, after.SupersedesSuggestions)
+	require.False(t, after.Decisions[0].PendingReplacement)
+	store.beforeLookup = nil
+	prior, err := svc.Check(ctx, org, decisions.CheckInput{Project: "inventory", Query: "Buffer"})
+	require.NoError(t, err)
+	require.Len(t, prior.Decisions, 1)
+	require.False(t, prior.Decisions[0].PendingReplacement)
+	rows, err := db.ListPendingSupersedesSuggestions(ctx, org, 10)
+	require.NoError(t, err)
+	require.Empty(t, rows)
+	require.ErrorIs(t, db.ConfirmSupersedesSuggestion(ctx, org, next, old), storage.ErrNotFound)
+	live, err := db.GetDecisionsByIDs(ctx, org, []uuid.UUID{old, next})
+	require.NoError(t, err)
+	require.Len(t, live, 2)
+}

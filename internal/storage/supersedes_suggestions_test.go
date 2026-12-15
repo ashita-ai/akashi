@@ -6,6 +6,7 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -114,4 +115,59 @@ func TestSupersedesSuggestionConcurrentOpposites(t *testing.T) {
 	got, err := testDB.ListSupersedesSuggestionsForDecisions(ctx, pair.OrgID, []uuid.UUID{pair.SourceID, pair.CandidateID})
 	require.NoError(t, err)
 	require.Len(t, got, 1)
+}
+
+func TestMovedCitedReplacement(t *testing.T) {
+	ctx, org := t.Context(), isolatedTestOrg(t)
+	start := time.Now().Add(-time.Minute)
+	trace := func(project, text string) uuid.UUID {
+		t.Helper()
+		_, d, err := testDB.CreateTraceTx(ctx, storage.CreateTraceParams{
+			OrgID: org, AgentID: "owner", AgentContext: map[string]any{"project": project},
+			Decision: model.Decision{DecisionType: "policy", Outcome: text, Confidence: .8},
+		})
+		require.NoError(t, err)
+		return d.ID
+	}
+	// A separately reviewed cross-project suggestion remains valid and
+	// must not be crowded out by the newer, stale proposal.
+	a, b := trace("other", "Use a queue"), trace("billing", "Use a stream")
+	old, next := trace("billing", "Run every hour"), trace("billing", "Run on demand")
+	for _, hint := range []storage.SupersedesSuggestionInsert{
+		{OrgID: org, SupersedingID: b, SupersededID: a, SuggestedBy: "detector:llm_supersession"},
+		{OrgID: org, SupersedingID: next, SupersededID: old, SuggestedBy: "detector:cited_replacement"},
+	} {
+		_, err := testDB.InsertSupersedesSuggestion(ctx, hint)
+		require.NoError(t, err)
+	}
+	rows, err := testDB.ListPendingSupersedesSuggestions(ctx, org, 10)
+	require.NoError(t, err)
+	require.Len(t, rows, 2)
+	_, err = testDB.UpdateDecisionProject(ctx, org, old, "inventory", nil)
+	require.NoError(t, err)
+	rows, err = testDB.ListPendingSupersedesSuggestionsScoped(ctx, org, 1, nil, next, old)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	assert.Equal(t, b, rows[0].SupersedingID)
+	rows, err = testDB.ListSupersedesSuggestionsForCheck(ctx, org, []uuid.UUID{old, next})
+	require.NoError(t, err)
+	assert.Empty(t, rows)
+	changes, err := testDB.ListChanges(ctx, org, start, start.Add(time.Hour), "", nil)
+	require.NoError(t, err)
+	var pending []uuid.UUID
+	for _, c := range changes.Changes {
+		if c.Kind == "suggested" {
+			pending = append(pending, c.Decision.ID)
+		}
+	}
+	assert.Equal(t, []uuid.UUID{b}, pending)
+	assert.ErrorIs(t, testDB.ConfirmSupersedesSuggestion(ctx, org, next, old), storage.ErrNotFound)
+	live, err := testDB.GetDecisionsByIDs(ctx, org, []uuid.UUID{old, next})
+	require.NoError(t, err)
+	assert.Len(t, live, 2)
+	require.NoError(t, testDB.ConfirmSupersedesSuggestion(ctx, org, b, a))
+	// Correcting the project restores eligibility without rewriting history.
+	_, err = testDB.UpdateDecisionProject(ctx, org, old, "billing", nil)
+	require.NoError(t, err)
+	require.NoError(t, testDB.ConfirmSupersedesSuggestion(ctx, org, next, old))
 }

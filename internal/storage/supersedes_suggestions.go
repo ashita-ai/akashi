@@ -99,6 +99,7 @@ func (db *DB) listSupersedesSuggestions(ctx context.Context, orgID uuid.UUID, id
 		 WHERE org_id = $1
 		   AND relationship = 'suggested'
 		   AND (superseding_id = ANY($2) OR ($3 AND superseded_id = ANY($2)))
+		   AND `+SuggestionScopeSQL+`
 		   AND NOT EXISTS (SELECT 1 FROM decision_erasures e
 		                   WHERE e.org_id=ds.org_id AND e.decision_id IN (ds.superseding_id, ds.superseded_id))
 		 ORDER BY superseding_id, recorded_at DESC`,
@@ -153,6 +154,7 @@ func (db *DB) ListPendingSupersedesSuggestionsScoped(ctx context.Context, orgID 
 		 JOIN decisions d_old ON d_old.id = ds.superseded_id AND d_old.org_id = ds.org_id
 		 WHERE ds.org_id = $1
 		   AND ds.relationship = 'suggested'
+		   AND `+SuggestionScopeSQL+`
 		   AND d_new.valid_to IS NULL
 		   AND d_old.valid_to IS NULL
 		   AND NOT EXISTS (SELECT 1 FROM decision_erasures e
@@ -216,7 +218,7 @@ func (db *DB) ConfirmSupersedesSuggestion(ctx context.Context, orgID, supersedin
 			return ErrNotFound
 		}
 		tag, err := tx.Exec(ctx,
-			`UPDATE decision_supersedes
+			`UPDATE decision_supersedes AS ds
 			 SET relationship = 'supersedes',
 			     is_primary = FALSE,
 			     suggested_by = NULL,
@@ -225,7 +227,8 @@ func (db *DB) ConfirmSupersedesSuggestion(ctx context.Context, orgID, supersedin
 			 WHERE org_id = $1
 			   AND superseding_id = $2
 			   AND superseded_id = $3
-			   AND relationship = 'suggested'`,
+			   AND relationship = 'suggested'
+			   AND `+SuggestionScopeSQL,
 			orgID, supersedingID, supersededID,
 		)
 		if err != nil {

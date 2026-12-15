@@ -90,12 +90,13 @@ func (l *LiteDB) listSupersedesSuggestions(ctx context.Context, orgID uuid.UUID,
 	const q = `WITH matched AS (SELECT value FROM json_each(?2))
 	      SELECT superseding_id, superseded_id, suggested_by,
 	             suggested_confidence, suggested_reason, recorded_at
-	      FROM decision_supersedes
+	      FROM decision_supersedes ds
 	      WHERE relationship = 'suggested' AND rowid IN (
 	          SELECT rowid FROM decision_supersedes WHERE org_id = ?1 AND superseding_id IN matched
 	          UNION
 	          SELECT rowid FROM decision_supersedes WHERE ?3 AND org_id = ?1 AND superseded_id IN matched
 	      )
+	      AND ` + storage.SuggestionScopeSQL + `
 	      ORDER BY superseding_id, recorded_at DESC`
 	rows, err := l.db.QueryContext(ctx, q, uuidStr(orgID), uuidSliceToJSON(ids), includeIncoming)
 	if err != nil {
@@ -147,8 +148,7 @@ func (l *LiteDB) ListPendingSupersedesSuggestions(ctx context.Context, orgID uui
 		limit = 500
 	}
 
-	rows, err := l.db.QueryContext(ctx,
-		`SELECT ds.superseding_id, ds.superseded_id, ds.suggested_by,
+	const query = `SELECT ds.superseding_id, ds.superseded_id, ds.suggested_by,
 		        ds.suggested_confidence, ds.suggested_reason, ds.recorded_at,
 		        d_new.outcome, d_new.agent_id, d_new.decision_type, d_new.run_id,
 		        d_old.outcome, d_old.agent_id, d_old.decision_type, d_old.run_id
@@ -157,10 +157,12 @@ func (l *LiteDB) ListPendingSupersedesSuggestions(ctx context.Context, orgID uui
 		 JOIN decisions d_old ON d_old.id = ds.superseded_id AND d_old.org_id = ds.org_id
 		 WHERE ds.org_id = ?
 		   AND ds.relationship = 'suggested'
+		   AND ` + storage.SuggestionScopeSQL + `
 		   AND d_new.valid_to IS NULL
 		   AND d_old.valid_to IS NULL
 		 ORDER BY ds.recorded_at DESC
-		 LIMIT ?`,
+		 LIMIT ?`
+	rows, err := l.db.QueryContext(ctx, query,
 		uuidStr(orgID), limit,
 	)
 	if err != nil {
@@ -212,8 +214,7 @@ func (l *LiteDB) ConfirmSupersedesSuggestion(ctx context.Context, orgID, superse
 	}
 	defer tx.Rollback() //nolint:errcheck
 
-	res, err := tx.ExecContext(ctx,
-		`UPDATE decision_supersedes
+	const query = `UPDATE decision_supersedes AS ds
 		 SET relationship = 'supersedes',
 		     is_primary = 0,
 		     suggested_by = NULL,
@@ -223,10 +224,12 @@ func (l *LiteDB) ConfirmSupersedesSuggestion(ctx context.Context, orgID, superse
 		   AND superseding_id = ?
 		   AND superseded_id = ?
 		   AND relationship = 'suggested'
+		   AND ` + storage.SuggestionScopeSQL + `
 		   AND (SELECT count(*) FROM decisions d
-		        WHERE d.org_id = decision_supersedes.org_id
-		          AND d.id IN (decision_supersedes.superseding_id, decision_supersedes.superseded_id)
-		          AND d.valid_to IS NULL) = 2`,
+		        WHERE d.org_id = ds.org_id
+		          AND d.id IN (ds.superseding_id, ds.superseded_id)
+		          AND d.valid_to IS NULL) = 2`
+	res, err := tx.ExecContext(ctx, query,
 		uuidStr(orgID), uuidStr(supersedingID), uuidStr(supersededID),
 	)
 	if err != nil {

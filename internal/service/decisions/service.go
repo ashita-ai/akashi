@@ -1281,6 +1281,11 @@ func (s *Service) currentSupersedesSuggestions(ctx context.Context, orgID uuid.U
 		if replacement.Outcome == storage.ErasedSentinel || predecessor.Outcome == storage.ErasedSentinel {
 			continue
 		}
+		// Project assignments can change after the suggestion query. Recheck
+		// cited replacements on the same rows used for the displayed outcomes.
+		if hint.SuggestedBy == storage.CitedReplacementSource && !sameCitedProject(replacement.Project, predecessor.Project) {
+			continue
+		}
 		// Mark both matched sides before grant filtering. Only outgoing
 		// suggestions may carry details into the response.
 		if d := matched[hint.SupersededID]; d != nil {
