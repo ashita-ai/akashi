@@ -1655,7 +1655,7 @@ func (s *Server) handleConflicts(ctx context.Context, request mcplib.CallToolReq
 		return errorResult("authentication required"), nil
 	}
 
-	limit := request.GetInt("limit", 10)
+	limit := min(100, max(1, request.GetInt("limit", 10)))
 	format := request.GetString("format", "concise")
 
 	// Build group filters. Default to showing only groups with open conflicts,
@@ -1664,10 +1664,9 @@ func (s *Server) handleConflicts(ctx context.Context, request mcplib.CallToolReq
 	statusFilter := request.GetString("status", "")
 	groupFilters := storage.ConflictGroupFilters{}
 	if statusFilter == "" {
-		// Default: only groups with at least one open conflict.
-		open := "open"
-		groupFilters.Status = &open
-	} else if statusFilter != "all" {
+		statusFilter = "open"
+	}
+	if statusFilter != "all" {
 		groupFilters.Status = &statusFilter
 	}
 	if dt := strings.ToLower(strings.TrimSpace(request.GetString("decision_type", ""))); dt != "" {
@@ -1691,7 +1690,9 @@ func (s *Server) handleConflicts(ctx context.Context, request mcplib.CallToolReq
 		return errorResult(fmt.Sprintf("authorization check failed: %v", err)), nil
 	}
 	groupFilters.Granted = granted
-	groups, err := s.db.ListConflictGroups(ctx, orgID, groupFilters, limit, 0)
+	// Fetch one extra group in the same scoped snapshot. Apply the
+	// response limit only after the final grant check.
+	groups, err := s.db.ListConflictGroups(ctx, orgID, groupFilters, limit+1, 0)
 	if err != nil {
 		return errorResult(fmt.Sprintf("list conflict groups failed: %v", err)), nil
 	}
@@ -1718,7 +1719,27 @@ func (s *Server) handleConflicts(ctx context.Context, request mcplib.CallToolReq
 		groups = []model.ConflictGroup{}
 	}
 
-	payload := map[string]any{"conflicts": groups, "total": len(groups)}
+	more := len(groups) > limit
+	if more {
+		groups = groups[:limit]
+	}
+	open := 0
+	for _, g := range groups {
+		open += g.OpenCount
+	}
+	// An empty result should explain scope without exposing a resolved
+	// alias, local directory or remote URL.
+	scope := "all"
+	if groupFilters.Project != nil {
+		scope = "explicit"
+		if request.GetString("project", "") == "" {
+			scope = "inferred"
+		}
+	}
+	payload := map[string]any{
+		"conflicts": groups, "total": len(groups), "has_more": more,
+		"open_pairs_in_groups": open, "project_scope": scope, "status_filter": statusFilter,
+	}
 	if warning := storage.ConflictScoringWarning(ctx, s.db, orgID, groupFilters); warning != "" {
 		payload["scoring_warning"] = warning
 	}
@@ -1730,7 +1751,10 @@ func (s *Server) handleConflicts(ctx context.Context, request mcplib.CallToolReq
 		payload["conflicts"] = compact
 	}
 
-	resultData, _ := json.MarshalIndent(payload, "", "  ")
+	resultData, err := json.Marshal(payload)
+	if err != nil {
+		return errorResult("could not encode conflict groups"), nil
+	}
 	return &mcplib.CallToolResult{
 		Content: []mcplib.Content{
 			mcplib.TextContent{Type: "text", Text: string(resultData)},

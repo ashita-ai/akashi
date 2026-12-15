@@ -141,6 +141,18 @@ If the limit hides other declarations or different
 values still need review, check `action_needed` before choosing. If there
 are no matching declarations, Akashi uses ordinary search.
 
+When counting conflicts, check the scope of `akashi_conflicts` first.
+`project_scope` is `explicit` for a named project, `inferred` for a detected
+project or `all` for all accessible projects. `status_filter` defaults to
+`open`. An empty page describes only those filters. Check `scoring_warning`
+for incomplete scoring.
+
+`total` counts groups on the returned page. `open_pairs_in_groups` counts
+the open pairs inside them. For example, two groups may contain five open
+pairs. If `has_more` is true, raise `limit` up to 100 or narrow the filters.
+The concise result shows one representative per group. Use `format="full"`
+to inspect its other open pairs before acting on the group.
+
 Suppose a reviewer chose a 15-minute cache lifetime over a newer 60-minute
 proposal. Both records remain searchable. While the conflict is open,
 neither gets a hint. After review, if both match and the winner is eligible,

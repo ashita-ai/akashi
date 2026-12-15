@@ -1147,6 +1147,50 @@ func conflictsRequest(args map[string]any) mcplib.CallToolRequest {
 	}
 }
 
+func TestHandleConflicts_PageScope(t *testing.T) {
+	ctx := adminCtx()
+	kind := "scope-" + uuid.NewString()[:8]
+	seedConflict(t, kind, "high", "factual")
+	seedConflict(t, kind, "high", "factual")
+	for _, tc := range []struct {
+		limit           int
+		project, format string
+		count           int
+		more            bool
+	}{
+		{1, "*", "concise", 1, true},
+		{1, "*", "full", 1, true},
+		{2, "*", "concise", 2, false},
+		{3, "*", "full", 2, false},
+		{1, "unmatched", "concise", 0, false},
+	} {
+		result, err := testServer.handleConflicts(ctx, conflictsRequest(map[string]any{
+			"decision_type": kind, "project": tc.project, "limit": tc.limit, "format": tc.format,
+		}))
+		require.NoError(t, err)
+		require.False(t, result.IsError)
+		var page struct {
+			Total   int               `json:"total"`
+			Project string            `json:"project_scope"`
+			Status  string            `json:"status_filter"`
+			More    *bool             `json:"has_more"`
+			Open    int               `json:"open_pairs_in_groups"`
+			Groups  []json.RawMessage `json:"conflicts"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(parseToolText(t, result)), &page))
+		if tc.project == "*" {
+			assert.Equal(t, "all", page.Project)
+		} else {
+			assert.Equal(t, "explicit", page.Project)
+		}
+		assert.Equal(t, "open", page.Status)
+		assert.Equal(t, tc.count, page.Total)
+		assert.Equal(t, tc.count, page.Open)
+		assert.Len(t, page.Groups, tc.count)
+		assert.Equal(t, &tc.more, page.More)
+	}
+}
+
 func TestHandleConflicts_EmptyResult(t *testing.T) {
 	ctx := adminCtx()
 
