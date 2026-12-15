@@ -97,6 +97,7 @@ test("the citation replay separates model proposals from client checks", async (
   await expect(proof.getByRole("meter", { name: "Withheld by the client check" })).toHaveAttribute("value", "48");
   await expect(proof.getByRole("link")).toHaveAttribute("href", /examples\/python\/handoff$/);
   await expect(proof).toContainText("96 synthetic cases");
+  await expect(proof).toContainText("That step needed no model call.");
   await expect(proof).toContainText("example host allows 4 of 32 writes");
 });
 

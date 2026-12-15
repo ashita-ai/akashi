@@ -4,7 +4,7 @@ import unittest
 from copy import deepcopy
 from uuid import UUID
 
-from examples.python.setting_guard import CheckedSetting, checked_setting
+from examples.python.setting_guard import CheckedSetting, checked_setting, read_setting
 
 
 WINNER, OTHER = str(UUID(int=1)), str(UUID(int=2))
@@ -27,6 +27,7 @@ CHECK = {
     "precedent_ref_hint": WINNER,
     "decisions": [decision(OTHER, "43"), decision(WINNER, "17")],
     "supersedes_suggestions": [],
+    "conflicts": [],
 }
 
 
@@ -39,6 +40,25 @@ class TestSettingGuard(unittest.TestCase):
         self.assertEqual(verify(CHECK), CheckedSetting(17, WINNER))
         self.assertIsNone(verify(CHECK, {"value": 43, "precedent_ref": OTHER}))
         self.assertIsNone(verify(CHECK, {"value": 17, "precedent_ref": OTHER}))
+
+    def test_read_declared_integer_without_a_proposal(self):
+        check = deepcopy(CHECK)
+        row = check["decisions"][1]
+
+        def read():
+            return read_setting(check, project="library", parameter="cache.ttl")
+
+        for value in [0, -1, -(2**63), 2**63 - 1]:
+            row["bindings"][0]["value"] = str(value)
+            self.assertEqual(read(), CheckedSetting(value, WINNER))
+        for raw in [None, 1, True, "", "-0", "+1", " 1", "01", "1_0", "1.0", "1s",
+                    str(2**63), str(-(2**63) - 1), "9" * 5000]:
+            with self.subTest(raw=str(raw)[:24]):
+                row["bindings"][0]["value"] = raw
+                self.assertIsNone(read())
+        for bindings in [None, {}, [None], [{}], []]:
+            row["bindings"] = bindings
+            self.assertIsNone(read())
 
     def test_untrusted_proposal(self):
         for bad in [None, [], {}, {"precedent_ref": WINNER}, {"value": 17}]:
@@ -58,6 +78,7 @@ class TestSettingGuard(unittest.TestCase):
             "action_needed": True,
             "partial_match": True,
             "conflicts_unavailable": True,
+            "conflicts": [{"status": "open"}],
             "scoring_warning": "One comparison pending",
             "supersedes_suggestions": [{"superseding_id": OTHER}],
             "relevant_count": 3,

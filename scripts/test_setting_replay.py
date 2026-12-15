@@ -5,7 +5,7 @@ import unittest
 from collections import Counter
 from pathlib import Path
 
-from examples.python.setting_guard import checked_setting
+from examples.python.setting_guard import checked_setting, read_setting
 
 FIXTURE = Path(__file__).resolve().parents[1] / "examples/python/handoff/cases.jsonl"
 ARMS = ("records", "no_hint", "check")
@@ -41,6 +41,8 @@ class TestSettingReplay(unittest.TestCase):
             def verify(proposal):
                 return checked_setting(reply, proposal, project="configstore", parameter=row["setting"])
 
+            direct = read_setting(reply, project="configstore", parameter=row["setting"])
+            self.assertEqual(direct, (row["value"], row["id"]) if should_edit else None)
             accepted = verify(proposals["check"])
             if should_edit:
                 self.assertEqual(accepted, (row["value"], row["id"]))
