@@ -172,10 +172,16 @@ cannot state.
 
 ### False positive reduction
 
-Two layers, in order.
+**Review history can raise the cutoff.** For conflicts detected in the last
+90 days, Akashi counts labeled reviews within the organization, per unordered
+pair of decision types. A single group action counts once per type pair.
+Separate annotations count individually. System and cascade labels and erased
+pairs are excluded. With at least five reviews and more than 80% marked as
+false positives, the significance cutoff doubles. Pairs routed directly to
+the judge bypass this cutoff. A review never picks a winner for a future pair.
 
-**Structural suppressors run before any LLM call.** Twelve deterministic filters drop
-candidate pairs that cannot be genuine disagreements — different PR or ticket references,
+**Structural suppressors run before any LLM call.** Deterministic filters drop
+pairs with signals such as different PR or ticket references,
 different `connector_`/`org_` resources, one agent revising itself on one branch, the same
 mechanical operation on two branches, operational state that legitimately mutates,
 iterative refinement within a ticket, and so on. Each increments its own OTel counter.

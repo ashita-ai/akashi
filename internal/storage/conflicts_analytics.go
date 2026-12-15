@@ -507,27 +507,37 @@ func (db *DB) GetGlobalFalsePositiveRate(ctx context.Context) (float64, error) {
 	return rate, nil
 }
 
-// GetTypePairFPRate returns the false positive rate for a given decision type
-// pair based on labeled conflicts (conflict_labels table). Only meaningful when
-// the returned sampleSize is >= 5 — callers should ignore the rate otherwise.
-//
-// Rate = (related_not_contradicting + unrelated_false_positive) / total_labeled.
-// Types are compared case-insensitively and in both orderings.
+// GetTypePairFPRate measures false positives per independent review of an
+// unordered type pair. ResolveConflictGroup stamps every member and its label
+// with the same reviewer and transaction time. Collapse only matching stamps
+// so standalone annotations count individually, even on auto-resolved pairs.
+// The scorer ignores rates based on fewer than five reviews.
 func (db *DB) GetTypePairFPRate(ctx context.Context, orgID uuid.UUID, typeA, typeB string) (rate float64, sampleSize int, err error) {
 	var fpCount, total int
 	err = db.pool.QueryRow(ctx, `
-		SELECT
-			count(*) FILTER (WHERE cl.label IN ('related_not_contradicting', 'unrelated_false_positive')),
-			count(*)
-		FROM scored_conflicts sc
-		JOIN conflict_labels cl ON cl.scored_conflict_id = sc.id AND cl.org_id = sc.org_id
-		WHERE sc.org_id = $1
-		  AND (
-			(LOWER(TRIM(sc.decision_type_a)) = LOWER(TRIM($2)) AND LOWER(TRIM(sc.decision_type_b)) = LOWER(TRIM($3)))
-			OR
-			(LOWER(TRIM(sc.decision_type_a)) = LOWER(TRIM($3)) AND LOWER(TRIM(sc.decision_type_b)) = LOWER(TRIM($2)))
-		  )
-		  AND sc.detected_at > now() - interval '90 days'`,
+		WITH reviews AS (
+			SELECT DISTINCT sc.group_id, cl.labeled_by, cl.labeled_at, cl.label,
+				CASE WHEN sc.group_id IS NOT NULL
+				          AND sc.resolved_by = cl.labeled_by AND sc.resolved_at = cl.labeled_at
+				     THEN NULL ELSE sc.id END AS individual_id
+			FROM scored_conflicts sc
+			JOIN conflict_labels cl ON cl.scored_conflict_id = sc.id AND cl.org_id = sc.org_id
+			WHERE sc.org_id = $1
+			  AND sc.detected_at > now() - interval '90 days'
+			  AND (LOWER(TRIM(sc.decision_type_a)), LOWER(TRIM(sc.decision_type_b))) IN (
+			      (LOWER(TRIM($2)), LOWER(TRIM($3))),
+			      (LOWER(TRIM($3)), LOWER(TRIM($2)))
+			  )
+			  AND cl.labeled_by NOT IN ('cascade', 'system')
+			  AND cl.labeled_by NOT LIKE 'system:%'
+			  AND NOT EXISTS (
+			      SELECT 1 FROM decision_erasures e
+			      WHERE e.org_id = sc.org_id AND e.decision_id IN (sc.decision_a_id, sc.decision_b_id)
+			  )
+		)
+		SELECT count(*) FILTER (WHERE label IN ('related_not_contradicting', 'unrelated_false_positive')),
+		       count(*)
+		FROM reviews`,
 		orgID, typeA, typeB).Scan(&fpCount, &total)
 	if err != nil {
 		return 0, 0, fmt.Errorf("storage: get type pair fp rate: %w", err)

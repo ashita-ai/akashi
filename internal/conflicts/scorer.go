@@ -590,19 +590,7 @@ func (s *Scorer) scoreForDecision(ctx context.Context, decisionID, orgID uuid.UU
 			continue
 		}
 
-		// FP pattern suppression: when the historical FP rate for this
-		// decision type pair exceeds 80%, double the significance threshold.
-		// Only count fpPatternFiltered when the doubled threshold actually
-		// filters out a pair that would otherwise have passed s.threshold.
-		effectiveThreshold := s.threshold
-		fpDoubled := fpRateLookup(d.DecisionType, sc.cand.DecisionType) > 0.80
-		if fpDoubled {
-			effectiveThreshold *= 2.0
-		}
-		if sc.bestSig < effectiveThreshold && !directToScorer {
-			if fpDoubled && sc.bestSig >= s.threshold {
-				s.metrics.fpPatternFiltered.Add(ctx, 1)
-			}
+		if !s.passesSignificance(ctx, d.DecisionType, sc, directToScorer, fpRateLookup) {
 			continue
 		}
 
@@ -985,13 +973,29 @@ func (s *Scorer) scoreAndRankCandidates(
 	return scored, suppressionSamples
 }
 
+// passesSignificance consults review history only when doubling the threshold
+// could change this pair's eligibility. Direct comparisons always bypass it.
+func (s *Scorer) passesSignificance(ctx context.Context, sourceType string, sc candidateScore, direct bool, rate func(string, string) float64) bool {
+	if direct {
+		return true
+	}
+	if sc.bestSig < s.threshold {
+		return false
+	}
+	if sc.bestSig < 2*s.threshold && rate(sourceType, sc.cand.DecisionType) > 0.80 {
+		s.metrics.fpPatternFiltered.Add(ctx, 1)
+		return false
+	}
+	return true
+}
+
 // newFPRateLookup builds a per-run lazy cache of historical FP rates by
 // normalized decision-type pair.
 func (s *Scorer) newFPRateLookup(ctx context.Context, orgID uuid.UUID) func(typeA, typeB string) float64 {
 	type typePairKey struct{ a, b string }
 	fpRateCache := make(map[typePairKey]float64)
 	return func(typeA, typeB string) float64 {
-		a, b := strings.ToLower(typeA), strings.ToLower(typeB)
+		a, b := strings.ToLower(strings.TrimSpace(typeA)), strings.ToLower(strings.TrimSpace(typeB))
 		if a > b {
 			a, b = b, a
 		}
