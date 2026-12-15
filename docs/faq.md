@@ -93,7 +93,10 @@ For a setting, pass the project and the exact name, such as `cache.ttl`.
 Akashi looks for active decisions that explicitly declared that setting,
 even if the name never appears in their text. The concise result shows the
 matching `bindings` entry for each decision. `cache_ttl` and `CacheTTL`
-find the same setting. If the limit hides other declarations or different
+find the same setting. Numeric segments and scope markers are literal.
+For example, `cache.ttl[zone.2]` and `cache.ttl[zone.3]` are distinct,
+and `cache.<zone>.ttl` only finds that exact template.
+If the limit hides other declarations or different
 values still need review, check `action_needed` before choosing. If there
 are no matching declarations, Akashi uses ordinary search.
 
