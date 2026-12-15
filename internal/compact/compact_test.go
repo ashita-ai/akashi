@@ -421,16 +421,16 @@ func TestBuildConsensusNote(t *testing.T) {
 		[16]byte(idA): 4,
 		[16]byte(idB): 1,
 	})
-	assert.Contains(t, noteA, "Decision A (use Redis) has 4")
-	assert.Contains(t, noteA, "Decision B (use Memcached) has 1")
+	assert.Contains(t, noteA, "A 4, B 1")
+	assert.Contains(t, noteA, "Similarity alone cannot resolve")
 
 	// Side B ahead by >= 2.
 	noteB := compact.BuildConsensusNote(c, map[[16]byte]int{
 		[16]byte(idA): 0,
 		[16]byte(idB): 3,
 	})
-	assert.Contains(t, noteB, "Decision B (use Memcached) has 3")
-	assert.Contains(t, noteB, "Decision A (use Redis) has 0")
+	assert.Contains(t, noteB, "Similarity alone cannot resolve")
+	assert.Contains(t, noteB, "A 0, B 3")
 }
 
 func TestGenerateCheckSummaryAndHelpers(t *testing.T) {
@@ -482,38 +482,17 @@ func TestGenerateCheckSummaryAndHelpers(t *testing.T) {
 			{Status: "open", DecisionAID: idA, DecisionBID: idB, OutcomeA: "use Redis", OutcomeB: "use Memcached", Severity: strPtr("high")},
 		}
 		summary := compact.GenerateCheckSummary(decs, conflicts)
-		assert.Contains(t, summary, `5-to-1 in favor of "use Redis".`)
 		assert.Contains(t, summary, "highest severity: high")
-		partial := compact.GenerateCheckSummary(decs[:1], conflicts)
-		assert.Contains(t, partial, "highest severity: high")
-		assert.NotContains(t, partial, "in favor of")
-
-		// Flip agreement counts to exercise side B winning.
+		assert.NotContains(t, summary, "in favor of")
+		assert.NotContains(t, summary, "5-to-1")
 		decs[0].AgreementCount = 1
 		decs[1].AgreementCount = 4
-		summaryB := compact.BuildOpenConflictSummary(1, "medium", decs, conflicts)
-		assert.Contains(t, summaryB, `4-to-1 in favor of "use Memcached".`)
+		assert.Equal(t, summary, compact.GenerateCheckSummary(decs, conflicts))
 	})
 
-	t.Run("open conflict without severity or asymmetry", func(t *testing.T) {
-		got := compact.BuildOpenConflictSummary(2, "", nil, []model.DecisionConflict{
-			{Status: "resolved"},
-			{Status: "open"},
-		})
-		assert.Equal(t, "2 open conflict(s).", got)
-
-		gotSev := compact.BuildOpenConflictSummary(2, "critical", nil, nil)
-		assert.Equal(t, "2 open conflict(s), highest severity: critical.", gotSev)
-	})
-
-	t.Run("DecisionAgreementCount", func(t *testing.T) {
-		id := uuid.New()
-		decs := []model.Decision{{ID: id, AgreementCount: 7}}
-		count, found := compact.DecisionAgreementCount(decs, id)
-		assert.True(t, found)
-		assert.Equal(t, 7, count)
-		_, found = compact.DecisionAgreementCount(decs, uuid.New())
-		assert.False(t, found)
+	t.Run("open conflict severity", func(t *testing.T) {
+		assert.Equal(t, "2 open conflict(s).", compact.BuildOpenConflictSummary(2, ""))
+		assert.Equal(t, "2 open conflict(s), highest severity: critical.", compact.BuildOpenConflictSummary(2, "critical"))
 	})
 }
 
@@ -737,7 +716,12 @@ func TestCitationRequiresMajorityCorrectWhenAssessed(t *testing.T) {
 		{"uncertain", &model.AssessmentSummary{Total: 2, Correct: 1, PartiallyCorrect: 1}, "mixed"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			top := model.Decision{ID: uuid.New(), Outcome: "Use ledger", AssessmentSummary: test.feedback}
+			top := model.Decision{ID: uuid.New(), Outcome: "Use ledger", AssessmentSummary: test.feedback, PrecedentCitationCount: 3}
+			if test.warning != "" {
+				note := compact.GenerateContextNote(top)
+				assert.Contains(t, strings.ToLower(note), test.warning)
+				assert.NotContains(t, note, "Cited")
+			}
 			resp := model.CheckResponse{HasPrecedent: true, Decisions: []model.Decision{top, {ID: uuid.New(), Outcome: "Other subject"}}}
 			got := compact.CheckResult(resp, true)
 			assert.Equal(t, true, got["has_precedent"])

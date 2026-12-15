@@ -2156,14 +2156,14 @@ func TestGetDecisionOutcomeSignalsBatch_WithData(t *testing.T) {
 		"relationship": "complementary",
 	})
 
-	signals, err := db.GetDecisionOutcomeSignalsBatch(ctx, []uuid.UUID{d1.ID, d2.ID, d4.ID}, orgID)
+	signals, err := db.GetDecisionOutcomeSignalsBatch(ctx, []uuid.UUID{d1.ID, d2.ID, d4.ID, d4.ID}, orgID)
 	require.NoError(t, err)
 
 	assert.NotNil(t, signals[d1.ID].SupersessionVelocityHours)
 	assert.Equal(t, 1, signals[d2.ID].PrecedentCitationCount)
 	assert.Equal(t, 1, signals[d4.ID].ConflictFate.Won)
 	assert.Equal(t, 1, signals[d4.ID].ConflictCount)
-	assert.Equal(t, 1, signals[d4.ID].AgreementCount)
+	assert.Zero(t, signals[d4.ID].AgreementCount, "a complementary pair cannot count as another agent agreeing")
 }
 
 // ---------------------------------------------------------------------------

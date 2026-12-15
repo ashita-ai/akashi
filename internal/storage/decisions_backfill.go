@@ -322,6 +322,34 @@ func (db *DB) GetDecisionEmbeddings(ctx context.Context, ids []uuid.UUID, orgID 
 	return result, rows.Err()
 }
 
+// GetConsensusNeighbors rechecks candidate ownership and project against
+// current, unerased decisions without loading full decisions or topic vectors.
+func (db *DB) GetConsensusNeighbors(ctx context.Context, ids []uuid.UUID, orgID uuid.UUID) (map[uuid.UUID]ConsensusNeighbor, error) {
+	result := make(map[uuid.UUID]ConsensusNeighbor, len(ids))
+	if len(ids) == 0 {
+		return result, nil
+	}
+	rows, err := db.pool.Query(ctx, `SELECT id, agent_id, COALESCE(project, ''), outcome_embedding
+		FROM decisions d
+		WHERE id = ANY($1) AND org_id = $2 AND valid_to IS NULL
+		  AND embedding IS NOT NULL AND outcome_embedding IS NOT NULL AND outcome <> $3
+		  AND NOT EXISTS (SELECT 1 FROM decision_erasures e WHERE e.org_id = d.org_id AND e.decision_id = d.id)`,
+		ids, orgID, ErasedSentinel)
+	if err != nil {
+		return nil, fmt.Errorf("storage: get consensus neighbors: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id uuid.UUID
+		var n ConsensusNeighbor
+		if err := rows.Scan(&id, &n.AgentID, &n.Project, &n.OutcomeEmbedding); err != nil {
+			return nil, fmt.Errorf("storage: scan consensus neighbor: %w", err)
+		}
+		result[id] = n
+	}
+	return result, rows.Err()
+}
+
 // GetConflictCount returns the number of open conflicts involving a decision.
 func (db *DB) GetConflictCount(ctx context.Context, decisionID, orgID uuid.UUID) (int, error) {
 	var count int

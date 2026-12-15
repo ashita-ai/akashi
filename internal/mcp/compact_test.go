@@ -325,14 +325,14 @@ func TestBuildConsensusNote(t *testing.T) {
 			want:   "",
 		},
 		{
-			name:   "A has 2 more corroborations",
+			name:   "A has 2 more similar outcomes",
 			counts: map[[16]byte]int{[16]byte(idA): 3, [16]byte(idB): 1},
-			want:   `Decision A (chose Redis) has 3 corroborating decision(s). Decision B (chose Memcached) has 1.`,
+			want:   `Similar outcomes from other agents (A 3, B 1). Similarity alone cannot resolve this conflict.`,
 		},
 		{
-			name:   "B has 2 more corroborations",
+			name:   "B has 2 more similar outcomes",
 			counts: map[[16]byte]int{[16]byte(idA): 0, [16]byte(idB): 2},
-			want:   `Decision B (chose Memcached) has 2 corroborating decision(s). Decision A (chose Redis) has 0.`,
+			want:   `Similar outcomes from other agents (A 0, B 2). Similarity alone cannot resolve this conflict.`,
 		},
 		{
 			name:   "missing side has unknown support",

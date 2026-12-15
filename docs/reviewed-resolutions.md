@@ -31,6 +31,30 @@ If another reviewer changes the impact or is editing an affected pair, refresh
 the preview and read it again. If any pair is inaccessible, the server blocks
 the batch. You can still resolve the original pair alone if you have access.
 
+## How feedback changes the next check
+
+When an agent observes the result of a decision, it can use `akashi_assess`
+to record `correct`, `partially_correct` or `incorrect`. Record what happened
+in the notes. Send another assessment from the same agent to correct a mistake.
+The history keeps both entries. Search and citation advice use the latest
+direct assessment from each reviewer.
+
+| Feedback on a decision | Effect in `akashi_check` |
+| --- | --- |
+| No direct assessment | A matching decision can be cited if it passes the other checks. |
+| One reviewer marks it incorrect | The decision remains searchable. The warning takes priority over citation counts. |
+| Another agent cites it | The automatic event cannot overturn the warning. |
+| The original reviewer corrects the verdict | The warning clears. The decision can qualify for a citation again. |
+| A second reviewer disagrees | A tie, like partial feedback alone, withholds the citation hint. |
+
+A majority of `correct` assessments clears the feedback warning. An open
+dispute or an earlier loss can still prevent a citation. A check follows only
+a visible recorded winner. Similar outcomes from other agents provide context.
+Matching language does not establish which rule is right.
+
+Run `go test -tags lite ./internal/journey -run TestLiteFeedbackCorrection`
+to replay all five states with synthetic decisions and a temporary database.
+
 ## Undo
 
 Confirm **Undo** in **Your reviews**. Only the original reviewer can do this.

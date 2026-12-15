@@ -145,44 +145,46 @@ type AgentWinRate struct {
 	Total    int
 }
 
-// GetAgentWinRates returns resolution win rates for the given agents within a
-// decision type. Self-contradictions are automatic wins for the sole agent.
-// Exclude them and automated picks to prevent recommendations reinforcing themselves.
-// Results are keyed by agent ID; agents with no history are absent from the map.
+// GetAgentWinRates counts independent reviews per agent and decision type.
+// A group resolution stamps every pair with the same reviewer and transaction
+// timestamp. Count that choice once, retaining separate votes for later reviews
+// and for legacy rows without enough information to identify a group review.
+// Exclude automatic picks and self-conflicts to avoid reinforcing recommendations.
+// Agents with no history are absent from the map.
 func (db *DB) GetAgentWinRates(ctx context.Context, orgID uuid.UUID, agentIDs []string, decisionType string) (map[string]AgentWinRate, error) {
 	if len(agentIDs) == 0 {
 		return map[string]AgentWinRate{}, nil
 	}
 
 	rows, err := db.pool.Query(ctx, `
-		WITH agent_conflicts AS (
-			SELECT
-				unnest(ARRAY[
-					CASE WHEN agent_a = ANY($2) THEN agent_a END,
-					CASE WHEN agent_b = ANY($2) THEN agent_b END
-				]) AS agent_id,
-				winning_decision_id,
-				decision_a_id, decision_b_id,
-				agent_a, agent_b
-			FROM scored_conflicts
-			WHERE org_id = $1
-			  AND status = 'resolved'
-			  AND winning_decision_id IS NOT NULL
-			  AND agent_a <> agent_b
-			  AND resolved_by IS DISTINCT FROM 'cascade'
-			  AND resolved_by IS DISTINCT FROM 'system:auto_resolve'
-			  AND (decision_type_a = $3 OR decision_type_b = $3)
-			  AND (agent_a = ANY($2) OR agent_b = ANY($2))
+		WITH reviews AS (
+			SELECT DISTINCT sc.group_id, sc.resolved_by, sc.resolved_at,
+				CASE WHEN sc.group_id IS NULL OR sc.resolved_by IS NULL OR sc.resolved_at IS NULL
+				     THEN sc.id END AS individual_id,
+				side.agent_id, side.decision_id = sc.winning_decision_id AS won
+			FROM scored_conflicts sc
+			-- Legacy rows sorted agent names and decision IDs independently.
+			-- Use historical ownership even if a decision has since been revised.
+			JOIN decisions a ON a.org_id = sc.org_id AND a.id = sc.decision_a_id
+			JOIN decisions b ON b.org_id = sc.org_id AND b.id = sc.decision_b_id
+			CROSS JOIN LATERAL (VALUES (a.id, a.agent_id), (b.id, b.agent_id)) AS side(decision_id, agent_id)
+			WHERE sc.org_id = $1
+			  AND sc.status = 'resolved'
+			  AND sc.winning_decision_id IN (a.id, b.id)
+			  AND a.agent_id <> b.agent_id
+			  AND (a.agent_id, b.agent_id) IN ((sc.agent_a, sc.agent_b), (sc.agent_b, sc.agent_a))
+			  AND sc.resolved_by IS DISTINCT FROM 'cascade'
+			  AND sc.resolved_by IS DISTINCT FROM 'system:auto_resolve'
+			  AND (sc.decision_type_a = $3 OR sc.decision_type_b = $3)
+			  AND (sc.agent_a = ANY($2) OR sc.agent_b = ANY($2))
+			  AND side.agent_id = ANY($2)
+			  AND NOT EXISTS (
+			      SELECT 1 FROM decision_erasures e
+			      WHERE e.org_id = sc.org_id AND e.decision_id IN (sc.decision_a_id, sc.decision_b_id)
+			  )
 		)
-		SELECT
-			agent_id,
-			COUNT(*)::int AS total,
-			COUNT(*) FILTER (WHERE
-				(agent_id = agent_a AND winning_decision_id = decision_a_id) OR
-				(agent_id = agent_b AND winning_decision_id = decision_b_id)
-			)::int AS wins
-		FROM agent_conflicts
-		WHERE agent_id IS NOT NULL
+		SELECT agent_id, COUNT(*)::int AS total, COUNT(*) FILTER (WHERE won)::int AS wins
+		FROM reviews
 		GROUP BY agent_id`,
 		orgID, agentIDs, decisionType,
 	)

@@ -88,6 +88,8 @@ type ReScoreOpts struct {
 // Key design choices vs prior formula:
 //   - Assessment is the primary signal (0.40) because it's the only explicit correctness feedback.
 //     It contributes 0 when no assessments exist — no phantom neutral score.
+//   - With a majority of incorrect verdicts only semantic relevance and
+//     recency remain. Historical popularity cannot undo a direct rejection.
 //   - Citations use percentile normalization within the org when available (issue #264), falling
 //     back to a logarithmic cap when no percentile data exists. This makes the citation signal
 //     distribution-aware rather than saturating at an arbitrary count of 5.
@@ -151,6 +153,10 @@ func ReScore(results []Result, decisions map[uuid.UUID]model.Decision, limit int
 		if d.AssessmentSummary != nil && d.AssessmentSummary.Total > 0 {
 			a := d.AssessmentSummary
 			assessmentContrib = ((float64(a.Correct) + 0.5*float64(a.PartiallyCorrect)) / float64(a.Total)) * 0.40
+		}
+
+		if a := d.AssessmentSummary; a != nil && a.Incorrect > a.Total/2 {
+			assessmentContrib, citationScore, stabilityScore, agreementScore, conflictContrib = 0, 0, 0, 0, 0
 		}
 
 		outcomeWeight := assessmentContrib + 0.25*citationScore + 0.15*stabilityScore + 0.10*agreementScore + conflictContrib

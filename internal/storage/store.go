@@ -18,6 +18,14 @@ import (
 	"github.com/ashita-ai/akashi/internal/model"
 )
 
+// ConsensusNeighbor is the current evidence for one candidate returned by
+// vector search. An empty project represents an untagged decision.
+type ConsensusNeighbor struct {
+	AgentID          string
+	Project          string
+	OutcomeEmbedding pgvector.Vector
+}
+
 // PendingAssessmentWindow expresses "decisions of this type whose valid_from
 // is strictly older than Cutoff are eligible for outcome-assessment prompting".
 type PendingAssessmentWindow struct {
@@ -105,6 +113,7 @@ type Store interface {
 	// ---- Embeddings ----
 
 	GetDecisionEmbeddings(ctx context.Context, ids []uuid.UUID, orgID uuid.UUID) (map[uuid.UUID][2]pgvector.Vector, error)
+	GetConsensusNeighbors(ctx context.Context, ids []uuid.UUID, orgID uuid.UUID) (map[uuid.UUID]ConsensusNeighbor, error)
 	FindUnembeddedDecisions(ctx context.Context, limit int) ([]UnembeddedDecision, error)
 	BackfillEmbedding(ctx context.Context, id, orgID uuid.UUID, emb pgvector.Vector) error
 	FindDecisionsMissingOutcomeEmbedding(ctx context.Context, limit int) ([]UnembeddedDecision, error)

@@ -19,7 +19,7 @@ func (s *Service) ConsensusScores(ctx context.Context, decision model.Decision, 
 		return 0, 0, err
 	}
 	scores := make(map[uuid.UUID][2]int, 1)
-	s.addAgreements(ctx, orgID, []uuid.UUID{decision.ID}, map[uuid.UUID]*string{decision.ID: decision.Project}, scores, nil)
+	s.addAgreements(ctx, orgID, []uuid.UUID{decision.ID}, map[uuid.UUID]*model.Decision{decision.ID: &decision}, scores, nil)
 	return scores[decision.ID][0], conflictCount, nil
 }
 
@@ -30,15 +30,7 @@ func (s *Service) ConsensusScoresBatch(ctx context.Context, decisions []model.De
 		return result, nil
 	}
 
-	projects := make(map[uuid.UUID]*string, len(decisions))
-	ids := make([]uuid.UUID, 0, len(decisions))
-	for i := range decisions {
-		id := decisions[i].ID
-		if _, seen := projects[id]; !seen {
-			ids = append(ids, id)
-			projects[id] = decisions[i].Project
-		}
-	}
+	ids, sources := consensusInputs(decisions)
 	conflictCounts, err := s.db.GetConflictCountsBatch(ctx, ids, orgID)
 	if err != nil {
 		return nil, err
@@ -46,28 +38,25 @@ func (s *Service) ConsensusScoresBatch(ctx context.Context, decisions []model.De
 	for _, id := range ids {
 		result[id] = [2]int{0, conflictCounts[id]}
 	}
-	s.addAgreements(ctx, orgID, ids, projects, result, nil)
+	s.addAgreements(ctx, orgID, ids, sources, result, nil)
 	return result, nil
 }
 
 // EnrichScopedConsensus replaces any unfiltered search signals before the
 // response is rendered, even if the scoped lookup fails.
 func (s *Service) EnrichScopedConsensus(ctx context.Context, orgID uuid.UUID, decisions []model.Decision, granted map[string]bool) error {
-	projects := make(map[uuid.UUID]*string, len(decisions))
-	ids := make([]uuid.UUID, 0, len(decisions))
+	ids, sources := consensusInputs(decisions)
 	for i := range decisions {
 		d := &decisions[i]
 		d.ConflictCount, d.AgreementCount, d.ConsensusWeight = 0, 0, nil
 		d.ConflictFate = model.ConflictFate{}
-		projects[d.ID] = d.Project
-		ids = append(ids, d.ID)
 	}
 	signals, err := s.db.GetConflictSignalsBatchScoped(ctx, ids, orgID, granted)
 	if err != nil {
 		return err
 	}
 	scores := make(map[uuid.UUID][2]int, len(ids))
-	s.addAgreements(ctx, orgID, ids, projects, scores, granted)
+	s.addAgreements(ctx, orgID, ids, sources, scores, granted)
 	for i := range decisions {
 		d := &decisions[i]
 		sig := signals[d.ID]
@@ -78,11 +67,31 @@ func (s *Service) EnrichScopedConsensus(ctx context.Context, orgID uuid.UUID, de
 	return nil
 }
 
-// addAgreements counts neighbors with outcome cosine similarity >= 0.75 among
-// each decision's 50 closest same-project matches. The project comes from the
-// already loaded decision. A nil filter specifically selects untagged decisions.
+func consensusInputs(decisions []model.Decision) ([]uuid.UUID, map[uuid.UUID]*model.Decision) {
+	ids := make([]uuid.UUID, 0, len(decisions))
+	sources := make(map[uuid.UUID]*model.Decision, len(decisions))
+	for i := range decisions {
+		d := &decisions[i]
+		if _, seen := sources[d.ID]; !seen {
+			ids = append(ids, d.ID)
+			sources[d.ID] = d
+		}
+	}
+	return ids, sources
+}
+
+func consensusProject(d *model.Decision) string {
+	if d.Project == nil {
+		return ""
+	}
+	return *d.Project
+}
+
+// addAgreements counts distinct other agents with a similar outcome among the
+// 50 closest same-project matches. Search supplies candidates only. Recheck
+// ownership, grants and project against current decisions before counting.
 // Missing embeddings and search failures leave conflict counts intact.
-func (s *Service) addAgreements(ctx context.Context, orgID uuid.UUID, ids []uuid.UUID, projects map[uuid.UUID]*string, result map[uuid.UUID][2]int, granted map[string]bool) {
+func (s *Service) addAgreements(ctx context.Context, orgID uuid.UUID, ids []uuid.UUID, sources map[uuid.UUID]*model.Decision, result map[uuid.UUID][2]int, granted map[string]bool) {
 	cf, ok := s.searcher.(search.CandidateFinder)
 	if !ok || s.searcher.Healthy(ctx) != nil {
 		return
@@ -105,13 +114,14 @@ func (s *Service) addAgreements(ctx context.Context, orgID uuid.UUID, ids []uuid
 	g.SetLimit(10) // bound concurrent searches
 
 	for _, id := range ids {
+		d := sources[id]
 		embs, ok := embMap[id]
-		if !ok {
+		if !ok || d.AgentID == "" || d.ValidTo != nil || d.Outcome == model.ErasedSentinel || (granted != nil && !granted[d.AgentID]) {
 			continue
 		}
 		var scope []string
-		if project := projects[id]; project != nil && *project != "" {
-			scope = []string{*project}
+		if project := consensusProject(d); project != "" {
+			scope = []string{project}
 		}
 		g.Go(func() error {
 			results, qErr := cf.FindSimilar(gCtx, orgID, embs[0].Slice(), id, scope, 50)
@@ -141,43 +151,31 @@ func (s *Service) addAgreements(ctx context.Context, orgID uuid.UUID, ids []uuid
 	for id := range allNeighborIDs {
 		neighborIDList = append(neighborIDList, id)
 	}
-	// CandidateFinder scopes by project only. Check the current source
-	// owners in a single batch before counting any neighbor's evidence.
-	if granted != nil {
-		neighbors, err := s.db.GetDecisionsByIDs(ctx, orgID, neighborIDList)
-		if err != nil {
-			s.logger.Warn("consensus: fetch neighbor owners failed", "error", err)
-			return
-		}
-		neighborIDList = neighborIDList[:0]
-		for id, d := range neighbors {
-			if granted[d.AgentID] {
-				neighborIDList = append(neighborIDList, id)
-			}
-		}
-		if len(neighborIDList) == 0 {
-			return
-		}
-	}
-	neighborEmbs, err := s.db.GetDecisionEmbeddings(ctx, neighborIDList, orgID)
+	evidence, err := s.db.GetConsensusNeighbors(ctx, neighborIDList, orgID)
 	if err != nil {
-		s.logger.Warn("consensus: fetch neighbor embeddings failed", "error", err)
+		s.logger.Warn("consensus: fetch neighbors failed", "error", err)
 		return
 	}
 
-	// Compute agreement counts using outcome cosine similarity in Go.
 	for id, neighbors := range neighborResultsByID {
-		embs := embMap[id]
-		agreement := 0
+		source := sources[id]
+		project := consensusProject(source)
+		outcome := embMap[id][1].Slice()
+		agreed := make(map[string]bool)
 		for _, r := range neighbors {
-			if n, ok := neighborEmbs[r.DecisionID]; ok {
-				if cosineSimFloat32(embs[1].Slice(), n[1].Slice()) >= 0.75 {
-					agreement++
-				}
+			n, ok := evidence[r.DecisionID]
+			if !ok || r.DecisionID == id || n.AgentID == "" || n.AgentID == source.AgentID || n.Project != project {
+				continue
+			}
+			if agreed[n.AgentID] || (granted != nil && !granted[n.AgentID]) {
+				continue
+			}
+			if cosineSimFloat32(outcome, n.OutcomeEmbedding.Slice()) >= 0.75 {
+				agreed[n.AgentID] = true
 			}
 		}
 		v := result[id]
-		v[0] = agreement
+		v[0] = len(agreed)
 		result[id] = v
 	}
 }

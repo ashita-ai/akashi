@@ -935,3 +935,27 @@ func TestReScore_AllSignalsMaximized(t *testing.T) {
 	assert.Greater(t, float64(scored[0].SimilarityScore), 0.9,
 		"all signals maximized should produce a high score")
 }
+
+func TestReScore_CorrectionOverridesPopularity(t *testing.T) {
+	now := time.Now()
+	old, alternative := uuid.New(), uuid.New()
+	verdict := &model.AssessmentSummary{Total: 1, Correct: 1}
+	hits := []Result{{DecisionID: old, Score: 0.9}, {DecisionID: alternative, Score: 0.9}}
+	decisions := map[uuid.UUID]model.Decision{
+		old:         {ID: old, ValidFrom: now, AssessmentSummary: verdict, PrecedentCitationCount: 100, AgreementCount: 12, ConflictFate: model.ConflictFate{Won: 5}},
+		alternative: {ID: alternative, ValidFrom: now},
+	}
+	top := func() uuid.UUID {
+		got := ReScore(hits, decisions, 2, nil)
+		require.Len(t, got, 2)
+		return got[0].Decision.ID
+	}
+	assert.Equal(t, old, top())
+	*verdict = model.AssessmentSummary{Total: 1, Incorrect: 1}
+	assert.Equal(t, alternative, top())
+	rejected := ReScore(hits, decisions, 2, nil)[1]
+	assert.InDelta(t, 0.45, rejected.SimilarityScore, 0.001)
+	assert.Equal(t, 100, rejected.Decision.PrecedentCitationCount)
+	*verdict = model.AssessmentSummary{Total: 1, Correct: 1}
+	assert.Equal(t, old, top())
+}

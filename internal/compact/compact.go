@@ -108,14 +108,16 @@ func GenerateContextNote(d model.Decision) string {
 		return fmt.Sprintf("Overridden in %d conflict resolution(s).", d.ConflictFate.Lost)
 	}
 
-	if a := d.AssessmentSummary; a != nil && a.Total >= 2 {
-		majorityCorrect := a.Correct*2 > a.Total
-		majorityIncorrect := a.Incorrect*2 > a.Total
+	if a := d.AssessmentSummary; a != nil && a.Total > 0 {
 		switch {
-		case majorityCorrect:
-			return fmt.Sprintf("Assessed correct by %d of %d agent(s).", a.Correct, a.Total)
-		case majorityIncorrect:
+		case a.Incorrect > a.Total/2:
 			return fmt.Sprintf("Assessed incorrect by %d of %d agent(s) — review carefully.", a.Incorrect, a.Total)
+		case a.PartiallyCorrect == a.Total:
+			return "Assessed partially correct. Verify which parts still apply."
+		case feedbackNeedsReview(a):
+			return "Feedback is mixed. Verify the disputed details before acting."
+		case a.Total >= 2:
+			return fmt.Sprintf("Assessed correct by %d of %d agent(s).", a.Correct, a.Total)
 		}
 	}
 
@@ -169,7 +171,7 @@ func Conflict(c model.DecisionConflict, consensusNote string) map[string]any {
 	}
 	setIfPresent(m, "winning_decision_id", c.WinningDecisionID)
 
-	// Consensus asymmetry note, when there's a meaningful corroboration imbalance.
+	// Describe similar outcomes separately from the review result.
 	if consensusNote != "" {
 		m["consensus_note"] = consensusNote
 	}
@@ -250,8 +252,7 @@ func SearchResult(r model.SearchResult) map[string]any {
 	return m
 }
 
-// BuildConsensusNote returns a consensus framing note for a conflict when one side
-// has at least 2 more corroborating decisions than the other. Returns "" otherwise.
+// BuildConsensusNote describes the source of the counts without implying a vote.
 func BuildConsensusNote(c model.DecisionConflict, agreementCounts map[[16]byte]int) string {
 	aID := [16]byte(c.DecisionAID)
 	bID := [16]byte(c.DecisionBID)
@@ -267,15 +268,7 @@ func BuildConsensusNote(c model.DecisionConflict, agreementCounts map[[16]byte]i
 	if diff < 2 {
 		return ""
 	}
-	// Determine which side has more corroboration.
-	outcomeA := Truncate(c.OutcomeA, 60)
-	outcomeB := Truncate(c.OutcomeB, 60)
-	if countA > countB {
-		return fmt.Sprintf("Decision A (%s) has %d corroborating decision(s). Decision B (%s) has %d.",
-			outcomeA, countA, outcomeB, countB)
-	}
-	return fmt.Sprintf("Decision B (%s) has %d corroborating decision(s). Decision A (%s) has %d.",
-		outcomeB, countB, outcomeA, countA)
+	return fmt.Sprintf("Similar outcomes from other agents (A %d, B %d). Similarity alone cannot resolve this conflict.", countA, countB)
 }
 
 // GenerateCheckSummary creates a 1-3 sentence human-readable synthesis of check results.
@@ -364,7 +357,7 @@ func checkSummary(resp model.CheckResponse, candidate *model.Decision) string {
 		parts = append(parts, describeTopMatch(resp, candidate))
 	}
 
-	// Conflict summary with winner and consensus framing.
+	// Conflict summary with review status.
 	if len(conflicts) > 0 {
 		open := 0
 		var maxSeverity string
@@ -393,7 +386,7 @@ func checkSummary(resp model.CheckResponse, candidate *model.Decision) string {
 
 		switch {
 		case open > 0:
-			conflictPart := BuildOpenConflictSummary(open, maxSeverity, decisions, conflicts)
+			conflictPart := BuildOpenConflictSummary(open, maxSeverity)
 			parts = append(parts, conflictPart)
 		case resolvedWithWinner > 0:
 			parts = append(parts, fmt.Sprintf("%d conflict(s) resolved with winner declared.", resolvedWithWinner))
@@ -405,47 +398,12 @@ func checkSummary(resp model.CheckResponse, candidate *model.Decision) string {
 	return strings.Join(parts, " ")
 }
 
-// BuildOpenConflictSummary returns a one-sentence summary for open conflict(s),
-// incorporating consensus asymmetry framing when one side has ≥ 2 more corroborating decisions.
-func BuildOpenConflictSummary(open int, maxSeverity string, decisions []model.Decision, conflicts []model.DecisionConflict) string {
-	base := fmt.Sprintf("%d open conflict(s).", open)
+// BuildOpenConflictSummary keeps the handoff neutral until a reviewer chooses.
+func BuildOpenConflictSummary(open int, maxSeverity string) string {
 	if maxSeverity != "" {
-		base = fmt.Sprintf("%d open conflict(s), highest severity: %s.", open, maxSeverity)
+		return fmt.Sprintf("%d open conflict(s), highest severity: %s.", open, maxSeverity)
 	}
-
-	// Check for consensus asymmetry.
-	for _, c := range conflicts {
-		if c.Status != "open" {
-			continue
-		}
-		aCount, haveA := DecisionAgreementCount(decisions, c.DecisionAID)
-		bCount, haveB := DecisionAgreementCount(decisions, c.DecisionBID)
-		if !haveA || !haveB {
-			continue
-		}
-		diff := aCount - bCount
-		if diff < 0 {
-			diff = -diff
-		}
-		if diff >= 2 {
-			if aCount > bCount {
-				return base + fmt.Sprintf(" %d-to-%d in favor of \"%s\".", aCount, bCount, Truncate(c.OutcomeA, 60))
-			}
-			return base + fmt.Sprintf(" %d-to-%d in favor of \"%s\".", bCount, aCount, Truncate(c.OutcomeB, 60))
-		}
-	}
-	return base
-}
-
-// DecisionAgreementCount looks up AgreementCount for a decision ID from a slice.
-// A missing result gives no evidence about corroboration.
-func DecisionAgreementCount(decisions []model.Decision, id uuid.UUID) (int, bool) {
-	for _, d := range decisions {
-		if d.ID == id {
-			return d.AgreementCount, true
-		}
-	}
-	return 0, false
+	return fmt.Sprintf("%d open conflict(s).", open)
 }
 
 // Resolution returns a minimal representation of a ConflictResolution.
