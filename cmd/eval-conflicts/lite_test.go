@@ -132,19 +132,24 @@ func TestLitePairsFailClosed(t *testing.T) {
 // Guard each corpus separately. Better recall on repeated short examples
 // must not hide lost detections on independently worded policies.
 func TestLiteRegressionCorpora(t *testing.T) {
-	data, err := os.Open("testdata/policy-pairs.jsonl")
-	require.NoError(t, err)
-	defer func() { _ = data.Close() }()
-	policies, err := readLitePairs(t.Context(), data)
-	require.NoError(t, err)
-	require.Len(t, policies, 120)
+	readCorpus := func(name string, size int) []conflicts.EvalPair {
+		t.Helper()
+		data, err := os.OpenInRoot("testdata", name+"-pairs.jsonl")
+		require.NoError(t, err)
+		defer func() { _ = data.Close() }()
+		pairs, err := readLitePairs(t.Context(), data)
+		require.NoError(t, err)
+		require.Len(t, pairs, size)
+		return pairs
+	}
 	for _, tc := range []struct {
 		name                    string
 		pairs                   []conflicts.EvalPair
 		minHits, maxFalseAlerts int
 	}{
 		{"built-in", conflicts.DefaultEvalDataset(), 22, 1},
-		{"policies", policies, 13, 6},
+		{"policies", readCorpus("policy", 120), 13, 6},
+		{"switches", readCorpus("switch", 100), 38, 29},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			forward := conflicts.EvaluateLite(tc.pairs)

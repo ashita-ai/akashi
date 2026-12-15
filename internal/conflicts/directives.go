@@ -12,6 +12,8 @@ import (
 type directive struct {
 	subject   string
 	action    string
+	actor     string // include the modal so obligations and advice stay distinct
+	toggleBan bool
 	negative  bool
 	recurring bool
 	setting   *setting
@@ -200,22 +202,75 @@ func parseDirective(text string) directive {
 	if d.negative || strings.HasPrefix(head, "always ") {
 		d.subject, d.recurring = recurringSubject(d.subject)
 	}
-	if !d.negative {
-		d.setting = parseSetting(d.subject)
+	// A Boolean assignment can also disagree with an imperative.
+	// Negated assignments do not bind a value.
+	if !d.negative || strings.HasSuffix(d.subject, " be enabled") || strings.HasSuffix(d.subject, " be disabled") {
+		x := parseSetting(d.subject)
+		if !d.negative {
+			d.setting = x
+		}
+		if x != nil && x.dimension == "boolean" {
+			d.action, d.subject = "enable", x.key
+			d.negative = d.negative != (x.minimum.Sign() == 0)
+			return d
+		}
 	}
-	verb, object, _ := strings.Cut(d.subject, " ")
+	// Modal negation was normalized above. Keep the actor and every
+	// qualifier on the object so a rule for guests cannot oppose a
+	// rule for maintainers. Leave other verbs on the ordinary path.
+	command, actor := d.subject, ""
+	for _, modal := range []string{" must ", " should "} {
+		if who, what, ok := strings.Cut(command, modal); ok {
+			command, actor = what, who+modal
+			break
+		}
+	}
+	if target, off, ok := switchTarget(command); ok {
+		d.action, d.actor = "enable", actor
+		d.toggleBan = d.negative
+		d.negative = d.negative != off
+		d.subject = strings.TrimPrefix(target, "the ")
+		return d
+	}
+	verb, object, _ := strings.Cut(command, " ")
 	switch verb {
-	case "enable", "disable":
-		d.action = "enable"
-		d.negative = d.negative != (verb == "disable")
 	case "allow", "deny", "permit", "forbid", "prohibit", "disallow":
 		d.action = "allow"
 		d.negative = d.negative != (verb != "allow" && verb != "permit")
 	}
 	if d.action != "" {
+		d.actor = actor
 		d.subject = object
 	}
 	return d
+}
+
+// switchTarget recognizes both positions of the particle in phrasal verbs
+// ("turn on previews", "turn previews on") and explicit state commands.
+// Preserve all other words, including the environment and conditions.
+func switchTarget(command string) (target string, off, ok bool) {
+	verb, rest, _ := strings.Cut(command, " ")
+	switch verb {
+	case "enable", "disable":
+		return rest, verb == "disable", rest != ""
+	case "turn", "switch":
+		if state, object, found := strings.Cut(rest, " "); found && (state == "on" || state == "off") {
+			return object, state == "off", true
+		}
+		if object, found := strings.CutSuffix(rest, " off"); found {
+			return object, true, true
+		}
+		if object, found := strings.CutSuffix(rest, " on"); found {
+			return object, false, true
+		}
+	case "keep", "leave":
+		for _, state := range []string{"on", "off", "enabled", "disabled"} {
+			if object, found := strings.CutSuffix(rest, " "+state); found {
+				return object, state == "off" || state == "disabled", true
+			}
+		}
+	}
+	return "", false, false
 }
 
 // Normalize frequency only for an explicit rule about a lifecycle event.
@@ -251,11 +306,27 @@ func compareDirectives(a, b directive) (opposed, known bool) {
 	if a.subject == "" || b.subject == "" || a.action != b.action {
 		return false, false
 	}
-	if a.subject == b.subject && (a.negative || b.negative || a.action != "") {
+	// A ban on enabling and a ban on disabling can both be followed by
+	// leaving the switch untouched. Neither requires changing its state.
+	if a.toggleBan && b.toggleBan {
+		return false, true
+	}
+	if a.actor == b.actor && a.subject == b.subject && (a.negative || b.negative || a.action != "") {
 		return a.negative != b.negative, true
+	}
+	// A compound instruction can cover a narrower rule. Leave partial
+	// overlap to the regular scorer instead of assuming separate targets.
+	if a.action != "" && a.negative != b.negative &&
+		(compoundScope(a.subject) || compoundScope(b.subject)) {
+		return false, false
 	}
 	// Both are explicit toggles or access rules with different targets.
 	return false, a.action != "" || a.recurring || b.recurring
+}
+
+func compoundScope(subject string) bool {
+	return strings.ContainsAny(subject, ",;") || strings.Contains(subject, " and ") ||
+		strings.Contains(subject, " or ") || strings.Contains(subject, " including ")
 }
 
 // explicitlyOppose is deliberately limited to whole instructions. A partial

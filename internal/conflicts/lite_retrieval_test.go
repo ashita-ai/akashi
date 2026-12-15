@@ -43,6 +43,9 @@ func TestLiteRetrievalBeyondRecentWindow(t *testing.T) {
 		want                bool
 	}{
 		{"toggle", "Enable invoice watermarking.", "Disable invoice watermarking.", true},
+		{"opposing toggles", "Release agents must enable branch protection.", "Release agents must disable branch protection.", true},
+		{"other actor", "Guests must disable comments.", "Members must enable comments.", false},
+		{"no change", "Agents must not disable rollups.", "Agents must not enable rollups.", false},
 		{"setting", "MAIL_QUOTA=15", "MAIL_QUOTA=12", true},
 		{"signed threshold", "drift >= -.5s", "drift < -500ms", true},
 		{"equivalent offset", "drift = -.25s", "drift = -250ms", false},
