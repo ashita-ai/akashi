@@ -824,6 +824,19 @@ func scanDecisionsWithTotal(rows pgx.Rows, withBinding bool) ([]model.Decision, 
 	return decisions, total, nil
 }
 
+// PrecedentExists checks citation eligibility. A superseded decision can still
+// explain the reasoning behind a later decision.
+func (db *DB) PrecedentExists(ctx context.Context, orgID, id uuid.UUID, granted map[string]bool) (bool, error) {
+	var exists bool
+	err := db.pool.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM decisions d
+		WHERE d.org_id = $1 AND d.id = $2 AND d.outcome <> $3
+		  AND ($4::text[] IS NULL OR d.agent_id = ANY($4))
+		  AND NOT EXISTS (SELECT 1 FROM decision_erasures e WHERE e.org_id = d.org_id AND e.decision_id = d.id)
+	)`, orgID, id, model.ErasedSentinel, grantedAgentIDs(granted)).Scan(&exists)
+	return exists, err
+}
+
 // GetDecisionsByIDs returns active decisions for the given IDs within an org.
 // Only returns decisions with valid_to IS NULL (not revised/invalidated).
 // Used to hydrate search results from Qdrant back to full Decision objects.

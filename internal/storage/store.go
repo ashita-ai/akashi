@@ -89,6 +89,8 @@ type Store interface {
 	QueryDecisions(ctx context.Context, orgID uuid.UUID, req model.QueryRequest) ([]model.Decision, int, error)
 	QueryDecisionsTemporal(ctx context.Context, orgID uuid.UUID, req model.TemporalQueryRequest) ([]model.Decision, error)
 	SearchDecisionsByText(ctx context.Context, orgID uuid.UUID, query string, filters model.QueryFilters, limit int) ([]model.SearchResult, error)
+	// PrecedentExists includes historical decisions, excluding erased and inaccessible ones.
+	PrecedentExists(ctx context.Context, orgID, id uuid.UUID, granted map[string]bool) (bool, error)
 	GetDecisionsByIDs(ctx context.Context, orgID uuid.UUID, ids []uuid.UUID) (map[uuid.UUID]model.Decision, error)
 	GetDecisionsByAgent(ctx context.Context, orgID uuid.UUID, agentID string, limit, offset int, from, to *time.Time) ([]model.Decision, int, error)
 	GetDecisionForScoring(ctx context.Context, id, orgID uuid.UUID) (model.Decision, error)
