@@ -223,6 +223,10 @@ func (l *LiteDB) GetOutcomeSignalsSummary(ctx context.Context, orgID uuid.UUID, 
 	if err != nil {
 		return storage.OutcomeSignalsSummary{}, fmt.Errorf("sqlite: outcome signals summary: %w", err)
 	}
+	query, reviewArgs := storage.ReviewedCitationQuery(orgID, from, to, true)
+	if err := os.ReviewedCitations.Scan(l.db.QueryRowContext(ctx, query, reviewArgs...)); err != nil {
+		return storage.OutcomeSignalsSummary{}, fmt.Errorf("sqlite: citations after review: %w", err)
+	}
 	return os, nil
 }
 

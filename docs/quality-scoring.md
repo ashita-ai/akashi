@@ -186,6 +186,38 @@ Gate activity is observable via two OTel counters labeled by `decision_type`:
 - `akashi.trace.completeness_gate_rejects`
 - `akashi.trace.completeness_gate_warns`
 
+## Citations after review
+
+The admin report at `GET /v1/trace-health` includes
+`outcome_signals.reviewed_citations`. It answers a narrow question. When
+someone cites a decision after a review, which side do they reference?
+
+| Field | What it counts |
+| --- | --- |
+| `selected` | Later references to a decision that had won and never lost |
+| `overridden` | Later references to a decision that had lost and never won |
+| `mixed` | Later references to a decision with both wins and losses |
+| `other_agent` | References in those three groups from another agent ID |
+| `distinct_targets` | Different decisions referenced across those groups |
+
+Add the first three counts for the total. The last two describe the same
+references. For example, ten citations of the same decision by its author
+can produce `selected=10`, `other_agent=0` and `distinct_targets=1`.
+One citation counts once even when the cited decision won several reviews.
+
+Only currently resolved pairs with a selected side qualify. The review must
+precede the citing decision's recording time. The report window filters
+the citing decision by its effective date, so a backdated trace still needs
+a ruling that existed when it was written. The counts exclude retired
+citations and erased evidence on either side. A reversal or erasure can
+therefore change a report for a past period.
+
+A citation can document an exception, migration or disagreement. Inspect
+its reason before treating a reference to an overridden rule as a mistake.
+Different agent IDs can represent the same operator. These counts do not
+measure adherence, avoided rework or the causal effect of a review. They
+do not supply training labels or change a review.
+
 ## Outcome score
 
 The outcome score (0.0–1.0, or `null`) measures how correct a decision turned out to be

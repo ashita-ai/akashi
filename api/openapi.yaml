@@ -6392,6 +6392,30 @@ components:
           $ref: "#/components/schemas/EvidenceMetrics"
         conflicts:
           $ref: "#/components/schemas/TraceHealthConflictMetrics"
+        outcome_signals:
+          type: object
+          properties:
+            decisions_total: { type: integer }
+            never_superseded: { type: integer }
+            revised_within_48h: { type: integer }
+            never_cited: { type: integer }
+            cited_at_least_once: { type: integer }
+            conflicts_won: { type: integer }
+            conflicts_lost: { type: integer }
+            conflicts_no_winner: { type: integer }
+            reviewed_citations:
+              type: object
+              description: >
+                Active citing decisions recorded after a review selected a side.
+                Each citation counts once. The last two fields describe the same
+                references. A citation can express disagreement.
+              required: [selected, overridden, mixed, other_agent, distinct_targets]
+              properties:
+                selected: { type: integer, description: Only wins before citation. }
+                overridden: { type: integer, description: Only losses before citation. }
+                mixed: { type: integer, description: Both wins and losses before citation. }
+                other_agent: { type: integer, description: Author differs from the cited agent. }
+                distinct_targets: { type: integer, description: Number of different decisions cited. }
         confidence_distribution:
           $ref: "#/components/schemas/ConfidenceDistribution"
         high_conf_outcome_signals:

@@ -79,6 +79,11 @@ func (db *DB) GetOutcomeSignalsSummary(ctx context.Context, orgID uuid.UUID, fro
 	}
 	s.ConflictsLost = s.ConflictsWon // every decided win has a corresponding loss
 
+	q, reviewArgs := ReviewedCitationQuery(orgID, from, to, false)
+	if err := s.ReviewedCitations.Scan(db.pool.QueryRow(ctx, q, reviewArgs...)); err != nil {
+		return s, fmt.Errorf("storage: citations after review: %w", err)
+	}
+
 	return s, nil
 }
 
