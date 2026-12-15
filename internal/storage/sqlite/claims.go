@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 
 	"github.com/google/uuid"
@@ -35,32 +36,57 @@ func (l *LiteDB) InsertClaims(ctx context.Context, claims []storage.Claim) error
 
 	stmt, err := tx.PrepareContext(ctx,
 		`INSERT INTO decision_claims (decision_id, org_id, claim_idx, claim_text, category, embedding)
-		 VALUES (?, ?, ?, ?, ?, ?)`)
+		 SELECT id, org_id, ?, ?, ?, ? FROM decisions WHERE id = ? AND org_id = ? AND valid_to IS NULL`)
 	if err != nil {
 		return fmt.Errorf("sqlite: prepare claims: %w", err)
 	}
 	defer stmt.Close() //nolint:errcheck
 
 	for _, c := range claims {
-		_, err := stmt.ExecContext(ctx,
-			uuidStr(c.DecisionID), uuidStr(c.OrgID), c.ClaimIdx, c.ClaimText, c.Category, vectorToBlob(c.Embedding))
+		result, err := stmt.ExecContext(ctx, c.ClaimIdx, c.ClaimText, c.Category,
+			vectorToBlob(c.Embedding), uuidStr(c.DecisionID), uuidStr(c.OrgID))
 		if err != nil {
 			return fmt.Errorf("sqlite: insert claim: %w", err)
+		}
+		if err := checkClaimWrite(result); err != nil {
+			return err
 		}
 	}
 
 	return tx.Commit()
 }
 
-// FindDecisionIDsMissingClaims returns decisions that have embeddings but no claims.
-func (l *LiteDB) FindDecisionIDsMissingClaims(ctx context.Context, limit int) ([]storage.DecisionRef, error) {
+func checkClaimWrite(result sql.Result) error {
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return storage.ErrNotFound
+	}
+	return nil
+}
+
+// MarkClaimExtractionEmpty records a successful extraction with no claims.
+func (l *LiteDB) MarkClaimExtractionEmpty(ctx context.Context, decisionID, orgID uuid.UUID, version string) error {
+	result, err := l.db.ExecContext(ctx, `UPDATE decisions SET empty_claims_version = ?
+		WHERE id = ? AND org_id = ? AND valid_to IS NULL AND embedding IS NOT NULL`,
+		version, uuidStr(decisionID), uuidStr(orgID))
+	if err != nil {
+		return fmt.Errorf("sqlite: mark empty claim extraction: %w", err)
+	}
+	return checkClaimWrite(result)
+}
+
+// FindDecisionIDsMissingClaims returns embedded decisions still awaiting extraction.
+func (l *LiteDB) FindDecisionIDsMissingClaims(ctx context.Context, limit int, version string) ([]storage.DecisionRef, error) {
 	rows, err := l.db.QueryContext(ctx,
 		`SELECT d.id, d.org_id FROM decisions d
-		 LEFT JOIN decision_claims c ON c.decision_id = d.id
+		 LEFT JOIN decision_claims c ON c.decision_id = d.id AND c.org_id = d.org_id
 		 WHERE d.valid_to IS NULL AND d.embedding IS NOT NULL AND c.id IS NULL
-		   AND d.claim_embeddings_failed_at IS NULL
-		 ORDER BY d.valid_from ASC LIMIT ?`,
-		limit,
+		   AND d.claim_embeddings_failed_at IS NULL AND d.empty_claims_version IS NOT ?
+		 ORDER BY d.valid_from ASC, d.id LIMIT ?`,
+		version, limit,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: find decisions missing claims: %w", err)
@@ -85,7 +111,8 @@ func (l *LiteDB) MarkClaimEmbeddingFailed(ctx context.Context, decisionID, orgID
 		`UPDATE decisions
 		 SET claim_embeddings_failed_at = datetime('now'),
 		     claim_embedding_attempts = claim_embedding_attempts + 1
-		 WHERE id = ? AND org_id = ?`,
+		 WHERE id = ? AND org_id = ? AND valid_to IS NULL AND embedding IS NOT NULL
+		   AND NOT EXISTS (SELECT 1 FROM decision_claims c WHERE c.decision_id = decisions.id AND c.org_id = decisions.org_id)`,
 		uuidStr(decisionID), uuidStr(orgID))
 	if err != nil {
 		return fmt.Errorf("sqlite: mark claim embedding failed: %w", err)

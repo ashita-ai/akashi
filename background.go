@@ -132,7 +132,7 @@ func (a *App) sweepEmbeddingBackfill(ctx context.Context) {
 		}
 	}
 	if totalClaims > 0 {
-		a.logger.Info("claims backfill complete", "count", totalClaims)
+		a.logger.Info("claim extraction sweep finished", "decisions_completed", totalClaims)
 	}
 }
 

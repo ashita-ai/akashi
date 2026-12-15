@@ -457,3 +457,15 @@ func TestCandidateProjectCondition(t *testing.T) {
 	linked := []string{"one", "two"}
 	assert.Equal(t, linked, candidateProjectCondition(linked).GetField().GetMatch().GetKeywords().GetStrings())
 }
+
+func TestCandidateTimeConditionUsesInclusiveSecondsAndKeepsLegacyPoints(t *testing.T) {
+	anchor := time.Unix(100, 500_000_000)
+	window := &CandidateWindow{From: anchor.Add(-750 * time.Millisecond), To: anchor.Add(750 * time.Millisecond)}
+	choices := candidateTimeCondition(window).GetFilter().GetShould()
+	require.Len(t, choices, 2)
+	field := choices[0].GetField()
+	require.Equal(t, "valid_from_unix", field.GetKey())
+	assert.Equal(t, float64(99), field.GetRange().GetGte())
+	assert.Equal(t, float64(101), field.GetRange().GetLte())
+	assert.Equal(t, "valid_from_unix", choices[1].GetIsEmpty().GetKey())
+}

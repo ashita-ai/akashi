@@ -29,13 +29,14 @@ class ReconciliationTests(unittest.TestCase):
         return code, result["details"]
 
     def test_reconcile_report(self):
-        for points, expected in [({"a"}, 0), ({"b"}, 1)]:
+        point = reconcile_qdrant.Point("billing", 10)
+        for points, expected in [({("org", "a"): point}, 0), ({("org", "b"): point}, 1)]:
             with self.subTest(points=points):
                 output = io.StringIO()
                 with (
                     patch("sys.argv", ["reconcile_qdrant.py"]),
-                    patch.object(reconcile_qdrant, "pg_current_decisions", return_value={"a": "org"}),
-                    patch.object(reconcile_qdrant, "qdrant_scroll_ids", return_value=points),
+                    patch.object(reconcile_qdrant, "pg_current_decisions", return_value={("org", "a"): point}),
+                    patch.object(reconcile_qdrant, "qdrant_points", return_value=points),
                     contextlib.redirect_stdout(output),
                 ):
                     returncode = reconcile_qdrant.main()
@@ -44,6 +45,12 @@ class ReconciliationTests(unittest.TestCase):
                 self.assertEqual(expected, details["missing_in_qdrant"])
                 self.assertEqual(expected, details["extra_in_qdrant"])
 
+    def test_stale_payload_fails_even_with_all_points_present(self):
+        output = json.dumps({"missing_in_qdrant": 0, "extra_in_qdrant": 0, "stale_in_qdrant": 1})
+        code, details = self.check_summary(output)
+        self.assertEqual(1, code)
+        self.assertEqual(1, details["stale_in_qdrant"])
+
     def test_incomplete_or_failed_report_never_passes(self):
         for output, returncode in [
             ("", 1),
@@ -51,7 +58,9 @@ class ReconciliationTests(unittest.TestCase):
             ('{"org_scope": null}', 0),
             ('{"missing_in_qdrant": 0}', 0),
             ('{"missing_in_qdrant": false, "extra_in_qdrant": 0}', 0),
-            ('{"missing_in_qdrant": 0, "extra_in_qdrant": 0}', 1),
+            ('{"missing_in_qdrant": 0, "extra_in_qdrant": 0}', 0),
+            ('{"missing_in_qdrant": 0, "extra_in_qdrant": 0, "stale_in_qdrant": false}', 0),
+            ('{"missing_in_qdrant": 0, "extra_in_qdrant": 0, "stale_in_qdrant": 0}', 1),
         ]:
             with self.subTest(output=output):
                 code, _ = self.check_summary(output, returncode)
@@ -61,7 +70,7 @@ class ReconciliationTests(unittest.TestCase):
         with (
             patch("sys.argv", ["reconcile_qdrant.py", "--org-id", "invalid"]),
             patch.object(reconcile_qdrant, "run_psql") as psql,
-            patch.object(reconcile_qdrant, "qdrant_scroll_ids", return_value=set()),
+            patch.object(reconcile_qdrant, "qdrant_points", return_value=set()),
             contextlib.redirect_stderr(io.StringIO()),
             self.assertRaises(SystemExit) as exc,
         ):

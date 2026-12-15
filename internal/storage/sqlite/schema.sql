@@ -71,6 +71,7 @@ CREATE TABLE IF NOT EXISTS decisions (
     tool               TEXT,
     model              TEXT,
     project            TEXT,
+    empty_claims_version TEXT,
     claim_embeddings_failed_at TEXT,
     claim_embedding_attempts   INTEGER NOT NULL DEFAULT 0
 );

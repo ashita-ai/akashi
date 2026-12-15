@@ -38,6 +38,17 @@ func applySchema(ctx context.Context, db *sql.DB) error {
 	if _, err := tx.ExecContext(ctx, schemaSQL); err != nil {
 		return err
 	}
+	// The nullable extraction marker is compatible with older readers.
+	var missing bool
+	if err := tx.QueryRowContext(ctx, `SELECT NOT EXISTS (
+		SELECT 1 FROM pragma_table_info('decisions') WHERE name='empty_claims_version')`).Scan(&missing); err != nil {
+		return err
+	}
+	if missing {
+		if _, err := tx.ExecContext(ctx, "ALTER TABLE decisions ADD COLUMN empty_claims_version TEXT"); err != nil {
+			return fmt.Errorf("add empty claim extraction marker: %w", err)
+		}
+	}
 	if version == 0 {
 		if restoreLinks {
 			// Restore first so that inferred links cannot overwrite recorded

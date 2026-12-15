@@ -442,19 +442,69 @@ ORDER BY created_at DESC
 LIMIT 10;
 ```
 
-### Postgres/Qdrant Reconciliation
+### Claim extraction backlog
 
-Use reconciliation to detect and repair drift between PostgreSQL source-of-truth decisions and Qdrant indexed points.
+A short outcome can contain no extractable claims. A successful empty pass
+records `empty_claims_version` on that decision so the next batch can advance.
+The startup log `decisions_completed` includes these empty results. It counts
+decisions processed, so a high number alone does not show how many claims exist.
 
-```sh
-# Detect drift (exit non-zero if mismatch exists)
-DATABASE_URL=postgres://... QDRANT_URL=https://...:6333 make reconcile-qdrant
+To inspect one organization on PostgreSQL, bind `$1` to its UUID and `$2` to
+`regex-v1` for sentence splitting or `llm-v1` for structured extraction.
 
-# Repair missing Qdrant points by queueing outbox upserts
-DATABASE_URL=postgres://... QDRANT_URL=https://...:6333 make reconcile-qdrant-repair
+```sql
+SELECT count(*) FILTER (WHERE d.claim_embeddings_failed_at IS NOT NULL) AS failed,
+       count(*) FILTER (WHERE d.claim_embeddings_failed_at IS NULL
+                         AND d.empty_claims_version = $2) AS completed_empty,
+       count(*) FILTER (WHERE d.claim_embeddings_failed_at IS NULL
+                         AND d.empty_claims_version IS DISTINCT FROM $2) AS pending
+FROM decisions d
+WHERE d.org_id = $1 AND d.valid_to IS NULL AND d.embedding IS NOT NULL
+  AND NOT EXISTS (SELECT 1 FROM decision_claims c
+                  WHERE c.org_id = d.org_id AND c.decision_id = d.id)
+  AND NOT EXISTS (SELECT 1 FROM decision_erasures e
+                  WHERE e.org_id = d.org_id AND e.decision_id = d.id);
 ```
 
-`reconcile-qdrant-repair` only queues missing entries into `search_outbox`; it does not delete extra Qdrant points automatically.
+Check embedding provider health and worker logs for failures. Failed rows use
+the retry path. Changing extraction versions revisits empty results automatically.
+Existing claims are retained.
+
+### Postgres/Qdrant Reconciliation
+
+A healthy connection, an empty outbox or an archived failure does not establish
+whether a decision is searchable. Compare PostgreSQL with the configured
+Qdrant collection. Supply `DATABASE_URL` (PostgreSQL URI), `QDRANT_URL`,
+`QDRANT_COLLECTION` and any required `QDRANT_API_KEY` through the environment.
+The collection defaults to `akashi_decisions`. The script uses the Qdrant
+REST API and maps port 6334 to 6333.
+
+Start with a read-only check for one organization. Verify the collection and
+counts, then queue repairs only if needed.
+
+```sh
+python3 scripts/reconcile_qdrant.py --org-id "$ORG_ID"
+python3 scripts/reconcile_qdrant.py --org-id "$ORG_ID" --repair
+# After the outbox drains, verify again.
+python3 scripts/reconcile_qdrant.py --org-id "$ORG_ID"
+```
+
+`make reconcile-qdrant` and `make reconcile-qdrant-repair` cover all organizations.
+The JSON counts describe the scan before repair.
+
+| Field | Interpretation |
+| --- | --- |
+| `missing_in_qdrant` | Current, embedded, non-erased PostgreSQL decisions without a matching point in that organization. |
+| `extra_in_qdrant` | Points without an eligible PostgreSQL decision in the same organization. Investigate manually. The script never deletes points. |
+| `stale_in_qdrant` | Matching IDs whose project or whole-second `valid_from_unix` differs from PostgreSQL. Either field can affect conflict discovery. |
+| `queued_repairs` | Newly inserted upserts in repair mode. Existing work, locked decisions and decisions that became ineligible are skipped. |
+
+Exit code 0 means the scan matched or all requested repairs were queued.
+Exit code 1 indicates drift or skipped work. Exit code 2 indicates a failed
+check. A malformed or incomplete scroll stops before any repairs are queued.
+Each repair batch commits independently. Run the read-only check again after
+an interruption or concurrent changes. The scan does not compare vector
+contents, call a model, or trigger historical conflict scoring.
 
 ### Exit Criteria Verification
 

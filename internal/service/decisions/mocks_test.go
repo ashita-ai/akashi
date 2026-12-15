@@ -1341,15 +1341,15 @@ func (failingClaimExtractor) ExtractClaims(_ context.Context, _ string) ([]confl
 	return nil, fmt.Errorf("LLM unavailable")
 }
 
-func TestGenerateClaims_DimensionMismatchSkipsClaim(t *testing.T) {
+func TestGenerateClaims_DimensionMismatchFailsBatch(t *testing.T) {
 	t.Parallel()
 	ms := &mockStore{hasClaims: false}
 	svc := New(ms, &wrongDimsBatchEmbedder{dims: 3, batchDims: 5}, nil, testLogger(), nil)
 
 	err := svc.GenerateClaims(context.Background(), uuid.New(), uuid.Nil,
 		"The system performance has degraded significantly under load. The database connection pool needs reconfiguration for production.")
-	require.NoError(t, err)
-	assert.Equal(t, 0, ms.insertClaimsCalls, "claims with dimension mismatch should be skipped")
+	require.ErrorIs(t, err, ErrEmbeddingDimMismatch)
+	assert.Zero(t, ms.insertClaimsCalls)
 }
 
 // wrongDimsBatchEmbedder returns correct dims on Embed (probe) but wrong dims on EmbedBatch.
@@ -1387,7 +1387,7 @@ type backfillClaimsStore struct {
 	findMissingErr    error
 }
 
-func (m *backfillClaimsStore) FindDecisionIDsMissingClaims(_ context.Context, _ int) ([]storage.DecisionRef, error) {
+func (m *backfillClaimsStore) FindDecisionIDsMissingClaims(_ context.Context, _ int, _ string) ([]storage.DecisionRef, error) {
 	return m.findMissingClaims, m.findMissingErr
 }
 
@@ -1479,6 +1479,7 @@ func TestBackfillClaims_GenerateClaimsError(t *testing.T) {
 	count, err := svc.BackfillClaims(context.Background(), 10)
 	require.NoError(t, err)
 	assert.Equal(t, 0, count, "generate error should skip, not propagate")
+	assert.Equal(t, []uuid.UUID{ms.findMissingClaims[0].ID}, ms.markFailedCalls)
 }
 
 // ---------------------------------------------------------------------------
@@ -2665,7 +2666,8 @@ func TestTrace_WithAlternatives(t *testing.T) {
 
 // GenerateClaims exposes generateClaims for testing from within the package.
 func (s *Service) GenerateClaims(ctx context.Context, decisionID, orgID uuid.UUID, outcome string) error {
-	return s.generateClaims(ctx, decisionID, orgID, outcome)
+	_, err := s.generateClaims(ctx, decisionID, orgID, outcome)
+	return err
 }
 
 // ---------------------------------------------------------------------------

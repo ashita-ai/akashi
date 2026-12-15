@@ -63,19 +63,15 @@ Safety controls:
 
 Tool: `scripts/reconcile_qdrant.py`
 
-Behavior:
+Compare active, embedded, non-erased PostgreSQL decisions with Qdrant by
+organization and decision ID. Report missing and extra points, plus stale
+project or effective-time metadata. No vectors or decision text are fetched.
 
-1. Read expected current decision IDs from PostgreSQL (`valid_to IS NULL`, embedding present).
-2. Read actual point IDs from Qdrant via scroll API.
-3. Report:
-   - missing in Qdrant
-   - extra in Qdrant
-4. Optional repair mode queues missing entries into `search_outbox` for replay.
-
-Safety controls:
-
-- Repair mode only enqueues upserts; no automatic hard deletes of extra points.
-- Optional org scoping (`--org-id`) for controlled remediation.
+Use `--org-id` to restrict the scan. With `--repair`, the script rechecks
+eligibility and queues upserts for missing or stale points. It leaves
+existing outbox work and extra points untouched. Repeat the read-only
+scan when the queue drains. See the [reconciliation runbook](../runbook.md#postgresqdrant-reconciliation)
+for exit codes and interpretation.
 
 ### 3) Restore Verification
 

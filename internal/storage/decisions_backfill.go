@@ -247,42 +247,30 @@ func NewPgCandidateFinder(db *DB) *PgCandidateFinder {
 // decisions with no project set. This mirrors the Qdrant path and prevents cross-project
 // conflict contamination.
 func (f *PgCandidateFinder) FindSimilar(ctx context.Context, orgID uuid.UUID, embedding []float32, excludeID uuid.UUID, projects []string, limit int) ([]search.Result, error) {
+	return f.FindSimilarInWindow(ctx, orgID, embedding, excludeID, projects, limit, nil)
+}
+
+// FindSimilarInWindow limits the eligible set before ordering by cosine distance.
+// A nil or empty list selects only decisions without a project.
+func (f *PgCandidateFinder) FindSimilarInWindow(ctx context.Context, orgID uuid.UUID, embedding []float32, excludeID uuid.UUID, projects []string, limit int, window *search.CandidateWindow) ([]search.Result, error) {
 	if limit <= 0 {
 		limit = 50
 	}
-	emb := pgvector.NewVector(embedding)
-
-	var q string
-	var args []any
-	switch len(projects) {
-	case 0:
-		q = `SELECT id, 1 - (embedding <=> $3) AS score
-		     FROM decisions
-		     WHERE org_id = $1 AND id != $2 AND embedding IS NOT NULL AND outcome_embedding IS NOT NULL AND valid_to IS NULL
-		       AND NOT EXISTS(SELECT 1 FROM decision_erasures e WHERE e.org_id=$1 AND e.decision_id=decisions.id)
-		       AND project IS NULL
-		     ORDER BY embedding <=> $3
-		     LIMIT $4`
-		args = []any{orgID, excludeID, emb, limit}
-	case 1:
-		q = `SELECT id, 1 - (embedding <=> $3) AS score
-		     FROM decisions
-		     WHERE org_id = $1 AND id != $2 AND embedding IS NOT NULL AND outcome_embedding IS NOT NULL AND valid_to IS NULL
-		       AND NOT EXISTS(SELECT 1 FROM decision_erasures e WHERE e.org_id=$1 AND e.decision_id=decisions.id)
-		       AND project = $5
-		     ORDER BY embedding <=> $3
-		     LIMIT $4`
-		args = []any{orgID, excludeID, emb, limit, projects[0]}
-	default:
-		q = `SELECT id, 1 - (embedding <=> $3) AS score
-		     FROM decisions
-		     WHERE org_id = $1 AND id != $2 AND embedding IS NOT NULL AND outcome_embedding IS NOT NULL AND valid_to IS NULL
-		       AND NOT EXISTS(SELECT 1 FROM decision_erasures e WHERE e.org_id=$1 AND e.decision_id=decisions.id)
-		       AND project = ANY($5)
-		     ORDER BY embedding <=> $3
-		     LIMIT $4`
-		args = []any{orgID, excludeID, emb, limit, projects}
+	var scope any
+	if len(projects) > 0 {
+		scope = projects
 	}
+	q := `SELECT id, 1 - (embedding <=> $3) AS score
+		  FROM decisions
+		  WHERE org_id = $1 AND id != $2 AND embedding IS NOT NULL AND outcome_embedding IS NOT NULL AND valid_to IS NULL
+		    AND NOT EXISTS(SELECT 1 FROM decision_erasures e WHERE e.org_id=$1 AND e.decision_id=decisions.id)
+		    AND (project = ANY($5::text[]) OR ($5 IS NULL AND project IS NULL))`
+	args := []any{orgID, excludeID, pgvector.NewVector(embedding), limit, scope}
+	if window != nil {
+		q += " AND valid_from BETWEEN $6 AND $7"
+		args = append(args, window.From, window.To)
+	}
+	q += " ORDER BY embedding <=> $3 LIMIT $4"
 
 	rows, err := f.db.pool.Query(ctx, q, args...)
 	if err != nil {

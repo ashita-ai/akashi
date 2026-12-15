@@ -239,4 +239,77 @@ func TestPostgresConflictJourney(t *testing.T) {
 	}
 	require.NoError(t, scanner.Err())
 	require.Equal(t, []string{events[0].EventID.String(), events[1].EventID.String()}, live)
+
+	t.Run("time window before neighbor limit", func(t *testing.T) {
+		testCandidateWindow(t, db, idx)
+	})
+}
+
+// Exercise both stores on the same records. An older decision and a future
+// decision are exact vector matches. They take both slots without a window.
+func testCandidateWindow(t *testing.T, db *storage.DB, idx *search.QdrantIndex) {
+	t.Helper()
+	ctx := t.Context()
+	anchor := time.Unix(1_700_000_000, 500_000_000).UTC()
+	window := &search.CandidateWindow{From: anchor.Add(-72 * time.Hour), To: anchor.Add(72 * time.Hour)}
+	run, err := db.CreateRun(ctx, model.CreateRunRequest{OrgID: org, AgentID: "reviewer"})
+	require.NoError(t, err)
+	var points []search.Point
+	add := func(project string, when time.Time, x, y float32) uuid.UUID {
+		t.Helper()
+		vec := make([]float32, 1024)
+		vec[0], vec[1] = x, y
+		embedding := pgvector.NewVector(vec)
+		var agentContext map[string]any
+		if project != "" {
+			agentContext = map[string]any{"client": map[string]any{"project": project}}
+		}
+		d, err := db.CreateDecision(ctx, model.Decision{
+			OrgID: org, AgentID: run.AgentID, RunID: run.ID, DecisionType: "policy",
+			Outcome: "candidate in " + project, Confidence: 0.9, ValidFrom: when,
+			AgentContext: agentContext,
+			Embedding:    &embedding, OutcomeEmbedding: &embedding,
+		})
+		require.NoError(t, err)
+		points = append(points, search.Point{ID: d.ID, OrgID: org, AgentID: d.AgentID, DecisionType: d.DecisionType, ValidFrom: when, Project: project, Embedding: vec})
+		return d.ID
+	}
+	source := add("window", anchor, 1, 0)
+	old := add("window", window.From.Add(-time.Second), 1, 0)
+	future := add("window", window.To.Add(time.Second), 1, 0)
+	pastEdge := add("window", window.From, 4, 3)
+	futureEdge := add("window", window.To, 3, 4)
+	linked := add("linked", anchor, 1, 0)
+	add("unrelated", anchor, 1, 0)
+	untagged := add("", anchor, 1, 0)
+	require.NoError(t, idx.Upsert(ctx, points))
+
+	for name, finder := range map[string]search.WindowedCandidateFinder{"postgres": storage.NewPgCandidateFinder(db), "qdrant": idx} {
+		t.Run(name, func(t *testing.T) {
+			query := points[0].Embedding
+			project := []string{"window"}
+			results, err := finder.FindSimilar(ctx, org, query, source, project, 2)
+			require.NoError(t, err)
+			require.Len(t, results, 2)
+			require.ElementsMatch(t, []uuid.UUID{old, future}, []uuid.UUID{results[0].DecisionID, results[1].DecisionID})
+			results, err = finder.FindSimilarInWindow(ctx, org, query, source, project, 2, window)
+			require.NoError(t, err)
+			require.Len(t, results, 2)
+			require.Equal(t, pastEdge, results[0].DecisionID)
+			require.Equal(t, futureEdge, results[1].DecisionID)
+			results, err = finder.FindSimilarInWindow(ctx, org, query, source, []string{"window", "linked"}, 1, window)
+			require.NoError(t, err)
+			require.Len(t, results, 1)
+			require.Equal(t, linked, results[0].DecisionID)
+			for _, projects := range [][]string{nil, {}} {
+				results, err = finder.FindSimilarInWindow(ctx, org, query, source, projects, 2, window)
+				require.NoError(t, err)
+				require.Len(t, results, 1)
+				require.Equal(t, untagged, results[0].DecisionID)
+			}
+			results, err = finder.FindSimilarInWindow(ctx, uuid.New(), query, source, project, 2, window)
+			require.NoError(t, err)
+			require.Empty(t, results)
+		})
+	}
 }
