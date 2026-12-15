@@ -65,10 +65,9 @@ func (db *DB) ListConflicts(ctx context.Context, orgID uuid.UUID, filters Confli
 // conflictSelectBase is the common SELECT+JOIN clause for all conflict queries.
 // Repair legacy agent ordering only when both decision owners confirm
 // the reversal. Never substitute agents from outside the recorded pair.
-const conflictSelectBase = conflictSelectHead + "sc.resolution_decision_id" + conflictSelectTail
-const conflictGroupSelect = conflictSelectHead + "replacement.id" + conflictSelectTail
+const conflictSelectBase = conflictGroupSelect + postgresReplacementJoin
 
-const conflictSelectHead = `SELECT sc.id, sc.conflict_kind, sc.decision_a_id, sc.decision_b_id, sc.org_id,
+const conflictGroupSelect = `SELECT sc.id, sc.conflict_kind, sc.decision_a_id, sc.decision_b_id, sc.org_id,
 		 CASE WHEN da.agent_id = sc.agent_b AND db.agent_id = sc.agent_a THEN sc.agent_b ELSE sc.agent_a END,
 		 CASE WHEN da.agent_id = sc.agent_b AND db.agent_id = sc.agent_a THEN sc.agent_a ELSE sc.agent_b END,
 		 sc.decision_type_a, sc.decision_type_b, sc.outcome_a, sc.outcome_b,
@@ -76,9 +75,8 @@ const conflictSelectHead = `SELECT sc.id, sc.conflict_kind, sc.decision_a_id, sc
 		 sc.explanation, sc.detected_at,
 		 sc.category, sc.severity, sc.status,
 		 sc.resolved_by, sc.resolved_at, sc.resolution_note,
-		 sc.relationship, sc.confidence_weight, sc.temporal_decay, `
-
-const conflictSelectTail = `,
+		 sc.relationship, sc.confidence_weight, sc.temporal_decay,
+		 replacement.id, COALESCE(replacement.agent_id, ''),
 		 sc.winning_decision_id, sc.group_id,
 		 sc.claim_text_a, sc.claim_text_b, sc.disputed_question,
 		 sc.reopens_resolution_id,
@@ -103,7 +101,7 @@ func scanConflictRows(rows pgx.Rows) ([]model.DecisionConflict, error) {
 			&c.Explanation, &c.DetectedAt,
 			&c.Category, &c.Severity, &c.Status,
 			&c.ResolvedBy, &c.ResolvedAt, &c.ResolutionNote,
-			&c.Relationship, &c.ConfidenceWeight, &c.TemporalDecay, &c.ResolutionDecisionID,
+			&c.Relationship, &c.ConfidenceWeight, &c.TemporalDecay, &c.ResolutionDecisionID, &c.ResolutionAgent,
 			&c.WinningDecisionID, &c.GroupID,
 			&c.ClaimTextA, &c.ClaimTextB, &c.DisputedQuestion,
 			&c.ReopensResolutionID,
@@ -117,6 +115,7 @@ func scanConflictRows(rows pgx.Rows) ([]model.DecisionConflict, error) {
 		c.ReasoningA, c.ReasoningB = reasonA, reasonB
 		c.DecidedAtA, c.DecidedAtB = validA, validB
 		c.DecisionType = c.DecisionTypeA
+		NormalizeRevisionNote(&c)
 		conflicts = append(conflicts, c)
 	}
 	return conflicts, rows.Err()
@@ -589,7 +588,7 @@ func upsertScoredConflictTx(ctx context.Context, tx pgx.Tx, c model.DecisionConf
 // Returns the number of conflicts auto-resolved.
 func AutoResolveSupersededConflictsTx(ctx context.Context, tx pgx.Tx, orgID, supersededID, revisedID uuid.UUID) (int, error) {
 	resolvedBy := "system:revision"
-	note := fmt.Sprintf("Auto-resolved: decision %s superseded by revision %s", supersededID, revisedID)
+	note := RevisionNote(supersededID)
 	var resDecisionID *uuid.UUID
 	if revisedID != uuid.Nil {
 		resDecisionID = &revisedID

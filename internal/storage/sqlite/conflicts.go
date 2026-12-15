@@ -16,10 +16,9 @@ import (
 
 // Repair legacy agent ordering only when both decision owners confirm
 // the reversal. Never substitute agents from outside the recorded pair.
-const conflictSelectBase = conflictSelectHead + "sc.resolution_decision_id" + conflictSelectTail
-const conflictGroupSelect = conflictSelectHead + "replacement.id" + conflictSelectTail
+const conflictSelectBase = conflictGroupSelect + storage.CurrentReplacementJoin
 
-const conflictSelectHead = `SELECT sc.id, sc.conflict_kind, sc.decision_a_id, sc.decision_b_id, sc.org_id,
+const conflictGroupSelect = `SELECT sc.id, sc.conflict_kind, sc.decision_a_id, sc.decision_b_id, sc.org_id,
 		        CASE WHEN da.agent_id = sc.agent_b AND db.agent_id = sc.agent_a THEN sc.agent_b ELSE sc.agent_a END,
 		        CASE WHEN da.agent_id = sc.agent_b AND db.agent_id = sc.agent_a THEN sc.agent_a ELSE sc.agent_b END,
 		        sc.decision_type_a, sc.decision_type_b,
@@ -29,9 +28,7 @@ const conflictSelectHead = `SELECT sc.id, sc.conflict_kind, sc.decision_a_id, sc
 		        sc.category, sc.severity, sc.status,
 		        sc.resolved_by, sc.resolved_at, sc.resolution_note,
 		        sc.relationship, sc.confidence_weight, sc.temporal_decay,
-		        `
-
-const conflictSelectTail = `, sc.winning_decision_id, sc.group_id,
+		        replacement.id, COALESCE(replacement.agent_id, ''), sc.winning_decision_id, sc.group_id,
 		        sc.project_a, sc.project_b,
 		        da.run_id, db.run_id, da.confidence, db.confidence,
 		        da.reasoning, db.reasoning, da.valid_from, db.valid_from
@@ -634,7 +631,7 @@ func scanConflictRows(rows *sql.Rows) ([]model.DecisionConflict, error) {
 			&category, &severity, &c.Status,
 			&resolvedBy, &resolvedAt, &resNote,
 			&relationship, &c.ConfidenceWeight, &c.TemporalDecay,
-			&resDecisionID, &winningDecID, &groupID,
+			&resDecisionID, &c.ResolutionAgent, &winningDecID, &groupID,
 			&projectA, &projectB,
 			&runAStr, &runBStr, &confA, &confB,
 			&reasonA, &reasonB, &decidedAtAStr, &decidedAtBStr,
@@ -706,6 +703,7 @@ func scanConflictRows(rows *sql.Rows) ([]model.DecisionConflict, error) {
 		// Set DecisionType from the A-side as the canonical type.
 		c.DecisionType = c.DecisionTypeA
 
+		storage.NormalizeRevisionNote(&c)
 		conflicts = append(conflicts, c)
 	}
 	if err := rows.Err(); err != nil {

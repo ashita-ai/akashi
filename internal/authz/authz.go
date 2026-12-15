@@ -244,6 +244,12 @@ func FilterConflicts(ctx context.Context, db storage.Store, claims *auth.Claims,
 	allowed := make([]model.DecisionConflict, 0, len(conflicts))
 	for _, c := range conflicts {
 		if granted[c.AgentA] && granted[c.AgentB] {
+			// A third author can replace both decisions. Keep the pair
+			// visible without pointing to a replacement the caller cannot read.
+			if c.ResolutionDecisionID != nil && !granted[c.ResolutionAgent] {
+				c.ResolutionDecisionID = nil
+				c.ResolutionAgent = ""
+			}
 			allowed = append(allowed, c)
 		}
 	}

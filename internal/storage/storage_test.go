@@ -343,7 +343,7 @@ func TestReviseDecision_AutoResolvesConflicts(t *testing.T) {
 			assert.Equal(t, "system:revision", *c.ResolvedBy, "resolved_by should indicate system revision")
 			require.NotNil(t, c.ResolutionNote, "resolution_note should be set")
 			assert.Contains(t, *c.ResolutionNote, dA.ID.String(), "resolution_note should reference superseded decision")
-			assert.Contains(t, *c.ResolutionNote, revised.ID.String(), "resolution_note should reference new decision")
+			assert.NotContains(t, *c.ResolutionNote, revised.ID.String(), "the replacement has its own visibility-checked field")
 			assert.NotNil(t, c.ResolutionDecisionID, "resolution_decision_id should be set to revised decision")
 			assert.Equal(t, revised.ID, *c.ResolutionDecisionID)
 			foundResolved = true

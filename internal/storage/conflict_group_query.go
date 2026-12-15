@@ -178,21 +178,14 @@ func (q ConflictGroupQuery) Members(ids any) (string, []any) {
 	if q.Filters.Status != nil && *q.Filters.Status == "false_positive" {
 		priority = "sc.status = 'false_positive'"
 	}
-	// Reconciliation can be authored by a third agent. Check that decision
-	// separately so a hidden or retired replacement cannot remove the pair
-	// from history, or be mistaken for a usable precedent.
-	visible := " AND replacement.outcome <> " + a.bind(ErasedSentinel)
-	if !q.SQLite {
-		visible += ` AND NOT EXISTS (SELECT 1 FROM decision_erasures e
-			WHERE e.org_id = replacement.org_id AND e.decision_id = replacement.id)`
+	replacement := postgresReplacementJoin
+	if q.SQLite {
+		replacement = CurrentReplacementJoin
 	}
 	if q.Filters.Granted != nil {
-		visible += " AND replacement.agent_id" + a.oneOf(grantedAgentIDs(q.Filters.Granted))
+		replacement += " AND replacement.agent_id" + a.oneOf(grantedAgentIDs(q.Filters.Granted))
 	}
-	s := `
-		LEFT JOIN decisions replacement ON replacement.org_id = sc.org_id
-			AND replacement.id = sc.resolution_decision_id AND replacement.valid_to IS NULL
-			AND sc.status = 'resolved'` + visible + `
+	s := replacement + `
 		JOIN (
 			SELECT sc.org_id, sc.id, row_number() OVER (
 				PARTITION BY sc.group_id

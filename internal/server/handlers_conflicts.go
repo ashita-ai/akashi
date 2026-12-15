@@ -624,7 +624,7 @@ func (h *Handlers) HandleGetConflict(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	detail := model.ConflictDetail{DecisionConflict: *conflict}
+	detail := model.ConflictDetail{DecisionConflict: filtered[0]}
 
 	// Compute recommendation for open conflicts only.
 	if conflict.Status == "open" {

@@ -2,11 +2,13 @@ package sqlite_test
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
+	"github.com/ashita-ai/akashi/internal/compact"
 	"github.com/ashita-ai/akashi/internal/model"
 	"github.com/ashita-ai/akashi/internal/storage"
 	"github.com/ashita-ai/akashi/internal/storage/sqlite"
@@ -151,7 +153,9 @@ func TestGroupResolutionVisibility(t *testing.T) {
 	id := insertLegacyPair(t, db, group, nil, nil)
 	replacement := createTestDecision(t, db, uuid.Nil, "reviewer", "Use a third option")
 	_, err := db.RawDB().ExecContext(ctx,
-		`UPDATE scored_conflicts SET status='resolved', resolution_decision_id=? WHERE org_id=? AND id=?`,
+		`UPDATE scored_conflicts SET status='resolved', resolution_decision_id=?1,
+            resolved_by='system:revision', resolution_note='Auto-resolved: decision ' || decision_b_id || ' superseded by revision ' || ?1
+            WHERE org_id=?2 AND id=?3`,
 		replacement.ID.String(), uuid.Nil.String(), id.String())
 	require.NoError(t, err)
 	check := func(grants map[string]bool, want *uuid.UUID) {
@@ -162,6 +166,16 @@ func TestGroupResolutionVisibility(t *testing.T) {
 		require.NotNil(t, page[0].Representative)
 		require.Nil(t, page[0].Representative.WinningDecisionID)
 		require.Equal(t, want, page[0].Representative.ResolutionDecisionID)
+		for _, view := range []any{page[0], compact.ConflictGroup(page[0])} {
+			data, err := json.Marshal(view)
+			require.NoError(t, err)
+			if want == nil {
+				require.NotContains(t, string(data), replacement.ID.String())
+			} else {
+				require.Contains(t, string(data), replacement.ID.String())
+			}
+			require.Contains(t, string(data), "superseded")
+		}
 	}
 	check(nil, &replacement.ID)
 	grants := map[string]bool{"agent-a": true, "agent-b": true}
