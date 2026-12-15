@@ -53,9 +53,22 @@ func TestLiteResolvedPrecedent(t *testing.T) {
 		raw := call(ctx, "akashi_conflicts", map[string]any{"project": "inventory", "status": status})
 		var page struct {
 			Conflicts []pair `json:"conflicts"`
+			Project   string `json:"project_scope"`
+			Open      int    `json:"open_pairs_in_groups"`
+			Status    string `json:"status_filter"`
+			More      *bool  `json:"has_more"`
 		}
 		require.NoError(t, json.Unmarshal([]byte(raw), &page))
 		require.Len(t, page.Conflicts, 1)
+		assert.Equal(t, "explicit", page.Project)
+		assert.Equal(t, status, page.Status)
+		require.NotNil(t, page.More)
+		assert.False(t, *page.More)
+		if status == "open" {
+			assert.Equal(t, 1, page.Open)
+		} else {
+			assert.Zero(t, page.Open)
+		}
 		return page.Conflicts[0]
 	}
 
@@ -92,6 +105,15 @@ func TestLiteResolvedPrecedent(t *testing.T) {
 	assert.True(t, pending.ActionNeeded)
 	assert.Nil(t, pending.Hint, "a reviewer has yet to choose between these rules")
 
+	detected := call(ctx, "akashi_conflicts", map[string]any{"repo_url": "https://example.invalid/org/inventory.git"})
+	var inferred struct {
+		Scope string `json:"project_scope"`
+		Open  int    `json:"open_pairs_in_groups"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(detected), &inferred))
+	assert.Equal(t, "inferred", inferred.Scope)
+	assert.Equal(t, 1, inferred.Open)
+	assert.NotContains(t, detected, "example.invalid")
 	open := list("open")
 	const note = "Refresh inventory every quarter hour."
 	call(ctx, "akashi_resolve", map[string]any{

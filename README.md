@@ -153,7 +153,7 @@ claude mcp add --transport http --scope user akashi http://localhost:8080/mcp \
 | `akashi_assess` | Record whether a past decision was correct |
 | `akashi_pending_assessments` | List decisions still awaiting an assessment |
 | `akashi_query` | Search decisions by filters or semantics |
-| `akashi_conflicts` | List open conflicts between agents |
+| `akashi_conflicts` | List conflict groups, open pair counts and the scope of the result |
 | `akashi_resolve` | Resolve a conflict, or mark it a false positive |
 | `akashi_reconcile` | Resolve a conflict with a synthesis decision that retires both sides |
 | `akashi_stats` | Decision trail health metrics |
