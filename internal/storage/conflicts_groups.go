@@ -170,7 +170,7 @@ func (db *DB) ListConflictGroups(ctx context.Context, orgID uuid.UUID, f Conflic
 	}
 	if len(ids) > 0 {
 		join, args := scope.Members(ids)
-		rows, err := tx.Query(ctx, conflictSelectBase+join, args...)
+		rows, err := tx.Query(ctx, conflictGroupSelect+join, args...)
 		if err != nil {
 			return nil, fmt.Errorf("storage: list conflict group members: %w", err)
 		}

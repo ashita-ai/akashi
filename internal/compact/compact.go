@@ -252,6 +252,7 @@ func ConflictGroup(g model.ConflictGroup) map[string]any {
 		// This is the result of the representative pair, not a group-wide vote.
 		if r.Status == "resolved" {
 			setIfPresent(m, "winning_decision_id", r.WinningDecisionID)
+			setIfPresent(m, "resolution_decision_id", r.ResolutionDecisionID)
 			if r.ResolutionNote != nil && *r.ResolutionNote != "" {
 				m["resolution_note"] = Truncate(*r.ResolutionNote, MaxCompactReasoning)
 			}
@@ -430,6 +431,9 @@ func Resolution(r model.ConflictResolution) map[string]any {
 		"losing_agent":        r.LosingAgent,
 		"losing_outcome":      Truncate(r.LosingOutcome, MaxCompactReasoning),
 		"resolved_at":         r.ResolvedAt,
+	}
+	if r.ID != uuid.Nil {
+		m["conflict_id"] = r.ID.String()
 	}
 	if r.WinnerWarning != "" {
 		m["winner_warning"] = r.WinnerWarning

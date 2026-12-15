@@ -150,6 +150,12 @@ proposal sets `action_needed`, flags the override and leaves the hint out. Check
 `winning_decision_id` and `resolution_note`. Verify that the pair covers
 your decision before citing it.
 
+A reviewer can also replace both proposals with a third decision. Follow
+`resolution_decision_id` on the resolved pair to read that replacement
+when it is still current and accessible. This link does not select a
+winning side. For a prior ruling returned by `akashi_check`, `conflict_id`
+identifies the exact pair even if the same decision won multiple times.
+
 Closing a conflict without choosing a winner gives neither side approval.
 A check for either proposal asks for verification. Dismissing a false alarm
 leaves both decisions eligible. For a setting with two different declared

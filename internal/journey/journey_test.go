@@ -306,3 +306,41 @@ func TestLiteMCPConfidenceRoundTrip(t *testing.T) {
 		})
 	}
 }
+
+func TestLiteReconciliationLink(t *testing.T) {
+	ctx := t.Context()
+	db, svc, call := openLiteJourney(t, filepath.Join(t.TempDir(), "reconcile.db"))
+	defer db.Close(ctx)
+	require.NoError(t, db.EnsureDefaultOrg(ctx))
+	for _, value := range []string{"30", "60"} {
+		call(ctx, "akashi_trace", map[string]any{
+			"agent_id": "task-" + value, "decision_type": "policy", "outcome": "Use " + value + " minutes for the draft lock.",
+			"repo_url": "https://example.com/books/press.git", "confidence": 0.9,
+			"bindings": `[{"parameter":"draft_lock_minutes","value":"` + value + `"}]`,
+		})
+		require.NoError(t, svc.DrainAsync(ctx))
+	}
+	brief := func(status string) map[string]any {
+		t.Helper()
+		raw := call(ctx, "akashi_conflicts", map[string]any{"project": "press", "status": status})
+		var page struct {
+			Conflicts []map[string]any `json:"conflicts"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(raw), &page))
+		require.Len(t, page.Conflicts, 1)
+		return page.Conflicts[0]
+	}
+	pair := brief("open")
+	require.NotContains(t, pair, "resolution_decision_id")
+	raw := call(ctx, "akashi_reconcile", map[string]any{
+		"conflict_id": pair["conflict_id"], "outcome": "Use a 45 minute draft lock.",
+	})
+	require.NoError(t, svc.DrainAsync(ctx))
+	var receipt map[string]any
+	require.NoError(t, json.Unmarshal([]byte(raw), &receipt))
+	require.NotEmpty(t, receipt["decision_id"])
+	closed := brief("resolved")
+	require.Equal(t, pair["conflict_id"], closed["conflict_id"])
+	require.NotContains(t, closed, "winning_decision_id")
+	require.Equal(t, receipt["decision_id"], closed["resolution_decision_id"])
+}
