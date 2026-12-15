@@ -16,6 +16,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/ashita-ai/akashi/internal/model"
 )
 
 // makeTestGitRepo creates a temporary git repository with a fake origin remote.
@@ -1444,4 +1446,23 @@ func TestAutoTraceCommit_BoundedConcurrencyAndWaitHooks(t *testing.T) {
 	close(gate)
 	require.NoError(t, h.WaitHooks(context.Background()))
 	assert.Equal(t, int32(0), running.Load())
+}
+
+func TestHookReviewLine(t *testing.T) {
+	d := model.Decision{Confidence: 0.99}
+	assert.Equal(t, "99% confidence", hookReviewLabel(d, false))
+	assert.Contains(t, hookReviewLabel(d, true), "review unavailable")
+	d.ConflictFate.Won = 1
+	d.AssessmentSummary = &model.AssessmentSummary{Incorrect: 1, Total: 1}
+	assert.Contains(t, hookReviewLabel(d, false), "incorrect")
+	d.AssessmentSummary = &model.AssessmentSummary{PartiallyCorrect: 1, Total: 1}
+	assert.Contains(t, hookReviewLabel(d, false), "partial")
+	d.AssessmentSummary = &model.AssessmentSummary{Correct: 1, Total: 1}
+	d.ConflictCount = 1
+	assert.Contains(t, hookReviewLabel(d, false), "open conflict")
+	d.ConflictCount = 0
+	d.ConflictFate.ResolvedNoWinner = 1
+	assert.Contains(t, hookReviewLabel(d, false), "without a winner")
+	d.ConflictFate.Lost = 1
+	assert.Contains(t, hookReviewLabel(d, false), "overridden")
 }
