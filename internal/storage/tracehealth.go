@@ -24,7 +24,7 @@ const revisedWithin48h = `rev.revised_at >= d.valid_from AND rev.revised_at < d.
 
 // GetOutcomeSignalsSummary returns org-level aggregate outcome signal counts
 // for use in GET /v1/trace-health.
-// When from/to are non-nil, only decisions with valid_from in [from, to) are included.
+// The window uses valid_from for decisions and resolved_at for pairs.
 func (db *DB) GetOutcomeSignalsSummary(ctx context.Context, orgID uuid.UUID, from, to *time.Time) (OutcomeSignalsSummary, error) {
 	var s OutcomeSignalsSummary
 
@@ -67,25 +67,9 @@ func (db *DB) GetOutcomeSignalsSummary(ctx context.Context, orgID uuid.UUID, fro
 		return s, fmt.Errorf("storage: outcome signals summary: %w", err)
 	}
 
-	// Conflict fate: org-level counts from resolved/false_positive conflicts.
-	// ConflictsWon = conflicts where a winner was declared (= ConflictsLost, symmetric).
-	// ConflictsNoWinner = conflicts resolved without declaring a winner.
-	err = db.pool.QueryRow(ctx, `
-		SELECT
-		    COUNT(*) FILTER (WHERE winning_decision_id IS NOT NULL)::int,
-		    COUNT(*) FILTER (WHERE winning_decision_id IS NULL AND status = 'resolved')::int
-		FROM scored_conflicts
-		WHERE org_id = $1 AND status IN ('resolved', 'false_positive')`, orgID).Scan(
-		&s.ConflictsWon, &s.ConflictsNoWinner,
-	)
-	if err != nil {
-		return s, fmt.Errorf("storage: outcome signals conflict counts: %w", err)
-	}
-	s.ConflictsLost = s.ConflictsWon // every decided win has a corresponding loss
-
-	q, reviewArgs := ReviewedCitationQuery(orgID, from, to, false)
-	if err := s.ReviewedCitations.Scan(db.pool.QueryRow(ctx, q, reviewArgs...)); err != nil {
-		return s, fmt.Errorf("storage: citations after review: %w", err)
+	q, reviewArgs := ReviewOutcomeQuery(orgID, from, to, false)
+	if err := s.ScanReviewOutcomes(db.pool.QueryRow(ctx, q, reviewArgs...)); err != nil {
+		return s, fmt.Errorf("storage: review outcomes: %w", err)
 	}
 
 	return s, nil
@@ -221,9 +205,7 @@ func (db *DB) GetHighConfOutcomeSignals(ctx context.Context, orgID uuid.UUID, fr
 		        SELECT 1 FROM scored_conflicts sc
 		        WHERE sc.org_id = d.org_id
 		          AND (sc.decision_a_id = d.id OR sc.decision_b_id = d.id)
-		          AND sc.status IN ('resolved', 'false_positive')
-		          AND sc.winning_decision_id IS NOT NULL
-		          AND sc.winning_decision_id != d.id
+		          AND `+ResolvedWinnerSQL+` <> d.id
 		    ))::int,
 		    COUNT(feedback.score)::int,
 		    COALESCE(AVG(feedback.score), 0)

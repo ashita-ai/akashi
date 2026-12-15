@@ -3,6 +3,7 @@ package storage_test
 import (
 	"log/slog"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -32,7 +33,7 @@ func TestPairWinnerSQLite(t *testing.T) {
 	checkPairWinner(t, db, org, id, a, b, c, func(t *testing.T, tc pairWinnerCase) {
 		t.Helper()
 		_, err := db.RawDB().ExecContext(ctx, `UPDATE scored_conflicts
-			SET status=?, winning_decision_id=?, resolved_at=datetime('now')
+			SET status=?, winning_decision_id=?, resolved_at='2026-01-01 00:00:00'
 			WHERE org_id=? AND id=?`, tc.status, tc.recorded.String(), org.String(), id.String())
 		require.NoError(t, err)
 	})
@@ -76,6 +77,22 @@ func checkPairWinner(t *testing.T, db storage.Store, org, id, a, b, c uuid.UUID,
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			set(t, tc)
+			before := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+			after := before.Add(time.Hour)
+			summary, err := db.GetOutcomeSignalsSummary(ctx, org, &before, &after)
+			require.NoError(t, err)
+			won := tc.fate.Won + tc.fate.Lost
+			assert.Equal(t, won, summary.ConflictsWon)
+			assert.Equal(t, won, summary.ConflictsLost)
+			assert.Equal(t, tc.fate.ResolvedNoWinner, summary.ConflictsNoWinner)
+			high, err := db.GetHighConfOutcomeSignals(ctx, org, nil, nil)
+			require.NoError(t, err)
+			assert.Equal(t, won, high.ConflictsLost)
+			for _, window := range [][2]*time.Time{{&after, nil}, {nil, &before}} {
+				outside, err := db.GetOutcomeSignalsSummary(ctx, org, window[0], window[1])
+				require.NoError(t, err)
+				assert.Zero(t, outside.ConflictsWon+outside.ConflictsLost+outside.ConflictsNoWinner)
+			}
 			pair, err := db.GetConflict(ctx, id, org)
 			require.NoError(t, err)
 			require.NotNil(t, pair)
