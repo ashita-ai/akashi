@@ -124,8 +124,8 @@ func (m *mcpMockStore) ResolveProjectAlias(_ context.Context, _ uuid.UUID, alias
 	return m.resolveProjectAliases[alias], nil
 }
 
-func (m *mcpMockStore) ProjectExists(_ context.Context, _ uuid.UUID, project string) (bool, error) {
-	return m.projectExists[project], nil
+func (m *mcpMockStore) ProjectKnownOrFirst(_ context.Context, _ uuid.UUID, project string) (bool, error) {
+	return !m.hasAnyProjects || m.projectExists[project], nil
 }
 
 func (m *mcpMockStore) HasAnyProjects(_ context.Context, _ uuid.UUID) (bool, error) {

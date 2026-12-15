@@ -23,9 +23,9 @@ func (l *LiteDB) IsAliasTarget(_ context.Context, _ uuid.UUID, _ string) (bool, 
 	return false, nil
 }
 
-// ProjectExists always returns true in lite mode — project validation is
+// ProjectKnownOrFirst always returns true in lite mode — project validation is
 // a server-mode feature. Lite mode accepts any project name.
-func (l *LiteDB) ProjectExists(_ context.Context, _ uuid.UUID, _ string) (bool, error) {
+func (l *LiteDB) ProjectKnownOrFirst(_ context.Context, _ uuid.UUID, _ string) (bool, error) {
 	return true, nil
 }
 

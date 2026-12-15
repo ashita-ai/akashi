@@ -1027,24 +1027,13 @@ func (s *Server) resolveOrValidateClientProject(ctx context.Context, orgID uuid.
 		return nil
 	}
 
-	known, existsErr := s.db.ProjectExists(ctx, orgID, clientProject)
+	allowed, existsErr := s.db.ProjectKnownOrFirst(ctx, orgID, clientProject)
 	if existsErr != nil {
 		s.logger.Error("project existence check failed",
 			"project", clientProject, "error", existsErr)
 		return errorResult(fmt.Sprintf("project validation failed: %v", existsErr))
 	}
-	if known {
-		return nil
-	}
-
-	hasProjects, hpErr := s.db.HasAnyProjects(ctx, orgID)
-	if hpErr != nil {
-		s.logger.Error("has-any-projects check failed", "error", hpErr)
-		return errorResult(fmt.Sprintf("project validation failed: %v", hpErr))
-	}
-	if !hasProjects {
-		s.logger.Info("accepting unverified project for new org",
-			"project", clientProject, "org_id", orgID)
+	if allowed {
 		return nil
 	}
 
