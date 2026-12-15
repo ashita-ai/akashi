@@ -103,14 +103,22 @@ significance = topic_similarity × outcome_divergence × confidence_weight × te
 | Confidence weight | `sqrt(confidence_A × confidence_B)` | Penalizes low-confidence decisions |
 | Temporal decay | `exp(-lambda × days_between)` | Older conflicts matter less |
 
-The default significance threshold is **0.30** — pairs below this are not persisted.
+The default cutoff is **0.30**. When a judge is available, high topic similarity
+or directly opposing instructions of the same type can send a pair to the
+judge even below this cutoff. Other filters still apply.
 
 ## Claim-level scoring
 
-When two decisions have high topic similarity (≥ 0.70), Akashi also performs claim-level
-analysis. Each outcome is split into individual claims, and claim pairs are scored
-independently. If claim-level scoring produces a higher significance than full-outcome
-scoring, the claim-level result wins.
+A claim is an individual statement within a decision. Akashi compares
+claims when topic similarity reaches `AKASHI_CONFLICT_DECISION_TOPIC_SIM_FLOOR`.
+The default varies by embedding profile. For example, it is 0.62 for
+`text-embedding-3-small`.
+
+After filtering candidates, Akashi loads the source and eligible candidates'
+claims in one database query. A higher claim score wins over the full
+outcome. Ties keep the full outcome or the earlier claim in extraction
+order. A successful lookup with no claims uses the full outcome. A failed
+lookup leaves discovery pending for retry.
 
 ### Claim extraction
 
@@ -130,8 +138,8 @@ Claims are extracted using one of two strategies:
   | `recommendation` | No (informational only) |
   | `status` | No (informational only) |
 
-  LLM extraction produces higher-quality claims but adds latency and cost. Use it when
-  precision matters more than throughput.
+  LLM extraction adds latency and cost. Evaluate the resulting claims against
+  reviewed cases before relying on a precision improvement.
 
 ### Winning claim pairs
 

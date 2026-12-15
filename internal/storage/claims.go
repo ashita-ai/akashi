@@ -82,6 +82,42 @@ func (db *DB) FindClaimsByDecision(ctx context.Context, decisionID, orgID uuid.U
 	return claims, rows.Err()
 }
 
+// FindScoringClaims loads one decision and its eligible comparison set
+// in one snapshot. Skip candidate vectors if the source has no claims.
+// Claim order breaks ties when two fragments have equal scores.
+func (db *DB) FindScoringClaims(ctx context.Context, orgID, source uuid.UUID, candidates []uuid.UUID) (map[uuid.UUID][]Claim, error) {
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+	ids := make([]uuid.UUID, 1, len(candidates)+1)
+	ids[0] = source
+	ids = append(ids, candidates...)
+	rows, err := db.pool.Query(ctx, `
+		SELECT c.id, c.decision_id, c.claim_idx, c.claim_text, c.category, c.embedding
+		FROM decision_claims c
+		JOIN decisions d ON d.org_id = c.org_id AND d.id = c.decision_id
+		WHERE c.org_id = $1 AND c.decision_id = ANY($2) AND d.valid_to IS NULL
+		  AND EXISTS (SELECT 1 FROM decision_claims WHERE org_id = $1 AND decision_id = $3)
+		  AND NOT EXISTS (SELECT 1 FROM decision_erasures e WHERE e.org_id = d.org_id AND e.decision_id = d.id)
+		ORDER BY c.decision_id, c.claim_idx`, orgID, ids, source)
+	if err != nil {
+		return nil, fmt.Errorf("storage: find scoring claims: %w", err)
+	}
+	defer rows.Close()
+	out := make(map[uuid.UUID][]Claim, len(ids))
+	for rows.Next() {
+		c := Claim{OrgID: orgID}
+		if err := rows.Scan(&c.ID, &c.DecisionID, &c.ClaimIdx, &c.ClaimText, &c.Category, &c.Embedding); err != nil {
+			return nil, fmt.Errorf("storage: scan scoring claim: %w", err)
+		}
+		out[c.DecisionID] = append(out[c.DecisionID], c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("storage: read scoring claims: %w", err)
+	}
+	return out, nil
+}
+
 // FindDecisionIDsMissingClaims returns IDs of decisions that have embeddings
 // but no claims, no successful empty extraction for this version, and no
 // failures pending in the retry loop.

@@ -519,7 +519,8 @@ func TestScoreBindingsWithStore_GroupsAndSkipsInLLMScoring(t *testing.T) {
 		},
 	}
 
-	ranked, _ := scorer.scoreAndRankCandidates(ctx, d, orgID, candidates, nil, collided, nil)
+	ranked, _, rankErr := scorer.scoreAndRankCandidates(ctx, d, orgID, candidates, nil, collided, nil)
+	require.NoError(t, rankErr)
 	require.Len(t, ranked, 1, "binding-collided candidate must be skipped from Qdrant/LLM scoring")
 	assert.Equal(t, decOther, ranked[0].cand.ID)
 }

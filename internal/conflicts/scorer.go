@@ -561,9 +561,14 @@ func (s *Scorer) scoreForDecision(ctx context.Context, decisionID, orgID uuid.UU
 	hasScorer := s.pairwiseScorer != nil || !isNoop
 
 	var suppressionSamples []storage.SuppressedPairSample
-	scored, suppressionSamples := s.scoreAndRankCandidates(
+	scored, suppressionSamples, err := s.scoreAndRankCandidates(
 		ctx, d, orgID, candidates, revisionChain, bindingCollided, suppressionSamples,
 	)
+
+	if err != nil {
+		s.logger.Warn("conflict scorer: claim lookup failed", "decision_id", decisionID, "error", err)
+		return false // Leave discovery pending for backfill.
+	}
 
 	fpRateLookup := s.newFPRateLookup(ctx, orgID)
 	ticketRefsA := extractTicketRefs(d)
@@ -875,7 +880,8 @@ func (s *Scorer) scoreAndRankCandidates(
 	revisionChain map[uuid.UUID]bool,
 	bindingCollided map[uuid.UUID]struct{},
 	suppressionSamples []storage.SuppressedPairSample,
-) ([]candidateScore, []storage.SuppressedPairSample) {
+) ([]candidateScore, []storage.SuppressedPairSample, error) {
+	var claimIDs []uuid.UUID
 	scored := make([]candidateScore, 0, len(candidates))
 	for _, cand := range candidates {
 		if cand.Embedding == nil || cand.OutcomeEmbedding == nil {
@@ -918,59 +924,53 @@ func (s *Scorer) scoreAndRankCandidates(
 
 		outcomeSim := cosineSimilarity(d.OutcomeEmbedding.Slice(), cand.OutcomeEmbedding.Slice())
 		outcomeDiv := math.Max(0, 1.0-outcomeSim)
-		outcomeSig := topicSim * outcomeDiv
-
-		bestSig := outcomeSig
-		bestDiv := outcomeDiv
-		bestMethod := "embedding"
-		bestOutA := d.Outcome
-		bestOutB := cand.Outcome
-
-		var claimFragA, claimFragB *string
-		if s.db != nil && topicSim >= s.decisionTopicSimFloor {
-			claimSig, claimDiv, claimA, claimB := s.bestClaimConflict(ctx, d.ID, cand.ID, orgID, topicSim)
-			if claimSig > bestSig {
-				bestSig = claimSig
-				bestDiv = claimDiv
-				bestMethod = "claim"
-				bestOutA = claimA
-				bestOutB = claimB
-				claimFragA = &claimA
-				claimFragB = &claimB
-				s.metrics.claimLevelWins.Add(ctx, 1)
-			}
-		}
-
-		confWeight := math.Sqrt(float64(d.Confidence) * float64(cand.Confidence))
-		bestSig *= confWeight
-
-		decay := 1.0
-		if s.decayLambda > 0 {
-			daysBetween := math.Abs(d.ValidFrom.Sub(cand.ValidFrom).Hours() / 24)
-			decay = math.Exp(-s.decayLambda * daysBetween)
-			bestSig *= decay
-		}
-
 		scored = append(scored, candidateScore{
-			cand:       cand,
-			topicSim:   topicSim,
-			outcomeSim: outcomeSim,
-			bestSig:    bestSig,
-			bestDiv:    bestDiv,
-			bestMethod: bestMethod,
-			bestOutA:   bestOutA,
-			bestOutB:   bestOutB,
-			claimFragA: claimFragA,
-			claimFragB: claimFragB,
-			confWeight: confWeight,
-			decay:      decay,
+			cand: cand, topicSim: topicSim, outcomeSim: outcomeSim,
+			bestSig: topicSim * outcomeDiv, bestDiv: outcomeDiv,
+			bestMethod: "embedding", bestOutA: d.Outcome, bestOutB: cand.Outcome,
 		})
+		if s.db != nil && topicSim >= s.decisionTopicSimFloor {
+			claimIDs = append(claimIDs, cand.ID)
+		}
+	}
+
+	var claims map[uuid.UUID][]storage.Claim
+	if len(claimIDs) > 0 {
+		var err error
+		claims, err = s.db.FindScoringClaims(ctx, orgID, d.ID, claimIDs)
+		if err != nil {
+			return nil, suppressionSamples, err
+		}
+	}
+	s.rankCandidates(ctx, d, scored, claims)
+	return scored, suppressionSamples, nil
+}
+
+// Compare raw divergence first. Weight and decay only the winning method.
+func (s *Scorer) rankCandidates(ctx context.Context, d model.Decision, scored []candidateScore, claims map[uuid.UUID][]storage.Claim) {
+	for i := range scored {
+		sc := &scored[i]
+		sig, div, a, b := s.bestClaimConflict(claims[d.ID], claims[sc.cand.ID], sc.topicSim)
+		if sig > 0 && sig > sc.bestSig {
+			sc.bestSig, sc.bestDiv = sig, div
+			sc.bestMethod = "claim"
+			sc.bestOutA, sc.bestOutB = a, b
+			sc.claimFragA, sc.claimFragB = &a, &b
+			s.metrics.claimLevelWins.Add(ctx, 1)
+		}
+		sc.confWeight = math.Sqrt(float64(d.Confidence) * float64(sc.cand.Confidence))
+		sc.bestSig *= sc.confWeight
+		sc.decay = 1
+		if s.decayLambda > 0 {
+			daysBetween := math.Abs(d.ValidFrom.Sub(sc.cand.ValidFrom).Hours() / 24)
+			sc.decay = math.Exp(-s.decayLambda * daysBetween)
+			sc.bestSig *= sc.decay
+		}
 	}
 
 	sort.Slice(scored, func(i, j int) bool {
 		return scored[i].bestSig > scored[j].bestSig
 	})
-	return scored, suppressionSamples
 }
 
 // passesSignificance consults review history only when doubling the threshold
@@ -1491,16 +1491,10 @@ func (s *Scorer) checkAndEscalateReopenedResolution(ctx context.Context, c *mode
 // bestClaimConflict finds the most significant claim-level conflict between
 // two decisions. Returns (significance, divergence, claimTextA, claimTextB).
 // If no claim pairs qualify, returns (0, 0, "", "").
-func (s *Scorer) bestClaimConflict(ctx context.Context, decisionAID, decisionBID, orgID uuid.UUID, topicSim float64) (float64, float64, string, string) {
-	claimsA, err := s.db.FindClaimsByDecision(ctx, decisionAID, orgID)
-	if err != nil || len(claimsA) == 0 {
+func (s *Scorer) bestClaimConflict(claimsA, claimsB []storage.Claim, topicSim float64) (float64, float64, string, string) {
+	if len(claimsA) == 0 || len(claimsB) == 0 {
 		return 0, 0, "", ""
 	}
-	claimsB, err := s.db.FindClaimsByDecision(ctx, decisionBID, orgID)
-	if err != nil || len(claimsB) == 0 {
-		return 0, 0, "", ""
-	}
-
 	var bestSig, bestDiv float64
 	var bestClaimA, bestClaimB string
 
