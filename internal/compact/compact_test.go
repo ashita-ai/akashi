@@ -720,3 +720,49 @@ func TestCheckedSettingNeedsAnUnambiguousValue(t *testing.T) {
 	result = compact.CheckResult(resp, true)
 	assert.NotContains(t, result["decisions"].([]map[string]any)[0], "bindings")
 }
+
+func TestCitationRequiresMajorityCorrectWhenAssessed(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		feedback *model.AssessmentSummary
+		warning  string
+	}{
+		{"unassessed", nil, ""},
+		{"empty", &model.AssessmentSummary{}, ""},
+		{"correct", &model.AssessmentSummary{Total: 1, Correct: 1}, ""},
+		{"majority correct", &model.AssessmentSummary{Total: 3, Correct: 2, Incorrect: 1}, ""},
+		{"negative", &model.AssessmentSummary{Total: 1, Incorrect: 1}, "assessed incorrect"},
+		{"partial", &model.AssessmentSummary{Total: 1, PartiallyCorrect: 1}, "partially correct"},
+		{"split", &model.AssessmentSummary{Total: 2, Correct: 1, Incorrect: 1}, "mixed"},
+		{"uncertain", &model.AssessmentSummary{Total: 2, Correct: 1, PartiallyCorrect: 1}, "mixed"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			top := model.Decision{ID: uuid.New(), Outcome: "Use ledger", AssessmentSummary: test.feedback}
+			resp := model.CheckResponse{HasPrecedent: true, Decisions: []model.Decision{top, {ID: uuid.New(), Outcome: "Other subject"}}}
+			got := compact.CheckResult(resp, true)
+			assert.Equal(t, true, got["has_precedent"])
+			assert.Equal(t, test.warning != "", got["action_needed"])
+			if test.warning == "" {
+				assert.Equal(t, top.ID.String(), got["precedent_ref_hint"])
+			} else {
+				assert.NotContains(t, got, "precedent_ref_hint")
+				assert.Contains(t, got["summary"], test.warning)
+				assert.Contains(t, got["summary"], "Verify")
+			}
+			resp.BrowseOnly = true
+			assert.Equal(t, false, compact.CheckResult(resp, true)["action_needed"])
+			resp.BrowseOnly = false
+			// A winner is checked on its own merits, independent of feedback on the loser.
+			resp.Decisions[1] = model.Decision{ID: uuid.New(), Outcome: "Rejected", ConflictFate: model.ConflictFate{Lost: 1, OverriddenBy: top.ID}}
+			resp.Decisions[0], resp.Decisions[1] = resp.Decisions[1], resp.Decisions[0]
+			got = compact.CheckResult(resp, true)
+			assert.Equal(t, test.warning != "", got["action_needed"])
+			if test.warning == "" {
+				assert.Equal(t, top.ID.String(), got["precedent_ref_hint"])
+			} else {
+				assert.NotContains(t, got, "precedent_ref_hint")
+				assert.Contains(t, got["summary"], "overridden")
+			}
+		})
+	}
+}
