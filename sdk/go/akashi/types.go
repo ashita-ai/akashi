@@ -48,6 +48,7 @@ type Decision struct {
 
 	// Joined data (populated by queries that request includes).
 	Alternatives []Alternative `json:"alternatives,omitempty"`
+	Bindings     []Binding     `json:"bindings,omitempty"`
 	Evidence     []Evidence    `json:"evidence,omitempty"`
 
 	// Consensus scoring: computed at query time from embedding similarity cluster.
@@ -60,8 +61,23 @@ type Decision struct {
 	PrecedentCitationCount    int          `json:"precedent_citation_count"`
 	ConflictFate              ConflictFate `json:"conflict_fate"`
 
-	// Assessment summary: populated on single-decision GET; nil in list responses.
+	// AssessmentSummary contains direct feedback when available.
 	AssessmentSummary *AssessmentSummary `json:"assessment_summary,omitempty"`
+	// AssessmentUnavailable means the feedback lookup failed.
+	AssessmentUnavailable bool `json:"assessment_unavailable,omitempty"`
+}
+
+// Binding is a stored setting with its original spelling, canonical keys,
+// and provenance. Use TraceBinding when submitting a new setting.
+type Binding struct {
+	ID           uuid.UUID `json:"id,omitempty"`
+	DecisionID   uuid.UUID `json:"decision_id,omitempty"`
+	OrgID        uuid.UUID `json:"org_id,omitempty"`
+	Parameter    string    `json:"parameter"`
+	Value        string    `json:"value"`
+	ParameterKey string    `json:"parameter_key,omitempty"`
+	ValueKey     string    `json:"value_key,omitempty"`
+	Provenance   string    `json:"provenance,omitempty"` // "declared" by an agent or "extracted" from text.
 }
 
 // Alternative represents an option considered for a decision.
@@ -275,6 +291,7 @@ type ConflictResolution struct {
 	WinningDecisionID uuid.UUID `json:"winning_decision_id"`
 	WinningAgent      string    `json:"winning_agent"`
 	WinningOutcome    string    `json:"winning_outcome"`
+	WinnerWarning     string    `json:"winner_warning,omitempty"` // When set, verify the recorded winner before use.
 	LosingAgent       string    `json:"losing_agent"`
 	LosingOutcome     string    `json:"losing_outcome"`
 	Explanation       *string   `json:"explanation,omitempty"`
@@ -288,12 +305,14 @@ type ConflictResolution struct {
 // records the confirmed link and retires the suggestion atomically. To
 // dismiss, take no action — the retention loop prunes stale suggestions.
 type SupersedesSuggestion struct {
-	SupersedingID uuid.UUID `json:"superseding_id"`
-	SupersededID  uuid.UUID `json:"superseded_id"`
-	SuggestedBy   string    `json:"suggested_by"`
-	Confidence    *float32  `json:"confidence,omitempty"`
-	Reason        string    `json:"reason,omitempty"`
-	RecordedAt    time.Time `json:"recorded_at"`
+	SupersedingID      uuid.UUID `json:"superseding_id"`
+	SupersededID       uuid.UUID `json:"superseded_id"`
+	SuggestedBy        string    `json:"suggested_by"`
+	Confidence         *float32  `json:"confidence,omitempty"`
+	Reason             string    `json:"reason,omitempty"`
+	RecordedAt         time.Time `json:"recorded_at"`
+	SupersedingOutcome string    `json:"superseding_outcome,omitempty"`
+	SupersededOutcome  string    `json:"superseded_outcome,omitempty"`
 }
 
 // CheckResponse is the output of Client.Check.
@@ -303,6 +322,7 @@ type CheckResponse struct {
 	Conflicts             []DecisionConflict     `json:"conflicts,omitempty"`
 	PartialMatch          bool                   `json:"partial_match,omitempty"`
 	ConflictsUnavailable  bool                   `json:"conflicts_unavailable,omitempty"`
+	ScoringWarning        string                 `json:"scoring_warning,omitempty"` // Incomplete comparisons. Verify before citing.
 	PriorResolutions      []ConflictResolution   `json:"prior_resolutions,omitempty"`
 	SupersedesSuggestions []SupersedesSuggestion `json:"supersedes_suggestions,omitempty"`
 }
@@ -312,6 +332,15 @@ type TraceResponse struct {
 	RunID      uuid.UUID `json:"run_id"`
 	DecisionID uuid.UUID `json:"decision_id"`
 	EventCount int       `json:"event_count"`
+
+	EmbeddingSkipped bool     `json:"embedding_skipped,omitempty"`
+	Warnings         []string `json:"warnings,omitempty"`
+
+	// ConfidenceAdjusted indicates when to read the original and stored values.
+	ConfidenceAdjusted bool     `json:"confidence_adjusted,omitempty"`
+	OriginalConfidence float32  `json:"original_confidence,omitempty"`
+	StoredConfidence   float32  `json:"stored_confidence,omitempty"`
+	ConfidenceReasons  []string `json:"confidence_reasons,omitempty"`
 }
 
 // QueryResponse is the output of Client.Query.

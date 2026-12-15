@@ -183,7 +183,7 @@ type CheckResponse struct {
 	HasPrecedent bool               `json:"has_precedent"`
 	Decisions    []Decision         `json:"decisions"`
 	Conflicts    []DecisionConflict `json:"conflicts,omitempty"`
-	// ConflictsUnavailable is true when the conflict list query failed due to
+	// ConflictsUnavailable is true when conflict or resolution history failed due to
 	// a transient error. Callers should treat the conflicts slice as incomplete
 	// and exercise extra caution before proceeding.
 	ConflictsUnavailable bool `json:"conflicts_unavailable,omitempty"`

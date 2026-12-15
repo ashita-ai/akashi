@@ -4029,6 +4029,31 @@ components:
             Computed as (correct + 0.5 * partially_correct) / total from the
             decision_assessments table. Null when no assessments exist. Updated
             on each new assessment via POST /v1/decisions/{id}/assess.
+        assessment_summary:
+          $ref: "#/components/schemas/AssessmentSummary"
+        assessment_unavailable:
+          type: boolean
+          description: Direct feedback could not be retrieved. Verify the decision before relying on it.
+        conflict_fate:
+          type: object
+          properties:
+            won: { type: integer }
+            lost: { type: integer }
+            resolved_no_winner: { type: integer }
+        bindings:
+          type: array
+          items:
+            type: object
+            required: [parameter, value]
+            properties:
+              id: { type: string, format: uuid }
+              decision_id: { type: string, format: uuid }
+              org_id: { type: string, format: uuid }
+              parameter: { type: string }
+              value: { type: string }
+              parameter_key: { type: string }
+              value_key: { type: string }
+              provenance: { type: string, enum: [declared, extracted] }
         precedent_ref:
           type: string
           format: uuid
@@ -4511,7 +4536,7 @@ components:
 
     PriorConflictResolution:
       type: object
-      description: Earlier resolution contradicted by this conflict, when both agents remain visible.
+      description: Historical ruling with a selected winner, visible to the caller.
       required: [id, decision_type, winning_decision_id, winning_agent, winning_outcome, losing_agent, losing_outcome, resolved_at]
       properties:
         id: { type: string, format: uuid }
@@ -4519,6 +4544,9 @@ components:
         winning_decision_id: { type: string, format: uuid }
         winning_agent: { type: string }
         winning_outcome: { type: string }
+        winner_warning:
+          type: string
+          description: Later feedback is disputed or unavailable. Verify the ruling before reuse.
         losing_agent: { type: string }
         losing_outcome: { type: string }
         explanation: { type: string }
@@ -5072,6 +5100,9 @@ components:
       type: object
       required: [decision_type]
       properties:
+        project:
+          type: string
+          description: Limit the check to this project.
         decision_type:
           type: string
         query:
@@ -5110,9 +5141,13 @@ components:
         conflicts_unavailable:
           type: boolean
           description: >
-            True when the conflict list query failed due to a transient error.
+            True when conflict or resolution history could not be loaded.
             The conflicts array may be empty or incomplete. Callers should
             exercise extra caution before proceeding.
+        prior_resolutions:
+          type: array
+          items:
+            $ref: "#/components/schemas/PriorConflictResolution"
         supersedes_suggestions:
           type: array
           description: >
@@ -5256,7 +5291,7 @@ components:
           type: array
           items:
             type: string
-          description: Quality warnings (e.g. high confidence with no evidence).
+          description: Quality warnings, including ignored unavailable citations and high confidence without evidence.
         embedding_skipped:
           type: boolean
           description: True when semantic embedding was skipped (e.g. no Qdrant connection).

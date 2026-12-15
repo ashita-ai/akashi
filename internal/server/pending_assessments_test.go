@@ -191,3 +191,36 @@ func pendingDecisionIDs(rows []model.PendingAssessment) []uuid.UUID {
 	}
 	return out
 }
+
+func TestHandleCheck_FullFeedback(t *testing.T) {
+	ctx := t.Context()
+	kind := "feedback_" + uuid.New().String()[:8]
+	check := func() model.CheckResponse {
+		t.Helper()
+		resp, err := authedRequest(http.MethodPost, testSrv.URL+"/v1/check", adminToken, model.CheckRequest{DecisionType: kind})
+		require.NoError(t, err)
+		defer func() { _ = resp.Body.Close() }()
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		var result struct {
+			Data model.CheckResponse `json:"data"`
+		}
+		require.NoError(t, json.NewDecoder(resp.Body).Decode(&result))
+		return result.Data
+	}
+	assert.Equal(t, []model.Decision{}, check().Decisions)
+	id := seedPendingDecision(t, ctx, "test-agent", kind, time.Now().UTC().Add(-time.Hour))
+	for _, outcome := range []model.AssessmentOutcome{model.AssessmentIncorrect, model.AssessmentCorrect} {
+		_, err := testDB.CreateAssessment(ctx, uuid.Nil, model.DecisionAssessment{
+			DecisionID: id, AssessorAgentID: "test-agent", Outcome: outcome, Source: model.AssessmentSourceManual,
+		})
+		require.NoError(t, err)
+		got := check()
+		require.Len(t, got.Decisions, 1)
+		row := got.Decisions[0]
+		require.Equal(t, id, row.ID)
+		require.False(t, row.AssessmentUnavailable)
+		require.NotNil(t, row.AssessmentSummary)
+		assert.Equal(t, 1, row.AssessmentSummary.Total)
+		assert.Equal(t, outcome == model.AssessmentIncorrect, row.AssessmentSummary.NeedsReview())
+	}
+}

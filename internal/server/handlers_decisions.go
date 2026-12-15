@@ -690,11 +690,9 @@ func (h *Handlers) HandleCheck(w http.ResponseWriter, r *http.Request) {
 
 	authz.FilterCheckResponse(r.Context(), h.db, orgID, &resp, granted)
 
-	// Semantic search may already have populated organization-wide scores.
-	// Replace them for restricted readers even in the full response.
-	if req.Format == "concise" || granted != nil {
-		h.decisionSvc.EnrichCheck(r.Context(), orgID, &resp, granted)
-	}
+	// Full HTTP clients need the same corrections and scoring warnings as
+	// MCP. Enrich only after filtering to the caller's visible decisions.
+	h.decisionSvc.EnrichCheck(r.Context(), orgID, &resp, granted)
 	if req.Format == "concise" {
 		canSuggestPrecedent := claims != nil && model.RoleAtLeast(claims.Role, model.RoleAgent)
 		writeJSON(w, r, http.StatusOK, compact.CheckResult(resp, canSuggestPrecedent))

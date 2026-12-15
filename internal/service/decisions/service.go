@@ -1119,12 +1119,14 @@ func (s *Service) Check(ctx context.Context, orgID uuid.UUID, input CheckInput) 
 	// A typed browse can load history concurrently. For a text search,
 	// scope both sides of each resolution to the caller and require a
 	// matched decision before applying the limit.
+	var resolutionsUnavailable bool
 	loadResolutions := func(ids []uuid.UUID) {
 		res, err := s.db.ListCheckResolutions(ctx, orgID, storage.ResolutionScope{
 			DecisionType: input.DecisionType, Project: input.Project, AgentID: input.AgentID,
 			Granted: input.Granted, DecisionIDs: ids,
 		}, input.Limit)
 		if err != nil {
+			resolutionsUnavailable = true
 			s.logger.Warn("check: get prior resolutions", "error", err)
 			return
 		}
@@ -1174,6 +1176,10 @@ func (s *Service) Check(ctx context.Context, orgID uuid.UUID, input CheckInput) 
 		}
 	}
 
+	// Full responses promise an array, including for a search with no hits.
+	if decisions == nil {
+		decisions = []model.Decision{}
+	}
 	resp := model.CheckResponse{
 		HasPrecedent:                len(decisions) > 0,
 		PartialMatch:                partial,
@@ -1184,7 +1190,7 @@ func (s *Service) Check(ctx context.Context, orgID uuid.UUID, input CheckInput) 
 		BrowseOnly:                  strings.TrimSpace(input.Query) == "",
 		Decisions:                   decisions,
 		Conflicts:                   conflicts,
-		ConflictsUnavailable:        conflictErr != nil,
+		ConflictsUnavailable:        conflictErr != nil || resolutionsUnavailable,
 		PriorResolutions:            resolutions,
 		SupersedesSuggestions:       suggestions,
 		PrecedentSignalsUnavailable: suggestionsUnavailable,

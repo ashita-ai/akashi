@@ -65,6 +65,20 @@ func main() {
 }
 ```
 
+## Check and trace feedback
+
+Before reusing a decision, inspect `ScoringWarning`, `ConflictsUnavailable`
+and the decision's `AssessmentUnavailable`. A historical winner can later
+be disputed. Look for `WinnerWarning` on the prior resolution.
+A setting's `Provenance` distinguishes a declaration from an inference.
+
+Check `Warnings` after a successful trace. For example, the server can
+save a decision while ignoring an unavailable citation. When
+`ConfidenceAdjusted` is true, inspect `ConfidenceReasons` and
+`StoredConfidence`. Compare trace IDs when testing identity. The
+`Warnings` and `ConfidenceReasons` slices make `TraceResponse` unsuitable
+for direct comparison with `==` or as a map key.
+
 ## Constructor
 
 ### `NewClient(cfg Config) (*Client, error)`
