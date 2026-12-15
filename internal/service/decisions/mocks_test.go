@@ -2845,11 +2845,13 @@ func TestEnrichCheckUnavailableHistory(t *testing.T) {
 	id := uuid.New()
 	for _, name := range []string{"counts", "fate", "missing row", "assessment", "complete"} {
 		t.Run(name, func(t *testing.T) {
-			db := &hydrateStore{signals: map[uuid.UUID]model.OutcomeSignals{id: {ConflictFate: model.ConflictFate{Lost: 1}}}}
-			db.conflictCounts = map[uuid.UUID]int{id: 1}
+			db := &checkWinnerStore{}
+			db.signals = map[uuid.UUID]model.OutcomeSignals{id: {ConflictCount: 1, ConflictFate: model.ConflictFate{Lost: 1}}}
+			var grants map[string]bool
 			switch name {
 			case "counts":
-				db.conflictCountsErr = errors.New("counts")
+				grants = map[string]bool{"owner": true}
+				db.historyErr = errors.New("counts")
 			case "fate":
 				db.signalsErr = errors.New("fate")
 			case "missing row":
@@ -2858,8 +2860,24 @@ func TestEnrichCheckUnavailableHistory(t *testing.T) {
 				db.assessmentsErr = errors.New("assessment")
 			}
 			svc := newTestService(db, nil, nil)
-			r := model.CheckResponse{Decisions: []model.Decision{{ID: id}}}
-			svc.EnrichCheck(t.Context(), uuid.Nil, &r, nil)
+			stale := 24.0
+			r := model.CheckResponse{Decisions: []model.Decision{{
+				ID: id, AgentID: "owner", AgreementCount: 3, ConflictCount: 9,
+				PrecedentCitationCount: 8, SupersessionVelocityHours: &stale,
+				ConflictFate: model.ConflictFate{Won: 2}, ConsensusWeight: model.ComputeConsensusWeight(3, 9),
+			}}}
+			svc.EnrichCheck(t.Context(), uuid.Nil, &r, grants)
+			d := r.Decisions[0]
+			assert.Zero(t, d.AgreementCount)
+			assert.Nil(t, d.ConsensusWeight)
+			assert.Zero(t, d.PrecedentCitationCount)
+			assert.Nil(t, d.SupersessionVelocityHours)
+			if r.ConflictsUnavailable {
+				assert.True(t, d.ConflictCitationBlocked)
+				assert.Zero(t, d.ConflictFate)
+				assert.Zero(t, d.ConflictCount)
+				assert.NotContains(t, compact.CheckResult(r, true), "precedent_ref_hint")
+			}
 			assert.Equal(t, name != "complete" && name != "assessment", r.ConflictsUnavailable)
 			assert.Equal(t, name == "assessment", r.PrecedentSignalsUnavailable)
 			if name == "complete" {
@@ -2872,18 +2890,31 @@ func TestEnrichCheckUnavailableHistory(t *testing.T) {
 
 type checkWinnerStore struct {
 	hydrateStore
-	batches    [][]uuid.UUID
-	historyErr error
+	countQueries     int
+	outcomes, scoped [][]uuid.UUID
+	visible          map[uuid.UUID]storage.ConflictSignals
+	historyErr       error
 }
 
 func (m *checkWinnerStore) GetConflictSignalsBatchScoped(_ context.Context, ids []uuid.UUID, _ uuid.UUID, _ map[string]bool) (map[uuid.UUID]storage.ConflictSignals, error) {
-	m.batches = append(m.batches, ids)
-	return nil, m.historyErr
+	m.scoped = append(m.scoped, ids)
+	return m.visible, m.historyErr
+}
+
+func (m *checkWinnerStore) GetDecisionOutcomeSignalsBatch(_ context.Context, ids []uuid.UUID, _ uuid.UUID, _ map[string]bool) (map[uuid.UUID]model.OutcomeSignals, error) {
+	m.outcomes = append(m.outcomes, ids)
+	return m.signals, m.signalsErr
+}
+
+func (m *checkWinnerStore) GetConflictCountsBatch(context.Context, []uuid.UUID, uuid.UUID) (map[uuid.UUID]int, error) {
+	m.countQueries++
+	return nil, errors.New("unexpected second count query")
 }
 
 func TestEnrichCheckHistoryOnly(t *testing.T) {
 	winner := uuid.New()
 	db := &checkWinnerStore{}
+	db.visible = map[uuid.UUID]storage.ConflictSignals{winner: {Fate: model.ConflictFate{Won: 1}}}
 	db.assessments = map[uuid.UUID]model.AssessmentSummary{
 		winner: {Total: 2, Correct: 1, Incorrect: 1},
 	}
@@ -2892,6 +2923,9 @@ func TestEnrichCheckHistoryOnly(t *testing.T) {
 	svc.EnrichCheck(t.Context(), uuid.Nil, &resp, nil)
 	assert.Contains(t, resp.PriorResolutions[0].WinnerWarning, "mixed")
 	assert.False(t, resp.PrecedentSignalsUnavailable)
+	assert.False(t, resp.ConflictsUnavailable)
+	assert.Empty(t, db.outcomes)
+	assert.Equal(t, [][]uuid.UUID{{winner}}, db.scoped)
 	db.assessmentsErr = errors.New("unavailable")
 	svc.EnrichCheck(t.Context(), uuid.Nil, &resp, nil)
 	assert.Contains(t, resp.PriorResolutions[0].WinnerWarning, "unavailable")
@@ -2906,18 +2940,71 @@ func TestEnrichCheckHistoryOnly(t *testing.T) {
 
 func TestEnrichCheckSharedWinnerBatch(t *testing.T) {
 	onPage, offPage := uuid.New(), uuid.New()
-	db := &checkWinnerStore{}
-	db.signals = map[uuid.UUID]model.OutcomeSignals{onPage: {}}
-	svc := newTestService(db, nil, nil)
-	resp := model.CheckResponse{
-		Decisions: []model.Decision{{ID: onPage}},
-		PriorResolutions: []model.ConflictResolution{
-			{WinningDecisionID: offPage}, {WinningDecisionID: onPage}, {WinningDecisionID: offPage},
-		},
+	won := model.ConflictFate{Won: 1}
+	for _, tc := range []struct {
+		name    string
+		grants  map[string]bool
+		history bool
+	}{
+		{"decisions only", nil, false},
+		{"past winners", nil, true},
+		{"restricted", map[string]bool{"owner": true}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := &checkWinnerStore{}
+			db.signals = map[uuid.UUID]model.OutcomeSignals{onPage: {ConflictCount: 2, ConflictFate: won}, offPage: {ConflictCount: 1, ConflictFate: won}}
+			if tc.grants != nil {
+				db.signals = map[uuid.UUID]model.OutcomeSignals{onPage: {}}
+				db.visible = map[uuid.UUID]storage.ConflictSignals{onPage: {Open: 2, Fate: won}, offPage: {Open: 1, Fate: won}}
+			}
+			resp := model.CheckResponse{Decisions: []model.Decision{{ID: onPage, AgentID: "owner"}}}
+			if tc.history {
+				resp.PriorResolutions = []model.ConflictResolution{
+					{WinningDecisionID: offPage}, {WinningDecisionID: onPage}, {WinningDecisionID: offPage},
+				}
+			}
+			newTestService(db, nil, nil).EnrichCheck(t.Context(), uuid.Nil, &resp, tc.grants)
+			assert.Zero(t, db.countQueries)
+			wantIDs := []uuid.UUID{onPage}
+			if tc.history && tc.grants == nil {
+				wantIDs = append(wantIDs, offPage)
+			}
+			assert.Equal(t, [][]uuid.UUID{wantIDs}, db.outcomes)
+			if tc.grants == nil {
+				assert.Empty(t, db.scoped)
+			} else {
+				assert.Equal(t, [][]uuid.UUID{{onPage, offPage}}, db.scoped)
+			}
+			assert.False(t, resp.ConflictsUnavailable)
+			assert.Equal(t, 2, resp.Decisions[0].ConflictCount)
+			for _, r := range resp.PriorResolutions {
+				assert.Contains(t, r.WinnerWarning, "open conflict")
+			}
+		})
 	}
-	svc.EnrichCheck(t.Context(), uuid.Nil, &resp, nil)
-	assert.Equal(t, [][]uuid.UUID{{onPage, offPage}}, db.batches)
-	assert.False(t, resp.ConflictsUnavailable)
+}
+
+func TestEnrichCheckMissingWinner(t *testing.T) {
+	onPage, offPage := uuid.New(), uuid.New()
+	for _, grants := range []map[string]bool{nil, {"owner": true}} {
+		db := &checkWinnerStore{}
+		db.signals = map[uuid.UUID]model.OutcomeSignals{onPage: {}}
+		svc := newTestService(db, nil, nil)
+		for _, partial := range []bool{false, true} {
+			if partial {
+				db.signals[offPage] = model.OutcomeSignals{}
+				db.visible = map[uuid.UUID]storage.ConflictSignals{offPage: {}}
+			}
+			resp := model.CheckResponse{
+				Decisions:        []model.Decision{{ID: onPage, AgentID: "owner", Outcome: "relevant"}},
+				PriorResolutions: []model.ConflictResolution{{WinningDecisionID: offPage}},
+			}
+			svc.EnrichCheck(t.Context(), uuid.Nil, &resp, grants)
+			assert.True(t, resp.ConflictsUnavailable)
+			assert.Contains(t, resp.PriorResolutions[0].WinnerWarning, "unavailable")
+			assert.NotContains(t, compact.CheckResult(resp, true), "precedent_ref_hint")
+		}
+	}
 }
 
 type unfinishedScoringStore struct {

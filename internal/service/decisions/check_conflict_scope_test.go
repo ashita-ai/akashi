@@ -141,6 +141,7 @@ func checkConflictScope(t *testing.T, db storage.Store, insert func(model.Decisi
 		assert.Empty(t, warning(nil))
 		id := pair(challenger, chosen, 7)
 		assert.Contains(t, warning(visible), "open conflict")
+		assert.Contains(t, warning(nil), "open conflict")
 		assert.Empty(t, warning(grants))
 		review(id, "resolved", nil)
 		assert.Contains(t, warning(nil), "without a winner")
@@ -151,6 +152,18 @@ func checkConflictScope(t *testing.T, db storage.Store, insert func(model.Decisi
 		assert.Empty(t, warning(grants))
 		review(id, "false_positive", nil)
 		assert.Empty(t, warning(visible))
+
+		// A reviewer dismisses the original dispute between the two reads.
+		// The old ruling must not pass as verified in the response.
+		stale, err := svc.Check(ctx, org, decisions.CheckInput{
+			Query: query, DecisionType: "policy", Project: project, Limit: 1,
+		})
+		require.NoError(t, err)
+		require.Len(t, stale.PriorResolutions, 1)
+		review(stale.PriorResolutions[0].ID, "false_positive", nil)
+		svc.EnrichCheck(ctx, org, &stale, nil)
+		assert.True(t, stale.ConflictsUnavailable)
+		assert.Contains(t, stale.PriorResolutions[0].WinnerWarning, "unavailable")
 	})
 	return scope
 }

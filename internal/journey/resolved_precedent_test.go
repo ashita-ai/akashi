@@ -190,6 +190,14 @@ func TestLiteResolvedPrecedent(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, pairs, 1)
 	history("concise", "open conflict")
+	history("full", "open conflict")
+	// A one-row page lists one pair, but the new decision conflicts with
+	// both earlier settings. The aggregate still needs to show both.
+	latest := check("30m", 1)
+	require.Len(t, latest.Decisions, 1)
+	assert.Equal(t, replacement, latest.Decisions[0].ID)
+	assert.Equal(t, 2, latest.Decisions[0].ConflictCount)
+	assert.Nil(t, latest.Hint)
 	call(ctx, "akashi_resolve", map[string]any{
 		"conflict_id": pairs[0].ID.String(), "status": "resolved", "winning_decision_id": replacement.String(),
 	})
