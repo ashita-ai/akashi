@@ -734,6 +734,19 @@ firm restrictions, and are meant as a help or guidance to the editor"
 | Stock NLI (`cross-encoder/nli-deberta-v3-base`, 2,781 pairs) | corpus AUC 0.569 |
 | Two-model ensemble requiring agreement | no better than the stronger model alone |
 | Retrofitting identity from prose | 4 independent failures: typed-artifact token join 1.30× lift at 41% recall; rejected-alternative token join 1.03–1.13×; rejected-alternative semantic join AUC 0.576 (best 1.90× at 9.7% recall); continuous "tension" logit AUC 0.669, max 9.6% corpus precision |
+| Expanding English regexes for multi-clause architectural prose | `directives.go` + `bounds.go` (575 LOC) fired `0` pattern alerts across 258 realistic prose pairs (`adr-prose-pairs.jsonl`, `policy-pairs.jsonl`, `control-pairs.jsonl`) — see self-contained baseline below |
+
+**Self-contained (Lite) real-prose baseline (`--mode=lite --check-order`, 0 order asymmetry):**
+
+| Fixture | Pairs | Pattern alerts (TP/FP) | Word-overlap alerts (TP/FP) | Precision | Recall |
+|---|---|---|---|---|---|
+| `testdata/adr-prose-pairs.jsonl` (ADR-001..019 prose) | 38 | 0 / 0 | 1 / 0 | 100.0% | 5.3% |
+| `testdata/policy-pairs.jsonl` | 120 | 0 / 0 | 13 / 6 | 68.4% | 21.7% |
+| `testdata/control-pairs.jsonl` | 100 | 0 / 0 | 24 / 24 | 50.0% | 48.0% |
+| `testdata/switch-pairs.jsonl` | 100 | 6 / 0 | 32 / 25 | 60.3% | 76.0% |
+| Built-in default dataset | 122 | 10 / 0 | 12 / 1 | 95.7% | 35.5% |
+
+Do not add more bespoke English grammar regexes to `directives.go` or `bounds.go` to chase prose recall. In self-contained mode, deterministic coverage comes from declared `bindings`; catching contradictions in multi-clause architectural prose requires the full service stack with semantic retrieval and an LLM judge.
 
 **What did move the number:** the prompt rewrite (§1.4), a stronger judge (§2), the
 two-stage cascade (§2), and stacking a regression over multiple judges' outputs — AUC
