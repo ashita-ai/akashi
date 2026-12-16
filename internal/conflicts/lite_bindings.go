@@ -6,6 +6,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/ashita-ai/akashi/internal/model"
 	"github.com/ashita-ai/akashi/internal/storage"
 )
 
@@ -60,6 +61,24 @@ func (s *LiteScorer) bindingMatches(ctx context.Context, org uuid.UUID, src lite
 		if err := json.Unmarshal([]byte(raw), &match.collisions); err != nil {
 			return nil, err
 		}
+		filtered := match.collisions[:0]
+		for _, col := range match.collisions {
+			paramKey := col.ParameterKey
+			if paramKey == "" {
+				probe := model.Binding{Parameter: col.Parameter, Value: col.Value}
+				if err := probe.Canonicalize(); err == nil {
+					paramKey = probe.ParameterKey
+				}
+			}
+			if IsNonContradictoryBindingMismatch(paramKey, col.Value, col.OtherValue, src.outcome, match.decision.outcome) {
+				continue
+			}
+			filtered = append(filtered, col)
+		}
+		if len(filtered) == 0 {
+			continue
+		}
+		match.collisions = filtered
 		result = append(result, match)
 	}
 	return result, rows.Err()
