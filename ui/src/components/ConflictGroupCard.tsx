@@ -202,9 +202,10 @@ function ConflictPair({ pair, expanded, repeated, onAdjudicate, onReconcile }: P
   );
 }
 
-export function ConflictGroupCard({ group, initiallyExpanded = false, onInspect, ...actions }: PairActions & {
+export function ConflictGroupCard({ group, initiallyExpanded = false, selected = false, onInspect, ...actions }: PairActions & {
   group: ConflictGroup;
   initiallyExpanded?: boolean;
+  selected?: boolean;
   onInspect?: (linkId: string, expanded: boolean) => void;
 }) {
   const [expanded, setExpanded] = useState(initiallyExpanded);
@@ -218,7 +219,10 @@ export function ConflictGroupCard({ group, initiallyExpanded = false, onInspect,
   const traces = new Set(open.flatMap(pair => [pair.run_a, pair.run_b]).filter(Boolean));
   const seen = new Set([rep?.decision_a_id, rep?.decision_b_id]);
   return (
-    <Card className="divide-y [overflow-wrap:anywhere]" onClickCapture={event => {
+    <Card
+      data-selected={selected ? "true" : undefined}
+      className={`divide-y [overflow-wrap:anywhere]${selected ? " ring-2 ring-primary/60" : ""}`}
+      onClickCapture={event => {
       // Modified clicks open another tab and must not move this queue.
       if (event.button || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
       const link = (event.target as Element).closest<HTMLAnchorElement>("a[id]");
