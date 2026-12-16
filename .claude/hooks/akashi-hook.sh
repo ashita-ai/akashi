@@ -25,12 +25,12 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 from urllib.parse import urlsplit
 
 HOME = Path.home() / ".akashi"
 URL = os.environ.get("AKASHI_URL", "http://localhost:8080").rstrip("/")
-HOOK_SCOPE = os.environ.get("AKASHI_HOOK_SCOPE", "").strip().lower()
 CONTINUE = {"continue": True, "suppressOutput": True}
 RECOVERY = ("Check AKASHI_HOOKS_API_KEY and ~/.akashi/hooks.key. From the Akashi checkout, "
             "run `make install-hooks` then `docker compose -f docker-compose.complete.yml up -d --no-deps --force-recreate akashi`.")
@@ -41,11 +41,49 @@ TEST_PATH_RE = re.compile(
     re.I,
 )
 HIGH_SIGNAL_PATH_RE = re.compile(
-    r"(?:^|/)(?:migrations?|adrs?|api|charts|config|configs|auth|authz|rbac|security|terraform|\.github/workflows|\.cursor/rules)/|"
-    r"(?:^|/)(?:adr-\d+|agents\.md|claude\.md|dockerfile(?:\.[^/]+)?|docker-compose[^/]*|makefile|go\.mod|package\.json|pyproject\.toml|openapi[^/]*|schema[^/]*|atlas\.[^/]+|middleware[^/]*|\.env(?:\.[^/]+)?)$|"
+    r"(?:^|/)(?:migrations?|adrs?|api|charts|config|configs|auth|authz|rbac|security|terraform|"
+    r"docs/decisions|docs/requirements|\.github/workflows|\.cursor/rules|\.greptile)/|"
+    r"(?:^|/)(?:adr-\d+|agents\.md|claude\.md|architecture\.md|glossary\.md|risks\.md|components\.yaml|"
+    r"decisions\.md|requirements\.md|dockerfile(?:\.[^/]+)?|docker-compose[^/]*|makefile|go\.mod|"
+    r"package\.json|pyproject\.toml|openapi[^/]*|schema[^/]*|atlas\.[^/]+|middleware[^/]*|\.env(?:\.[^/]+)?)$|"
     r"\.(?:sql|proto|graphql|tf|hcl)$",
     re.I,
 )
+
+
+def load_hook_scope():
+    raw = os.environ.get("AKASHI_HOOK_SCOPE", "").strip().lower()
+    if raw:
+        return raw
+    try:
+        return (HOME / "hook-scope").read_text(encoding="utf-8").strip().lower()
+    except OSError:
+        return ""
+
+
+def pause_flag_path():
+    claude_dir = Path(os.environ.get("CLAUDE_CONFIG_DIR") or (Path.home() / ".claude"))
+    for candidate in (HOME / "paused", claude_dir / "akashi-off"):
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def notice_once(session_id, key, message):
+    safe_session = re.sub(r"[^A-Za-z0-9._-]", "", session_id or "")[:120] or "nosession"
+    safe_key = re.sub(r"[^A-Za-z0-9._-]", "", key)[:64]
+    if not safe_key:
+        return
+    marker_dir = Path(tempfile.gettempdir()) / "akashi-hook-notices" / safe_session / safe_key
+    try:
+        marker_dir.parent.mkdir(parents=True, exist_ok=True)
+        marker_dir.mkdir(exist_ok=False)
+    except OSError:
+        return
+    print(message, file=sys.stderr)
+
+
+HOOK_SCOPE = load_hook_scope()
 
 
 def is_high_signal_edit(event):
@@ -150,6 +188,15 @@ def run(event):
     # Build an allowlist from handlers_hooks.go. Never forward the event,
     # tool_response, edit contents, MCP arguments or the original command.
     kind = os.getenv("AKASHI_HOOK_EVENT") or event.get("hook_event_name")
+    session_id = event.get("session_id") if isinstance(event.get("session_id"), str) else ""
+    paused = pause_flag_path()
+    if paused is not None:
+        notice_once(
+            session_id,
+            "paused",
+            f"[akashi] Paused by {paused} — hook events are skipped and the edit gate is open. Remove that file to resume.",
+        )
+        return None if kind in ("SessionStart", "sessionStart") else CONTINUE
     tool = event.get("tool_name")
     api_key = os.environ.pop("AKASHI_API_KEY", "")
     prefix, _, secret = api_key.partition(":")
@@ -210,17 +257,25 @@ def run(event):
     # Agent IDs can be 255 bytes or differ only by case. Hash the filename
     # to keep offline checks separate on case-insensitive filesystems too.
     marker = HOME / ("checked-" + hashlib.sha256(agent.encode()).hexdigest())
+    server_err = bool(status and status != "000")
     if endpoint == "/hooks/pre-tool-use":
         try:
             if 0 <= time.time() - marker.stat().st_mtime < 600:
                 return CONTINUE
         except OSError:
             pass
-        return deny("Call akashi_check before making changes (Akashi server offline).")
+        reason_tail = f"Akashi server returned HTTP {status}" if server_err else "Akashi server offline"
+        return deny(f"Call akashi_check before making changes ({reason_tail}). Remove block temporarily with `touch ~/.akashi/paused`.")
     if endpoint == "/hooks/session-start":
-        print("[akashi] Server not reachable. Check AKASHI_URL and the server.", file=sys.stderr)
+        if server_err:
+            print(f"[akashi] Server returned HTTP {status}. Check server logs and AKASHI_URL.", file=sys.stderr)
+        else:
+            print("[akashi] Server not reachable. Check AKASHI_URL and the server.", file=sys.stderr)
     elif tool == "Bash":
-        print("[akashi] Server offline. Call akashi_trace manually to record this commit.", file=sys.stderr)
+        if server_err:
+            print(f"[akashi] Server returned HTTP {status}. Call akashi_trace manually to record this commit.", file=sys.stderr)
+        else:
+            print("[akashi] Server offline. Call akashi_trace manually to record this commit.", file=sys.stderr)
     else:
         try:
             HOME.mkdir(mode=0o700, exist_ok=True)

@@ -506,11 +506,15 @@ func runDoctor(args []string, stdout, stderr io.Writer) int {
 	hooksInstalled := false
 	if _, statErr := os.Stat(hookPath); statErr == nil {
 		hooksInstalled = true
-		scopeNote := "all edits"
-		if s := strings.TrimSpace(os.Getenv("AKASHI_HOOK_SCOPE")); s != "" {
-			scopeNote = "AKASHI_HOOK_SCOPE=" + s
+		scopeNote := detectHookScope(home)
+		keyNote := "hooks.key missing"
+		if info, keyErr := os.Stat(filepath.Join(home, ".akashi", "hooks.key")); keyErr == nil && info.Size() > 0 {
+			keyNote = "hooks.key configured"
 		}
-		report("OK", "hooks", fmt.Sprintf("%s installed (%s; requires HTTP server)", hookPath, scopeNote))
+		report("OK", "hooks", fmt.Sprintf("%s installed (%s, %s)", hookPath, scopeNote, keyNote))
+		if pausedPath := detectHookPauseFile(home); pausedPath != "" {
+			report("WARN", "hooks", fmt.Sprintf("paused by %s (remove file to resume)", pausedPath))
+		}
 	} else {
 		report("OK", "hooks", "not installed (optional; used with full HTTP server)")
 	}
@@ -528,6 +532,35 @@ func runDoctor(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	return 0
+}
+
+func detectHookScope(home string) string {
+	if s := strings.TrimSpace(os.Getenv("AKASHI_HOOK_SCOPE")); s != "" {
+		return "AKASHI_HOOK_SCOPE=" + s
+	}
+	scopePath := filepath.Join(home, ".akashi", "hook-scope")
+	if data, err := os.ReadFile(scopePath); err == nil { // #nosec G304 -- fixed path under user home
+		if s := strings.TrimSpace(string(data)); s != "" {
+			return fmt.Sprintf("scope=%s (~/.akashi/hook-scope)", s)
+		}
+	}
+	return "all edits"
+}
+
+func detectHookPauseFile(home string) string {
+	claudeDir := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR"))
+	if claudeDir == "" {
+		claudeDir = filepath.Join(home, ".claude")
+	}
+	for _, candidate := range []string{
+		filepath.Join(home, ".akashi", "paused"),
+		filepath.Join(claudeDir, "akashi-off"),
+	} {
+		if _, err := os.Stat(candidate); err == nil {
+			return candidate
+		}
+	}
+	return ""
 }
 
 func probeHTTPServer(ctx context.Context, baseURL string) (status, detail string) {
