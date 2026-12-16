@@ -331,3 +331,26 @@ func TestDoctorReportsHookScopeKeyAndPauseFile(t *testing.T) {
 	assert.Contains(t, out.String(), "[WARN] hooks      paused by")
 	assert.NotContains(t, out.String(), "dummy-test-key")
 }
+
+func TestDoctorAcceptsHTTPMCPRegistrations(t *testing.T) {
+	repo := initTempGitRepo(t, "")
+	home := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(repo, ".cursor"), 0o750))
+	require.NoError(t, os.WriteFile(
+		filepath.Join(repo, ".cursor", "mcp.json"),
+		[]byte(`{"mcpServers":{"akashi":{"url":"http://localhost:8080/mcp?token=secret-value"}}}`),
+		0o600,
+	))
+	require.NoError(t, os.WriteFile(
+		filepath.Join(home, ".claude.json"),
+		[]byte(`{"mcpServers":{"akashi":{"type":"http","serverUrl":"https://akashi.example.com/mcp"}}}`),
+		0o600,
+	))
+
+	var out, errBuf bytes.Buffer
+	assert.Equal(t, 0, dispatch([]string{"doctor", "--cwd", repo, "--home", home}, &out, &errBuf))
+	assert.Contains(t, out.String(), "[OK  ] mcp        cursor-project")
+	assert.Contains(t, out.String(), "http://localhost:8080/mcp (http)")
+	assert.Contains(t, out.String(), "https://akashi.example.com/mcp (http)")
+	assert.NotContains(t, out.String(), "secret-value")
+}
