@@ -66,7 +66,7 @@ func TestSuppressionSampled_ApproximatesRate(t *testing.T) {
 // blind spot lands exactly where the new rule is wrong. A rename breaks this
 // test loudly in the same file, which is the correct failure mode.
 func TestStructuralSuppressionRules_CallSiteParity(t *testing.T) {
-	src, err := os.ReadFile("scorer.go")
+	src, err := os.ReadFile("scorer_candidates.go")
 	require.NoError(t, err)
 	body := string(src)
 
