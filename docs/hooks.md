@@ -55,6 +55,10 @@ destination, key and running service. The hook denies edits on this error.
 | `AKASHI_HOOKS_API_KEY` | Empty | Allow callers outside loopback with the matching shared key. |
 | `AKASHI_AUTO_TRACE` | `true` | Queue an implementation trace on commit. Set to `false` for a reminder instead. |
 
+| Client setting | Default | Effect |
+| --- | --- | --- |
+| `AKASHI_HOOK_SCOPE` | `all` (unset) | Set to `high-signal` to gate `PreToolUse` edits only on migrations, schemas, ADRs, API specs, config/infra, and auth paths—staying silent on routine code and test edits. Evaluated locally; file paths are never sent to the server. |
+
 ## Verify the workflow
 
 | IDE event | HTTP POST | What to check |

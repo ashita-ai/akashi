@@ -158,6 +158,39 @@ print('__AKASHI_STATUS__' + os.getenv('STATUS', '200'), end='')
         self.hook(check, STATUS="offline", AKASHI_API_KEY="../unsafe:dummy")
         self.assertNotIn("agent_id", self.request["body"])
 
+    def test_high_signal_scope_gates_architectural_files_and_skips_routine_edits(self):
+        for routine in (
+            "internal/compact/helper.go",
+            "ui/src/components/Button.tsx",
+            "internal/auth/hash_test.go",
+            "migrations/118_add_index_test.go",
+            "ui/src/pages/Conflicts.test.tsx",
+            "scripts/test_ide_hook.py",
+        ):
+            event = {"hook_event_name": "PreToolUse", "tool_name": "Edit",
+                     "cwd": str(self.home), "tool_input": {"file_path": routine}}
+            reply = self.hook(event, AKASHI_HOOK_SCOPE="high-signal")
+            self.assertEqual(reply, CONTINUE, routine)
+            self.assertIsNone(self.request, routine)
+
+        for high_signal in (
+            "migrations/118_new_table.sql",
+            "adrs/ADR-020-new-decision.md",
+            "api/openapi.yaml",
+            "internal/auth/tokens.go",
+            "internal/server/middleware.go",
+            "Dockerfile",
+            ".github/workflows/ci.yml",
+            "AGENTS.md",
+            "go.mod",
+        ):
+            event = {"hook_event_name": "PreToolUse", "tool_name": "Edit",
+                     "cwd": str(self.home), "tool_input": {"file_path": high_signal}}
+            reply = self.hook(event, AKASHI_HOOK_SCOPE="high-signal")
+            self.assertEqual(reply["systemMessage"], "server reply", high_signal)
+            self.assertIsNotNone(self.request, high_signal)
+            self.assertNotIn(high_signal, json.dumps(self.request["body"]))
+
 
 if __name__ == "__main__":
     unittest.main()

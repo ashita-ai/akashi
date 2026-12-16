@@ -1,0 +1,167 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func initTempGitRepo(t *testing.T, remote string) string {
+	t.Helper()
+	dir := t.TempDir()
+	runGit := func(args ...string) {
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, "git %v failed: %s", args, string(out))
+	}
+	runGit("init", "-q")
+	if remote != "" {
+		runGit("remote", "add", "origin", remote)
+	}
+	return dir
+}
+
+func createFakeBinary(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "akashi-local")
+	require.NoError(t, os.WriteFile(path, []byte("#!/bin/sh\n"), 0o600))
+	return path
+}
+
+func TestInitAndDoctorRoundTrip(t *testing.T) {
+	repo := initTempGitRepo(t, "git@github.com:ashita-ai/demo-app.git")
+	home := t.TempDir()
+	dbPath := filepath.Join(home, ".akashi", "local.db")
+	fakeBin := createFakeBinary(t)
+
+	// 1. Dry-run leaves disk untouched.
+	var out, errBuf bytes.Buffer
+	code := dispatch([]string{
+		"init", "--dry-run", "--cwd", repo, "--home", home, "--db", dbPath, "--binary", fakeBin,
+	}, &out, &errBuf)
+	require.Equal(t, 0, code, errBuf.String())
+	assert.Contains(t, out.String(), "project: demo-app")
+	assert.Contains(t, out.String(), "Dry run complete")
+	assert.NoFileExists(t, filepath.Join(repo, ".mcp.json"))
+	assert.NoFileExists(t, dbPath)
+
+	// 2. Real init writes .mcp.json, creates SQLite DB, and runs round-trip check.
+	out.Reset()
+	errBuf.Reset()
+	code = dispatch([]string{
+		"init", "--cwd", repo, "--home", home, "--db", dbPath, "--binary", fakeBin,
+	}, &out, &errBuf)
+	require.Equal(t, 0, code, errBuf.String())
+	assert.Contains(t, out.String(), "[claude] created")
+	assert.Contains(t, out.String(), "[sqlite] ready")
+	assert.FileExists(t, filepath.Join(repo, ".mcp.json"))
+	assert.FileExists(t, dbPath)
+
+	// 3. Re-running init is idempotent.
+	out.Reset()
+	errBuf.Reset()
+	code = dispatch([]string{
+		"init", "--cwd", repo, "--home", home, "--db", dbPath, "--binary", fakeBin,
+	}, &out, &errBuf)
+	require.Equal(t, 0, code, errBuf.String())
+	assert.Contains(t, out.String(), "already configured")
+
+	// 4. Doctor passes with OK across project, sqlite, and mcp.
+	out.Reset()
+	errBuf.Reset()
+	code = dispatch([]string{
+		"doctor", "--cwd", repo, "--home", home, "--db", dbPath,
+	}, &out, &errBuf)
+	require.Equal(t, 0, code, errBuf.String())
+	assert.Contains(t, out.String(), "[OK  ] project")
+	assert.Contains(t, out.String(), "demo-app")
+	assert.Contains(t, out.String(), "[OK  ] sqlite")
+	assert.Contains(t, out.String(), "[OK  ] mcp")
+}
+
+func TestInitPreservesExistingMCPServersAndBacksUp(t *testing.T) {
+	repo := initTempGitRepo(t, "")
+	home := t.TempDir()
+	dbPath := filepath.Join(home, "local.db")
+	fakeBin := createFakeBinary(t)
+
+	mcpPath := filepath.Join(repo, ".mcp.json")
+	original := `{"mcpServers":{"other":{"command":"/usr/bin/other","args":["--stdio"]}}}` + "\n"
+	require.NoError(t, os.WriteFile(mcpPath, []byte(original), 0o600))
+
+	var out, errBuf bytes.Buffer
+	code := dispatch([]string{
+		"init", "--cwd", repo, "--home", home, "--db", dbPath, "--binary", fakeBin,
+	}, &out, &errBuf)
+	require.Equal(t, 0, code, errBuf.String())
+	assert.Contains(t, out.String(), "updated (backup at .mcp.json.bak)")
+
+	backup, err := os.ReadFile(mcpPath + ".bak") // #nosec G304 -- temp test file
+	require.NoError(t, err)
+	assert.Equal(t, original, string(backup))
+
+	var parsed map[string]any
+	data, err := os.ReadFile(mcpPath) // #nosec G304 -- temp test file
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(data, &parsed))
+	servers := parsed["mcpServers"].(map[string]any)
+	assert.Contains(t, servers, "other")
+	assert.Contains(t, servers, "akashi")
+}
+
+func TestInitCursorAndUserScope(t *testing.T) {
+	repo := initTempGitRepo(t, "")
+	home := t.TempDir()
+	dbPath := filepath.Join(home, "local.db")
+	fakeBin := createFakeBinary(t)
+
+	var out, errBuf bytes.Buffer
+	code := dispatch([]string{
+		"init", "--client", "cursor", "--cwd", repo, "--home", home, "--db", dbPath, "--binary", fakeBin,
+	}, &out, &errBuf)
+	require.Equal(t, 0, code, errBuf.String())
+	assert.FileExists(t, filepath.Join(repo, ".cursor", "mcp.json"))
+
+	out.Reset()
+	errBuf.Reset()
+	code = dispatch([]string{
+		"init", "--client", "claude", "--scope", "user", "--cwd", repo, "--home", home, "--db", dbPath, "--binary", fakeBin,
+	}, &out, &errBuf)
+	require.Equal(t, 0, code, errBuf.String())
+	assert.FileExists(t, filepath.Join(home, ".claude.json"))
+}
+
+func TestDoctorFailsOnBrokenMCPBinaryPath(t *testing.T) {
+	repo := initTempGitRepo(t, "")
+	home := t.TempDir()
+	dbPath := filepath.Join(home, "local.db")
+	broken := `{"mcpServers":{"akashi":{"command":"/nonexistent/akashi-local","args":[]}}}`
+	require.NoError(t, os.WriteFile(filepath.Join(repo, ".mcp.json"), []byte(broken), 0o600))
+
+	var out, errBuf bytes.Buffer
+	code := dispatch([]string{"doctor", "--cwd", repo, "--home", home, "--db", dbPath}, &out, &errBuf)
+	assert.Equal(t, 1, code)
+	assert.Contains(t, out.String(), "[FAIL] mcp")
+	assert.Contains(t, out.String(), "registered command not found")
+}
+
+func TestDispatchVersionHelpAndUnknown(t *testing.T) {
+	var out, errBuf bytes.Buffer
+	assert.Equal(t, 0, dispatch([]string{"version"}, &out, &errBuf))
+	assert.Contains(t, out.String(), "akashi-local")
+
+	out.Reset()
+	assert.Equal(t, 0, dispatch([]string{"--help"}, &out, &errBuf))
+	assert.Contains(t, out.String(), "akashi-local init")
+
+	out.Reset()
+	errBuf.Reset()
+	assert.Equal(t, 2, dispatch([]string{"bogus"}, &out, &errBuf))
+	assert.Contains(t, errBuf.String(), `unknown command "bogus"`)
+}

@@ -30,9 +30,36 @@ from urllib.parse import urlsplit
 
 HOME = Path.home() / ".akashi"
 URL = os.environ.get("AKASHI_URL", "http://localhost:8080").rstrip("/")
+HOOK_SCOPE = os.environ.get("AKASHI_HOOK_SCOPE", "").strip().lower()
 CONTINUE = {"continue": True, "suppressOutput": True}
 RECOVERY = ("Check AKASHI_HOOKS_API_KEY and ~/.akashi/hooks.key. From the Akashi checkout, "
             "run `make install-hooks` then `docker compose -f docker-compose.complete.yml up -d --no-deps --force-recreate akashi`.")
+
+TEST_PATH_RE = re.compile(
+    r"(?:^|/)(?:tests?|__tests__|testdata|e2e)/|"
+    r"(?:_test\.go|\.(?:test|spec)\.[a-z0-9]+|test_[^/]+\.py|_test\.py)$",
+    re.I,
+)
+HIGH_SIGNAL_PATH_RE = re.compile(
+    r"(?:^|/)(?:migrations?|adrs?|api|charts|config|configs|auth|authz|rbac|security|terraform|\.github/workflows|\.cursor/rules)/|"
+    r"(?:^|/)(?:adr-\d+|agents\.md|claude\.md|dockerfile(?:\.[^/]+)?|docker-compose[^/]*|makefile|go\.mod|package\.json|pyproject\.toml|openapi[^/]*|schema[^/]*|atlas\.[^/]+|middleware[^/]*|\.env(?:\.[^/]+)?)$|"
+    r"\.(?:sql|proto|graphql|tf|hcl)$",
+    re.I,
+)
+
+
+def is_high_signal_edit(event):
+    """Evaluate edit scope locally without forwarding file paths to the server."""
+    args = event.get("tool_input")
+    if not isinstance(args, dict):
+        return True
+    raw_path = args.get("file_path") or args.get("path")
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return True
+    norm = raw_path.replace("\\", "/").strip()
+    if TEST_PATH_RE.search(norm):
+        return False
+    return bool(HIGH_SIGNAL_PATH_RE.search(norm))
 
 
 def deny(reason):
@@ -137,6 +164,8 @@ def run(event):
     if kind in ("SessionStart", "sessionStart"):
         endpoint = "/hooks/session-start"
     elif kind in ("PreToolUse", "preToolUse") and tool in ("Edit", "Write", "MultiEdit"):
+        if HOOK_SCOPE in ("high-signal", "high_signal") and not is_high_signal_edit(event):
+            return CONTINUE
         endpoint = "/hooks/pre-tool-use"
     elif kind in ("PostToolUse", "postToolUse", "afterShellExecution", "afterMCPExecution"):
         endpoint = "/hooks/post-tool-use"
