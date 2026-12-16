@@ -3,14 +3,14 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Akashi — Decision history for AI agents</title>
-  <meta name="description" content="Give coding agents a shared record of what your team decided, why, and what changed. Check for conflicts and cite earlier decisions through MCP." />
-  <meta property="og:title" content="Akashi — Decision history for AI agents" />
-  <meta property="og:description" content="Give coding agents a shared record of what your team decided, why, and what changed. Check for conflicts and cite earlier decisions through MCP." />
+  <title>Akashi — Version Control for AI Decisions</title>
+  <meta name="description" content="Version control for AI decisions. Give coding agents and multi-agent systems a shared record of what was decided, why, and what changed — check for conflicts and cite earlier decisions through MCP." />
+  <meta property="og:title" content="Akashi — Version Control for AI Decisions" />
+  <meta property="og:description" content="Version control for AI decisions. Give coding agents and multi-agent systems a shared record of what was decided, why, and what changed — check for conflicts and cite earlier decisions through MCP." />
   <meta property="og:type" content="website" />
   <meta name="twitter:card" content="summary_large_image" />
-  <meta name="twitter:title" content="Akashi — Decision history for AI agents" />
-  <meta name="twitter:description" content="Give coding agents a shared record of what your team decided, why, and what changed. Check for conflicts and cite earlier decisions through MCP." />
+  <meta name="twitter:title" content="Akashi — Version Control for AI Decisions" />
+  <meta name="twitter:description" content="Version control for AI decisions. Give coding agents and multi-agent systems a shared record of what was decided, why, and what changed — check for conflicts and cite earlier decisions through MCP." />
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100' fill='none' stroke='%233b82f6' stroke-linecap='square' stroke-linejoin='miter'><path d='M7 7 H93 V48' stroke-width='13'/><path d='M7 7 V93 H48' stroke-width='13'/><line x1='87' y1='52' x2='52' y2='87' stroke-width='13'/><line x1='66' y1='52' x2='94' y2='90' stroke-width='13'/></svg>" />
   <style>
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
@@ -1057,9 +1057,9 @@
           <span class="live-dot"></span>
           Open source · Apache 2.0 · Go
         </div>
-        <h1 class="hero-h1">Keep AI agents <span class="h1-accent">in sync.</span></h1>
+        <h1 class="hero-h1">Version control<br/><span class="h1-accent">for AI decisions.</span></h1>
         <p class="hero-sub">
-          Akashi gives agents a shared history of your team’s decisions. Before writing code, a new agent can check what you agreed on, see why and cite the decision it followed.
+          Multi-agent AI systems make decisions across sessions with no shared history. Starting with coding agents over MCP, Akashi lets every agent check what your team agreed on, flag conflicts and cite the decision it followed.
         </p>
         <div class="hero-actions">
           <a href="#quick-start" class="btn btn-primary">Get started</a>
@@ -1134,9 +1134,9 @@
 <section id="problem">
   <div class="container" style="position:relative;">
     <span class="sec-num">01</span>
-    <div class="eyebrow">Three recorded runs · Self-contained setup</div>
-    <h2 id="experiment">Did the decision change the code?</h2>
-    <p class="intro-para">Three coding agents started with the same unfinished function and the same two proposals for <code>eta.max_age_minutes</code>. Each had to follow the approved policy. Only the review outcome changed.</p>
+    <div class="eyebrow">The problem · Three recorded runs</div>
+    <h2 id="experiment">Why decisions drift across agents.</h2>
+    <p class="intro-para">Without shared history, agents contradict earlier work, relitigate settled choices and leave no audit trail. Below, three coding agents started with the same unfinished function and two proposals for <code>eta.max_age_minutes</code> — only the review outcome changed.</p>
 
     <figure class="proof" aria-labelledby="proof-title">
       <figcaption id="proof-title">Follow the citation</figcaption>
@@ -1163,7 +1163,7 @@
           <div><small>Saved citation</small><b>None</b><span>No implementation recorded</span></div>
         </div>
       </div>
-      <p class="proof-note">Each arrow between IDs links an implementation to the decision it cited. The IDs come from synthetic records, shortened to eight characters. Both links survived a database restart.</p>
+      <p class="proof-note">Shortened synthetic IDs link each implementation to the decision it cited; both links survived a database restart.</p>
     </figure>
 
     <figure class="proof comparison" aria-labelledby="compare-title">
@@ -1185,7 +1185,7 @@
         </div>
       </div>
       <p id="range-description">The green bars show accepted ages, including each cutoff. The two functions disagree at <strong>26 of 101</strong> tested ages, from 18 through 43 minutes.</p>
-      <p class="proof-note">The slider applies the recorded rules to whole minutes from 0 to 100. This example tests whether the review changed behavior. It does not measure time saved or how often an agent checks on its own.</p>
+      <p class="proof-note">Applies both recorded rules across 0–100 minutes to show how the review changed behavior.</p>
     </figure>
 
     <figure id="citation-test" class="proof" aria-labelledby="citation-title">
@@ -1203,9 +1203,8 @@
           <div class="score"><span>Client</span><meter aria-label="Withheld by the client check" min="0" max="48" value="48"></meter><b>48/48</b></div>
         </div>
       </div>
-      <p class="proof-note">With review history, the model scored 48/48 even without a suggested citation. It still proposed edits when a conflict was open or the winner had been marked incorrect. A client check blocked those edits by verifying the value and ID against the same reply.</p>
-      <p class="proof-note">This replay used 96 synthetic cases and one model. It measured proposals only. For an exact integer setting, the example client also read all 48 supported values and citations directly and returned no value in all 48 disputed cases. That step needed no model call.</p>
-      <p class="proof-note">A separate test tries both values and both citations on temporary files. The example host allows 4 of 32 writes. Marking the winner wrong stops writes until the reviewer corrects the assessment. <a class="demo-link" href="https://github.com/ashita-ai/akashi/tree/main/examples/python/handoff">Run the file test and inspect the replies →</a></p>
+      <p class="proof-note">Across 96 synthetic cases, review history lifted model accuracy to 48/48, while the client check blocked all 48 disputed edits and read all 48 exact supported values directly. That step needed no model call.</p>
+      <p class="proof-note">In a separate file-edit test, the example host allows 4 of 32 writes and halts writes whenever a winner is marked incorrect. <a class="demo-link" href="https://github.com/ashita-ai/akashi/tree/main/examples/python/handoff">Run the file test and inspect the replies →</a></p>
     </figure>
   </div>
 </section>

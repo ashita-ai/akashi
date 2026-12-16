@@ -2,11 +2,9 @@
 [![Go](https://img.shields.io/badge/Go-1.26-00ADD8.svg)](https://go.dev/)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-18-336791.svg)](https://www.postgresql.org/)
 
-**Akashi helps AI agents make decisions that hold up across sessions.**
+**Version control for AI decisions.**
 
-An agent picking up a task can ask what the team decided, why, and whether
-the decision still applies. When the agent makes a new choice, it leaves
-the evidence for whoever comes next.
+Multi-agent AI systems make decisions across sessions with no shared history—contradicting earlier work, relitigating settled choices, and leaving no audit trail. Starting with coding agents over MCP, Akashi gives every agent a shared record of what was decided, why, and whether it still applies. When an agent makes a new choice, it leaves the evidence for whoever comes next.
 
 ## How it works
 
