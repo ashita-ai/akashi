@@ -1,4 +1,5 @@
 import { useReviewDialog } from "@/components/useReviewDialog";
+import { TRIAGE_SHORTCUTS, useConflictTriageShortcuts } from "@/components/useConflictTriageShortcuts";
 import { ActionError } from "@/components/ActionError";
 import { ListFilter, facetOptions } from "@/components/ListFilter";
 import { displaySides, FALSE_POSITIVE_LABEL_OPTIONS, refreshAfterReview } from "@/lib/reviews";
@@ -50,6 +51,7 @@ import {
   ChevronRight,
   ChevronUp,
   HelpCircle,
+  Keyboard,
   RefreshCw,
   XCircle,
 } from "lucide-react";
@@ -271,6 +273,8 @@ export default function Conflicts() {
   const [falsePositiveLabel, setFalsePositiveLabel] =
     useState<FalsePositiveLabel>("unrelated_false_positive");
   const [adjudicateError, setAdjudicateError] = useState<string | null>(null);
+  const [selectedIndex, setSelectedIndex] = useState<number>(-1);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
 
   const [reconcileTarget, setReconcileTarget] =
     useState<DecisionConflict | null>(null);
@@ -438,11 +442,14 @@ export default function Conflicts() {
     document.getElementById("queue-start")?.focus();
   }
 
-  function openAdjudicateDialog(conflict: DecisionConflict) {
+  function openAdjudicateDialog(
+    conflict: DecisionConflict,
+    initial?: { status?: "resolved" | "false_positive"; winner?: WinnerChoice | null },
+  ) {
     setAdjudicateTarget(conflict);
-    setAdjudicateStatus("resolved");
+    setAdjudicateStatus(initial?.status ?? "resolved");
     setAdjudicateNote("");
-    setAdjudicateWinner(null);
+    setAdjudicateWinner(initial?.winner ?? null);
     setFalsePositiveLabel("unrelated_false_positive");
     setAdjudicateError(null);
   }
@@ -450,6 +457,56 @@ export default function Conflicts() {
   function openReconcileDialog(conflict: DecisionConflict) {
     setReconcileTarget(conflict);
   }
+
+  const effectiveSelectedIndex =
+    groups && groups.length > 0 && selectedIndex >= 0
+      ? Math.min(selectedIndex, groups.length - 1)
+      : -1;
+
+  function activeOpenConflict(): DecisionConflict | null {
+    if (!groups || groups.length === 0) return null;
+    const idx = effectiveSelectedIndex >= 0 ? effectiveSelectedIndex : 0;
+    const group = groups[idx];
+    if (!group) return null;
+    const rep = group.representative ?? group.open_conflicts?.[0];
+    return rep && rep.status === "open" ? rep : null;
+  }
+
+  useConflictTriageShortcuts({
+    enabled: activeTab === "conflicts",
+    dialogOpen: adjudicateTarget !== null || reconcileTarget !== null || shortcutsOpen,
+    helpOpen: shortcutsOpen,
+    count: groups?.length ?? 0,
+    selectedIndex: effectiveSelectedIndex,
+    onSelect: (index) => {
+      setSelectedIndex(index);
+      const id = groups?.[index]?.id;
+      if (id) {
+        document.getElementById(`conflict-group-row-${id}`)?.scrollIntoView?.({ block: "nearest" });
+      }
+    },
+    onPickSide: (sideIndex) => {
+      const target = activeOpenConflict();
+      if (!target) return;
+      const sides = displaySides(target);
+      const side = sides[sideIndex];
+      openAdjudicateDialog(target, {
+        status: "resolved",
+        winner: { winning_decision_id: target[`decision_${side}_id`], cascade: false },
+      });
+    },
+    onFalsePositive: () => {
+      const target = activeOpenConflict();
+      if (!target) return;
+      openAdjudicateDialog(target, { status: "false_positive", winner: null });
+    },
+    onReconcile: () => {
+      const target = activeOpenConflict();
+      if (!target) return;
+      openReconcileDialog(target);
+    },
+    onToggleHelp: () => setShortcutsOpen((prev) => !prev),
+  });
 
   function handleAdjudicate() {
     if (!adjudicateTarget || alreadyClosed || inaccessible || !review.ready) return;
@@ -477,10 +534,25 @@ export default function Conflicts() {
           <h1 id="queue-start" tabIndex={-1} className="outline-none text-2xl font-semibold">Conflicts</h1>
           <p className="mt-1 hidden text-sm text-muted-foreground sm:block">Contradictions detected between agent decisions</p>
         </div>
-        {activeTab === "conflicts" && data?.total != null && data.total > 0 && (
-          <Badge role="status" variant="outline" className="shrink-0 mt-1 text-xs">
-            {data.total} group{data.total !== 1 ? "s" : ""}
-          </Badge>
+        {activeTab === "conflicts" && (
+          <div className="flex items-center gap-2 shrink-0 mt-1">
+            {data?.total != null && data.total > 0 && (
+              <Badge role="status" variant="outline" className="text-xs">
+                {data.total} group{data.total !== 1 ? "s" : ""}
+              </Badge>
+            )}
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="hidden sm:inline-flex gap-1.5 text-xs text-muted-foreground"
+              aria-label="Keyboard shortcuts"
+              onClick={() => setShortcutsOpen(true)}
+            >
+              <Keyboard className="size-3.5" aria-hidden="true" />
+              Shortcuts
+            </Button>
+          </div>
         )}
       </div>
 
@@ -697,9 +769,15 @@ export default function Conflicts() {
               <>
                 <div className="space-y-3">
                   {groups.map((group, groupIndex) => (
-                    <div key={group.id} className={returnTo?.search === search ? undefined : "animate-list-item"}>
+                    <div
+                      key={group.id}
+                      id={`conflict-group-row-${group.id}`}
+                      className={returnTo?.search === search ? undefined : "animate-list-item"}
+                      onClick={() => setSelectedIndex(groupIndex)}
+                    >
                       <ConflictGroupCard
                         group={group}
+                        selected={effectiveSelectedIndex === groupIndex}
                         initiallyExpanded={returnTo?.search === search && returnTo.groupId === group.id && returnTo.expanded}
                         onInspect={(linkId, expanded) => {
                           if (queuePosition) queuePosition.current = { search, groupId: group.id, groupIndex, linkId, expanded };
@@ -910,6 +988,26 @@ export default function Conflicts() {
         open={reconcileTarget !== null}
         onOpenChange={(open) => !open && setReconcileTarget(null)}
       />
+
+      {/* Keyboard shortcuts help dialog */}
+      <Dialog open={shortcutsOpen} onOpenChange={setShortcutsOpen}>
+        <DialogContent heading="Keyboard Shortcuts">
+          <DialogDescription>
+            Triage open conflict groups quickly without leaving the keyboard. Shortcuts pause while typing or when a review dialog is open.
+          </DialogDescription>
+          <dl className="divide-y text-sm">
+            {TRIAGE_SHORTCUTS.map((item) => (
+              <div key={item.key} className="flex items-center justify-between gap-4 py-2">
+                <dt className="font-mono text-xs rounded border bg-muted px-2 py-0.5 text-foreground">{item.key}</dt>
+                <dd className="text-muted-foreground text-right">{item.description}</dd>
+              </div>
+            ))}
+          </dl>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setShortcutsOpen(false)}>Close</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

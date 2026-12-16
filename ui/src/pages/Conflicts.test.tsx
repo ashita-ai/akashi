@@ -933,4 +933,101 @@ describe("Conflicts page", () => {
       ).toBeInTheDocument();
     });
   });
+
+  it("supports keyboard triage navigation, winner/FP shortcuts, and help overlay without interfering with inputs", async () => {
+    const user = userEvent.setup();
+    const g1: ConflictGroup = {
+      id: "g-kbd-1",
+      agent_a: "agent-alpha",
+      agent_b: "agent-beta",
+      conflict_kind: "cross_agent",
+      decision_type: "architecture",
+      first_detected_at: "2026-06-01T10:00:00Z",
+      last_detected_at: "2026-06-01T12:00:00Z",
+      conflict_count: 1,
+      open_count: 1,
+      representative: makeConflict({ id: "c-kbd-1", outcome_a: "Use Postgres", outcome_b: "Use MySQL" }),
+      open_conflicts: [makeConflict({ id: "c-kbd-1", outcome_a: "Use Postgres", outcome_b: "Use MySQL" })],
+    };
+    const g2: ConflictGroup = {
+      id: "g-kbd-2",
+      agent_a: "agent-gamma",
+      agent_b: "agent-delta",
+      conflict_kind: "cross_agent",
+      decision_type: "security",
+      first_detected_at: "2026-06-02T10:00:00Z",
+      last_detected_at: "2026-06-02T12:00:00Z",
+      conflict_count: 1,
+      open_count: 1,
+      representative: makeConflict({
+        id: "c-kbd-2",
+        agent_a: "agent-gamma",
+        agent_b: "agent-delta",
+        decision_a_id: "dec-g",
+        decision_b_id: "dec-d",
+        outcome_a: "Use Ed25519",
+        outcome_b: "Use HS256",
+      }),
+      open_conflicts: [],
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((url: string) => {
+        if (url.includes("/v1/conflict-groups")) {
+          return Promise.resolve(Response.json({ data: [g1, g2], total: 2, has_more: false, limit: 25, offset: 0 }));
+        }
+        if (url.includes("/review-preview")) {
+          return Promise.resolve(Response.json({
+            data: { preview_token: "tok", active_count: 1, related_count: 0, blocked_count: 0, conflicts: [] },
+          }));
+        }
+        if (url.includes("/v1/conflicts/c-kbd-")) {
+          const target = url.includes("c-kbd-2") ? g2.representative : g1.representative;
+          return Promise.resolve(Response.json({ data: { conflict: target, recommendation: null } }));
+        }
+        return Promise.resolve(Response.json({ data: { agents: [], projects: [], types: [] } }));
+      }),
+    );
+
+    renderWithProviders(<Conflicts />);
+    await screen.findByText("Use Postgres");
+
+    // j selects first group, j again selects second group, k moves back to first.
+    await user.keyboard("j");
+    expect(document.querySelector('#conflict-group-row-g-kbd-1 [data-selected="true"]')).toBeInTheDocument();
+    await user.keyboard("j");
+    expect(document.querySelector('#conflict-group-row-g-kbd-2 [data-selected="true"]')).toBeInTheDocument();
+    await user.keyboard("k");
+    expect(document.querySelector('#conflict-group-row-g-kbd-1 [data-selected="true"]')).toBeInTheDocument();
+
+    // '?' opens keyboard shortcuts help dialog and Escape closes it.
+    await user.keyboard("?");
+    expect(await screen.findByRole("heading", { name: "Keyboard Shortcuts" })).toBeVisible();
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(screen.queryByRole("heading", { name: "Keyboard Shortcuts" })).not.toBeInTheDocument();
+    });
+
+    // 'a' opens Adjudicate dialog with Side A pre-selected as winner.
+    await user.keyboard("a");
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByRole("button", { name: "Resolve" })).toHaveAttribute("aria-pressed", "true");
+    // Typing 'f' or 'j' inside the note textarea does NOT trigger triage shortcuts.
+    const note = within(dialog).getByLabelText("Note (optional)");
+    await user.type(note, "fj?");
+    expect(note).toHaveValue("fj?");
+    expect(screen.queryByRole("heading", { name: "Keyboard Shortcuts" })).not.toBeInTheDocument();
+
+    await user.clear(note);
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
+
+    // 'f' opens Adjudicate dialog pre-set to False Positive.
+    await user.keyboard("f");
+    const fpDialog = await screen.findByRole("dialog");
+    expect(within(fpDialog).getByRole("button", { name: "False Positive" })).toHaveAttribute("aria-pressed", "true");
+  });
 });

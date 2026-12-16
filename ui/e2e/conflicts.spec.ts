@@ -527,4 +527,40 @@ test.describe("Conflicts page", () => {
     await expect(page.getByText("Reopened 2. Skipped 0.")).toBeVisible();
     expect(undone).toBe(true);
   });
+
+  test("keyboard shortcuts navigate queue, open help, and preselect false positive", async ({ page }) => {
+    await page.goto("/login");
+    await setupAuth(page);
+    await page.route("**/v1/conflict-groups*", (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ data: [sampleConflictGroup], total: 1, has_more: false, limit: 25, offset: 0 }),
+      }),
+    );
+    await page.route("**/v1/conflicts/c-001/review-preview*", (route) =>
+      route.fulfill({ json: { data: { preview_token: "p-kbd", active_count: 1, related_count: 0, blocked_count: 0, conflicts: [] } } }),
+    );
+    await page.route("**/v1/conflicts/c-001*", (route) =>
+      route.fulfill({ json: { data: { conflict: sampleConflictGroup.representative, recommendation: null } } }),
+    );
+    await page.route("**/v1/agents*", (route) => route.fulfill({ json: { data: { agents: [] } } }));
+    await page.route("**/v1/decisions/facets*", (route) => route.fulfill({ json: { data: { projects: [], types: [] } } }));
+    await page.route("**/v1/subscribe*", (route) => route.abort());
+
+    await page.goto("/conflicts");
+    await expect(page.getByText("Agents disagree on the database choice")).toBeVisible();
+
+    await page.keyboard.press("j");
+    await expect(page.locator('#conflict-group-row-cg-001 [data-selected="true"]')).toBeVisible();
+
+    await page.keyboard.press("?");
+    await expect(page.getByRole("heading", { name: "Keyboard Shortcuts" })).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(page.getByRole("heading", { name: "Keyboard Shortcuts" })).toBeHidden();
+
+    await page.keyboard.press("f");
+    const dialog = page.getByRole("dialog");
+    await expect(dialog.getByRole("button", { name: "False Positive" })).toHaveAttribute("aria-pressed", "true");
+  });
 });
