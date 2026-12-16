@@ -54,10 +54,11 @@ See [ADR-009](adrs/ADR-009-distribution-local-lite-and-cloud-mcp.md).
 
 ```bash
 make build-local
-./bin/akashi-local          # database created at ~/.akashi/local.db
+./bin/akashi-local init     # registers MCP config, initializes ~/.akashi/local.db, verifies check
+./bin/akashi-local doctor   # verifies binary, SQLite DB, project scope, and MCP registration
 ```
 
-For Claude Code, register the binary as an MCP server.
+Pass `--dry-run`, `--client cursor`, or `--scope user` to customize `init`, or register the binary manually in Claude Code:
 
 ```bash
 claude mcp add akashi -- /absolute/path/to/bin/akashi-local

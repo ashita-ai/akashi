@@ -39,7 +39,7 @@ import (
 var version = "dev"
 
 func main() {
-	os.Exit(run())
+	os.Exit(dispatch(os.Args[1:], os.Stdout, os.Stderr))
 }
 
 func parseLogLevel(raw string) slog.Level {
@@ -55,7 +55,7 @@ func parseLogLevel(raw string) slog.Level {
 	}
 }
 
-func run() int {
+func runServer() int {
 	// Logs go to stderr — stdout is reserved for MCP JSON-RPC.
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{
 		Level: parseLogLevel(os.Getenv("AKASHI_LOG_LEVEL")),
