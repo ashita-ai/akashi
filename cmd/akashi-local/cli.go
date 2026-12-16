@@ -474,7 +474,7 @@ func runDoctor(args []string, stdout, stderr io.Writer) int {
 	}
 	foundMCP := false
 	for _, c := range candidates {
-		cmd, found, checkErr := inspectMCPConfig(c.path)
+		entry, found, checkErr := inspectMCPConfig(c.path)
 		if checkErr != nil {
 			report("FAIL", "mcp", fmt.Sprintf("%s (%s): %v", c.label, c.path, checkErr))
 			continue
@@ -483,20 +483,30 @@ func runDoctor(args []string, stdout, stderr io.Writer) int {
 			continue
 		}
 		foundMCP = true
-		if cmd == "" {
+		if entry.command == "" && entry.url != "" {
+			parsed, parseErr := url.Parse(entry.url)
+			if parseErr != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+				report("FAIL", "mcp", fmt.Sprintf("%s (%s): invalid MCP server URL", c.label, c.path))
+				continue
+			}
+			redacted := parsed.Scheme + "://" + parsed.Host + parsed.Path
+			report("OK", "mcp", fmt.Sprintf("%s (%s) -> %s (http)", c.label, c.path, redacted))
+			continue
+		}
+		if entry.command == "" {
 			report("FAIL", "mcp", fmt.Sprintf("%s (%s): akashi entry has empty command", c.label, c.path))
 			continue
 		}
-		if filepath.IsAbs(cmd) {
-			if _, statErr := os.Stat(cmd); statErr != nil {
-				report("FAIL", "mcp", fmt.Sprintf("%s (%s): registered command not found: %s", c.label, c.path, cmd))
+		if filepath.IsAbs(entry.command) {
+			if _, statErr := os.Stat(entry.command); statErr != nil {
+				report("FAIL", "mcp", fmt.Sprintf("%s (%s): registered command not found: %s", c.label, c.path, entry.command))
 				continue
 			}
-		} else if _, lookErr := exec.LookPath(cmd); lookErr != nil {
-			report("FAIL", "mcp", fmt.Sprintf("%s (%s): registered command not in PATH: %s", c.label, c.path, cmd))
+		} else if _, lookErr := exec.LookPath(entry.command); lookErr != nil {
+			report("FAIL", "mcp", fmt.Sprintf("%s (%s): registered command not in PATH: %s", c.label, c.path, entry.command))
 			continue
 		}
-		report("OK", "mcp", fmt.Sprintf("%s (%s) -> %s", c.label, c.path, cmd))
+		report("OK", "mcp", fmt.Sprintf("%s (%s) -> %s", c.label, c.path, entry.command))
 	}
 	if !foundMCP {
 		report("WARN", "mcp", "no akashi MCP registration found (run 'akashi-local init')")
@@ -603,31 +613,43 @@ func probeHTTPServer(ctx context.Context, baseURL string) (status, detail string
 	return "OK", fmt.Sprintf("%s (%s, version %s)", baseURL, st, ver)
 }
 
-func inspectMCPConfig(path string) (command string, found bool, err error) {
+type mcpEntry struct {
+	command string
+	url     string
+}
+
+func inspectMCPConfig(path string) (entry mcpEntry, found bool, err error) {
 	data, err := os.ReadFile(path) // #nosec G304 -- path is a fixed client config location under cwd/home
 	if errors.Is(err, os.ErrNotExist) {
-		return "", false, nil
+		return mcpEntry{}, false, nil
 	}
 	if err != nil {
-		return "", false, err
+		return mcpEntry{}, false, err
 	}
 	if len(bytes.TrimSpace(data)) == 0 {
-		return "", false, nil
+		return mcpEntry{}, false, nil
 	}
 	var root map[string]any
 	if err := json.Unmarshal(data, &root); err != nil {
-		return "", false, fmt.Errorf("invalid JSON: %w", err)
+		return mcpEntry{}, false, fmt.Errorf("invalid JSON: %w", err)
 	}
 	servers, ok := root["mcpServers"].(map[string]any)
 	if !ok {
-		return "", false, nil
+		return mcpEntry{}, false, nil
 	}
-	entry, ok := servers["akashi"].(map[string]any)
+	raw, ok := servers["akashi"].(map[string]any)
 	if !ok {
-		return "", false, nil
+		return mcpEntry{}, false, nil
 	}
-	cmd, _ := entry["command"].(string)
-	return strings.TrimSpace(cmd), true, nil
+	cmd, _ := raw["command"].(string)
+	rawURL, _ := raw["url"].(string)
+	if strings.TrimSpace(rawURL) == "" {
+		rawURL, _ = raw["serverUrl"].(string)
+	}
+	return mcpEntry{
+		command: strings.TrimSpace(cmd),
+		url:     strings.TrimSpace(rawURL),
+	}, true, nil
 }
 
 func detectGitProject(cwd string) (root, project string) {
