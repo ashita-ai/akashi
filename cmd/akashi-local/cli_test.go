@@ -165,3 +165,111 @@ func TestDispatchVersionHelpAndUnknown(t *testing.T) {
 	assert.Equal(t, 2, dispatch([]string{"bogus"}, &out, &errBuf))
 	assert.Contains(t, errBuf.String(), `unknown command "bogus"`)
 }
+
+func TestInitAndDoctorEdgeCases(t *testing.T) {
+	home := t.TempDir()
+	nonGit := t.TempDir()
+	fakeBin := createFakeBinary(t)
+
+	// Invalid flags and help exits.
+	var out, errBuf bytes.Buffer
+	assert.Equal(t, 0, dispatch([]string{"init", "-h"}, &out, &errBuf))
+	assert.Equal(t, 0, dispatch([]string{"doctor", "-h"}, &out, &errBuf))
+	assert.Equal(t, 2, dispatch([]string{"init", "--client", "bogus"}, &out, &errBuf))
+	assert.Equal(t, 2, dispatch([]string{"init", "--scope", "bogus"}, &out, &errBuf))
+	assert.Equal(t, 2, dispatch([]string{"init", "--unknown-flag"}, &out, &errBuf))
+	assert.Equal(t, 2, dispatch([]string{"doctor", "--unknown-flag"}, &out, &errBuf))
+
+	// Auto-detects .cursor in project and user scopes.
+	require.NoError(t, os.MkdirAll(filepath.Join(nonGit, ".cursor"), 0o750))
+	require.NoError(t, os.MkdirAll(filepath.Join(home, ".cursor"), 0o750))
+	out.Reset()
+	errBuf.Reset()
+	code := dispatch([]string{
+		"init", "--cwd", nonGit, "--home", home, "--binary", fakeBin,
+	}, &out, &errBuf)
+	require.Equal(t, 0, code, errBuf.String())
+	assert.Contains(t, out.String(), "project: none detected")
+	assert.FileExists(t, filepath.Join(nonGit, ".mcp.json"))
+	assert.FileExists(t, filepath.Join(nonGit, ".cursor", "mcp.json"))
+	assert.FileExists(t, filepath.Join(home, ".akashi", "local.db"))
+
+	// Dry-run update on existing config with AKASHI_DB_PATH env.
+	t.Setenv("AKASHI_DB_PATH", filepath.Join(home, "custom.db"))
+	out.Reset()
+	errBuf.Reset()
+	code = dispatch([]string{
+		"init", "--dry-run", "--scope", "user", "--cwd", nonGit, "--home", home, "--binary", fakeBin,
+	}, &out, &errBuf)
+	require.Equal(t, 0, code, errBuf.String())
+	assert.Contains(t, out.String(), "claude-user")
+	assert.Contains(t, out.String(), "cursor-user")
+
+	// User cursor explicit init.
+	out.Reset()
+	errBuf.Reset()
+	code = dispatch([]string{
+		"init", "--client", "cursor", "--scope", "user", "--cwd", nonGit, "--home", home, "--binary", fakeBin,
+	}, &out, &errBuf)
+	require.Equal(t, 0, code, errBuf.String())
+	assert.FileExists(t, filepath.Join(home, ".cursor", "mcp.json"))
+
+	// Invalid JSON and non-object mcpServers fail cleanly.
+	badDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(badDir, ".mcp.json"), []byte("{not json"), 0o600))
+	out.Reset()
+	errBuf.Reset()
+	assert.Equal(t, 1, dispatch([]string{"init", "--cwd", badDir, "--home", home, "--binary", fakeBin}, &out, &errBuf))
+	assert.Contains(t, errBuf.String(), "invalid JSON")
+
+	require.NoError(t, os.WriteFile(filepath.Join(badDir, ".mcp.json"), []byte(`{"mcpServers":"nope"}`), 0o600))
+	out.Reset()
+	errBuf.Reset()
+	assert.Equal(t, 1, dispatch([]string{"init", "--cwd", badDir, "--home", home, "--binary", fakeBin}, &out, &errBuf))
+	assert.Contains(t, errBuf.String(), "expected object for mcpServers")
+
+	// Doctor checks: non-git, missing DB, installed hook with AKASHI_HOOK_SCOPE, broken MCP entries.
+	hookDir := filepath.Join(home, ".claude", "hooks")
+	require.NoError(t, os.MkdirAll(hookDir, 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(hookDir, "akashi-hook.sh"), []byte("#!/bin/sh\n"), 0o600))
+	t.Setenv("AKASHI_HOOK_SCOPE", "high-signal")
+	t.Setenv("AKASHI_DB_PATH", "")
+
+	emptyDir := t.TempDir()
+	freshHome := t.TempDir()
+	out.Reset()
+	errBuf.Reset()
+	assert.Equal(t, 0, dispatch([]string{"doctor", "--cwd", emptyDir, "--home", freshHome}, &out, &errBuf))
+	assert.Contains(t, out.String(), "[WARN] project")
+	assert.Contains(t, out.String(), "[WARN] sqlite")
+	assert.Contains(t, out.String(), "[WARN] mcp")
+
+	// Doctor fails on invalid JSON, empty command, and missing PATH command.
+	require.NoError(t, os.WriteFile(filepath.Join(emptyDir, ".mcp.json"), []byte("{bad"), 0o600))
+	out.Reset()
+	assert.Equal(t, 1, dispatch([]string{"doctor", "--cwd", emptyDir, "--home", home}, &out, &errBuf))
+	assert.Contains(t, out.String(), "[FAIL] mcp")
+	assert.Contains(t, out.String(), "AKASHI_HOOK_SCOPE=high-signal")
+
+	require.NoError(t, os.WriteFile(filepath.Join(emptyDir, ".mcp.json"), []byte(`{"mcpServers":{"akashi":{"command":""}}}`), 0o600))
+	out.Reset()
+	assert.Equal(t, 1, dispatch([]string{"doctor", "--cwd", emptyDir, "--home", freshHome}, &out, &errBuf))
+	assert.Contains(t, out.String(), "empty command")
+
+	require.NoError(t, os.WriteFile(filepath.Join(emptyDir, ".mcp.json"), []byte(`{"mcpServers":{"akashi":{"command":"definitely-missing-akashi-bin"}}}`), 0o600))
+	out.Reset()
+	assert.Equal(t, 1, dispatch([]string{"doctor", "--cwd", emptyDir, "--home", freshHome}, &out, &errBuf))
+	assert.Contains(t, out.String(), "not in PATH")
+}
+
+func TestHelpersCoverage(t *testing.T) {
+	assert.Equal(t, "akashi", parseRepoBasename("https://github.com/ashita-ai/akashi.git"))
+	assert.Equal(t, "akashi", parseRepoBasename("git@github.com:ashita-ai/akashi.git"))
+	assert.Equal(t, "", parseRepoBasename(""))
+	assert.Equal(t, "", parseRepoBasename(".."))
+
+	assert.Equal(t, "DEBUG", parseLogLevel("debug").String())
+	assert.Equal(t, "WARN", parseLogLevel("warning").String())
+	assert.Equal(t, "ERROR", parseLogLevel("ERROR").String())
+	assert.Equal(t, "INFO", parseLogLevel("info").String())
+}
