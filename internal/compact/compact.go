@@ -316,17 +316,17 @@ func BuildConsensusNote(c model.DecisionConflict, agreementCounts map[[16]byte]i
 // Template-based, no LLM dependency. Includes consensus framing when material.
 func GenerateCheckSummary(decisions []model.Decision, conflicts []model.DecisionConflict) string {
 	resp := model.CheckResponse{Decisions: decisions, Conflicts: conflicts}
-	return checkSummary(resp, precedentCandidate(resp))
+	return checkSummary(resp, EvaluateCitation(resp))
 }
 
-func describeTopMatch(resp model.CheckResponse, candidate *model.Decision) string {
+func describeTopMatch(resp model.CheckResponse, verdict CitationVerdict) string {
 	// Semantic results are ranked by relevance, not necessarily by time.
 	d := resp.Decisions[0]
 	switch {
 	case d.Outcome == model.ErasedSentinel:
 		return "The top match was erased. Try a more specific search."
-	case d.ConflictFate.Lost > 0 && candidate != nil:
-		return fmt.Sprintf("The top match was overridden. The recorded winner was %q.", strings.TrimSuffix(Truncate(candidate.Outcome, 100), "."))
+	case d.ConflictFate.Lost > 0 && verdict.Candidate != nil:
+		return fmt.Sprintf("The top match was overridden. The recorded winner was %q.", strings.TrimSuffix(Truncate(verdict.Candidate.Outcome, 100), "."))
 	case d.ConflictFate.Lost > 0:
 		return "The top match was overridden. Do not apply or cite it. Defer the choice until you verify the winner in the resolved conflict."
 	case d.ConflictFate.ResolvedNoWinner > 0:
@@ -341,13 +341,13 @@ func describeTopMatch(resp model.CheckResponse, candidate *model.Decision) strin
 		return "Feedback on the top match is unavailable. Verify the rule before acting."
 	case d.ConflictCitationBlocked:
 		return "Verify that the top match still applies before relying on it."
-	case resp.BrowseOnly:
+	case verdict.Kind == CheckKindBrowse:
 		return "Ordered by recency. Cite only a decision that directly governs your task."
-	case resp.TaskReferenceMatch:
+	case verdict.Kind == CheckKindTaskReference:
 		return "These decisions mention the identifier in their text, task or branch. Verify which one applies before citing it."
-	case resp.EvidencePathMatch:
+	case verdict.Kind == CheckKindEvidencePath:
 		return "These decisions reference this file. Verify which part of the code each decision covers before citing it."
-	case resp.PartialMatch:
+	case verdict.Kind == CheckKindPartial:
 		return "Partial text match only. Verify that the decision covers this task before relying on it."
 	}
 
@@ -374,7 +374,7 @@ func describeTopMatch(resp model.CheckResponse, candidate *model.Decision) strin
 	return fmt.Sprintf("Top match: %q (%s).", Truncate(d.Outcome, 100), strings.Join(signals, ", "))
 }
 
-func checkSummary(resp model.CheckResponse, candidate *model.Decision) string {
+func checkSummary(resp model.CheckResponse, verdict CitationVerdict) string {
 	decisions, conflicts := resp.Decisions, resp.Conflicts
 	var parts []string
 
@@ -393,7 +393,7 @@ func checkSummary(resp model.CheckResponse, candidate *model.Decision) string {
 			parts = append(parts, fmt.Sprintf("%d prior decisions across %d types.", len(decisions), len(types)))
 		}
 
-		parts = append(parts, describeTopMatch(resp, candidate))
+		parts = append(parts, describeTopMatch(resp, verdict))
 	}
 
 	// Conflict summary with review status.
@@ -551,12 +551,9 @@ func CheckResult(resp model.CheckResponse, canSuggestPrecedent bool) map[string]
 		compactSuggestions[i] = entry
 	}
 
-	candidate := precedentCandidate(resp)
-	bindingWarning := compactCheckedBindings(resp, compactDecs, candidate)
-	if bindingWarning != "" {
-		candidate = nil
-	}
-	summary := checkSummary(resp, candidate)
+	verdict := EvaluateCitation(resp)
+	attachDeclaredBindings(resp, compactDecs)
+	summary := checkSummary(resp, verdict)
 	if omitted := originalCount - len(rows); omitted > 0 {
 		word := "repeats"
 		if omitted == 1 {
@@ -564,8 +561,8 @@ func CheckResult(resp model.CheckResponse, canSuggestPrecedent bool) map[string]
 		}
 		summary += fmt.Sprintf(" Grouped %d %s on this page. Use full format for individual IDs.", omitted, word)
 	}
-	if bindingWarning != "" {
-		summary += " " + bindingWarning
+	if verdict.BindingWarning != "" {
+		summary += " " + verdict.BindingWarning
 	}
 	if resp.ConflictsUnavailable {
 		summary += " ⚠ Conflict data unavailable due to a transient error — treat conflict list as incomplete."
@@ -584,19 +581,11 @@ func CheckResult(resp model.CheckResponse, canSuggestPrecedent bool) map[string]
 		summary += fmt.Sprintf(" %d supersedes_id suggestion(s) pending review. Both decisions remain active. Confirm only if the proposed replacement covers the entire earlier decision.", len(resp.SupersedesSuggestions))
 	}
 
-	// A rejected or poorly assessed match needs verification. If a safe
-	// winner replaces the first result, the advice concerns that winner.
-	verifyMatch := false
-	if len(resp.Decisions) > 0 && candidate == nil {
-		top := resp.Decisions[0]
-		verifyMatch = top.ConflictFate.Lost > 0 || (!resp.BrowseOnly && top.Outcome != model.ErasedSentinel &&
-			(top.ConflictFate.ResolvedNoWinner > 0 || top.AssessmentUnavailable || top.AssessmentSummary.NeedsReview()))
-	}
 	result := map[string]any{
 		"supersedes_suggestions": compactSuggestions,
 		"has_precedent":          resp.HasPrecedent,
 		"summary":                summary,
-		"action_needed":          ActionNeeded(resp.Conflicts) || resp.ConflictsUnavailable || verifyMatch || bindingWarning != "",
+		"action_needed":          verdict.ActionNeeded(resp),
 		"relevant_count":         len(resp.Decisions),
 		"decisions":              compactDecs,
 		"conflicts":              compactConfs,
@@ -608,105 +597,16 @@ func CheckResult(resp model.CheckResponse, canSuggestPrecedent bool) map[string]
 	}
 	if resp.ScoringWarning != "" {
 		result["scoring_warning"] = resp.ScoringWarning
-		result["action_needed"] = true
 	}
 
 	if resp.PartialMatch {
 		result["partial_match"] = true
 	}
-	if canSuggestPrecedent && candidate != nil {
-		result["precedent_ref_hint"] = candidate.ID.String()
+	if canSuggestPrecedent && verdict.Candidate != nil {
+		result["precedent_ref_hint"] = verdict.Candidate.ID.String()
 	}
 
 	return result
-}
-
-// compactCheckedBindings shows just the requested setting. Detection can
-// lag behind writes, so an empty conflict list alone cannot settle a choice
-// between different declarations. Require a direct, visible resolution.
-func compactCheckedBindings(resp model.CheckResponse, rows []map[string]any, candidate *model.Decision) string {
-	if resp.DeclaredBindingKey == "" {
-		return ""
-	}
-	var value string
-	var disagreement, incomplete bool
-	for i, d := range resp.Decisions {
-		if len(d.Bindings) != 1 || d.Bindings[0].ParameterKey != resp.DeclaredBindingKey ||
-			d.Bindings[0].Provenance != model.BindingProvenanceDeclared || d.Outcome == model.ErasedSentinel {
-			incomplete = true
-			continue
-		}
-		b := d.Bindings[0]
-		rows[i]["bindings"] = []map[string]string{{
-			"parameter": b.Parameter, "value": b.Value, "provenance": b.Provenance,
-		}}
-		// Ignore a different declaration only when it could refer us to
-		// the same winner if returned first. A pending or disputed loser
-		// is still evidence of disagreement, regardless of search order.
-		if candidate != nil && d.ConflictFate.Lost == 1 && d.ConflictFate.OverriddenBy == candidate.ID &&
-			!d.PendingReplacement && !d.ConflictCitationBlocked && !needsReview(resp, d) {
-			continue
-		}
-		key := b.ComparisonValueKey()
-		if value != "" && key != value {
-			disagreement = true
-		}
-		value = key
-	}
-	switch {
-	case resp.BindingMatchesIncomplete:
-		return "More declarations match this setting. Increase the limit before choosing a value."
-	case incomplete:
-		return "Some declarations are unavailable. Verify the setting before use."
-	case disagreement:
-		return "Declared values differ. Verify which applies before acting."
-	}
-	return ""
-}
-
-// precedentCandidate follows at most one recorded resolution. Never substitute
-// an unrelated lower-ranked result, infer a winner from votes, or look outside
-// the caller's already authorized results.
-func precedentCandidate(resp model.CheckResponse) *model.Decision {
-	if resp.ScoringWarning != "" || resp.BrowseOnly || resp.PartialMatch || resp.ConflictsUnavailable || resp.PrecedentSignalsUnavailable || len(resp.Decisions) == 0 {
-		return nil
-	}
-	d := &resp.Decisions[0]
-	if d.Outcome == model.ErasedSentinel || d.PendingReplacement || d.ConflictCitationBlocked {
-		return nil
-	}
-	if fate := d.ConflictFate; fate.Lost > 0 {
-		if fate.Lost != 1 || fate.OverriddenBy == uuid.Nil || needsReview(resp, *d) {
-			return nil
-		}
-		for i := range resp.Decisions {
-			if resp.Decisions[i].ID == fate.OverriddenBy {
-				d = &resp.Decisions[i]
-				break
-			}
-		}
-	}
-	if d.ID == uuid.Nil || d.PendingReplacement || d.Outcome == model.ErasedSentinel || d.ValidTo != nil || d.SupersessionVelocityHours != nil ||
-		d.ConflictFate.Lost > 0 || d.ConflictCitationBlocked || needsReview(resp, *d) {
-		return nil
-	}
-	if d.AssessmentUnavailable || d.AssessmentSummary.NeedsReview() {
-		return nil
-	}
-	// Limit generic suggestions for frequently cited decisions. For an
-	// exact setting, a direct win over another visible declaration still
-	// answers the question. compactCheckedBindings checks every other value.
-	if d.PrecedentCitationCount >= 5 {
-		if resp.DeclaredBindingKey != "" {
-			for _, other := range resp.Decisions {
-				if other.ConflictFate.Lost == 1 && other.ConflictFate.OverriddenBy == d.ID {
-					return d
-				}
-			}
-		}
-		return nil
-	}
-	return d
 }
 
 func needsReview(resp model.CheckResponse, d model.Decision) bool {

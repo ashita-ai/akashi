@@ -13,9 +13,8 @@ import (
 // highest-ranked decision intact, including the ID used for citation.
 func groupRepeatedStatements(resp model.CheckResponse) ([]model.Decision, map[uuid.UUID]int) {
 	rows := resp.Decisions
-	if len(rows) < 2 || resp.BrowseOnly || resp.PartialMatch || resp.EvidencePathMatch || resp.TaskReferenceMatch ||
-		resp.DeclaredBindingKey != "" || resp.BindingMatchesIncomplete || resp.PrecedentSignalsUnavailable ||
-		resp.ConflictsUnavailable || resp.ScoringWarning != "" || len(resp.Conflicts) > 0 ||
+	if len(rows) < 2 || classifyCheck(resp) != CheckKindTopic || resp.BindingMatchesIncomplete ||
+		hasDegradedSignals(resp) || len(resp.Conflicts) > 0 ||
 		len(resp.PriorResolutions) > 0 || len(resp.SupersedesSuggestions) > 0 {
 		return rows, nil
 	}
