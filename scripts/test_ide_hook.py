@@ -176,11 +176,14 @@ print('__AKASHI_STATUS__' + os.getenv('STATUS', '200'), end='')
         for high_signal in (
             "migrations/118_new_table.sql",
             "adrs/ADR-020-new-decision.md",
+            "docs/decisions/001-storage.md",
+            "ARCHITECTURE.md",
             "api/openapi.yaml",
             "internal/auth/tokens.go",
             "internal/server/middleware.go",
             "Dockerfile",
             ".github/workflows/ci.yml",
+            ".greptile/config.json",
             "AGENTS.md",
             "go.mod",
         ):
@@ -190,6 +193,49 @@ print('__AKASHI_STATUS__' + os.getenv('STATUS', '200'), end='')
             self.assertEqual(reply["systemMessage"], "server reply", high_signal)
             self.assertIsNotNone(self.request, high_signal)
             self.assertNotIn(high_signal, json.dumps(self.request["body"]))
+
+    def test_hook_scope_file_fallback_and_env_override(self):
+        (self.home / ".akashi").mkdir()
+        (self.home / ".akashi/hook-scope").write_text("high-signal\n", encoding="utf-8")
+        routine = {"hook_event_name": "PreToolUse", "tool_name": "Edit",
+                   "cwd": str(self.home), "tool_input": {"file_path": "internal/compact/helper.go"}}
+        self.assertEqual(self.hook(routine), CONTINUE)
+        self.assertIsNone(self.request)
+        # Explicit env var overrides ~/.akashi/hook-scope.
+        reply = self.hook(routine, AKASHI_HOOK_SCOPE="all")
+        self.assertEqual(reply["systemMessage"], "server reply")
+        self.assertIsNotNone(self.request)
+
+    def test_runtime_pause_flag_skips_requests_and_warns_once(self):
+        (self.home / ".akashi").mkdir()
+        (self.home / ".akashi/paused").write_text("", encoding="utf-8")
+        sid = f"pause-test-{os.getpid()}-{id(self)}"
+        edit = {"hook_event_name": "PreToolUse", "session_id": sid, "tool_name": "Edit",
+                "cwd": str(self.home), "tool_input": {"file_path": "migrations/001.sql"}}
+        self.assertEqual(self.hook(edit, STATUS="offline"), CONTINUE)
+        self.assertIsNone(self.request)
+        self.assertIn("Paused by", self.errors)
+        # Second call in the same session stays quiet on stderr.
+        self.assertEqual(self.hook(edit, STATUS="offline"), CONTINUE)
+        self.assertEqual(self.errors, "")
+
+        # Also respects ~/.claude/akashi-off.
+        (self.home / ".akashi/paused").unlink()
+        (self.home / ".claude").mkdir(exist_ok=True)
+        (self.home / ".claude/akashi-off").write_text("", encoding="utf-8")
+        sid2 = f"pause-claude-{os.getpid()}-{id(self)}"
+        self.assertEqual(
+            self.hook({"hook_event_name": "PreToolUse", "session_id": sid2, "tool_name": "Edit"}, STATUS="offline"),
+            CONTINUE,
+        )
+        self.assertIn("akashi-off", self.errors)
+
+    def test_http_5xx_distinguished_from_offline(self):
+        edit = {"hook_event_name": "PreToolUse", "tool_name": "Edit"}
+        reply = self.hook(edit, STATUS="502")
+        reason = reply["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertIn("HTTP 502", reason)
+        self.assertIn("~/.akashi/paused", reason)
 
 
 if __name__ == "__main__":

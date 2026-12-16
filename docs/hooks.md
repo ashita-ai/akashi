@@ -57,7 +57,8 @@ destination, key and running service. The hook denies edits on this error.
 
 | Client setting | Default | Effect |
 | --- | --- | --- |
-| `AKASHI_HOOK_SCOPE` | `all` (unset) | Set to `high-signal` to gate `PreToolUse` edits only on migrations, schemas, ADRs, API specs, config/infra, and auth paths—staying silent on routine code and test edits. Evaluated locally; file paths are never sent to the server. |
+| `AKASHI_HOOK_SCOPE` (or `~/.akashi/hook-scope`) | `all` (unset) | Set to `high-signal` to gate `PreToolUse` edits only on migrations, schemas, ADRs/architecture docs, API specs, config/infra, and auth paths—staying silent on routine code and test edits. Evaluated locally; file paths are never sent to the server. Env var takes precedence over `~/.akashi/hook-scope`. |
+| `~/.akashi/paused` (or `~/.claude/akashi-off`) | Absent | Runtime kill switch: create the file (`touch ~/.akashi/paused`) to pause hook calls and open the edit gate immediately in running sessions without restarting the IDE; remove it to resume. |
 
 ## Verify the workflow
 

@@ -309,3 +309,25 @@ func TestDoctorProbesHTTPServer(t *testing.T) {
 	assert.Equal(t, 0, dispatch([]string{"doctor", "--cwd", repo, "--home", home}, &out, &errBuf))
 	assert.Contains(t, out.String(), "invalid AKASHI_URL")
 }
+
+func TestDoctorReportsHookScopeKeyAndPauseFile(t *testing.T) {
+	repo := initTempGitRepo(t, "")
+	home := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(home, ".claude", "hooks"), 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(home, ".claude", "hooks", "akashi-hook.sh"), []byte("#!/bin/sh\n"), 0o600))
+	require.NoError(t, os.MkdirAll(filepath.Join(home, ".akashi"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(home, ".akashi", "hook-scope"), []byte("high-signal\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(home, ".akashi", "hooks.key"), []byte("dummy-test-key"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(home, ".akashi", "paused"), []byte(""), 0o600))
+
+	t.Setenv("AKASHI_HOOK_SCOPE", "")
+	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(home, ".claude"))
+	t.Setenv("AKASHI_URL", "http://127.0.0.1:1")
+
+	var out, errBuf bytes.Buffer
+	assert.Equal(t, 0, dispatch([]string{"doctor", "--cwd", repo, "--home", home}, &out, &errBuf))
+	assert.Contains(t, out.String(), "scope=high-signal (~/.akashi/hook-scope)")
+	assert.Contains(t, out.String(), "hooks.key configured")
+	assert.Contains(t, out.String(), "[WARN] hooks      paused by")
+	assert.NotContains(t, out.String(), "dummy-test-key")
+}
