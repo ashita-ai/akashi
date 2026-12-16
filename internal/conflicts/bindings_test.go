@@ -247,6 +247,36 @@ func TestBuildBindingConflicts(t *testing.T) {
 			},
 			wantCount: 2,
 		},
+		{
+			name:     "prose elaboration on same binding skips binding_v1",
+			bindings: []model.Binding{mustCanonicalBinding(t, "seedwire.WireVersion8", "PLAN with matviews declaration (lane F)")},
+			raw: []storage.ConflictingBinding{
+				{
+					Parameter:         "seedwire.WireVersion8",
+					OtherDecisionID:   decB,
+					OtherValue:        "lane F PLAN",
+					OtherAgentID:      "planner",
+					OtherDecisionType: "planning",
+					OtherOutcome:      "Seedwire frame WireVersion8 goes to lane F",
+				},
+			},
+			wantCount: 0,
+		},
+		{
+			name:     "reversal prose binding still produces binding_v1",
+			bindings: []model.Binding{mustCanonicalBinding(t, "byoc.ssm.default-parameter-tier", "unchanged (per-request Tier=Intelligent-Tiering)")},
+			raw: []storage.ConflictingBinding{
+				{
+					Parameter:         "byoc.ssm.default-parameter-tier",
+					OtherDecisionID:   decB,
+					OtherValue:        "Intelligent-Tiering",
+					OtherAgentID:      "coder",
+					OtherDecisionType: "architecture",
+					OtherOutcome:      "BYOC deploy sets SSM default-parameter-tier to Intelligent-Tiering",
+				},
+			},
+			wantCount: 1,
+		},
 	}
 
 	for _, tc := range tests {

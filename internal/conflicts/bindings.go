@@ -73,6 +73,13 @@ func buildBindingConflicts(
 		if err := otherProbe.Canonicalize(); err == nil && otherProbe.ComparisonValueKey() == mine.ComparisonValueKey() {
 			continue
 		}
+		// Skip known string-equality false positives (prose elaborations and
+		// disjoint-ticket append-only section counters) so they are not forced
+		// into deterministic binding_v1; in Cloud they remain eligible for the
+		// LLM judge if semantically close.
+		if IsNonContradictoryBindingMismatch(paramKey, mine.Value, c.OtherValue, d.Outcome, c.OtherOutcome) {
+			continue
+		}
 
 		if seenParam[c.OtherDecisionID] == nil {
 			seenParam[c.OtherDecisionID] = make(map[string]bool)

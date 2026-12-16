@@ -47,6 +47,7 @@ func (s *Service) Trace(ctx context.Context, orgID uuid.UUID, input TraceInput) 
 	if decision.PrecedentRef != nil {
 		s.suggestCitedReplacement(ctx, orgID, decision.ID, input)
 	}
+	warnings = append(warnings, s.detectTraceSupersessionWarnings(ctx, orgID, input, decision, params.Bindings)...)
 	s.postTraceAsync(ctx, orgID, input, decision)
 	return TraceResult{
 		RunID:            run.ID,
