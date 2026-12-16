@@ -82,8 +82,9 @@ export function ReviewHistory() {
   const { hash, search } = useLocation();
   const [mode, setMode] = useState("all");
   const query = useQuery({ queryKey: ["resolution-batches"], queryFn: reviewHistory });
+  const rows = Array.isArray(query.data) ? query.data : [];
   // The target of a receipt link mounts only after its history request resolves.
-  const target = query.data?.find(row => hash === `#review-${row.id}`)?.id;
+  const target = rows.find(row => hash === `#review-${row.id}`)?.id;
   useEffect(() => {
     if (target) document.getElementById(`review-${target}`)?.focus();
   }, [target]);
@@ -91,7 +92,7 @@ export function ReviewHistory() {
   if (query.error) {
     return <div role="alert">Could not load review history. <Button variant="outline" size="sm" onClick={() => void query.refetch()}>Retry</Button></div>;
   }
-  if (!query.data.length) {
+  if (!rows.length) {
     return (
       <div className="rounded-xl border border-dashed py-14 text-center text-sm">
         <History className="mx-auto mb-3 size-7 text-muted-foreground" />
@@ -101,7 +102,7 @@ export function ReviewHistory() {
       </div>
     );
   }
-  const records = query.data.filter((r) => mode === "all" || mode === r.mode);
+  const records = rows.filter((r) => mode === "all" || mode === r.mode);
   const stats = reviewStats(records);
   return (
     <div className="space-y-5">

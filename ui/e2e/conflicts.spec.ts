@@ -554,6 +554,11 @@ test.describe("Conflicts page", () => {
     await page.keyboard.press("j");
     await expect(page.locator('#conflict-group-row-cg-001 [data-selected="true"]')).toBeVisible();
 
+    await page.keyboard.press("e");
+    await expect(page.locator("#queue-group-cg-001")).toHaveAttribute("aria-expanded", "true");
+    await page.keyboard.press("e");
+    await expect(page.locator("#queue-group-cg-001")).toHaveAttribute("aria-expanded", "false");
+
     await page.keyboard.press("?");
     await expect(page.getByRole("heading", { name: "Keyboard Shortcuts" })).toBeVisible();
     await page.keyboard.press("Escape");

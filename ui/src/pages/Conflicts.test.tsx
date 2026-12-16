@@ -986,6 +986,9 @@ describe("Conflicts page", () => {
           const target = url.includes("c-kbd-2") ? g2.representative : g1.representative;
           return Promise.resolve(Response.json({ data: { conflict: target, recommendation: null } }));
         }
+        if (url.includes("/v1/resolution-batches")) {
+          return Promise.resolve(Response.json({ data: [] }));
+        }
         return Promise.resolve(Response.json({ data: { agents: [], projects: [], types: [] } }));
       }),
     );
@@ -998,8 +1001,15 @@ describe("Conflicts page", () => {
     expect(document.querySelector('#conflict-group-row-g-kbd-1 [data-selected="true"]')).toBeInTheDocument();
     await user.keyboard("j");
     expect(document.querySelector('#conflict-group-row-g-kbd-2 [data-selected="true"]')).toBeInTheDocument();
+    // 'k' moves back to first, 'e' expands and collapses its evidence.
     await user.keyboard("k");
     expect(document.querySelector('#conflict-group-row-g-kbd-1 [data-selected="true"]')).toBeInTheDocument();
+    const toggleBtn = document.getElementById("queue-group-g-kbd-1")!;
+    expect(toggleBtn).toHaveAttribute("aria-expanded", "false");
+    await user.keyboard("e");
+    expect(toggleBtn).toHaveAttribute("aria-expanded", "true");
+    await user.keyboard("e");
+    expect(toggleBtn).toHaveAttribute("aria-expanded", "false");
 
     // '?' opens keyboard shortcuts help dialog and Escape closes it.
     await user.keyboard("?");
@@ -1029,5 +1039,13 @@ describe("Conflicts page", () => {
     await user.keyboard("f");
     const fpDialog = await screen.findByRole("dialog");
     expect(within(fpDialog).getByRole("button", { name: "False Positive" })).toHaveAttribute("aria-pressed", "true");
+    await user.click(within(fpDialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
+
+    // 'u' jumps to the Your reviews tab for quick undo.
+    await user.keyboard("u");
+    expect(screen.getByRole("tab", { name: "Your reviews" })).toHaveAttribute("aria-selected", "true");
   });
 });

@@ -2,9 +2,11 @@ import { useEffect } from "react";
 
 export const TRIAGE_SHORTCUTS: ReadonlyArray<{ key: string; description: string }> = [
   { key: "j / k", description: "Select next / previous conflict group" },
+  { key: "e", description: "Expand or collapse evidence on selected group" },
   { key: "a / b", description: "Adjudicate selected conflict choosing Side A or Side B" },
   { key: "f", description: "Mark selected conflict as a false positive" },
   { key: "r", description: "Reconcile selected conflict with a synthesis decision" },
+  { key: "u", description: "Open Your reviews to inspect or undo recent changes" },
   { key: "?", description: "Toggle this keyboard shortcuts help dialog" },
 ];
 
@@ -22,9 +24,11 @@ export interface ConflictTriageShortcutOptions {
   count: number;
   selectedIndex: number;
   onSelect: (index: number) => void;
+  onToggleExpand: () => void;
   onPickSide: (side: 0 | 1) => void;
   onFalsePositive: () => void;
   onReconcile: () => void;
+  onUndoReview: () => void;
   onToggleHelp: () => void;
 }
 
@@ -35,9 +39,11 @@ export function useConflictTriageShortcuts({
   count,
   selectedIndex,
   onSelect,
+  onToggleExpand,
   onPickSide,
   onFalsePositive,
   onReconcile,
+  onUndoReview,
   onToggleHelp,
 }: ConflictTriageShortcutOptions) {
   useEffect(() => {
@@ -53,7 +59,15 @@ export function useConflictTriageShortcuts({
         return;
       }
 
-      if (dialogOpen || count <= 0) return;
+      if (dialogOpen) return;
+
+      if (event.key === "u") {
+        event.preventDefault();
+        onUndoReview();
+        return;
+      }
+
+      if (count <= 0) return;
 
       switch (event.key) {
         case "j": {
@@ -68,6 +82,10 @@ export function useConflictTriageShortcuts({
           onSelect(prev);
           break;
         }
+        case "e":
+          event.preventDefault();
+          onToggleExpand();
+          break;
         case "a":
           event.preventDefault();
           onPickSide(0);
@@ -96,9 +114,11 @@ export function useConflictTriageShortcuts({
     count,
     selectedIndex,
     onSelect,
+    onToggleExpand,
     onPickSide,
     onFalsePositive,
     onReconcile,
+    onUndoReview,
     onToggleHelp,
   ]);
 }
