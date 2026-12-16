@@ -39,7 +39,7 @@ from pathlib import Path
 project = Path(sys.argv[1])
 home = Path.home()
 key_path = home / ".akashi/hooks.key"
-env_path = project / ".env"
+env_paths = [project / ".env", project / ".env.cloud"]
 settings_path = home / ".claude/settings.json"
 hooks_dir = home / ".claude/hooks"
 script = hooks_dir / "akashi-hook.sh"
@@ -141,7 +141,10 @@ if not key or key != key.strip() or any(c < 32 or c == 127 for c in key):
     sys.exit(f"Expected one nonempty line without surrounding whitespace in {key_path}.")
 key_path.chmod(0o600)
 
-if env_path.is_file():
+synced_envs = []
+for env_path in env_paths:
+    if not env_path.is_file():
+        continue
     # Compose interpolates dollar signs in unquoted and double-quoted values.
     value = key if re.fullmatch(rb"[a-zA-Z0-9._-]+", key) else b"'" + key.replace(b"'", b"\\'") + b"'"
     original = env_path.read_bytes()
@@ -154,8 +157,9 @@ if env_path.is_file():
         data += newline.join((b"", b"# Added by make install-hooks", b"AKASHI_HOOKS_API_KEY=" + value, b""))
     if data != original:
         replace_file(env_path.resolve(), data)
-    print("  [akashi] synced AKASHI_HOOKS_API_KEY in .env")
-else:
+    synced_envs.append(env_path.name)
+    print(f"  [akashi] synced AKASHI_HOOKS_API_KEY in {env_path.name}")
+if not synced_envs:
     print("  [akashi] no .env found. For Docker, create it from .env.example and rerun make install-hooks.")
 
 hooks_dir.mkdir(parents=True, exist_ok=True)
@@ -190,4 +194,8 @@ echo "Done. Hooks will be active in the next IDE session."
 if [ -f "$PROJECT_DIR/.env" ]; then
   echo "To apply the key to a running Docker server, run this from the project directory:"
   echo "  docker compose -f docker-compose.complete.yml up -d --no-deps --force-recreate akashi"
+fi
+if [ -f "$PROJECT_DIR/.env.cloud" ]; then
+  echo "For a cloud-backed deployment using .env.cloud, recreate the service with:"
+  echo "  docker compose -p akashi-cloud --env-file .env.cloud -f docker-compose.yml up -d --no-deps --force-recreate akashi"
 fi

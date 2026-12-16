@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -272,4 +274,38 @@ func TestHelpersCoverage(t *testing.T) {
 	assert.Equal(t, "WARN", parseLogLevel("warning").String())
 	assert.Equal(t, "ERROR", parseLogLevel("ERROR").String())
 	assert.Equal(t, "INFO", parseLogLevel("info").String())
+}
+
+func TestDoctorProbesHTTPServer(t *testing.T) {
+	healthy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/health", r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":{"status":"healthy","version":"abc1234"}}`))
+	}))
+	defer healthy.Close()
+
+	unhealthy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer unhealthy.Close()
+
+	repo := initTempGitRepo(t, "")
+	home := t.TempDir()
+
+	t.Setenv("AKASHI_URL", healthy.URL)
+	var out, errBuf bytes.Buffer
+	assert.Equal(t, 0, dispatch([]string{"doctor", "--cwd", repo, "--home", home}, &out, &errBuf))
+	assert.Contains(t, out.String(), "[OK  ] server")
+	assert.Contains(t, out.String(), "healthy, version abc1234")
+
+	t.Setenv("AKASHI_URL", unhealthy.URL)
+	out.Reset()
+	assert.Equal(t, 0, dispatch([]string{"doctor", "--cwd", repo, "--home", home}, &out, &errBuf))
+	assert.Contains(t, out.String(), "[WARN] server")
+	assert.Contains(t, out.String(), "HTTP 503")
+
+	t.Setenv("AKASHI_URL", "ftp://invalid")
+	out.Reset()
+	assert.Equal(t, 0, dispatch([]string{"doctor", "--cwd", repo, "--home", home}, &out, &errBuf))
+	assert.Contains(t, out.String(), "invalid AKASHI_URL")
 }

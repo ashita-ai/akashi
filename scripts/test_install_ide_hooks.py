@@ -93,6 +93,25 @@ class InstallIDEHooksTests(unittest.TestCase):
         self.install()
         self.assertEqual(self.env.read_text(), first)
 
+    def test_syncs_env_cloud_alongside_env_without_exposing_key(self):
+        self.key.parent.mkdir()
+        self.key.write_text("cloud-secret-value\n")
+        env_cloud = self.project / ".env.cloud"
+        env_cloud.write_text("DATABASE_URL=postgres://example\nAKASHI_HOOKS_API_KEY=stale\n")
+        output = self.install()
+        self.assertIn("synced AKASHI_HOOKS_API_KEY in .env.cloud", output)
+        self.assertIn("--env-file .env.cloud", output)
+        self.assertEqual(
+            env_cloud.read_text(),
+            "DATABASE_URL=postgres://example\nAKASHI_HOOKS_API_KEY=cloud-secret-value\n",
+        )
+        # Re-running is idempotent.
+        self.install()
+        self.assertEqual(
+            env_cloud.read_text(),
+            "DATABASE_URL=postgres://example\nAKASHI_HOOKS_API_KEY=cloud-secret-value\n",
+        )
+
     def test_rejects_multiline_key_before_editing_env(self):
         self.key.parent.mkdir()
         self.key.write_text("fake-key\nOTHER=malformed\n")

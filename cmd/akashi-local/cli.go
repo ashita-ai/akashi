@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
@@ -502,7 +503,9 @@ func runDoctor(args []string, stdout, stderr io.Writer) int {
 	}
 
 	hookPath := filepath.Join(home, ".claude", "hooks", "akashi-hook.sh")
+	hooksInstalled := false
 	if _, statErr := os.Stat(hookPath); statErr == nil {
+		hooksInstalled = true
 		scopeNote := "all edits"
 		if s := strings.TrimSpace(os.Getenv("AKASHI_HOOK_SCOPE")); s != "" {
 			scopeNote = "AKASHI_HOOK_SCOPE=" + s
@@ -512,10 +515,59 @@ func runDoctor(args []string, stdout, stderr io.Writer) int {
 		report("OK", "hooks", "not installed (optional; used with full HTTP server)")
 	}
 
+	serverURL := strings.TrimRight(strings.TrimSpace(os.Getenv("AKASHI_URL")), "/")
+	if serverURL == "" && hooksInstalled {
+		serverURL = "http://localhost:8080"
+	}
+	if serverURL != "" {
+		status, detail := probeHTTPServer(context.Background(), serverURL)
+		report(status, "server", detail)
+	}
+
 	if failed {
 		return 1
 	}
 	return 0
+}
+
+func probeHTTPServer(ctx context.Context, baseURL string) (status, detail string) {
+	parsed, err := url.Parse(baseURL)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return "WARN", fmt.Sprintf("invalid AKASHI_URL %q", baseURL)
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, baseURL+"/health", nil) // #nosec G704 -- URL is validated http/https from user AKASHI_URL or localhost
+	if err != nil {
+		return "WARN", fmt.Sprintf("%s: %v", baseURL, err)
+	}
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Do(req) // #nosec G704 -- URL is validated http/https from user AKASHI_URL or localhost
+	if err != nil {
+		return "WARN", fmt.Sprintf("%s unreachable (%v)", baseURL, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return "WARN", fmt.Sprintf("%s returned HTTP %d", baseURL, resp.StatusCode)
+	}
+	var body struct {
+		Data struct {
+			Status  string `json:"status"`
+			Version string `json:"version"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 16<<10)).Decode(&body); err != nil {
+		return "OK", fmt.Sprintf("%s reachable (HTTP 200)", baseURL)
+	}
+	ver := body.Data.Version
+	if ver == "" {
+		ver = "unknown"
+	}
+	st := body.Data.Status
+	if st == "" {
+		st = "ok"
+	}
+	return "OK", fmt.Sprintf("%s (%s, version %s)", baseURL, st, ver)
 }
 
 func inspectMCPConfig(path string) (command string, found bool, err error) {
