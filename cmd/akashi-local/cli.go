@@ -31,6 +31,8 @@ func dispatch(args []string, stdout, stderr io.Writer) int {
 		return runServer()
 	}
 	switch args[0] {
+	case "receipt":
+		return runReceipt(args[1:], stdout, stderr)
 	case "init":
 		return runInit(args[1:], stdout, stderr)
 	case "doctor":
@@ -53,6 +55,7 @@ func printUsage(w io.Writer) {
 
 Usage:
   akashi-local              Run the MCP server over stdio (default)
+  akashi-local receipt      Prepare a plan or verify a signed grant or execution trail
   akashi-local init [flags] Register MCP config, initialize SQLite, and verify a round-trip check
   akashi-local doctor       Verify binary, SQLite DB, project scope, MCP config, and hooks
   akashi-local version      Print the binary version

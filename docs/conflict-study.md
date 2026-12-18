@@ -1,7 +1,8 @@
 # A blind conflict study
 
-Use this workflow to calibrate historical labels or compare a proposed change on
-the same unseen decisions. The exporter reads PostgreSQL in a read-only transaction.
+Use this workflow to [audit recorded alerts](#audit-recorded-queue-precision),
+calibrate historical labels or compare a proposed change on the same unseen
+decisions. The exporter reads PostgreSQL in a read-only transaction.
 The study script uses Python 3.9+ and the standard library. It has no API client,
 writes no conflicts or notifications and never changes scorer settings.
 
@@ -50,6 +51,88 @@ retrieval. It draws uniform reservoirs by project, channel and stage, separating
 suppression rule. Channel membership stays fixed across arms. A canonical key collision
 with unequal values is declared when both sides declare it, extracted when either side
 was inferred and no declared collision exists. Remaining pairs are semantic.
+
+### Keep a final comparison out of tuning
+
+For PostgreSQL shadow studies, reserve **three** groups before anyone
+sees labels. Use different projects for development, validation and final
+confirmation. A study custodian runs the following command against a frozen
+snapshot. Supply a separate protected parent directory in `PRIVATE`.
+
+```sh
+python3 scripts/conflict_study.py prepare --snapshot "$W/current.json" \
+  --seed baseline-v1 --per-stratum 100 --suppression-rate 1 \
+  --validation-project november --holdout-project december \
+  --out "$W/tuning" --confirmation-out "$PRIVATE/final"
+```
+
+Use the actual suppression sampling rate. Repeat the project flags for
+additional projects. This small example demonstrates the split. One final
+project cannot support a project bootstrap.
+
+The script samples once, checks revision families and writes two studies
+with a shared cohort digest. Only the tuning study contains development
+and validation pairs. Run the usual review, plan and report steps on it.
+Its `validation` section can inform model selection. The recommendation
+always reads `validation_only`. Freeze the selected intervention, prompts,
+model, budget and decision rule before opening the final study. Repeat
+the same steps there to produce the `test` section. Mixing up predictions
+or ratings fails the study ID check.
+
+The split protects against accidental reuse. The custodian must restrict
+access to the full snapshot and final directory. A digest cannot prevent
+someone with access from peeking. Retire the final cohort after examining
+it. If you tune again, reserve fresh projects.
+
+### Audit recorded queue precision
+
+To check the detector after a release, choose the authorized projects and a
+completed observation window with one deployed configuration. Record the release,
+window, random seed and target count before inspecting any pairs. Allow for
+ingestion lag. The exporter rejects windows ending after the database clock.
+Use the private directory and database role described above.
+
+```sh
+SEED=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
+go run ./cmd/export-conflict-study -org "$ORG" -projects core \
+  -queue-from 2026-09-01T00:00:00Z -queue-until 2026-10-01T00:00:00Z \
+  -queue-size 200 -queue-seed "$SEED" -out "$W/queue.json"
+D="$W/queue-study"
+python3 scripts/conflict_study.py prepare --snapshot "$W/queue.json" \
+  --mode queue --seed "$SEED" --out "$D"
+```
+
+The unit is one retained `scored_conflicts` pair whose first detection falls
+in the interval, including the start and excluding the end. Keep closed pairs
+and retired decisions to avoid conditioning on what remains open. Both decisions
+must still join to the same authorized project. Purged pairs, cross-project
+pairs and late arrivals can fall outside the frame. The texts and project
+membership come from the frozen database. All recorded pairs count as alerts
+regardless of the relationship tag or method. This measures neither grouped
+inbox items nor whether anyone saw an alert.
+
+The exporter counts records with erased or missing evidence as unavailable.
+It ranks reviewable pairs by SHA-256 of `seed/record-uuid` and takes the first
+200 by default (range 1–2,000), or all if fewer exist. Keep that snapshot.
+Never redraw based on results. Packets hide detector outputs and resolution
+history. Knowledge that the sample only contains alerts can still bias reviewers.
+
+[Collect human labels](#collect-human-labels) using the same `D` and run
+the report command there. Skip the intervention replay. Read these `queue` fields
+together.
+
+- `recorded`, `reviewable`, `sampled` and `usable` show how many pairs remain
+  at each step. `labels` counts all five adjudicated outcomes.
+- `precision` is the fraction judged contradictory among classifiable sampled
+  pairs. It is null if all labels are insufficient. Its approximate Wilson
+  interval treats pairs as independent. For example, 100 contradictions among
+  200 classifiable pairs gives 50% with a 95% interval of about 43%–57%.
+  Repeated decisions can make that interval too narrow.
+- `sample_precision_bounds` treats all insufficient labels as wrong or right.
+  `recorded_precision_bounds` also treats all unsampled and unavailable records
+  as unknown. These are logical extremes, separate from sampling uncertainty.
+- `recall` stays null. Measuring missed conflicts requires a separate sample
+  that includes pairs outside the alert queue.
 
 ### Historical calibration
 
@@ -119,8 +202,9 @@ first misses as estimates and report self-contained results separately.
 
 ## Collect human labels
 
-Set `D` to the output directory for the study, calibration or self-contained
-run. Keep `study.json` private.
+Keep `D` set to the prepared study directory throughout adjudication and reporting.
+For example, use `D="$W/study"` for the first replay example or
+`D="$W/queue-study"` for a queue audit. Keep `study.json` private.
 This manifest connects a blind pair ID to both source IDs for internal audit.
 Give one reviewer only `a.json`, and a different reviewer only `b.json`. Neither
 packet discloses old labels, detector results, sampling strata or reviewer answers.
@@ -152,7 +236,6 @@ The command-line workflow also accepts packets with `reviewer`, `label` and
 | `insufficient` | Is the evidence inadequate? |
 
 ```sh
-D="$W/study"
 python3 scripts/conflict_study.py adjudicate "$D/study.json" "$D/a.json" "$D/b.json" \
   --out "$D/first.json"
 ```
@@ -169,7 +252,7 @@ python3 scripts/conflict_study.py adjudicate "$D/study.json" "$D/a.json" "$D/b.j
 
 The ratings file retains individual judgments and rationales. Reviewers self-identify.
 Checksums detect accidental edits. Control access and verify identities separately.
-For calibration or a self-contained run, use
+For a queue audit, calibration or self-contained run, use
 `python3 scripts/conflict_study.py report "$D/study.json" "$D/ratings.json" --out "$D/report.json"`.
 
 ## Replay one intervention
@@ -221,6 +304,25 @@ For the separate suppression audit, the weight also divides by the original
 suppression sampling rate. The all-pairs estimate already covers unlogged pairs.
 Cost and call counts are for the replayed sample. The weighted estimates describe
 that sampling frame under the simulated budget. They cannot establish production recall.
+
+#### How much could missing labels matter?
+
+The point estimates above use classifiable pairs. Check `label_coverage`
+for the raw usable count, the fraction of sampled weight with a usable
+label and the unresolved weight at each stage. `precision_range` and
+`recall_range` show the extremes if unresolved labels all break for or
+against the detector, holding sampling weights fixed. These are sensitivity
+ranges. The confidence intervals below address a different source of
+uncertainty. Recall has no range without a confirmed positive because one
+possible completion has no positives. Precision has no range without alerts.
+
+For example, one confirmed true alert and two unresolved pairs can give
+complete-case precision and recall of 100%. If the unresolved alert represents
+two pairs and the unresolved non-alert represents twenty, precision could be
+as low as 1/3 and recall as low as 1/21. The suppression audit also reports
+`misses_range`. Its `estimated_misses` is null when the rule has unresolved
+labels. Neither range covers missing projects or pairs that had zero chance
+of sampling.
 
 Rates include approximate Wilson 95% intervals using Kish effective sample size.
 The paired bootstrap resamples whole projects 1,000 times using the same draw for

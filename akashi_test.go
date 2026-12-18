@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -269,4 +270,15 @@ func TestNewBindingExtractor(t *testing.T) {
 		_, ok := be.(*conflicts.OpenAIBindingExtractor)
 		assert.True(t, ok)
 	})
+}
+
+func TestResumeConflictHooks(t *testing.T) {
+	a, b, c, d := uuid.Nil, uuid.UUID{1}, uuid.UUID{2}, uuid.UUID{3}
+	ids := []uuid.UUID{a, b, d}
+	assert.Equal(t, ids, resumeConflictHooks(ids, nil))
+	assert.Empty(t, resumeConflictHooks(nil, &c))
+	assert.Equal(t, []uuid.UUID{b, d, a}, resumeConflictHooks(ids, &a))
+	assert.Equal(t, []uuid.UUID{d, a, b}, resumeConflictHooks(ids, &b))
+	assert.Equal(t, []uuid.UUID{d, a, b}, resumeConflictHooks(ids, &c), "previous organization removed")
+	assert.Equal(t, ids, resumeConflictHooks(ids, &d), "wrap to include the default organization")
 }

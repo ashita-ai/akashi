@@ -1,9 +1,12 @@
 package akashi
 
 import (
+	"bytes"
 	"context"
 	"log/slog"
 	"runtime/debug"
+	"slices"
+	"sort"
 	"sync"
 	"time"
 
@@ -226,11 +229,37 @@ func ConflictEventID(ctx context.Context) uuid.UUID {
 	return id
 }
 
+// Resume after the last organization served, even if it was deleted.
+// ListOrganizationIDs returns a fresh UUID-ordered slice on every tick.
+func resumeConflictHooks(ids []uuid.UUID, after *uuid.UUID) []uuid.UUID {
+	if after == nil {
+		return ids
+	}
+	i := sort.Search(len(ids), func(i int) bool { return bytes.Compare(ids[i][:], after[:]) > 0 })
+	if i == 0 || i == len(ids) {
+		return ids
+	}
+	return slices.Concat(ids[i:], ids[:i])
+}
+
 func (a *App) conflictRefreshLoop(ctx context.Context) {
 	hookSem := make(chan struct{}, maxConcurrentConflictHooks)
 	var hookWG sync.WaitGroup
 	defer hookWG.Wait()
 
+	// A slow materialized view refresh must not consume the notification
+	// deadline. Keep one refresh in flight and wait for it on shutdown.
+	hookWG.Go(func() {
+		a.runLoop(ctx, "agentStateRefresh", a.cfg.ConflictRefreshInterval, func(ctx context.Context) {
+			refresh, cancel := context.WithTimeout(ctx, conflictRefreshTimeout(a.cfg.ConflictRefreshInterval))
+			defer cancel()
+			if err := a.db.RefreshAgentState(refresh); err != nil {
+				a.logger.Warn("agent state refresh failed", "error", err)
+			}
+		})
+	})
+
+	var after *uuid.UUID
 	a.runLoop(ctx, "conflictRefresh", a.cfg.ConflictRefreshInterval, func(ctx context.Context) {
 		opCtx, cancel := context.WithTimeout(ctx, conflictRefreshTimeout(a.cfg.ConflictRefreshInterval))
 		defer cancel()
@@ -239,9 +268,6 @@ func (a *App) conflictRefreshLoop(ctx context.Context) {
 			a.logger.Warn("conflict refresh failed", "error", err)
 			return
 		}
-		if err := a.db.RefreshAgentState(opCtx); err != nil {
-			a.logger.Warn("agent state refresh failed", "error", err)
-		}
 
 		orgIDs, err := a.db.ListOrganizationIDs(opCtx)
 		if err != nil {
@@ -249,14 +275,24 @@ func (a *App) conflictRefreshLoop(ctx context.Context) {
 			return
 		}
 
-		for _, orgID := range orgIDs {
-			if err := a.db.PruneConflictNotifications(opCtx, orgID); err != nil {
-				a.logger.Warn("conflict notification cleanup failed", "error", err, "org_id", orgID)
-			}
-			if len(a.decisionHooks) == 0 {
-				continue
-			}
-			for range 1000 {
+		// One claim per organization per round. Only revisit organizations
+		// that returned work. Each still gets at most 1,000 claims per tick.
+		pending := resumeConflictHooks(orgIDs, after)
+		for round := 0; round < 1000 && len(pending) > 0; round++ {
+			next := pending[:0]
+			for _, orgID := range pending {
+				if opCtx.Err() != nil {
+					return
+				}
+				if round == 0 {
+					if err := a.db.PruneConflictNotifications(opCtx, orgID); err != nil {
+						a.logger.Warn("conflict notification cleanup failed", "error", err, "org_id", orgID)
+					}
+					if len(a.decisionHooks) == 0 || opCtx.Err() != nil {
+						after = &orgID
+						continue
+					}
+				}
 				select {
 				case hookSem <- struct{}{}:
 				case <-opCtx.Done():
@@ -268,6 +304,7 @@ func (a *App) conflictRefreshLoop(ctx context.Context) {
 					<-hookSem
 					return
 				}
+				after = &orgID
 				claimCtx, stopClaim := context.WithTimeout(ctx, 5*time.Second)
 				eventID, c, err := a.db.ClaimConflictHook(claimCtx, orgID)
 				stopClaim()
@@ -276,13 +313,15 @@ func (a *App) conflictRefreshLoop(ctx context.Context) {
 					if err != nil {
 						a.logger.Warn("conflict hook claim failed", "error", err, "org_id", orgID)
 					}
-					break
+					continue
 				}
+				next = append(next, orgID)
 				hookWG.Go(func() {
 					defer func() { <-hookSem }()
 					a.deliverConflictHook(ctx, eventID, *c)
 				})
 			}
+			pending = next
 		}
 	})
 }

@@ -31,11 +31,14 @@ def check_conflict(conflict, ids, method):
     check(conflict["status"] == "open" and conflict["scoring_method"] == method, "wrong conflict verdict")
 
 
-async def lite_session(binary, home, version, *, traces=(), previous=None):
+@contextlib.asynccontextmanager
+async def local_server(binary, home, *, private=False):
+    """Run one isolated stdio session. Keep private replies out of logs."""
     env = {"HOME": home, "AKASHI_DB_PATH": str(Path(home) / "local.db"), "PATH": os.defpath}
     process = await asyncio.create_subprocess_exec(
         binary,
         cwd=home,
+        stderr=asyncio.subprocess.DEVNULL if private else None,
         env=env,
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
@@ -57,12 +60,14 @@ async def lite_session(binary, home, version, *, traces=(), previous=None):
                 continue
             if "id" not in reply and "method" in reply:
                 continue  # Server notification.
-            check(reply.get("id") == i and "result" in reply, f"unexpected {method} response: {reply}")
+            if reply.get("id") != i or "result" not in reply:
+                detail = "" if private else f": {reply}"
+                raise RuntimeError(f"unexpected {method} response{detail}")
             return reply["result"]
 
     async def tool(i, name, **args):
         result = await rpc(i, "tools/call", {"name": name, "arguments": args})
-        check(not result.get("isError"), f"{name} failed: {result}")
+        check(not result.get("isError"), f"{name} failed" if private else f"{name} failed: {result}")
         return json.loads(result["content"][0]["text"])
 
     try:
@@ -71,13 +76,27 @@ async def lite_session(binary, home, version, *, traces=(), previous=None):
             "initialize",
             {
                 "protocolVersion": "2025-06-18",
-                "clientInfo": {"name": "release-smoke", "version": "1"},
+                "clientInfo": {"name": "check-replay" if private else "release-smoke", "version": "1"},
                 "capabilities": {},
             },
         )
+        send({"method": "notifications/initialized"})
+        yield hello, rpc, tool
+    finally:
+        process.stdin.close()
+        try:
+            await asyncio.wait_for(process.wait(), timeout=10)
+        finally:
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
+        check(process.returncode == 0, f"akashi-local exited with {process.returncode}")
+
+
+async def lite_session(binary, home, version, *, traces=(), previous=None):
+    async with local_server(binary, home) as (hello, rpc, tool):
         info = hello["serverInfo"]
         check(info["name"] == "akashi" and info["version"] == version, f"wrong akashi-local build: {info}")
-        send({"method": "notifications/initialized"})
         names = {t["name"] for t in (await rpc(2, "tools/list", {}))["tools"]}
         check({"akashi_trace", "akashi_conflicts", "akashi_resolve"} <= names, "missing MCP tools")
 
@@ -110,15 +129,6 @@ async def lite_session(binary, home, version, *, traces=(), previous=None):
             trace = await tool(i, "akashi_trace", confidence=0.95, repo_url=REPO, **item)
             written.append(str(uuid.UUID(trace["decision_id"])))
         return written
-    finally:
-        process.stdin.close()
-        try:
-            await asyncio.wait_for(process.wait(), timeout=10)
-        finally:
-            if process.returncode is None:
-                process.kill()
-                await process.wait()
-        check(process.returncode == 0, f"akashi-local exited with {process.returncode}")
 
 
 async def smoke_lite(binary, version):

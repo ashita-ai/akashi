@@ -11,6 +11,7 @@ import (
 	_ "embed"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"path/filepath"
 
@@ -32,32 +33,18 @@ type LiteDB struct {
 // Pass ":memory:" for an in-memory database (useful for tests).
 func New(ctx context.Context, path string, logger *slog.Logger) (*LiteDB, error) {
 	if path != ":memory:" {
-		dir := filepath.Dir(path)
-		if err := os.MkdirAll(dir, 0o750); err != nil { //nolint:gosec // G301: user-data directory, group-readable is fine
-			return nil, fmt.Errorf("sqlite: create directory %s: %w", dir, err)
+		if err := os.MkdirAll(filepath.Dir(path), 0750); err != nil { //nolint:gosec // same user-data permissions as other local storage
+			return nil, fmt.Errorf("sqlite: create directory: %w", err)
 		}
 	}
-
-	// _txlock=immediate ensures BEGIN starts an immediate lock, avoiding
-	// SQLITE_BUSY on the first write inside a transaction.
-	dsn := path
-	if path != ":memory:" {
-		dsn = fmt.Sprintf("file:%s?_txlock=immediate&_busy_timeout=5000", path)
-	}
-
-	db, err := sql.Open("sqlite", dsn)
+	db, err := openDB(path, false)
 	if err != nil {
-		return nil, fmt.Errorf("sqlite: open %s: %w", path, err)
+		return nil, err
 	}
-
-	// SQLite is single-writer; limit to 1 connection for writes,
-	// but allow concurrent readers.
-	db.SetMaxOpenConns(1)
 
 	// Enable WAL mode and foreign keys.
 	for _, pragma := range []string{
 		"PRAGMA journal_mode = WAL",
-		"PRAGMA busy_timeout = 5000",
 		"PRAGMA foreign_keys = ON",
 	} {
 		if _, err := db.ExecContext(ctx, pragma); err != nil {
@@ -73,6 +60,49 @@ func New(ctx context.Context, path string, logger *slog.Logger) (*LiteDB, error)
 	}
 
 	return &LiteDB{db: db, logger: logger}, nil
+}
+
+// OpenReadOnly checks the existing schema without initializing or upgrading
+// it. Use normal WAL locking so diagnostics see the latest committed state.
+func OpenReadOnly(ctx context.Context, path string, logger *slog.Logger) (*LiteDB, error) {
+	db, err := openDB(path, true)
+	if err != nil {
+		return nil, err
+	}
+	l := &LiteDB{db: db, logger: logger}
+	var version int
+	if err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+		l.Close(ctx)
+		return nil, fmt.Errorf("sqlite: read schema version: %w", err)
+	}
+	if version != schemaVersion {
+		l.Close(ctx)
+		return nil, fmt.Errorf("sqlite: schema version %d, expected %d. Check the binary version and test upgrades on a backup copy", version, schemaVersion)
+	}
+	return l, nil
+}
+
+func openDB(path string, readOnly bool) (*sql.DB, error) {
+	dsn := path
+	if path != ":memory:" || readOnly {
+		abs, err := filepath.Abs(path)
+		if err != nil {
+			return nil, err
+		}
+		// A filename may contain URL delimiters. Never interpret them as options.
+		filename := (&url.URL{Path: filepath.ToSlash(abs)}).EscapedPath()
+		options := "_txlock=immediate"
+		if readOnly {
+			options = "mode=ro"
+		}
+		dsn = "file:" + filename + "?" + options + "&_pragma=busy_timeout(5000)"
+	}
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: open %s: %w", path, err)
+	}
+	db.SetMaxOpenConns(1)
+	return db, nil
 }
 
 // Ping checks database connectivity.

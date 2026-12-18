@@ -4,12 +4,13 @@ import base64
 import hashlib
 import json
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
 import uuid
 from copy import deepcopy
-from itertools import combinations, islice
+from itertools import combinations, islice, product
 from pathlib import Path
 
 import conflict_study as study
@@ -197,6 +198,122 @@ class TestStudy(unittest.TestCase):
         self.assertEqual(1000, intervals["recall"]["defined"])
         self.assertEqual(0, intervals["recall"]["delta95"][0])
         self.assertGreater(intervals["recall"]["delta95"][1], 0)
+
+    def test_validation_cannot_read_or_reuse_confirmation(self):
+        data = shadow()
+        data["decisions"].extend([decision("g", "future"), decision("h", "future", neighbors=["g"])])
+        data["decisions"][-1]["outcome"] = "Sealed example"
+        full = study.prepare(data, "shadow", "fixed", ["future", "green"], suppression_rate=1)
+        validation, confirmation = study.separate_validation(full, data, ["green"])
+        self.assertEqual(full["study"], validation["cohort"])
+        self.assertEqual(full["study"], confirmation["cohort"])
+        self.assertEqual(["green"], validation["holdouts"])
+        self.assertEqual(["future"], confirmation["holdouts"])
+        self.assertEqual({"red", "green"}, {r["project"] for r in validation["rows"]})
+        self.assertEqual({"future"}, {r["project"] for r in confirmation["rows"]})
+        self.assertNotIn("Sealed example", json.dumps(validation))
+        self.assertNotIn("Sealed example", json.dumps(study.packet(validation, "a")))
+        calls = predictions(validation, union=True)
+        self.assertNotIn("Sealed example", json.dumps(calls))
+        output = study.report(validation, ratings(validation), calls, union=True, budget=20)
+        self.assertIn("validation", output)
+        self.assertNotIn("test", output)
+        self.assertEqual("validation_only", output["recommendation"])
+        with self.assertRaisesRegex(ValueError, "different study"):
+            study.report(confirmation, ratings(confirmation), calls, union=True, budget=20)
+        final = study.report(confirmation, ratings(confirmation),
+                             predictions(confirmation, union=True), union=True, budget=20)
+        self.assertIn("test", final)
+        self.assertNotIn("development", final)
+        self.assertEqual("confirmation", final["phase"])
+
+    def test_prepare_separate_directories(self):
+        data = shadow()
+        data["decisions"].extend([decision("g", "future"), decision("h", "future")])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "snapshot.json"
+            study.write(source, data)
+            cmd = [
+                sys.executable, study.__file__, "prepare", "--snapshot", source, "--seed", "fixed",
+                "--suppression-rate", "1", "--validation-project", "green", "--out", root / "tune",
+                "--confirmation-out", root / "final", "--holdout-project",
+            ]
+            bad = subprocess.run([*cmd, "green"], capture_output=True, text=True)
+            self.assertNotEqual(0, bad.returncode)
+            self.assertIn("overlaps", bad.stderr)
+            self.assertFalse((root / "tune").exists())
+            self.assertFalse((root / "final").exists())
+            subprocess.run([*cmd, "future"], capture_output=True, check=True)
+            studies = [study.read(root / phase / "study.json") for phase in ("tune", "final")]
+            self.assertEqual(studies[0]["cohort"], studies[1]["cohort"])
+            for phase, manifest in zip(("tune", "final"), studies):
+                study.check_manifest(manifest)
+                self.assertEqual(study.packet(manifest, "a"), study.read(root / phase / "a.json"))
+
+    def test_validation_rejects_overlap_and_cross_family(self):
+        data = shadow()
+        data["decisions"].extend([decision("g", "future"), decision("h", "future")])
+        data["lineage"] = [["g", "e"]]
+        full = study.prepare(data, "shadow", "fixed", ["future", "green"], suppression_rate=1)
+        with self.assertRaisesRegex(ValueError, "revision family"):
+            study.separate_validation(full, data, ["green"])
+        for invalid in ([], ["future", "green"], ["absent"], ["red"]):
+            with self.assertRaisesRegex(ValueError, "validation projects"):
+                study.separate_validation(full, data, invalid)
+
+    def test_missing_label_ranges_match_every_completion(self):
+        # The omitted non-alert represents twenty pairs. A complete-case
+        # rate of 1/1 for both measures conceals very different risks.
+        rows = [
+            {"id": "known", "label": "contradiction", "probability": 1},
+            {"id": "unclear", "label": "insufficient", "probability": 0.5},
+            {"id": "outside", "label": "insufficient", "probability": 0.05},
+        ]
+        predictions = {
+            "known": ("alert", True, 0),
+            "unclear": ("alert", True, 0),
+            "outside": ("retrieval", False, 0),
+        }
+        result = study.metrics(rows, predictions)
+        coverage = result["label_coverage"]
+        self.assertEqual(1, coverage["usable"])
+        self.assertAlmostEqual(1 / 23, coverage["weighted_fraction"])
+        self.assertEqual({"alert": 2, "retrieval": 20}, coverage["unknown_weight_by_stage"])
+        for metric in ("precision", "recall"):
+            self.assertEqual(1, result[metric]["estimate"])
+            values = []
+            for a, b in product(("contradiction", "unrelated"), repeat=2):
+                labels = (True, a == "contradiction", b == "contradiction")
+                tp = 1 + 2 * labels[1]
+                values.append(tp / (3 if metric == "precision" else tp + 20 * labels[2]))
+            self.assertEqual([min(values), max(values)], coverage[metric + "_range"])
+
+    def test_unknown_labels_never_clear_screen_or_count_as_zero_misses(self):
+        data = self.data
+        reviews = study.consensus(data, [packet(data, s, "insufficient") for s in "ab"])
+        report = study.report(data, reviews, predictions(data, union=True), union=True, budget=20)
+        self.assertEqual("hold_incomplete", report["recommendation"])
+        base = report["test"]["baseline"]
+        self.assertIsNone(base["precision"])
+        self.assertIsNone(base["recall"])
+        self.assertEqual([0, 1], base["label_coverage"]["precision_range"])
+        self.assertIsNone(base["label_coverage"]["recall_range"])
+        audit = report["test"]["suppression_audit"]["confidence_floor"]
+        self.assertIsNone(audit["estimated_misses"])
+        self.assertEqual([0, 1], audit["misses_range"])
+        empty = study.metrics([], {})["label_coverage"]
+        self.assertIsNone(empty["weighted_fraction"])
+        self.assertIsNone(empty["precision_range"])
+        self.assertIsNone(empty["recall_range"])
+
+    def test_suppression_uncertainty_uses_both_sampling_stages(self):
+        audit = study.suppression_audit([
+            {"rule": "floor", "probability": 1, "label": "contradiction"},
+            {"rule": "floor", "probability": 0.5, "label": "insufficient"},
+        ], 0.05)["floor"]
+        self.assertIsNone(audit["estimated_misses"])
+        self.assertEqual([20, 60], audit["misses_range"])
 
     def test_budget_displacement_and_false_alarms(self):
         rows = [
@@ -479,6 +596,94 @@ print(json.dumps({"result":"other","cost_usd":0.2}))
             self.assertEqual(0, (private / "a.json").stat().st_mode & 0o077)
             with self.assertRaises(FileExistsError):
                 study.create(data, private)
+
+
+class TestRecordedQueue(unittest.TestCase):
+    def setUp(self):
+        self.data = {
+            "source": "queue", "org": "one", "seed": "frozen", "projects": ["core"],
+            "start": "2026-09-01T00:00:00Z", "end": "2026-10-01T00:00:00Z",
+            "target": 4, "recorded": 10, "reviewable": 8,
+            "rows": [
+                {"pair_id": f"hidden-alert-{i}", "project": "core", "decision_ids": [f"left-{i}", f"right-{i}"],
+                 "text": [dict(decision(str(i)), status="closed"), decision(str(i + 1))]}
+                for i in range(4)
+            ],
+        }
+        self.sample = study.prepare(self.data, "queue", "frozen")
+
+    def test_packets_and_bounds(self):
+        a, b = packet(self.sample, "a"), packet(self.sample, "b")
+        for review in (a, b):
+            self.assertNotIn("hidden-alert", json.dumps(review))
+            self.assertNotIn("closed", json.dumps(review))
+            self.assertNotIn("core", json.dumps(review))
+            self.assertEqual({"id", "text", "label", "rationale"}, set(review["rows"][0]))
+            for row in review["rows"]:
+                row["label"] = ["contradiction", "supersession", "insufficient", "contradiction"][
+                    int(row["text"][0]["outcome"][-1])
+                ]
+        reviews = study.consensus(self.sample, [a, b])
+        report = study.report(self.sample, reviews)
+        self.assertNotIn("recommendation", report)
+        q = report["queue"]
+        self.assertEqual((q["recorded"], q["reviewable"], q["unavailable"], q["sampled"], q["usable"]),
+                         (10, 8, 2, 4, 3))
+        self.assertEqual(q["precision"], study.rate(2, [1, 1, 1]))
+        self.assertEqual(q["sample_precision_bounds"], [.5, .75])
+        self.assertEqual(q["recorded_precision_bounds"], [.2, .9])
+        self.assertIsNone(q["recall"])
+        with self.assertRaises(ValueError):
+            study.report(self.sample, reviews, union=True)
+        with self.assertRaises(ValueError):
+            study.plan(self.sample, 1)
+
+    def test_no_usable_labels(self):
+        reviews = study.consensus(self.sample, [packet(self.sample, slot, "insufficient") for slot in "ab"])
+        q = study.report(self.sample, reviews)["queue"]
+        self.assertIsNone(q["precision"])
+        self.assertEqual(q["sample_precision_bounds"], [0, 1])
+        self.assertEqual(q["recorded_precision_bounds"], [0, 1])
+
+    def test_early_stop_or_changed_cohort_fails(self):
+        for changes in ({"rows": self.data["rows"][:-1]}, {"rows": [self.data["rows"][0]] * 4},
+                        {"reviewable": 11}, {"seed": "replacement"}, {"projects": ["different"]}):
+            with self.assertRaises(ValueError):
+                study.prepare(dict(self.data, **changes), "queue", "frozen")
+        with self.assertRaises(ValueError):
+            study.prepare(self.data, "shadow", "frozen", ["core"])
+        # A small queue is a census. Keep the actual sample count visible.
+        tiny = study.prepare(dict(self.data, target=200, recorded=4, reviewable=4), "queue", "frozen")
+        q = study.report(tiny, ratings(tiny))["queue"]
+        self.assertEqual(q["sampled"], 4)
+        self.assertEqual(q["recorded_precision_bounds"], [1, 1])
+        with self.assertRaises(ValueError):
+            study.report(tiny, ratings(self.sample))
+
+    def test_bounds_cover_exactly_the_possible_completions(self):
+        for n in range(1, 7):
+            for labels in product(("contradiction", "unrelated", "insufficient"), repeat=n):
+                rows = [{"label": label} for label in labels]
+                for recorded in (n, n + 2):
+                    q = study.queue_metrics({"recorded": recorded, "reviewable": n}, rows)
+                    for key, total in (("sample_precision_bounds", n), ("recorded_precision_bounds", recorded)):
+                        unknown = labels.count("insufficient") + total - n
+                        rates = [(labels.count("contradiction") + extra) / total for extra in range(unknown + 1)]
+                        self.assertEqual(q[key], [min(rates), max(rates)])
+
+    def test_queue_cli(self):
+        with tempfile.TemporaryDirectory() as directory:
+            snapshot = Path(directory) / "queue.json"
+            study.write(snapshot, self.data)
+            dest = Path(directory) / "private"
+            cmd = [sys.executable, study.__file__, "prepare", "--mode", "queue",
+                   "--snapshot", str(snapshot), "--seed", "frozen", "--out", str(dest)]
+            for invalid in (["--per-stratum", "100"], ["--holdout-project", "core"], ["--suppression-rate", "1"]):
+                self.assertNotEqual(0, subprocess.run(cmd + invalid, capture_output=True).returncode)
+                self.assertFalse(dest.exists())
+            subprocess.run(cmd, check=True, capture_output=True)
+            self.assertEqual(self.sample, study.read(dest / "study.json"))
+            self.assertEqual(4, len(study.read(dest / "a.json")["rows"]))
 
 
 if __name__ == "__main__":

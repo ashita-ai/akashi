@@ -1,0 +1,14 @@
+{
+  "scope": {
+    "org_id": "00000000-0000-0000-0000-000000000000",
+    "project": "library",
+    "agent_id": "catalog",
+    "action": "archive",
+    "resource": "shelf/3"
+  },
+  "requester": "Xd+hS1xtOuuVssLxHTiKSd8D0ZgyTT1p2bgAcB5F86E=",
+  "approver": "TOD4TOA91KtDj4UZypocyQIVk/ud2+Z4BssPt15fmdw=",
+  "executor": "2G5yqWHfjXOSz4/J8a5i05zTS3tMzExe2aIPITW9lw4=",
+  "observer": "K0nEw3Jsm98NpkueOI6gGHezsZZeQGQZ4ob1et5Jx+4=",
+  "max_seconds": 600
+}

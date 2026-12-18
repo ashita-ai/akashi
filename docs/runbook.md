@@ -651,6 +651,8 @@ A 15-second heartbeat catches missed wakeups. The journal keeps up to 30 days of
 
 In-process `OnConflictDetected` hooks share a durable lease per event. Register the same handlers on each worker. Before dispatch, the worker checks that the conflict is still open, the event is its latest opening, and both decisions remain active and unerased. A reopening gets a new lease and event ID.
 
+Each worker polls organizations in rounds. It claims one event per organization before returning to queues that still have work. After a poll deadline it resumes after the last organization visited. This position is local to the worker and resets on restart. Busy callbacks can still delay delivery when all eight slots are occupied. Refreshing the agent state view runs on a separate timer.
+
 The worker attempts each callback even if an earlier callback returns an error or panics. It acknowledges the event only when all callbacks succeed. A failed attempt or interrupted acknowledgment can cause **every callback** to run again, including those that succeeded. Retries start after one minute with exponential backoff up to one hour while the event remains eligible and retained. Deduplicate each side effect using the destination and `akashi.ConflictEventID(ctx)`.
 
 Run both regression tests on disposable data. The test with services launches

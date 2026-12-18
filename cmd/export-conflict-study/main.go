@@ -23,6 +23,9 @@ import (
 //go:embed snapshot.sql
 var snapshotTemplate string
 
+//go:embed queue.sql
+var queueSQL string
+
 // Export exactly the comparison keys the live join uses, keeping raw values private.
 var snapshotSQL = strings.Replace(snapshotTemplate, "{{binding_value_key}}", storage.BindingComparisonKeySQL, 1)
 
@@ -32,6 +35,13 @@ type options struct {
 	historical bool
 	topK       int
 	floor      float64
+	queue      *queueWindow
+}
+
+type queueWindow struct {
+	start, end time.Time
+	seed       string
+	target     int
 }
 
 func main() {
@@ -47,6 +57,10 @@ func command(args []string, stderr io.Writer) int {
 	history := flags.Bool("historical", false, "only blind gold pairs, including retired historical decisions")
 	k := flags.Int("k", 20, "previous semantic neighbors per decision")
 	floor := flags.Float64("floor", 0.70, "minimum cosine similarity")
+	from := flags.String("queue-from", "", "first detection, inclusive (RFC3339)")
+	until := flags.String("queue-until", "", "first detection, exclusive (RFC3339)")
+	seed := flags.String("queue-seed", "", "preselected random seed for a recorded-pair audit")
+	size := flags.Int("queue-size", 200, "maximum recorded pairs to review (1–2000)")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -62,7 +76,26 @@ func command(args []string, stderr io.Writer) int {
 	for i, name := range names {
 		names[i] = strings.TrimSpace(name)
 	}
-	cfg := options{id, names, *history, *k, *floor}
+	cfg := options{org: id, projects: names, historical: *history, topK: *k, floor: *floor}
+	var audit, replay bool
+	flags.Visit(func(f *flag.Flag) {
+		if strings.HasPrefix(f.Name, "queue-") {
+			audit = true
+		}
+		if f.Name == "k" || f.Name == "floor" {
+			replay = true
+		}
+	})
+	if audit {
+		start, e1 := time.Parse(time.RFC3339, *from)
+		end, e2 := time.Parse(time.RFC3339, *until)
+		if replay || cfg.historical || e1 != nil || e2 != nil || !start.Before(end) ||
+			start.Nanosecond()%1000 != 0 || end.Nanosecond()%1000 != 0 || strings.TrimSpace(*seed) == "" || *size < 1 || *size > 2000 {
+			_, _ = fmt.Fprintln(stderr, "queue audit needs -queue-from before -queue-until (RFC3339, microsecond precision), -queue-seed and size 1–2000, without replay or historical flags")
+			return 2
+		}
+		cfg.queue = &queueWindow{start, end, *seed, *size}
+	}
 	if err := cfg.validate(); err != nil {
 		_, _ = fmt.Fprintln(stderr, err)
 		return 2
@@ -121,6 +154,21 @@ func snapshot(ctx context.Context, conn *pgx.Conn, cfg options) ([]byte, error) 
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback(context.Background()) }()
+	if q := cfg.queue; q != nil {
+		var frozen time.Time
+		if err := tx.QueryRow(ctx, "SELECT transaction_timestamp()").Scan(&frozen); err != nil {
+			return nil, err
+		}
+		if q.end.After(frozen) {
+			return nil, errors.New("queue audit interval has not ended")
+		}
+		var body []byte
+		err := tx.QueryRow(ctx, queueSQL, cfg.org, cfg.projects, q.start, q.end, q.seed, q.target).Scan(&body)
+		if err != nil {
+			return nil, fmt.Errorf("queue snapshot: %w", err)
+		}
+		return body, nil
+	}
 	// Avoid an unbounded all-pairs operation on a large deployment.
 	if !cfg.historical {
 		var n int

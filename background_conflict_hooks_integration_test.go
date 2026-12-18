@@ -160,6 +160,33 @@ func TestConflictHookDispatch(t *testing.T) {
 		require.Equal(t, []hookDelivery{want, want, want, want}, seen)
 	})
 
+	t.Run("retry delays double up to one hour", func(t *testing.T) {
+		org := hookOrg(t, db)
+		want := publishHookConflict(t, db, org)
+		for i, minutes := range []int{1, 2, 4, 8, 16, 32, 60, 60} {
+			// Expire only this event. Bracket the claim with database times
+			// so the test needs neither sleeps nor a synchronized client clock.
+			var before time.Time
+			err := db.Pool().QueryRow(ctx, `UPDATE conflict_notifications SET hook_retry_at=now()
+				WHERE org_id=$1 AND event_id=$2 AND hook_delivered_at IS NULL
+				RETURNING clock_timestamp()`, org, want.event).Scan(&before)
+			require.NoError(t, err)
+			id, claimed, err := db.ClaimConflictHook(ctx, org)
+			require.NoError(t, err)
+			require.NotNil(t, claimed)
+			require.Equal(t, want.event, id)
+			var attempts int
+			var retry, after time.Time
+			err = db.Pool().QueryRow(ctx, `SELECT hook_attempts, hook_retry_at, clock_timestamp()
+				FROM conflict_notifications WHERE org_id=$1 AND event_id=$2`, org, id).Scan(&attempts, &retry, &after)
+			require.NoError(t, err)
+			require.Equal(t, i+1, attempts)
+			delay := time.Duration(minutes) * time.Minute
+			require.WithinRange(t, retry, before.Add(delay), after.Add(delay), "attempt %d", attempts)
+		}
+		require.NoError(t, db.CompleteConflictHook(ctx, org, want.event))
+	})
+
 	t.Run("failed payload read does not strand a lease", func(t *testing.T) {
 		org := hookOrg(t, db)
 		want := publishHookConflict(t, db, org)
@@ -240,6 +267,68 @@ func TestConflictHookDispatch(t *testing.T) {
 		waitHookDeliveries(t, db, org, len(want))
 		stop()
 		require.Equal(t, []hookDelivery{{org, want[0].conflict, next.EventID}}, seen)
+	})
+
+	t.Run("a busy organization cannot take every slot before the next gets a turn", func(t *testing.T) {
+		busy, quiet := hookOrg(t, db), hookOrg(t, db)
+		// The database lists organizations in UUID order.
+		if busy.String() > quiet.String() {
+			busy, quiet = quiet, busy
+		}
+		for range maxConcurrentConflictHooks {
+			publishHookConflict(t, db, busy)
+		}
+		want := publishHookConflict(t, db, quiet)
+		ready := make(chan hookDelivery, maxConcurrentConflictHooks)
+		release := make(chan struct{})
+		stop := startHookWorker(t, hookApp(db, func(ctx context.Context, c Conflict) error {
+			select {
+			case ready <- hookDelivery{c.OrgID, c.ID, ConflictEventID(ctx)}:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			select {
+			case <-release:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}))
+		var first []hookDelivery
+		timer := time.NewTimer(8 * time.Second)
+		defer timer.Stop()
+		for range maxConcurrentConflictHooks {
+			select {
+			case h := <-ready:
+				first = append(first, h)
+			case <-timer.C:
+				t.Fatalf("only %d callbacks started before deadline", len(first))
+			}
+		}
+		close(release)
+		waitHookDeliveries(t, db, quiet, 1)
+		waitHookDeliveries(t, db, busy, maxConcurrentConflictHooks)
+		stop()
+		assert.Contains(t, first, want, "later organization waited behind a full pool of blocked hooks")
+	})
+
+	t.Run("a blocked agent state refresh does not block delivery", func(t *testing.T) {
+		org := hookOrg(t, db)
+		want := publishHookConflict(t, db, org)
+		// Hold the materialized view's refresh lock through delivery.
+		tx, err := db.Pool().Begin(ctx)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, tx.Rollback(context.Background())) }()
+		_, err = tx.Exec(ctx, "REFRESH MATERIALIZED VIEW CONCURRENTLY agent_current_state")
+		require.NoError(t, err)
+		var seen []hookDelivery
+		stop := startHookWorker(t, hookApp(db, func(ctx context.Context, c Conflict) error {
+			seen = append(seen, hookDelivery{c.OrgID, c.ID, ConflictEventID(ctx)})
+			return nil
+		}))
+		waitHookDeliveries(t, db, org, 1)
+		stop()
+		require.Equal(t, []hookDelivery{want}, seen)
 	})
 
 	t.Run("without hooks only expired cursors are pruned", func(t *testing.T) {

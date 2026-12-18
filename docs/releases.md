@@ -53,6 +53,29 @@ Dashboard and TypeScript SDK builds also block on high or critical
 npm findings, including development tools. The chart checks render
 manifests without connecting to a cluster.
 
+## Prepare an approval for the release files
+
+For an optional [action receipt](action-receipts.md), capture the inputs
+of a complete stable release from a protected, immutable directory.
+Use the tag's version without the leading `v` and the full commit SHA.
+Write the operation **outside** the release directory.
+
+```sh
+python3 scripts/verify_release.py dist "$VERSION" "$REVISION" --receipt-operation > operation.json
+```
+
+Require exit 0. The operation binds the destination repository, tag,
+revision, registry tags, nine public assets and both saved image archives.
+It requires a complete stable build with images. The nine public checksums
+alone omit the images. Regenerate the operation from the actual inputs
+before checking the grant. A changed image with a fresh checksum changes
+the operation too.
+
+This command runs offline. It neither loads images nor verifies live tags,
+registry state, the final multi-platform digest or the actual publication.
+Those require separate checks and observations. The standard publish job
+continues to use its existing checks and does not require a receipt.
+
 ## Publish a stable version
 
 Before the first release, restrict creation and updates of `v*` tags to

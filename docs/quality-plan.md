@@ -52,6 +52,9 @@ reviewer. A third reviewer settles disagreements. Keep decision text and ratings
 - For [ADR-019](../adrs/ADR-019-label-noise-floor-and-prefilter-routing.md), review
   all 93 historical positives and 387 sampled negatives. This requires the original
   private snapshot. The published feature table lacks the decision text.
+- After a release, [audit recorded queue precision](conflict-study.md#audit-recorded-queue-precision)
+  on a fresh sample of 200 pair alerts, including those already closed. Report
+  missing evidence and abstentions. This sample cannot measure missed conflicts.
 - For current PostgreSQL cohorts, include pairs outside retrieval and recorded
   suppressions. A sample of suppressed pairs alone cannot establish recall.
   Set the observation rate on a bounded test deployment before collecting data.

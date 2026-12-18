@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import json
 import re
 import tarfile
 from pathlib import Path
@@ -67,11 +68,11 @@ def verify_binary(path, binary, version, revision, system, arch):
         check(info == expected, f"wrong build metadata in {path.name}")
 
 
-def verify(directory, version, revision, part, images):
+def verify(directory, version, revision, part, images, *, include_saved_images=False):
     check(re.fullmatch(r"\d+\.\d+\.\d+(?:-ci-[0-9a-f]{12})?", version), "invalid version")
     check(re.fullmatch(r"[0-9a-f]{40}", revision), "invalid revision")
     parts = [part] if part else ["chart", *ARCHES]
-    public = {}
+    verified = {}
     allowed = set()
     for current in parts:
         if current == "chart":
@@ -96,14 +97,30 @@ def verify(directory, version, revision, part, images):
             elif target:
                 binary, system = target
                 verify_binary(directory / name, binary, version, revision, system, current)
-            else:
-                continue  # Docker validates the saved images. They stay out of the public manifest.
-            public[name] = digests[name]
+            elif not include_saved_images:
+                continue  # Saved image archives stay out of the public manifest.
+            verified[name] = digests[name]
     if not part:
         allowed.add("SHA256SUMS")  # Local retries may have already produced this output.
     extras = sorted(path.name for path in directory.iterdir() if path.name not in allowed)
     check(not extras, f"unexpected release files: {extras}")
-    return public
+    return verified
+
+
+def release_operation(directory, version, revision):
+    """Exact bytes for an approval of this repository's complete release input."""
+    component = r"(?:0|[1-9][0-9]*)"
+    check(re.fullmatch(rf"{component}\.{component}\.{component}", version), "need a stable release version")
+    files = verify(directory, version, revision, None, True, include_saved_images=True)
+    operation = {
+        "format": "akashi/release/v1",
+        "repository": "ashita-ai/akashi",
+        "tag": f"v{version}",
+        "revision": revision,
+        "registry_tags": [f"ghcr.io/ashita-ai/akashi:{version}{suffix}" for suffix in ("", "-amd64", "-arm64")],
+        "sha256": files,
+    }
+    return json.dumps(operation, sort_keys=True, separators=(",", ":"))
 
 
 def main():
@@ -113,9 +130,15 @@ def main():
     parser.add_argument("revision")
     parser.add_argument("--part", choices=["chart", *ARCHES])
     parser.add_argument("--images", action="store_true", help="require both saved images on release runs")
+    parser.add_argument("--receipt-operation", action="store_true",
+                        help="emit a complete stable release operation as JSON, requiring both saved images")
     args = parser.parse_args()
     try:
-        public = verify(**vars(args))
+        if args.receipt_operation:
+            check(not args.part, "cannot approve a partial release")
+            print(release_operation(args.directory, args.version, args.revision))
+            return
+        public = verify(args.directory, args.version, args.revision, args.part, args.images)
     except (ValueError, OSError, KeyError, EOFError, tarfile.TarError) as exc:
         parser.exit(1, f"Release verification failed: {exc}\n")
     for name, digest in public.items():

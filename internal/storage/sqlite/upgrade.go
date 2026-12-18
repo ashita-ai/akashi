@@ -6,6 +6,8 @@ import (
 	"fmt"
 )
 
+const schemaVersion = 2
+
 // Prior Lite releases applied CREATE IF NOT EXISTS on every open. A database
 // with user_version 0 can therefore contain a mixture of schema generations.
 // Inspect columns before creating any indexes that depend on them.
@@ -19,7 +21,7 @@ func applySchema(ctx context.Context, db *sql.DB) error {
 	if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		return err
 	}
-	if version < 0 || version > 2 {
+	if version < 0 || version > schemaVersion {
 		return fmt.Errorf("unsupported SQLite schema version %d, use a compatible akashi-local binary", version)
 	}
 	var restoreLinks, restoreGroups bool

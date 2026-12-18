@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/ashita-ai/akashi/internal/integrity"
 	"github.com/ashita-ai/akashi/internal/model"
 	"github.com/ashita-ai/akashi/internal/storage"
 )
@@ -399,6 +400,13 @@ func createTraceInTx(ctx context.Context, tx *sql.Tx, p storage.CreateTraceParam
 	if d.CreatedAt.IsZero() {
 		d.CreatedAt = now
 	}
+	// SQLite stores negative zero as positive zero. Hash the value that
+	// will round-trip so a valid confidence of -0 never fails verification.
+	if d.Confidence == 0 {
+		d.Confidence = 0
+	}
+	// Hash new local traces using the same fields and version as PostgreSQL.
+	d.ContentHash = integrity.ComputeContentHash(d.ID, d.DecisionType, d.Outcome, d.Confidence, d.Reasoning, d.ValidFrom)
 
 	_, err = tx.ExecContext(ctx,
 		`INSERT INTO decisions

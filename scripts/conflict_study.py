@@ -296,8 +296,64 @@ def population(data, docs, mode, holdouts):
             yield ((split[a], project, channel, stage, rule), (a, b), row)
 
 
-def prepare(data, mode, seed, holdouts=(), per_stratum=100, suppression_rate=0.0):
+def prepare_queue(data, seed):
+    """Preserve the one sample drawn by the read-only exporter."""
+    check(data["source"] == "queue" and seed and seed == data["seed"], "wrong queue snapshot or seed")
+    recorded, reviewable, target = data["recorded"], data["reviewable"], data["target"]
+    check(all(type(n) is int for n in (recorded, reviewable, target))
+          and 0 <= reviewable <= recorded and 1 <= target <= 2000, "invalid queue counts")
+    check(reviewable, "no reviewable alerts in this interval")
+    n = len(data["rows"])
+    check(n == min(reviewable, target), "incomplete queue sample")
+    snapshot = digest(data)
+    rows, seen = [], set()
+    for r in data["rows"]:
+        check(r["pair_id"] and r["pair_id"] not in seen, "duplicate queue record")
+        seen.add(r["pair_id"])
+        check(r["project"] in data["projects"] and len(r["decision_ids"]) == 2
+              and len(set(r["decision_ids"])) == 2 and len(r["text"]) == 2, "invalid queue pair")
+        # Explicitly allow only these fields in the blind review packets.
+        text = [{k: side[k] for k in ("type", "created", "outcome")} for side in r["text"]]
+        check(all(side["outcome"].strip() and side["outcome"] != "[erased]" for side in text),
+              "unavailable decision in queue sample")
+        rows.append({
+            "id": digest([snapshot, r["pair_id"]]),
+            "pair_id": r["pair_id"], "decision_ids": r["decision_ids"], "project": r["project"],
+            "text": text, "probability": n / reviewable,
+        })
+    window = {k: data[k] for k in ("start", "end", "projects", "recorded", "reviewable", "target")}
+    body = dict(source="queue", mode="queue", snapshot=snapshot, seed=seed, thresholds={}, window=window, rows=rows)
+    return dict(study=digest(body), **body)
+
+
+def queue_metrics(window, rows):
+    """Conditional precision among rated alerts. No negatives were sampled from outside the queue."""
+    labels = Counter(r["label"] for r in rows)
+    n, recorded = len(rows), window["recorded"]
+    usable = n - labels["insufficient"]
+    positive = labels["contradiction"]
+    rejected = usable - positive
+    return {
+        **window, "unavailable": recorded - window["reviewable"], "sampled": n,
+        "usable": usable, "labels": {key: labels[key] for key in sorted(LABELS)},
+        "precision": rate(positive, [1] * usable),
+        # Logical bounds at fixed labels. The second pair counts even unsampled
+        # and unavailable records as unknown, without extrapolation.
+        "sample_precision_bounds": [positive / n, (n - rejected) / n],
+        "recorded_precision_bounds": [positive / recorded, (recorded - rejected) / recorded],
+        "recall": None,
+    }
+
+
+def prepare(data, mode, seed, holdouts=(), per_stratum=None, suppression_rate=0.0):
     """Uniform reservoir within each disjoint stratum. Include every gold positive."""
+    if mode == "queue":
+        check(not holdouts and not suppression_rate and per_stratum is None,
+              "queue sampling is frozen at export, omit replay and sampling options")
+        return prepare_queue(data, seed)
+    check(data["source"] != "queue", "recorded queue snapshots require --mode queue")
+    if per_stratum is None:
+        per_stratum = 100
     check(per_stratum > 0 and seed, "provide a seed and a positive per-stratum count")
     check(0 <= suppression_rate <= 1, "suppression rate must be between zero and one")
     check(not data.get("rules") or suppression_rate, "record the source suppression sampling rate")
@@ -351,6 +407,36 @@ def prepare(data, mode, seed, holdouts=(), per_stratum=100, suppression_rate=0.0
         "rows": rows,
     }
     return dict(study=digest(study), **study)
+
+
+def separate_validation(study, data, validation):
+    """Partition the frozen sample before creating either set of reviewer packets."""
+    check_manifest(study)
+    check(study["source"] == "postgres" and study["mode"] == "shadow", "requires a PostgreSQL shadow study")
+    check(study["snapshot"] == digest(data), "different snapshot")
+    validation = set(validation)
+    reserved = set(study["holdouts"])
+    check(validation and validation < reserved, "choose separate validation projects and final holdouts")
+    final = reserved - validation
+    projects = {d["id"]: d["project"] for d in data["decisions"]}
+    # prepare already checks development vs the union of both reserved sets.
+    # Check links here even when neither endpoint was sampled.
+    for a, b in data.get("lineage", []):
+        check((projects[a] in final) == (projects[b] in final), "revision family spans validation and test")
+    sampled = {r["project"] for r in study["rows"]}
+    check(sampled - reserved and reserved <= sampled, "need pairs in development and each reserved project")
+
+    def phase(name, holdouts, include_final):
+        body = {k: v for k, v in study.items() if k not in ("study", "rows", "holdouts")}
+        body.update(
+            phase=name,
+            cohort=study["study"],
+            holdouts=sorted(holdouts),
+            rows=[r for r in study["rows"] if (r["project"] in final) == include_final],
+        )
+        return dict(study=digest(body), **body)
+
+    return phase("validation", validation, False), phase("confirmation", final, True)
 
 
 def check_manifest(study):
@@ -533,24 +619,48 @@ def rate(successes, denominators):
     return {"estimate": p, "interval95": [max(0, center - margin), min(1, center + margin)], "effective_n": n}
 
 
+def label_coverage(usable, weighted, unknown):
+    """Range over missing labels at fixed sampling weights, separate from sampling error."""
+    tp, positives = weighted["tp"], weighted["tp"] + weighted["fn"]
+    unknown_alerts = unknown["alert"]
+    unknown_other = sum(w for stage, w in unknown.items() if stage != "alert")
+    alerts = tp + weighted["fp"] + unknown_alerts
+    known = sum(weighted.values())
+    total = known + unknown_alerts + unknown_other
+    # Worst recall assigns every unresolved non-alert to FN and every
+    # unresolved alert to FP. Reverse those assignments for best recall.
+    # With no confirmed positives one completion has undefined recall.
+    return {
+        "usable": usable,
+        "weighted_fraction": known / total if total else None,
+        "unknown_weight_by_stage": dict(unknown),
+        "precision_range": [tp / alerts, (tp + unknown_alerts) / alerts] if alerts else None,
+        "recall_range": [
+            tp / (positives + unknown_other),
+            (tp + unknown_alerts) / (positives + unknown_alerts),
+        ] if positives else None,
+    }
+
+
 def metrics(rows, predictions):
     # Include incomplete calls in the end-to-end denominator. Their individual
     # reasons are reported separately. An unclassifiable pair is never a TN.
     counts, weighted, misses, stages = Counter(), Counter(), Counter(), Counter()
     weights = defaultdict(list)
-    reached = Counter()
+    reached, unknown = Counter(), Counter()
     costs = calls = 0
     for row in rows:
         stage, called, cost = predictions[row["id"]]
         stages[stage] += 1
         costs += cost
         calls += called
+        w = 1 / row["probability"]
         if row["label"] == "insufficient":
             counts["insufficient"] += 1
+            unknown[stage] += w
             continue
         actual, predicted = row["label"] == "contradiction", stage == "alert"
         key = ("t" if actual == predicted else "f") + ("p" if predicted else "n")
-        w = 1 / row["probability"]
         counts[key] += 1
         weighted[key] += w
         weights["all"].append(w)
@@ -572,6 +682,7 @@ def metrics(rows, predictions):
     return {
         "n": len(rows),
         "counts": {k: counts[k] for k in ("tp", "fp", "fn", "tn", "insufficient")},
+        "label_coverage": label_coverage(len(weights["all"]), weighted, unknown),
         "population_counts": {k: weighted[k] for k in ("tp", "fp", "fn", "tn")},
         "funnel": {
             name: {
@@ -665,10 +776,14 @@ def suppression_audit(rows, source_rate):
         usable = [r for r in group if r["label"] != "insufficient"]
         weights = [1 / (r["probability"] * source_rate) for r in usable]
         contradictions = sum(w for w, r in zip(weights, usable) if r["label"] == "contradiction")
+        unknown = sum(
+            1 / (r["probability"] * source_rate) for r in group if r["label"] == "insufficient"
+        )
         audit[rule] = {
             "n": len(group),
             "usable": len(usable),
-            "estimated_misses": contradictions,
+            "estimated_misses": None if unknown else contradictions,
+            "misses_range": [contradictions, contradictions + unknown],
             "contradiction_rate": rate(contradictions, weights),
         }
     return audit
@@ -725,6 +840,9 @@ def report(study, reviews, baseline=None, alternative=None, union=False, disable
             not any((baseline, alternative, union, disable, budget)),
             "shadow options require a postgres snapshot",
         )
+        if source == "queue":
+            result["queue"] = queue_metrics(study["window"], rows)
+            return result
         if source == "gold":
             pred = {
                 r["id"]: ("alert" if r["historical"] == "contradiction" else "historical_negative", False, 0)
@@ -784,7 +902,13 @@ def report(study, reviews, baseline=None, alternative=None, union=False, disable
             if r["label"] == "contradiction" and (a[r["id"]][0] != "alert" or b[r["id"]][0] != "alert")
         ]
         result[split] = comparison
-    result["recommendation"] = recommendation(result["test"], study["suppression_rate"])
+    if "phase" in study:
+        result.update(phase=study["phase"], cohort=study["cohort"])
+    if study.get("phase") == "validation":
+        result["validation"] = result.pop("test")
+        result["recommendation"] = "validation_only"
+    else:
+        result["recommendation"] = recommendation(result["test"], study["suppression_rate"])
     return result
 
 
@@ -797,10 +921,12 @@ def main():
     source.add_argument("--lite", metavar="PATH", help="SQLite snapshot from akashi-local")
     sample.add_argument("--org")
     sample.add_argument("--project")
-    sample.add_argument("--mode", choices=["adr019", "calibration", "shadow"], default="shadow")
+    sample.add_argument("--mode", choices=["adr019", "calibration", "shadow", "queue"], default="shadow")
     sample.add_argument("--seed", required=True)
     sample.add_argument("--holdout-project", action="append", default=[])
-    sample.add_argument("--per-stratum", type=int, default=100)
+    sample.add_argument("--validation-project", action="append", default=[])
+    sample.add_argument("--confirmation-out", help="separate private directory for final holdouts")
+    sample.add_argument("--per-stratum", type=int, help="replay stratum size (default 100)")
     sample.add_argument("--suppression-rate", type=float, default=0)
     sample.add_argument("--out", required=True)
     freeze = commands.add_parser("plan", help="build the shared blind validator input under the call budget")
@@ -844,8 +970,21 @@ def main():
             else:
                 data = read(args.snapshot)
                 holdouts = args.holdout_project
-            study = prepare(data, args.mode, args.seed, holdouts, args.per_stratum, args.suppression_rate)
-            create(study, args.out)
+            validation = args.validation_project
+            check(bool(validation) == bool(args.confirmation_out),
+                  "use --validation-project and --confirmation-out together")
+            check(not set(validation).intersection(holdouts), "validation overlaps a final holdout")
+            study = prepare(data, args.mode, args.seed, holdouts + validation, args.per_stratum, args.suppression_rate)
+            if validation:
+                tuning_dir, final_dir = Path(args.out).resolve(), Path(args.confirmation_out).resolve()
+                check(not tuning_dir.exists() and not final_dir.exists()
+                      and not tuning_dir.is_relative_to(final_dir) and not final_dir.is_relative_to(tuning_dir),
+                      "use two separate new study directories")
+                tuning, confirmation = separate_validation(study, data, validation)
+                create(confirmation, final_dir)
+                create(tuning, tuning_dir)
+            else:
+                create(study, args.out)
             print(f"Prepared {len(study['rows'])} pairs")
         elif args.action == "plan":
             expected = plan(read(args.study), args.budget, args.union, args.disable_rule)

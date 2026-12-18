@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Akashi · Archived action {{.Plan.RequestID}}</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#efefeb;color:#172e33;font:15px/1.48 system-ui,sans-serif}
+main{max-width:970px;margin:32px auto;padding:36px min(5%,60px);background:#fff;box-shadow:0 2px 10px #152b3010}
+header{display:flex;align-items:baseline;justify-content:space-between;gap:1rem}
+header{padding-bottom:15px;border-bottom:2px solid}
+header strong{font-size:22px;letter-spacing:-.8px}
+header span,h2,dt{font:600 12px/1.5 system-ui,sans-serif;letter-spacing:.07em;text-transform:uppercase;color:#496067}
+h1{margin:24px 0 6px;font:normal clamp(26px,4vw,40px)/1.18 Georgia,serif;overflow-wrap:anywhere}
+p{margin:6px 0}
+h2{color:#172e33;font-size:13px;margin:24px 0 8px}
+dl{margin:0}
+dd{margin:0;overflow-wrap:anywhere}
+.scope,.result{display:grid;grid-template-columns:1fr 1fr;gap:10px 24px}
+.scope{margin-top:18px}
+.scope div{border-top:1px solid #cfd7d6;padding-top:8px;min-width:0}
+.result{padding:16px 20px;margin:20px 0 10px;border-left:4px solid #ae5e13;background:#fff3e1}
+.match{border-color:#137763;background:#e6f5ef}
+.result dd{font-size:18px;font-weight:600}
+.result dd::first-letter{text-transform:uppercase}
+ol{list-style:none;margin:0;padding:0}
+li,.hashes div{border-top:1px solid #cfd7d6;padding:10px 0;display:grid;grid-template-columns:132px 174px 1fr;column-gap:16px;break-inside:avoid}
+li strong{font-size:14px}
+li small{display:block;overflow-wrap:anywhere;color:#42585d}
+.notice{font-weight:650;color:#85430b}
+code,.scope dd,.hashes dd,time{font:13px/1.45 ui-monospace,Menlo,Consolas,monospace;overflow-wrap:anywhere}
+time{color:#385960}
+.hashes div{grid-template-columns:170px 1fr;padding:7px 0}
+.hashes dt{font-weight:500;letter-spacing:0;text-transform:none;font-size:14px}
+footer{border-top:2px solid;margin-top:24px;padding-top:10px}
+footer,p{font-size:14px;color:#42585d}
+@media screen and (max-width:740px){
+ main{margin:0;padding:20px}
+ .scope,.result,.hashes div{grid-template-columns:minmax(0,1fr)}
+ li{grid-template-columns:auto 1fr;gap:6px}
+ li time{text-align:right}
+ li code{grid-column:1/-1}
+ header{flex-wrap:wrap;gap:2px}
+}
+@media print{
+ @page{margin:13mm}
+ body,main{margin:0;padding:0;background:white;box-shadow:none;font-size:10pt}
+ h1{font-size:22pt;margin-top:14px}
+ h2{margin:14px 0 5px}
+ .result{margin:12px 0;padding:8px 12px;border:1px solid}
+ .result dd{font-size:12pt}
+ .scope{margin-top:10px;gap:6px}
+ li,.hashes div{padding:4px 0}
+ li{grid-template-columns:95px 135px 1fr;column-gap:10px}
+ code,.scope dd,.hashes dd,time,footer,p{font-size:8.5pt}
+ footer{margin-top:12px}
+}
+</style>
+</head>
+<body>
+<main>
+<header><strong>Akashi</strong><span>Archived action · Review copy</span></header>
+<h1><bdi>{{.Plan.Scope.Action}}</bdi> · <bdi>{{.Plan.Scope.Resource}}</bdi></h1>
+<p>Four signatures were verified against the archived plan and policy. Evidence files matched their signed digests. The current decision was not checked.</p>
+<dl class="result{{if .Matched}} match{{end}}">
+<div><dt>Executor reported</dt><dd>{{.Result}}</dd></div>
+<div><dt>Observer’s evidence</dt><dd>{{.Observation}}</dd></div>
+</dl>
+<dl class="scope">
+<div><dt>Project</dt><dd><bdi>{{.Plan.Scope.Project}}</bdi></dd></div>
+<div><dt>Agent</dt><dd><bdi>{{.Plan.Scope.AgentID}}</bdi></dd></div>
+<div><dt>Organization</dt><dd>{{.Plan.Scope.OrgID}}</dd></div>
+<div><dt>Decision</dt><dd>{{.Plan.DecisionID}}</dd></div>
+<div><dt>Request</dt><dd>{{.Plan.RequestID}}</dd></div>
+<div><dt>Approval expiry</dt><dd>{{utc .ExpiresAt}} UTC</dd></div>
+</dl>
+<h2>Reported times in UTC and key fingerprints</h2>
+<ol>
+<li><span><strong>Requester</strong>{{with .KeyOwners}}<small><bdi>{{.ByRole.requester}}</bdi></small>{{end}}</span><time>{{utc .RequestedAt}}</time><code>{{.KeySHA256.requester}}</code></li>
+<li><span><strong>Approver</strong>{{with .KeyOwners}}<small><bdi>{{.ByRole.approver}}</bdi></small>{{end}}</span><time>{{utc .ApprovedAt}}</time><code>{{.KeySHA256.approver}}</code></li>
+<li><span><strong>Executor</strong>{{with .KeyOwners}}<small><bdi>{{.ByRole.executor}}</bdi></small>{{end}}</span><time>{{utc .ExecutedAt}}</time><code>{{.KeySHA256.executor}}</code></li>
+<li><span><strong>Observer</strong>{{with .KeyOwners}}<small><bdi>{{.ByRole.observer}}</bdi></small>{{end}}</span><time>{{utc .ObservedAt}}</time><code>{{.KeySHA256.observer}}</code></li>
+</ol>
+{{with .KeyOwners}}
+{{if .SharedOwner}}<p class="notice">The register lists the same owner for multiple roles.</p>{{end}}
+<p>Owner IDs come from the supplied register. The signers did not attest to these IDs.</p>
+{{else}}
+<p>Use an independent register to identify who controlled each key. Fingerprints are SHA-256 digests of public keys.</p>
+{{end}}
+<h2>Evidence digests · SHA-256</h2>
+<dl class="hashes">
+<div><dt>Decision fields</dt><dd>{{.Plan.ContentHash}}</dd></div>
+<div><dt>Operation</dt><dd>{{.Plan.OperationSHA256}}</dd></div>
+<div><dt>Precondition</dt><dd>{{.Plan.StateSHA256}}</dd></div>
+{{if .Plan.ExpectedObservationSHA256}}<div><dt>Expected observation</dt><dd>{{.Plan.ExpectedObservationSHA256}}</dd></div>{{end}}
+<div><dt>Execution output</dt><dd>{{.OutputSHA256}}</dd></div>
+<div><dt>Observed result</dt><dd>{{.ObservationSHA256}}</dd></div>
+{{with .KeyOwners}}<div><dt>External owner register</dt><dd>{{.RegisterSHA256}}</dd></div>{{end}}
+</dl>
+<footer>This copy is editable. Verify the original signed trail with <code>akashi-local receipt review</code> using independently retained inputs.</footer>
+</main>
+</body>
+</html>

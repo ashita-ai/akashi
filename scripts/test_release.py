@@ -2,6 +2,7 @@
 
 import hashlib
 import io
+import json
 import os
 import shutil
 import subprocess
@@ -256,6 +257,53 @@ esac
             self.assertIn("Image metadata mismatch", result.stderr)
             self.assertNotIn("login", (self.root / "calls").read_text())
             del self.env[var]
+
+    def operation(self, *flags, version="1.2.3"):
+        return subprocess.run(
+            ["python3", "scripts/verify_release.py", "dist", version, self.env["GITHUB_SHA"],
+             "--receipt-operation", *flags],
+            cwd=self.root, env=self.env, capture_output=True,
+        )
+
+    def test_receipt_operation_pins_saved_images_and_public_assets(self):
+        out = self.package()
+        result = self.operation()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        op = json.loads(result.stdout)
+        self.assertEqual(op["tag"], "v1.2.3")
+        self.assertEqual(op["revision"], self.env["GITHUB_SHA"])
+        self.assertEqual(op["repository"], "ashita-ai/akashi")
+        self.assertEqual(op["registry_tags"], [
+            "ghcr.io/ashita-ai/akashi:1.2.3", "ghcr.io/ashita-ai/akashi:1.2.3-amd64",
+            "ghcr.io/ashita-ai/akashi:1.2.3-arm64",
+        ])
+        self.assertEqual(len(op["sha256"]), 11)
+        self.assertEqual(op["sha256"], {
+            path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in out.iterdir() if not path.name.startswith("checksums-")
+        })
+        self.assertEqual(result.stdout, (json.dumps(op, sort_keys=True, separators=(",", ":")) + "\n").encode())
+        manifest = out / "checksums-amd64.txt"
+        lines = manifest.read_text().splitlines(keepends=True)
+        manifest.write_text("".join(reversed(lines)))
+        self.assertEqual(result.stdout, self.operation("--images").stdout)
+        # A replaced image with an updated, valid checksum must still break the approval.
+        target = out / "image-amd64.tar.gz"
+        target.write_bytes(b"another image")
+        self.assertNotEqual(self.operation().returncode, 0)
+        self.manifest(out, "amd64")
+        changed = self.operation()
+        self.assertEqual(changed.returncode, 0, changed.stderr)
+        self.assertNotEqual(changed.stdout, result.stdout)
+        self.assertFalse((self.root / "calls").exists())
+
+    def test_receipt_operation_cannot_cover_a_partial_release(self):
+        self.package(images=False)
+        for result in (self.operation(), self.operation("--part", "chart"),
+                       self.operation(version="0.0.0-ci-123456789abc"), self.operation(version="01.2.3")):
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, b"")
+        self.assertFalse((self.root / "calls").exists())
 
     def test_candidate_without_saved_images_cannot_publish(self):
         out = self.package(images=False)

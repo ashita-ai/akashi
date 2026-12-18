@@ -32,6 +32,13 @@ make fewer mistakes with fewer calls and less context.
 The agents wrote different code and cited the decisions behind it. A third
 agent left the code alone while the decision was still open.
 
+To check which key approved a particular operation, try the experimental
+[action receipts demo](docs/action-receipts.md). It links a local decision
+to a signed request, a time-limited approval, an execution report and a
+separate observation. The demo refuses a changed set of records even
+when the count stays the same. A [second example](docs/action-receipts.md#use-separate-signing-tools)
+uses four signing processes and supports review without database access.
+
 **An empty conflict queue does not prove agreement.** Akashi checks selected
 pairs. With services, [failed comparisons](docs/scoring-retries.md) can
 produce a `scoring_warning` even when the list is empty. Verify the rule

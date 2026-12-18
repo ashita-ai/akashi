@@ -1,0 +1,36 @@
+{
+  "execution": {
+    "grant": {
+      "intent": {
+        "plan": {
+          "scope": {
+            "org_id": "00000000-0000-0000-0000-000000000000",
+            "project": "library",
+            "agent_id": "catalog",
+            "action": "archive",
+            "resource": "shelf/3"
+          },
+          "request_id": "67454121-71f4-4dff-9fe2-f3af2c9d12af",
+          "decision_id": "ee41080c-80be-4059-b638-0cfbd7088fd0",
+          "content_hash": "v2:fc627a3be4a4f2424a06c51af565fda3e445d97b9561de76038d498f152aa3bf",
+          "roles_sha256": "8a4fab5e449f7b01011b9d01c7265d04663012375c3a691eb25bc3e8208e1e02",
+          "operation_sha256": "1594c6f7c8e782e66ecd8729e5475f925f80525a8bb952cdf260aa3a0bb46c09",
+          "state_sha256": "559356c8c40980201fcf9f9fc1cfe2ec5ed766bfb711caace4f10ffb4cb817ae",
+          "expected_observation_sha256": "f3ef4fcf4d3984a46cef7dbac49f50f5b42acefc4dbcd7d0c24b2b790adcad0c"
+        },
+        "requested_at": 1797594906,
+        "signature": "PuURzc17a1xSQ5zs4GklRasjDI+MFDoFhOpsZEPK46UcH6AnWZn7hh5KpXTLbweGQt4Btnh3Zg2bw4tOXCMVAg=="
+      },
+      "approved_at": 1797594906,
+      "expires_at": 1797595506,
+      "signature": "lDnqc4/OW8epUp8uMr/WrComDo3+U+ZVWtyDb6l97rPNg8gW4EqtTpUKtSZhaLIbjdquqs/x9gVQS9jSzg70Aw=="
+    },
+    "executed_at": 1797594906,
+    "result": "applied",
+    "output_sha256": "d52561b768cd4ac9478891ea243b36d388e8582bde6b117fe80bc1f8dcfab97d",
+    "signature": "DaX9osvtge/DSd+8719KvmWt6S3ASVStcOY0PDPqJ3WoP+8F9KfzN5apsUh2FIxEVxwef7nvnzG8e0d3pGYQBA=="
+  },
+  "observed_at": 1797594906,
+  "observation_sha256": "f3ef4fcf4d3984a46cef7dbac49f50f5b42acefc4dbcd7d0c24b2b790adcad0c",
+  "signature": "GIzi7M9QReeo6kx9FbV18N1jXXzvJ2zMlGyZkVrm8DEx5lwV5kC1QswG+ysyeEhEUgRsIX/2+Wx4hfaSUg30AA=="
+}
