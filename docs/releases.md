@@ -76,6 +76,10 @@ registry state, the final multi-platform digest or the actual publication.
 Those require separate checks and observations. The standard publish job
 continues to use its existing checks and does not require a receipt.
 
+Use the [publication comparison](release-shadow.md) to also pin the
+expected public files and images before approval, or to compare a release
+with that expectation after the build artifacts expire.
+
 ## Publish a stable version
 
 Before the first release, restrict creation and updates of `v*` tags to
@@ -102,7 +106,11 @@ public downloads, verify an anonymous image pull with a clean Docker config. The
    It publishes both Linux architectures to
    `ghcr.io/ashita-ai/akashi` and creates a GitHub release with eight archives,
    the matching Helm chart and `SHA256SUMS`. Image tags omit the initial `v`.
-4. Verify the release in a clean directory. Record the multi-platform digest
+4. Read **Compare public release with tested files (advisory)** and
+   download its publication evidence. A green workflow alone cannot
+   establish a match. Investigate any differences or unavailable results
+   [before announcing downloads](release-shadow.md#interpret-the-result).
+5. Verify the release in a clean directory. Record the multi-platform digest
    for deployment.
 
    ```sh

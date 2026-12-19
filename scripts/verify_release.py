@@ -107,8 +107,8 @@ def verify(directory, version, revision, part, images, *, include_saved_images=F
     return verified
 
 
-def release_operation(directory, version, revision):
-    """Exact bytes for an approval of this repository's complete release input."""
+def release_inputs(directory, version, revision):
+    """Verified inputs, retaining publication order for SHA256SUMS."""
     component = r"(?:0|[1-9][0-9]*)"
     check(re.fullmatch(rf"{component}\.{component}\.{component}", version), "need a stable release version")
     files = verify(directory, version, revision, None, True, include_saved_images=True)
@@ -120,6 +120,12 @@ def release_operation(directory, version, revision):
         "registry_tags": [f"ghcr.io/ashita-ai/akashi:{version}{suffix}" for suffix in ("", "-amd64", "-arm64")],
         "sha256": files,
     }
+    return operation
+
+
+def release_operation(directory, version, revision):
+    """Exact bytes for an approval of this repository's complete release input."""
+    operation = release_inputs(directory, version, revision)
     return json.dumps(operation, sort_keys=True, separators=(",", ":"))
 
 
