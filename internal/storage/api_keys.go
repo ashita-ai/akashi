@@ -391,8 +391,8 @@ func (db *DB) MigrateAgentKeysToAPIKeys(ctx context.Context) (int, error) {
 
 			// NULL out the legacy hash.
 			_, err = tx.Exec(ctx,
-				`UPDATE agents SET api_key_hash = NULL WHERE id = $1`,
-				lk.agentUUID,
+				`UPDATE agents SET api_key_hash = NULL WHERE id = $1 AND org_id = $2`,
+				lk.agentUUID, lk.orgID,
 			)
 			if err != nil {
 				return fmt.Errorf("storage: null legacy hash for agent %s: %w", lk.agentID, err)

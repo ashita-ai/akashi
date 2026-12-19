@@ -366,45 +366,32 @@ func (s *Server) resolveSingleConflict(
 		return errorResult(fmt.Sprintf("failed to update conflict: %v", err)), nil
 	}
 
-	// Post-resolution: auto-assess conflict outcome and cascade to group.
 	var cascaded int
-	if status == "resolved" && winningDecisionID != nil {
-		// Auto-assess: winner is correct, loser is incorrect.
-		if s.autoAssessor != nil {
-			loserID := conflict.DecisionAID
-			if loserID == *winningDecisionID {
-				loserID = conflict.DecisionBID
-			}
-			s.autoAssessor.OnConflictResolved(ctx, orgID, *winningDecisionID, loserID)
+	if status == "resolved" && winningDecisionID != nil && conflict.GroupID != nil {
+		cascadeAudit := storage.MutationAuditEntry{
+			OrgID:        orgID,
+			ActorAgentID: resolvedBy,
+			ActorRole:    actorRole,
+			Endpoint:     "mcp/akashi_resolve",
+			Operation:    "conflict_cascade_resolved",
+			ResourceType: "conflict",
+			ResourceID:   conflictID.String(),
+			Metadata:     map[string]any{"trigger_conflict_id": conflictID.String(), "winning_decision_id": winningDecisionID.String()},
 		}
-
-		// Cascade resolution to other conflicts in the same group.
-		if conflict.GroupID != nil {
-			cascadeAudit := storage.MutationAuditEntry{
-				OrgID:        orgID,
-				ActorAgentID: resolvedBy,
-				ActorRole:    actorRole,
-				Endpoint:     "mcp/akashi_resolve",
-				Operation:    "conflict_cascade_resolved",
-				ResourceType: "conflict",
-				ResourceID:   conflictID.String(),
-				Metadata:     map[string]any{"trigger_conflict_id": conflictID.String(), "winning_decision_id": winningDecisionID.String()},
-			}
-			var cascadeErr error
-			cascaded, cascadeErr = s.db.CascadeResolveByOutcome(ctx, orgID, *conflict.GroupID, *winningDecisionID, conflictID, cascadeSimilarityThreshold, cascadeAudit)
-			if cascadeErr != nil {
-				s.logger.Warn("mcp: resolution cascade failed",
-					"trigger_conflict_id", conflictID,
-					"group_id", conflict.GroupID,
-					"error", cascadeErr,
-				)
-			} else if cascaded > 0 {
-				s.logger.Info("mcp: resolution cascade resolved conflicts",
-					"trigger_conflict_id", conflictID,
-					"group_id", conflict.GroupID,
-					"cascade_resolved", cascaded,
-				)
-			}
+		var cascadeErr error
+		cascaded, cascadeErr = s.db.CascadeResolveByOutcome(ctx, orgID, *conflict.GroupID, *winningDecisionID, conflictID, cascadeSimilarityThreshold, cascadeAudit)
+		if cascadeErr != nil {
+			s.logger.Warn("mcp: resolution cascade failed",
+				"trigger_conflict_id", conflictID,
+				"group_id", conflict.GroupID,
+				"error", cascadeErr,
+			)
+		} else if cascaded > 0 {
+			s.logger.Info("mcp: resolution cascade resolved conflicts",
+				"trigger_conflict_id", conflictID,
+				"group_id", conflict.GroupID,
+				"cascade_resolved", cascaded,
+			)
 		}
 	}
 

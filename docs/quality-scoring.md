@@ -1,64 +1,147 @@
-# Quality Scoring
+# Assessments and Quality Scoring
 
-Akashi assigns two quality signals to every decision: a **completeness score** computed
-at write time, and an **outcome score** derived from human assessments over time.
+!!! tip "Start with `akashi_assess`"
+    To evaluate whether past decisions actually worked, record direct outcomes with `akashi_assess` (`correct`, `partially_correct`, or `incorrect`). Direct assessments drive search ranking and citation advice. The structural **completeness score** below is a legacy heuristic kept for historical reports and the optional ingest gate—it does not affect search ranking.
+
+## Reported confidence
+
+Akashi stores the confidence submitted on a new decision. It can warn when
+high confidence lacks evidence. A short explanation, the number of rejected
+alternatives and the existence of a citation do not change that value.
+
+### Existing decisions
+
+Deploying the new reader needs no data rewrite. Searches rank existing
+decisions at read time. The stored confidence remains part of the content
+hash. It still governs `confidence_min` filters and contributes to conflict
+scoring. A single threshold can therefore select different proportions
+of decisions across releases.
+
+Local queries compare `confidence_min` at the same precision as the
+returned score. A decimal 0.8 imported from a PostgreSQL export meets a
+threshold of 0.8, just like a 0.8 written by Akashi locally.
+
+Some earlier writers saved `original_confidence` and
+`confidence_adjustment_reasons` in **run metadata**. Enriched runs and score exports
+show the earlier value separately when the run contained exactly one
+decision and the recorded adjustments reproduce its stored confidence.
+Erased and superseded decisions count toward that limit. Treat it as
+unverified context. Akashi makes no guess when the fields are missing,
+ambiguous or inconsistent. The SDKs accept adjustment fields from older
+servers.
+
+Migration 096 changed some decision types after hashing. The verification
+endpoint and run detail now explain when substituting the original type
+from decision metadata reproduces the hash. The current fields still fail
+verification. An explanation does not prove who changed the type.
+
+## Outcome evidence
+
+Use `akashi_assess` when someone has observed the result. Citations,
+revisions and review winners each keep their own history. A decision can
+be widely cited, win a review and still fail when applied. These events
+no longer write correctness assessments.
+
+Older records can contain automatic assessments from those events. The
+all-source summary and stored outcome score retain that history, and the
+pending queue still skips decisions that already have an assessment.
+Decision details and enriched runs show direct feedback in
+`assessment_summary`. A successful lookup with no direct reports returns
+zero counts. If the lookup fails, `assessment_unavailable` is true.
+`GET /v1/decisions/{id}/assessments` still returns the full history and
+its all-source summary.
+
+Calibration, search feedback and citation advice use explicit assessments
+for correctness. The decision's current review status can still block a
+citation.
+
+### Export scores for one organization
+
+The read-only report uses the same explicit assessments as calibration.
+It includes retired decisions and skips erasures. Each JSON line contains
+the decision ID, current flag, stored confidence, hash check, any recoverable
+earlier confidence and `manual_outcome_score`. The latter averages the
+latest manual verdict from each assessor. Correct earns 1, partially correct
+earns 0.5 and incorrect earns 0. A null score means no direct verdict.
+Citations and automatic assessments cannot fill that gap.
+
+From a checkout with `DATABASE_URL` and `ORG_ID` set, use a private
+directory and check the exit status before using the file.
+
+```sh
+umask 077
+report=$(mktemp -d)
+go run ./scripts/audit-history -org "$ORG_ID" > "$report/history.jsonl" &&
+  gzip "$report/history.jsonl" &&
+  echo "$report/history.jsonl.gz"
+```
+
+For an existing local database, pass `-sqlite` and the local organization
+ID. The flag requires a nonempty path. It opens the file read-only and
+ignores `DATABASE_URL`. If the file needs an upgrade, start the new server
+on a backup copy first.
+Use a decompressed SQLite database, including any live WAL, as input.
+The local command holds one score per decision in memory and closes
+the database before writing to stdout. A stalled output pipe therefore
+cannot keep the SQLite write-ahead log from being recycled. PostgreSQL
+reports stream as the rows arrive.
+
+```sh
+umask 077
+report=$(mktemp -d)
+go run ./scripts/audit-history -org 00000000-0000-0000-0000-000000000000 \
+  -sqlite "$HOME/.akashi/local.db" > "$report/history.jsonl" &&
+  gzip "$report/history.jsonl" &&
+  echo "$report/history.jsonl.gz"
+```
+
+New local traces use the same decision hash as PostgreSQL. Older local
+entries can have `no_hash`. The report leaves them unchanged. A hash checks
+the decision fields against a stored digest. The SQLite copy does not
+contain the server's Merkle proofs.
+
+The report replaces the one-time `rehash-content-hashes` script. It requires
+an explicit organization and never writes database rows. Preserve the
+original evidence when investigating mismatches.
 
 ## Completeness score
 
-The completeness score (0.0–1.0) measures how thoroughly a decision trace was filled out.
-It is computed when the decision is created and does not change afterward.
+Akashi retains this legacy structural score for historical reports and
+the optional ingest gate. The weights are uncalibrated. A short, verifiable
+decision can score lower than an unsupported paragraph. The score has no
+effect on search ranking. Use observed outcomes to evaluate a decision.
 
 ### Scoring factors
 
-Scoring is **uniform across all decision types**. A score of 0.55 means the same thing
-whether it's an investigation or a security decision. This preserves cross-type
-comparability and prevents stored score discontinuities.
+All decision types use the same formula. Length checks count bytes after trimming whitespace.
 
 | Factor | Max contribution | Scoring tiers |
 |--------|-----------------|---------------|
 | **Confidence** | 0.15 | 0.15 if mid-range (0.05 < c < 0.95); 0.10 at edges (0 < c ≤ 0.05 or 0.95 ≤ c < 1); 0.0 if exactly 0 or 1 |
-| **Reasoning** | 0.30 | 0.30 if > 100 chars; 0.24 if > 50; 0.12 if > 20; 0.0 otherwise |
-| **Alternatives** | 0.20 | Counts non-selected alternatives with substantive rejection reasons (> 20 chars). 0.20 for ≥ 3; 0.15 for 2; 0.10 for 1; 0.0 for none |
+| **Reasoning** | 0.30 | 0.30 if > 100 bytes; 0.24 if > 50; 0.12 if > 20; 0.0 otherwise |
+| **Alternatives** | 0.20 | Counts alternatives with rejection reasons longer than 20 bytes. 0.20 for ≥ 3; 0.15 for 2; 0.10 for 1; 0.0 for none |
 | **Evidence** | 0.15 | 0.15 for ≥ 2 items; 0.10 for 1; 0.0 for none |
-| **Outcome** | 0.10 | 0.10 for 21–300 chars; 0.07 for 301–500; 0.04 above 500; 0.0 for ≤ 20 |
+| **Outcome** | 0.10 | 0.10 for 21–300 bytes; 0.07 for 301–500; 0.04 above 500; 0.0 for ≤ 20 |
 | **Precedent ref** | 0.10 | 0.10 if precedent_ref set; 0.0 otherwise |
 
-**Maximum possible score: 1.00** (0.90 from content + 0.10 from precedent_ref)
+### MCP receipts and statistics
 
-The outcome factor is the one tier that goes **down** as the field gets longer. An `outcome`
-is meant to be the decision stated as a fact; past ~300 characters it is almost always a
-change log pasted into the wrong field, so it earns less. Put the narrative in `reasoning`,
-which is rewarded for length.
+New trace receipts omit `completeness_score` and `precedent_ref_missed`.
+A successful write can still report missing evidence, type normalization,
+an ignored citation or an operator-configured gate warning. Attach only
+sources you actually used. Replaying an older idempotency key can return
+the original receipt.
 
-### Per-type differentiation
+By default MCP can suggest a source when none was provided. An explicit
+`AKASHI_COMPLETENESS_PROFILES` entry can also request additional sources
+or a rejected alternative if one was considered. See [configuration](configuration.md).
 
-Instead of changing the scoring formula per type (which would break comparability and
-create stored score discontinuities), Akashi differentiates decision types in two ways:
+`akashi_stats` returns aggregate counts and coverage. Administrators can
+request `GET /v1/trace-health` for the full breakdown by agent and type,
+calibration data and diagnostics. Health status describes the configured
+metrics and open queue. It cannot establish correctness or detector recall.
 
-#### 1. Profile-aware completeness tips
-
-Agents get tips tailored to their decision type. An investigation agent won't be told
-"add alternatives" because that's not meaningful for investigations. A security agent
-will get evidence nudges because evidence matters for security decisions.
-
-| Decision type | Evidence tips | Alternatives tips | Confidence warning |
-|---|---|---|---|
-| `investigation` | suppressed | suppressed | if > 0.90 without evidence |
-| `planning` | suppressed | suppressed | if > 0.85 without evidence |
-| `code_review` | shown (min 1 item) | shown | if > 0.85 without evidence |
-| `architecture` | shown (min 2 items) | shown | if > 0.80 without evidence |
-| `security` | shown (min 2 items) | shown | if > 0.75 without evidence |
-| _any other type_ | shown (min 1 item) | shown | never |
-
-> **`AKASHI_COMPLETENESS_PROFILES` startup validation.** The variable is parsed and
-> validated at startup into `config.CompletenessProfiles` via
-> `quality.ParseCompletenessProfiles` (rejecting invalid JSON, unknown fields, negative
-> `min_evidence`, or `max_confidence_no_evidence` outside `[0.0, 1.0]`). Wiring the parsed
-> map into `internal/mcp/tools.go` tip generation is tracked in
-> [#765](https://github.com/ashita-ai/akashi/issues/765). Until that call site is wired,
-> the built-in defaults in the table above remain active for MCP tips.
-
-#### 2. Per-type health thresholds
+### Per-type health thresholds
 
 The `completeness_by_type` breakdown in trace-health enriches each type with an
 `expected_min` threshold and `status` ("healthy" or "needs_attention"). This surfaces
@@ -86,96 +169,28 @@ The following types are considered "standard" for suggestion purposes: `model_se
 Custom types are fully supported with no scoring penalty. Override the standard list per org
 via `AKASHI_STANDARD_DECISION_TYPES` (comma-separated).
 
-### Type canonicalization (this rewrites your input)
+### Type canonicalization
 
-Before scoring, `decision_type` is lowercased, trimmed, and then canonicalized:
+Akashi trims and lowercases the type, then resolves existing organization aliases.
+The run metadata records the submitted type when an alias applies.
+Custom names such as `planting` and `planning` stay distinct. The standard list
+controls spelling suggestions in MCP. A suggestion leaves the saved type and the
+organization's aliases unchanged.
 
-1. If the org has a stored alias for the value (`decision_type_aliases`), the canonical type
-   replaces it.
-2. Otherwise, if the value is within Levenshtein distance 2 of a standard type, the standard
-   type replaces it **and a durable alias is created** once the trace commits, so every later
-   trace using that spelling is redirected the same way.
+When upgrading, check per-type gates and filters for names that previously
+depended on automatic spelling correction. Existing aliases still apply.
 
-Either way the original string is preserved on the decision as
-`metadata.original_decision_type`. So `trade-off` is not merely flagged — it is stored as
-`trade_off`. If you want a genuinely distinct custom type, keep it more than two edits away
-from every entry in the standard list above, or add it to `AKASHI_STANDARD_DECISION_TYPES`.
-
-A suggestion tip is separately shown for near-misses at distance ≤ 3, which is wider than the
-rewrite threshold: distance-3 types are named in a tip but left alone.
-
-### Anti-gaming measures
-
-The scoring formula includes deliberate anti-gaming rules:
-
-- **Rejection reasons required**: Alternatives only count toward the score if their
-  rejection reason is > 20 characters. Padding with "n/a" or empty strings doesn't help.
-- **Selected alternatives ignored**: Only non-selected alternatives count — selecting
-  everything is not rewarded.
-- **Confidence boundaries penalized**: Exactly 0.05 or 0.95 falls to a lower tier than
-  the mid-range, discouraging mechanical boundary values.
-- **Outcome length capped**: Past 300 characters the outcome factor decreases, so pasting a
-  commit message into `outcome` costs score rather than earning it.
-- **Whitespace trimmed**: All character counts apply after trimming.
-
-### Calibration status
-
-All weights are currently uncalibrated — chosen by hand without empirical basis. A future
-iteration will fit weights against assessed decision data. See the factor table as a
-guide to what Akashi values in a decision trace, not as a precise quality metric.
-
-## Confidence deflation
-
-Completeness is not the only thing computed at write time. The `confidence` you send is
-**adjusted before it is stored**, because agents systematically over-report it (mean 0.867
-across the 824 decisions the rule was fit on). The rules run in order. Each uses the score left by the previous rule.
-
-| Condition | Adjustment |
-|---|---|
-| `confidence ≥ 0.80` and zero evidence items | −0.15 |
-| `confidence ≥ 0.85` and zero alternatives | −0.10 |
-| `confidence ≥ 0.80` and reasoning under 50 chars | −0.10 |
-
-For example, 0.90 with evidence, no alternatives and sufficient reasoning
-becomes 0.80. A query with `confidence_min=0.8` includes that trace. If the
-reasoning is short, the last rule applies as well and the score becomes
-0.70. A more precise input such as 0.899 with the same evidence and no
-alternatives becomes 0.799 and stays below the cutoff. MCP receipts show
-extra decimal places when necessary. Existing scores remain unchanged.
-
-The result is floored at 0.30. Values
-outside `[0, 1]` pass through untouched so the database CHECK constraint catches them.
-
-Nothing is lost: the submitted value is preserved on the decision as
-`metadata.original_confidence`, with `metadata.confidence_adjustment_reasons` naming which
-rules fired. The MCP `akashi_trace` response also returns `confidence_adjusted`,
-`original_confidence`, `stored_confidence`, and `confidence_reasons` when an adjustment
-happened, so an agent can see it in the same turn.
-
-Two consequences worth knowing:
-
-- Deflation runs **after** the completeness score and the ingest gate below, so neither sees
-  the deflated value — the gate judges what you submitted.
-- Downstream consumers read the **stored** value, so they see the deflated one — the
-  conflict scorer's `confidence_weight` term, the `confidence_min` query filter, and the
-  Qdrant `confidence` payload index. (Search re-ranking does not use confidence at all; see
-  below.)
-
-The only way to keep a high confidence is to support it: attach evidence, list alternatives,
-and write more than 50 characters of reasoning.
-
-## Ingest gate (#715)
+## Optional ingest gate
 
 The completeness score also feeds an optional ingest gate. When enabled, the
-gate refuses or warns on traces whose score falls below a configured
-threshold for their decision type. The gate is purely structural — it consumes
-the score above, no new logic — and is disabled by default.
+gate warns on or refuses traces whose structural score falls below a configured
+threshold for their decision type. Disabled by default.
 
 | Mode | Behavior on score below threshold |
 |------|-----------------------------------|
-| `off` (default) | No effect; pre-#715 behavior preserved |
-| `warn` | Trace is persisted; a string is appended to the response `warnings` array |
-| `reject` | Trace is refused; HTTP `422 Unprocessable Entity` with `COMPLETENESS_BELOW_THRESHOLD` error code and `details` carrying score/threshold/type. The MCP `akashi_trace` tool returns the same information as a tool-error message. The rejected attempt is recorded in `mutation_audit_log` with operation `trace_decision_rejected` |
+| `off` (default) | Disabled; all valid traces are accepted |
+| `warn` | Trace is persisted and a warning is appended to `warnings` |
+| `reject` | Trace is refused with HTTP `422 Unprocessable Entity` (`COMPLETENESS_BELOW_THRESHOLD` plus score/threshold/type details) or an MCP tool error, and logged in `mutation_audit_log` as `trace_decision_rejected` |
 
 Per-type overrides take precedence over the global floor. Configure via
 `AKASHI_MIN_COMPLETENESS`, `AKASHI_MIN_COMPLETENESS_MODE`, and
@@ -280,12 +295,12 @@ POST /v1/decisions/{id}/assess
 
 ```json
 {
-  "assessment": "correct",
-  "note": "Approach worked well in production"
+  "outcome": "correct",
+  "notes": "Approach worked well in production"
 }
 ```
 
-Valid assessment values: `correct`, `partially_correct`, `incorrect`.
+Valid `outcome` values: `correct`, `partially_correct`, `incorrect`.
 
 Assessments are append-only. A correction from the same assessor
 replaces its previous vote in the summary and preserves the earlier

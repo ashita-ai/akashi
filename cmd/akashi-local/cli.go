@@ -19,10 +19,8 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/ashita-ai/akashi/internal/conflicts"
-	"github.com/ashita-ai/akashi/internal/search"
+	"github.com/ashita-ai/akashi/internal/model"
 	"github.com/ashita-ai/akashi/internal/service/decisions"
-	"github.com/ashita-ai/akashi/internal/service/embedding"
 	"github.com/ashita-ai/akashi/internal/storage/sqlite"
 )
 
@@ -33,6 +31,8 @@ func dispatch(args []string, stdout, stderr io.Writer) int {
 	switch args[0] {
 	case "receipt":
 		return runReceipt(args[1:], stdout, stderr)
+	case "check":
+		return runCheck(args[1:], os.Stdin, stdout, stderr)
 	case "init":
 		return runInit(args[1:], stdout, stderr)
 	case "doctor":
@@ -55,6 +55,10 @@ func printUsage(w io.Writer) {
 
 Usage:
   akashi-local              Run the MCP server over stdio (default)
+  akashi-local check [flags] PROJECT QUESTION
+                            Search an existing database read-only
+  akashi-local check DECISION_ID
+                            Follow a citation across projects
   akashi-local receipt      Prepare a plan or verify a signed grant or execution trail
   akashi-local init [flags] Register MCP config, initialize SQLite, and verify a round-trip check
   akashi-local doctor       Verify binary, SQLite DB, project scope, MCP config, and hooks
@@ -65,11 +69,14 @@ Run 'akashi-local <command> -h' for command-specific flags.
 }
 
 func resolveDBPath(explicit, home string) (string, error) {
-	if explicit != "" {
+	if explicit == "" {
+		explicit = strings.TrimSpace(os.Getenv("AKASHI_DB_PATH"))
+	}
+	if explicit == ":memory:" {
 		return explicit, nil
 	}
-	if env := strings.TrimSpace(os.Getenv("AKASHI_DB_PATH")); env != "" {
-		return env, nil
+	if explicit != "" {
+		return filepath.Abs(explicit)
 	}
 	if home == "" {
 		var err error
@@ -179,6 +186,14 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 		envMap["AKASHI_DB_PATH"] = dbPath
 	}
 
+	var probe dbProbeResult
+	if !*dryRun {
+		probe, err = probeLocalDB(context.Background(), dbPath, project, true)
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "error: verify SQLite database: %v\n", err)
+			return 1
+		}
+	}
 	for _, target := range targets {
 		status, err := upsertMCPConfig(target.path, binPath, envMap, *dryRun)
 		if err != nil {
@@ -194,11 +209,6 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 
-	probe, err := probeLocalDB(context.Background(), dbPath, project)
-	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "error: verify SQLite database: %v\n", err)
-		return 1
-	}
 	_, _ = fmt.Fprintf(stdout, "  [sqlite] ready (schema v%d, %d active decisions, round-trip check %s)\n",
 		probe.schemaVersion, probe.activeDecisions, probe.checkDuration.Round(time.Millisecond))
 	_, _ = fmt.Fprintln(stdout, "\nReady. Restart your MCP client to load akashi-local, or run 'akashi-local doctor' anytime.")
@@ -356,16 +366,22 @@ type dbProbeResult struct {
 	checkDuration   time.Duration
 }
 
-func probeLocalDB(ctx context.Context, dbPath, project string) (dbProbeResult, error) {
+func probeLocalDB(ctx context.Context, dbPath, project string, initialize bool) (dbProbeResult, error) {
 	silent := slog.New(slog.NewTextHandler(io.Discard, nil))
-	db, err := sqlite.New(ctx, dbPath, silent)
+	open := sqlite.OpenReadOnly
+	if initialize {
+		open = sqlite.New
+	}
+	db, err := open(ctx, dbPath, silent)
 	if err != nil {
 		return dbProbeResult{}, err
 	}
 	defer db.Close(ctx)
 
-	if err := db.EnsureDefaultOrg(ctx); err != nil {
-		return dbProbeResult{}, err
+	if initialize {
+		if err := db.EnsureDefaultOrg(ctx); err != nil {
+			return dbProbeResult{}, err
+		}
 	}
 
 	var res dbProbeResult
@@ -376,10 +392,7 @@ func probeLocalDB(ctx context.Context, dbPath, project string) (dbProbeResult, e
 		return dbProbeResult{}, fmt.Errorf("count active decisions: %w", err)
 	}
 
-	embedder := embedding.NewNoopProvider(1536)
-	searcher := search.NewLocalSearcher(db.RawDB())
-	scorer := conflicts.NewLiteScorer(db.RawDB(), silent)
-	svc := decisions.New(db, embedder, searcher, silent, scorer)
+	svc := localService(db, silent)
 
 	start := time.Now()
 	_, err = svc.Check(ctx, uuid.Nil, decisions.CheckInput{
@@ -462,7 +475,7 @@ func runDoctor(args []string, stdout, stderr io.Writer) int {
 		report("WARN", "sqlite", fmt.Sprintf("%s does not exist yet (run 'akashi-local init')", dbPath))
 	} else if statErr != nil {
 		report("FAIL", "sqlite", fmt.Sprintf("cannot stat %s: %v", dbPath, statErr))
-	} else if probe, probeErr := probeLocalDB(context.Background(), dbPath, project); probeErr != nil {
+	} else if probe, probeErr := probeLocalDB(context.Background(), dbPath, project, false); probeErr != nil {
 		report("FAIL", "sqlite", fmt.Sprintf("%s: %v", dbPath, probeErr))
 	} else {
 		report("OK", "sqlite", fmt.Sprintf("%s (schema v%d, %d active decisions, check %s)",
@@ -667,29 +680,11 @@ func detectGitProject(cwd string) (root, project string) {
 		return "", ""
 	}
 	if remoteOut, err := exec.CommandContext(ctx, "git", "-C", root, "remote", "get-url", "origin").Output(); err == nil {
-		if name := parseRepoBasename(strings.TrimSpace(string(remoteOut))); name != "" {
+		if name := model.ProjectFromOrigin(string(remoteOut)); name != "" {
 			return root, name
 		}
 	}
 	return root, filepath.Base(root)
-}
-
-func parseRepoBasename(remote string) string {
-	if remote == "" {
-		return ""
-	}
-	path := remote
-	if u, err := url.Parse(remote); err == nil && u.Path != "" {
-		path = u.Path
-	}
-	path = strings.TrimSuffix(strings.TrimRight(path, "/"), ".git")
-	if idx := strings.LastIndexAny(path, "/:"); idx >= 0 {
-		path = path[idx+1:]
-	}
-	if path == "" || path == "." || path == ".." {
-		return ""
-	}
-	return path
 }
 
 func dirExists(path string) bool {

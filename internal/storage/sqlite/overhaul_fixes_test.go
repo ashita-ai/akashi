@@ -297,7 +297,6 @@ func TestQueryDecisionsTemporal_ReturnsSupersededAndChecksValidFrom(t *testing.T
 	ctx := context.Background()
 	require.NoError(t, db.EnsureDefaultOrg(ctx))
 	orgID := uuid.Nil
-	rawDB := db.RawDB()
 
 	_, err := db.CreateAgent(ctx, model.Agent{
 		AgentID: "temp-agent", OrgID: orgID, Name: "T", Role: model.RoleAgent,
@@ -328,10 +327,6 @@ func TestQueryDecisionsTemporal_ReturnsSupersededAndChecksValidFrom(t *testing.T
 		},
 	})
 	require.NoError(t, err)
-	// Ensure d1.valid_to is set to t2 (CreateTraceTx uses now() when invalidating).
-	_, err = rawDB.ExecContext(ctx, `UPDATE decisions SET valid_to = ? WHERE id = ?`, t2.Format(time.RFC3339Nano), d1.ID.String())
-	require.NoError(t, err)
-
 	// Create a future-effective decision (transaction_time = t1, valid_from = tFuture).
 	_, _, err = db.CreateTraceTx(ctx, storage.CreateTraceParams{
 		AgentID: "temp-agent", OrgID: orgID, Metadata: map[string]any{},
@@ -349,12 +344,32 @@ func TestQueryDecisionsTemporal_ReturnsSupersededAndChecksValidFrom(t *testing.T
 	require.Len(t, resMid, 1, "should return historical superseded d1 and exclude future valid_from")
 	assert.Equal(t, d1.ID, resMid[0].ID)
 
-	// As of t2 + 1h: d2 is active, d1 is expired, future-v3 is still not valid_from yet.
-	afterT2 := t2.Add(1 * time.Hour)
+	// As of t2: d2 is active, d1 is expired, future-v3 is still not valid_from yet.
+	afterT2 := t2
 	resAfter, err := db.QueryDecisionsTemporal(ctx, orgID, model.TemporalQueryRequest{AsOf: afterT2, Limit: 10})
 	require.NoError(t, err)
 	require.Len(t, resAfter, 1)
 	assert.Equal(t, d2.ID, resAfter[0].ID)
+}
+
+func TestStatsWindowIncludesFractionalSeconds(t *testing.T) {
+	db, ctx := newTestDB(t), t.Context()
+	require.NoError(t, db.EnsureDefaultOrg(ctx))
+	from := time.Date(2026, 3, 2, 10, 0, 0, 0, time.UTC)
+	to := from.Add(time.Second)
+	for _, at := range []time.Time{from, from.Add(time.Nanosecond), to, to.Add(time.Millisecond)} {
+		_, _, err := db.CreateTraceTx(ctx, storage.CreateTraceParams{AgentID: "writer", OrgID: uuid.Nil, Decision: model.Decision{DecisionType: "test", Outcome: "Use UTC", Confidence: .8, ValidFrom: at}})
+		require.NoError(t, err)
+	}
+	report, err := db.GetOutcomeSignalsSummary(ctx, uuid.Nil, &from, &to)
+	require.NoError(t, err)
+	assert.Equal(t, 2, report.DecisionsTotal)
+	quality, err := db.GetDecisionQualityStats(ctx, uuid.Nil, &from, nil)
+	require.NoError(t, err)
+	assert.Equal(t, 4, quality.Total)
+	coverage, err := db.GetEvidenceCoverageStats(ctx, uuid.Nil, nil, &to)
+	require.NoError(t, err)
+	assert.Equal(t, 2, coverage.TotalDecisions)
 }
 
 func TestTraceHealth_CountsSupersededDecisionsAndUsesUTC(t *testing.T) {
@@ -397,30 +412,18 @@ func TestTraceHealth_CountsSupersededDecisionsAndUsesUTC(t *testing.T) {
 	assert.Equal(t, 1, summary.NeverSuperseded)
 	assert.Equal(t, 1, summary.RevisedWithin48h)
 
-	hc, err := db.GetHighConfOutcomeSignals(ctx, orgID, nil, nil)
-	require.NoError(t, err)
-	assert.Equal(t, 2, hc.Total)
-	assert.Equal(t, 1, hc.RevisedWithin48h)
-
 	// Pass non-UTC timezone bounds to verify .UTC() conversion works accurately.
 	pst := time.FixedZone("PST", -8*3600)
 	fromPST := t0.Add(-1 * time.Hour).In(pst)
 	toPST := t1.Add(1 * time.Hour).In(pst)
 
-	cal, err := db.GetConfidenceCalibration(ctx, orgID, &fromPST, &toPST)
+	summary, err = db.GetOutcomeSignalsSummary(ctx, orgID, &fromPST, &toPST)
 	require.NoError(t, err)
-	require.Len(t, cal.Tiers, 1)
-	assert.Equal(t, "high", cal.Tiers[0].Tier)
-	assert.Equal(t, 2, cal.Tiers[0].Total)
-	assert.InDelta(t, 50.0, cal.Tiers[0].RevisionRate, 0.01)
-	require.Len(t, cal.ByAgent, 1)
-	assert.InDelta(t, 50.0, cal.ByAgent[0].RevisionRate, 0.01)
-
-	dist, err := db.GetDecisionTypeDistribution(ctx, orgID, &fromPST, &toPST)
+	assert.Equal(t, 2, summary.DecisionsTotal)
+	assert.Equal(t, 1, summary.RevisedWithin48h)
+	quality, err := db.GetDecisionQualityStats(ctx, orgID, &fromPST, &toPST)
 	require.NoError(t, err)
-	require.Len(t, dist, 1)
-	assert.Equal(t, "arch", dist[0].DecisionType)
-	assert.Equal(t, 1, dist[0].Count, "decision type distribution still counts current decisions only")
+	assert.Equal(t, 1, quality.Total, "quality stats count only current decisions")
 }
 
 func TestAuthz_RFC3339ExpiryAndWildcardGrants(t *testing.T) {

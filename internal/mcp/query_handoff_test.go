@@ -32,6 +32,24 @@ func TestQueryRejectsInvalidSession(t *testing.T) {
 	}
 }
 
+func TestResumeRequiresQueryAndProject(t *testing.T) {
+	srv, _ := newUnitMCPServer(newMCPMockStore())
+	called := 0
+	srv.SetCheckNotify(func(string) { called++ })
+	for _, args := range []map[string]any{
+		{"resume": true, "query": "work", "project": "*"},
+		{"resume": true, "query": "work"},
+		{"resume": true, "project": "store"},
+		{"resume": true, "project": "store", "query": "work", "limit": 101},
+	} {
+		result, err := srv.handleCheck(unitClaimsCtx("owner", model.RoleAdmin), mcplib.CallToolRequest{Params: mcplib.CallToolParams{Arguments: args}})
+		require.NoError(t, err)
+		require.True(t, result.IsError)
+		assert.Contains(t, firstTextContent(result), "resume")
+	}
+	assert.Zero(t, called)
+}
+
 func TestQueryHandoffAcrossSessions(t *testing.T) {
 	ctx := t.Context()
 	logger := slog.Default()
@@ -173,6 +191,20 @@ func TestQueryHandoffAcrossSessions(t *testing.T) {
 		assert.NotContains(t, rows[0], "conflict_citation_blocked")
 	}
 	for _, format := range []string{"full", "concise"} {
+		res, err := srv.handleCheck(peer, mcplib.CallToolRequest{Params: mcplib.CallToolParams{Arguments: map[string]any{
+			"resume": true, "project": "store", "query": "unrelatedquasar", "format": format,
+		}}})
+		require.NoError(t, err)
+		require.False(t, res.IsError)
+		var resumed model.CheckResponse
+		text := firstTextContent(res)
+		require.NoError(t, json.Unmarshal([]byte(text), &resumed))
+		require.Len(t, resumed.RecentActivity, 1)
+		assert.Equal(t, solo.Decisions[0].ID, resumed.RecentActivity[0].ID)
+		assert.Zero(t, resumed.RecentActivity[0].ConflictCount)
+		assert.NotContains(t, text, winner.String())
+		assert.NotContains(t, text, "context_note")
+		assert.NotContains(t, text, "precedent_ref_hint")
 		body := check(peer, format)
 		assert.NotContains(t, body, winner.String())
 		assert.NotContains(t, body, "precedent_ref_hint")

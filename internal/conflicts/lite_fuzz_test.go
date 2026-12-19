@@ -1,6 +1,10 @@
 package conflicts
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/ashita-ai/akashi/internal/model"
+)
 
 // A decision can arrive before or after its counterpart. Both the normal
 // scorer and the strict older-candidate check must agree in either order.
@@ -32,8 +36,8 @@ func FuzzLiteConflictOrder(f *testing.F) {
 		if len(a)+len(b) > 4096 {
 			t.Skip()
 		}
-		left := prepareLiteOutcome(liteClaims(a), a)
-		right := prepareLiteOutcome(liteClaims(b), b)
+		left := parseLiteOutcome(a)
+		right := parseLiteOutcome(b)
 		fwd, rev := scoreLiteOutcomes(left, right), scoreLiteOutcomes(right, left)
 		topic, div := fwd.topic, fwd.divergence
 		if topic != rev.topic || div != rev.divergence || topic < 0 || topic > 1 || div < 0 || div > 1 || fwd.basis != rev.basis {
@@ -42,6 +46,7 @@ func FuzzLiteConflictOrder(f *testing.F) {
 		if same := scoreLiteOutcomes(left, left); meetsLiteThreshold(same.topic, same.divergence) {
 			t.Fatal("identical decision flagged")
 		}
+		a, b = model.WithoutGitTrailers(a), model.WithoutGitTrailers(b)
 		if liteSingleInstruction(a) && liteSingleInstruction(b) {
 			opposed := explicitlyOppose(a, b)
 			if opposed != explicitlyOppose(b, a) {

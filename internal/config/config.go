@@ -2,7 +2,6 @@
 package config
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -401,7 +400,7 @@ func LoadUnvalidated() (Config, error) {
 
 	byTypeJSON := envStr("AKASHI_MIN_COMPLETENESS_BY_TYPE", "")
 	if byTypeJSON != "" {
-		parsed, err := parseMinCompletenessByType(byTypeJSON)
+		parsed, err := quality.ParseGateByType(byTypeJSON)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("config: AKASHI_MIN_COMPLETENESS_BY_TYPE: %w", err))
 		} else {
@@ -654,7 +653,7 @@ func (c Config) Validate() error {
 	}
 	// Validate mode by parsing through the canonical parser so the set of
 	// accepted spellings stays in lockstep with quality.ParseGateMode.
-	if _, modeErr := parseGateModeForValidation(c.MinCompletenessMode); modeErr != nil {
+	if _, modeErr := quality.ParseGateMode(c.MinCompletenessMode); modeErr != nil {
 		errs = append(errs, fmt.Errorf("config: AKASHI_MIN_COMPLETENESS_MODE: %w", modeErr))
 	}
 	if c.AssessmentPromptLimit < 1 || c.AssessmentPromptLimit > 100 {
@@ -974,51 +973,6 @@ func conflictProfileDefaults(profile string, embeddingModel string) conflictProf
 		outcomeSimFloor:       adj.outcomeSimFloor,
 		crossEncoderThreshold: adj.crossEncoderThreshold,
 	}
-}
-
-// parseGateModeForValidation validates AKASHI_MIN_COMPLETENESS_MODE without
-// importing the quality package (which would risk an import cycle and break
-// the convention that config has no internal/* dependencies). The accepted
-// strings must stay in lockstep with quality.ParseGateMode.
-func parseGateModeForValidation(s string) (string, error) {
-	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "", "off", "disabled":
-		return "off", nil
-	case "warn", "warning":
-		return "warn", nil
-	case "reject", "block":
-		return "reject", nil
-	default:
-		return "", fmt.Errorf("%q is not a valid mode (want off|warn|reject)", s)
-	}
-}
-
-// parseMinCompletenessByType parses the AKASHI_MIN_COMPLETENESS_BY_TYPE JSON
-// at load time. The parsing logic mirrors quality.ParseGateByType but lives
-// here so config remains free of internal/service dependencies. Keys are
-// lowercased and trimmed to match the canonical decision_type form used by
-// the trace pipeline.
-func parseMinCompletenessByType(raw string) (map[string]float32, error) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return nil, nil
-	}
-	var parsed map[string]float64
-	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
-		return nil, fmt.Errorf("invalid JSON: %w", err)
-	}
-	out := make(map[string]float32, len(parsed))
-	for k, v := range parsed {
-		key := strings.ToLower(strings.TrimSpace(k))
-		if key == "" {
-			return nil, errors.New("empty decision_type key")
-		}
-		if v < 0 || v > 1 {
-			return nil, fmt.Errorf("%q=%.4f out of range [0.0, 1.0]", k, v)
-		}
-		out[key] = float32(v)
-	}
-	return out, nil
 }
 
 func envStrSlice(key string, fallback []string) []string {

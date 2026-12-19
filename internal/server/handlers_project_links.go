@@ -3,7 +3,8 @@ package server
 import (
 	"errors"
 	"net/http"
-	"time"
+
+	"github.com/ashita-ai/akashi/internal/storage"
 
 	"github.com/ashita-ai/akashi/internal/model"
 )
@@ -52,57 +53,6 @@ func (h *Handlers) HandleCreateProjectLink(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	if linkType == "alias" {
-		// Prevent alias chains in both directions:
-		// 1. projectB (canonical) must not itself be an alias source (B -> C).
-		existingCanonical, err := h.db.ResolveProjectAlias(r.Context(), orgID, projectB)
-		if err != nil {
-			h.writeInternalError(w, r, "failed to check alias target", err)
-			return
-		}
-		if existingCanonical != "" {
-			writeError(w, r, http.StatusConflict, model.ErrCodeConflict,
-				"cannot create alias chain: project_b is already an alias for "+existingCanonical)
-			return
-		}
-		// 2. projectA (alias) must not already be a canonical target (X -> A).
-		isTarget, err := h.db.IsAliasTarget(r.Context(), orgID, projectA)
-		if err != nil {
-			h.writeInternalError(w, r, "failed to check alias source", err)
-			return
-		}
-		if isTarget {
-			writeError(w, r, http.StatusConflict, model.ErrCodeConflict,
-				"cannot create alias chain: project_a is already a canonical target of another alias")
-			return
-		}
-
-		if err := h.db.CreateProjectAlias(r.Context(), orgID, projectA, projectB, claims.AgentID); err != nil {
-			h.writeInternalError(w, r, "failed to create project alias", err)
-			return
-		}
-
-		pl := model.ProjectLink{
-			OrgID:     orgID,
-			ProjectA:  projectA,
-			ProjectB:  projectB,
-			LinkType:  linkType,
-			CreatedBy: claims.AgentID,
-			CreatedAt: time.Now().UTC(),
-		}
-		// Best-effort lookup to return the persisted ID and timestamp.
-		if links, _, listErr := h.db.ListProjectLinks(r.Context(), orgID, 50, 0); listErr == nil {
-			for _, candidate := range links {
-				if candidate.LinkType == "alias" && candidate.ProjectA == projectA && candidate.ProjectB == projectB {
-					pl = candidate
-					break
-				}
-			}
-		}
-		writeJSON(w, r, http.StatusCreated, pl)
-		return
-	}
-
 	audit := h.buildAuditEntry(r, orgID, "create_project_link", "project_link", "", nil, nil, nil)
 	pl, err := h.db.CreateProjectLinkWithAudit(r.Context(), model.ProjectLink{
 		OrgID:     orgID,
@@ -112,6 +62,10 @@ func (h *Handlers) HandleCreateProjectLink(w http.ResponseWriter, r *http.Reques
 		CreatedBy: claims.AgentID,
 	}, audit)
 	if err != nil {
+		if errors.Is(err, storage.ErrAliasChain) {
+			writeError(w, r, http.StatusConflict, model.ErrCodeConflict, err.Error())
+			return
+		}
 		if isDuplicateKeyError(err) {
 			writeError(w, r, http.StatusConflict, model.ErrCodeConflict, "project link already exists")
 			return

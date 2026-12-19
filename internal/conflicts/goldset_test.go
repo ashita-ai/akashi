@@ -70,6 +70,8 @@ func TestLoadGoldPairs_PopulatesProductionEnrichmentFields(t *testing.T) {
 			data: [][]any{
 				{
 					"12345678-1234-1234-1234-1234567890ab",
+					"bbbbbbbb-0000-0000-0000-000000000002",
+					"aaaaaaaa-0000-0000-0000-000000000001",
 					GoldContradiction,
 					"Use Redis for session cache",
 					"Use Memcached for session cache",
@@ -102,6 +104,8 @@ func TestLoadGoldPairs_PopulatesProductionEnrichmentFields(t *testing.T) {
 
 	in := pairs[0].Input
 	assert.Equal(t, "gold/contradiction/12345678", pairs[0].Label)
+	assert.Equal(t, "aaaaaaaa-0000-0000-0000-000000000001", pairs[0].DecisionAID)
+	assert.Equal(t, "bbbbbbbb-0000-0000-0000-000000000002", pairs[0].DecisionBID)
 	assert.Equal(t, "contradiction", pairs[0].ExpectedRelationship)
 	assert.Equal(t, "ARD-1001 implement cache", in.TaskA)
 	assert.Equal(t, "ARD-1001 review cache", in.TaskB)

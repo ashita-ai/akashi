@@ -7,11 +7,13 @@ import (
 	"encoding/json"
 	"log/slog"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	mcplib "github.com/mark3labs/mcp-go/mcp"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/ashita-ai/akashi/internal/auth"
@@ -268,14 +270,15 @@ func TestLiteMCPConfidenceRoundTrip(t *testing.T) {
 	require.NoError(t, db.EnsureDefaultOrg(ctx))
 	for _, tc := range []struct {
 		input   float64
-		stored  string
-		want    float64
 		outcome string
 	}{
-		{0.90, "0.80", 0.8, "Archive completed project notes."},
-		{0.899, "0.799", 0.799, "Export completed review notes."},
+		{0.90, "Archive completed project notes."},
+		{0.899, "Export completed review notes."},
+		{0.12, "Retain drafts."},
+		{0, "Skip attachments."},
+		{1, "Preserve originals."},
 	} {
-		t.Run(tc.stored, func(t *testing.T) {
+		t.Run(tc.outcome, func(t *testing.T) {
 			raw := call(ctx, "akashi_trace", map[string]any{
 				"decision_type": "policy", "outcome": tc.outcome, "confidence": tc.input,
 				"reasoning": "This keeps completed records available for independent review later.",
@@ -284,11 +287,11 @@ func TestLiteMCPConfidenceRoundTrip(t *testing.T) {
 			})
 			require.NoError(t, svc.DrainAsync(ctx))
 			var receipt struct {
-				ID     uuid.UUID `json:"decision_id"`
-				Stored string    `json:"stored_confidence"`
+				ID       uuid.UUID `json:"decision_id"`
+				Adjusted bool      `json:"confidence_adjusted"`
 			}
 			require.NoError(t, json.Unmarshal([]byte(raw), &receipt))
-			require.Equal(t, tc.stored, receipt.Stored)
+			require.False(t, receipt.Adjusted)
 			find := func(minimum float64) []model.Decision {
 				t.Helper()
 				raw := call(ctx, "akashi_query", map[string]any{"outcome": tc.outcome, "confidence_min": minimum, "format": "full", "project": "gallery"})
@@ -298,11 +301,13 @@ func TestLiteMCPConfidenceRoundTrip(t *testing.T) {
 				require.NoError(t, json.Unmarshal([]byte(raw), &response))
 				return response.Decisions
 			}
-			got := find(tc.want)
+			got := find(tc.input)
 			require.Len(t, got, 1)
 			require.Equal(t, receipt.ID, got[0].ID)
-			require.Equal(t, float32(tc.want), got[0].Confidence)
-			require.Empty(t, find(tc.want+0.0001))
+			require.Equal(t, float32(tc.input), got[0].Confidence)
+			if tc.input < 1 {
+				require.Empty(t, find(tc.input+0.0001))
+			}
 		})
 	}
 }
@@ -343,4 +348,102 @@ func TestLiteReconciliationLink(t *testing.T) {
 	require.Equal(t, pair["conflict_id"], closed["conflict_id"])
 	require.NotContains(t, closed, "winning_decision_id")
 	require.Equal(t, receipt["decision_id"], closed["resolution_decision_id"])
+}
+
+// The next call in the same stdio session should not have to poll for
+// a disagreement between declared settings. Storage errors must leave
+// the trace intact and tell the caller that comparison was incomplete.
+func TestLocalTraceReportsComparison(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		fail bool
+	}{
+		{"available", false}, {"insert failure", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			db, _, call := openLiteJourney(t, filepath.Join(t.TempDir(), "feedback.db"))
+			defer db.Close(ctx)
+
+			require.NoError(t, db.EnsureDefaultOrg(ctx))
+			trace := func(kind, outcome, binding string) []string {
+				t.Helper()
+				raw := call(ctx, "akashi_trace", map[string]any{
+					"decision_type": kind, "outcome": outcome, "confidence": .7,
+					"repo_url": "https://example.com/team/catalog.git",
+					"bindings": binding,
+				})
+				var receipt struct {
+					ID       uuid.UUID `json:"decision_id"`
+					Warnings []string  `json:"warnings"`
+				}
+				require.NoError(t, json.Unmarshal([]byte(raw), &receipt))
+				require.NotEqual(t, uuid.Nil, receipt.ID)
+				return receipt.Warnings
+			}
+			trace("policy", "Keep exports small.", `[{"parameter":"export.limit","value":"4"}]`)
+
+			if tc.fail {
+				_, err := db.RawDB().ExecContext(ctx, `
+                    CREATE TRIGGER block BEFORE INSERT ON scored_conflicts
+                    BEGIN SELECT RAISE(ABORT, 'private trigger text'); END`)
+				require.NoError(t, err)
+			}
+			warnings := trace("design", "Expand worker capacity.", `[{"parameter":"export.limit","value":"12"}]`)
+			var conflicts struct {
+				Total int `json:"total"`
+			}
+			require.NoError(t, json.Unmarshal([]byte(call(ctx, "akashi_conflicts", map[string]any{
+				"status": "open", "project": "catalog",
+			})), &conflicts))
+			if tc.fail {
+				assert.Zero(t, conflicts.Total)
+				assert.Contains(t, strings.Join(warnings, " "), "comparison was incomplete")
+				assert.NotContains(t, strings.Join(warnings, " "), "private trigger text")
+			} else {
+				assert.Equal(t, 1, conflicts.Total)
+				assert.NotContains(t, strings.Join(warnings, " "), "comparison was incomplete")
+			}
+			var n int
+			require.NoError(t, db.RawDB().QueryRowContext(ctx, "SELECT count(*) FROM decisions WHERE org_id=? AND valid_to IS NULL", uuid.Nil.String()).Scan(&n))
+			assert.Equal(t, 2, n)
+		})
+	}
+}
+
+// A group ID returned by the local review queue must not close an
+// unrelated disagreement between the same agents in the same project.
+func TestLiteIndependentReviews(t *testing.T) {
+	ctx := t.Context()
+	db, _, call := openLiteJourney(t, filepath.Join(t.TempDir(), "reviews.db"))
+	defer db.Close(ctx)
+	require.NoError(t, db.EnsureDefaultOrg(ctx))
+	for _, subject := range []string{"TLS", "logging"} {
+		for agent, verb := range map[string]string{"one": "Enable", "two": "Disable"} {
+			call(ctx, "akashi_trace", map[string]any{
+				"agent_id": agent, "decision_type": "policy", "confidence": .8,
+				"outcome": verb + " " + subject + ".", "repo_url": "https://example.org/tools/queue.git",
+			})
+		}
+	}
+	open := func() []model.ConflictGroup {
+		t.Helper()
+		var result struct {
+			Groups []model.ConflictGroup `json:"conflicts"`
+		}
+		raw := call(ctx, "akashi_conflicts", map[string]any{"project": "queue", "status": "open", "format": "full"})
+		require.NoError(t, json.Unmarshal([]byte(raw), &result))
+		return result.Groups
+	}
+	groups := open()
+	require.NotEmpty(t, groups)
+	call(ctx, "akashi_resolve", map[string]any{
+		"conflict_id": groups[0].ID.String(), "status": "resolved",
+		"resolution_note": "Reviewed this pair.",
+	})
+	remaining := open()
+	require.Len(t, remaining, 1)
+	require.Len(t, groups, 2)
+	assert.Equal(t, groups[1].ID, remaining[0].ID)
+	assert.Equal(t, 1, remaining[0].OpenCount)
 }

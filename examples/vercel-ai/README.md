@@ -44,7 +44,7 @@ OPENAI_API_KEY=sk-... npm start
 ## Expected output
 
 ```
-==> Connected to Akashi v0.x.x (postgres: ok)
+==> Connected to Akashi v0.x.x (postgres: connected)
 ==> Created agent 'vercel-ai-example'
 
 --- generateText (non-streaming) ---

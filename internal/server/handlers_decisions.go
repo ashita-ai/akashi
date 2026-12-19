@@ -16,7 +16,6 @@ import (
 	"github.com/ashita-ai/akashi/internal/compact"
 	"github.com/ashita-ai/akashi/internal/model"
 	"github.com/ashita-ai/akashi/internal/service/decisions"
-	"github.com/ashita-ai/akashi/internal/service/quality"
 	"github.com/ashita-ai/akashi/internal/storage"
 )
 
@@ -134,10 +133,14 @@ func (h *Handlers) HandleTrace(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	agentContext, projectErr := h.buildTraceAgentContext(r, orgID, claims, req, resolvedAgent)
+	agentContext, projectErr, err := h.buildTraceAgentContext(r, orgID, claims, req, resolvedAgent)
 
-	if agentContext == nil {
+	if err != nil || projectErr != "" {
 		h.clearIdempotentWrite(r, orgID, idem)
+		if err != nil {
+			h.writeInternalError(w, r, "project validation failed", err)
+			return
+		}
 		writeError(w, r, http.StatusBadRequest, model.ErrCodeInvalidInput, projectErr)
 		return
 	}
@@ -212,23 +215,12 @@ func (h *Handlers) HandleTrace(w http.ResponseWriter, r *http.Request) {
 	if len(result.Warnings) > 0 {
 		resp.Warnings = append(resp.Warnings, result.Warnings...)
 	}
-	reasoningLen := 0
-	if req.Decision.Reasoning != nil {
-		reasoningLen = len(strings.TrimSpace(*req.Decision.Reasoning))
-	}
-	if confAdj := quality.AdjustConfidence(req.Decision.Confidence, len(req.Decision.Evidence), len(req.Decision.Alternatives), reasoningLen); confAdj.WasAdjusted {
-		resp.ConfidenceAdjusted = true
-		resp.OriginalConfidence = confAdj.Original
-		resp.StoredConfidence = confAdj.Adjusted
-		resp.ConfidenceReasons = confAdj.Reasons
-	}
-
 	h.completeIdempotentWriteBestEffort(r, orgID, idem, http.StatusCreated, resp)
 	writeJSON(w, r, http.StatusCreated, resp)
 }
 
 // buildTraceAgentContext constructs the namespaced agent_context map for a
-// trace request. It merges three sources:
+// trace request. It merges two sources:
 //   - "client": caller-supplied context from the request body (self-reported).
 //   - "server": server-verified values extracted from HTTP headers and JWT claims
 //     (tool name from User-Agent, API key prefix, operator display name).
@@ -241,7 +233,7 @@ func (h *Handlers) buildTraceAgentContext(
 	claims *auth.Claims,
 	req model.TraceRequest,
 	resolvedAgent model.Agent,
-) (map[string]any, string) {
+) (map[string]any, string, error) {
 	serverCtx := map[string]any{}
 	clientCtx := map[string]any{}
 
@@ -291,61 +283,11 @@ func (h *Handlers) buildTraceAgentContext(
 		}
 	}
 
-	// Normalize project name: resolve workspace aliases, repo_url parsing,
-	// and server-inferred values to a canonical project name.
-	if errMsg := normalizeTraceProject(
-		clientCtx,
-		"", // HTTP handler has no server-inferred project (can't run git on client's machine)
-		func(project string) string {
-			canonical, err := h.db.ResolveProjectAlias(r.Context(), orgID, project)
-			if err != nil {
-				return ""
-			}
-			return canonical
-		},
-		func(project string) bool {
-			allowed, err := h.db.ProjectKnownOrFirst(r.Context(), orgID, project)
-			if err != nil {
-				// DB error — fail closed. Reject the project rather than
-				// silently accepting an unvalidated name.
-				h.logger.Error("project existence check failed", "project", project, "error", err)
-				return false
-			}
-			return allowed
-		},
-		func() bool {
-			hasProjects, err := h.db.HasAnyProjects(r.Context(), orgID)
-			if err != nil {
-				h.logger.Error("has-any-projects check failed", "error", err)
-				return false // fail open for bootstrapping
-			}
-			return hasProjects
-		},
-		func() []string {
-			granted, err := authz.LoadGrantedSet(r.Context(), h.db, claims, nil)
-			if err != nil {
-				return nil
-			}
-			projects, err := h.db.DistinctProjects(r.Context(), orgID, granted)
-			if err != nil {
-				h.logger.Warn("distinct projects lookup failed (suggestions suppressed)", "error", err)
-				return nil
-			}
-			return projects
-		},
-		h.logger,
-	); errMsg != "" {
-		return nil, errMsg
-	}
-
-	agentContext := map[string]any{}
-	if len(serverCtx) > 0 {
-		agentContext["server"] = serverCtx
-	}
-	if len(clientCtx) > 0 {
-		agentContext["client"] = clientCtx
-	}
-	return agentContext, ""
+	raw, _ := clientCtx["repo_url"].(string)
+	// The URL is a routing hint. Userinfo and query parameters have
+	// no place in the persisted decision or its returned context.
+	delete(clientCtx, "repo_url")
+	return h.decisionSvc.TraceContext(r.Context(), orgID, claims, serverCtx, clientCtx, model.ProjectFromOrigin(raw))
 }
 
 // HandleGetDecision handles GET /v1/decisions/{id} (reader+).
@@ -390,58 +332,66 @@ func (h *Handlers) HandleGetDecision(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Populate enrichment data concurrently — these are independent read-only queries.
+	// Use the same grants for citations, revisions and review counts.
+	// A visible decision can be cited by authors this reader cannot see.
+	// Buffer concurrent enrichment results into local variables and merge
+	// onto d sequentially after wg.Wait() to avoid concurrent struct writes.
+	ctx := r.Context()
+	ids := []uuid.UUID{id}
 	var (
-		agreementCount, conflictCount int
-		scopedFate                    model.ConflictFate
-		consensusErr                  error
-		signals                       model.OutcomeSignals
-		signalsErr                    error
-		summary                       model.AssessmentSummary
-		summaryErr                    error
+		consensusPage = []model.Decision{d}
+		consensusErr  error
+		signals       map[uuid.UUID]model.OutcomeSignals
+		signalsErr    error
+		feedbackMap   map[uuid.UUID]storage.DecisionFeedback
+		feedbackErr   error
 	)
 	var wg sync.WaitGroup
-	wg.Add(3)
-	go func() {
-		defer wg.Done()
-		if granted != nil {
-			rows := []model.Decision{d}
-			consensusErr = h.decisionSvc.EnrichScopedConsensus(r.Context(), orgID, rows, granted)
-			agreementCount, conflictCount, scopedFate = rows[0].AgreementCount, rows[0].ConflictCount, rows[0].ConflictFate
-			return
-		}
-		agreementCount, conflictCount, consensusErr = h.decisionSvc.ConsensusScores(r.Context(), d, orgID)
-	}()
-	go func() {
-		defer wg.Done()
-		signals, signalsErr = h.db.GetDecisionOutcomeSignals(r.Context(), d.ID, orgID)
-	}()
-	go func() {
-		defer wg.Done()
-		summary, summaryErr = h.db.GetAssessmentSummary(r.Context(), orgID, d.ID)
-	}()
+	wg.Go(func() {
+		consensusErr = h.decisionSvc.EnrichScopedConsensus(ctx, orgID, consensusPage, granted)
+	})
+	wg.Go(func() {
+		signals, signalsErr = h.db.GetDecisionOutcomeSignalsBatch(ctx, ids, orgID, granted)
+	})
+	wg.Go(func() {
+		feedbackMap, feedbackErr = h.db.GetDecisionFeedbackBatch(ctx, orgID, ids)
+	})
 	wg.Wait()
 
 	if consensusErr == nil {
-		d.AgreementCount = agreementCount
-		d.ConflictCount = conflictCount
-		d.ConsensusWeight = model.ComputeConsensusWeight(agreementCount, conflictCount)
+		d = consensusPage[0]
+		d.ConsensusWeight = model.ComputeConsensusWeight(d.AgreementCount, d.ConflictCount)
 	}
 	if signalsErr == nil {
-		d.SupersessionVelocityHours = signals.SupersessionVelocityHours
-		d.PrecedentCitationCount = signals.PrecedentCitationCount
-		if granted == nil {
-			d.ConflictFate = signals.ConflictFate
+		d.SupersessionVelocityHours = signals[id].SupersessionVelocityHours
+		d.PrecedentCitationCount = signals[id].PrecedentCitationCount
+	}
+	if feedbackErr != nil {
+		d.AssessmentUnavailable = true
+	} else if feedback, ok := feedbackMap[d.ID]; ok {
+		feedback.ApplyTo(&d)
+	} else {
+		d.AssessmentSummary = &model.AssessmentSummary{}
+	}
+	writeJSON(w, r, http.StatusOK, d)
+}
+
+// Direct assessments describe observed outcomes. Keep legacy automatic grades
+// in the assessment history and stored score only.
+func (h *Handlers) addDirectFeedback(ctx context.Context, orgID uuid.UUID, ids []uuid.UUID, page []model.Decision) {
+	summaries, err := h.db.GetDecisionFeedbackBatch(ctx, orgID, ids)
+	for i := range page {
+		d := &page[i]
+		if err != nil {
+			d.AssessmentUnavailable = true
+			continue
+		}
+		if feedback, ok := summaries[d.ID]; ok {
+			feedback.ApplyTo(d)
+		} else {
+			d.AssessmentSummary = &model.AssessmentSummary{}
 		}
 	}
-	if granted != nil && consensusErr == nil {
-		d.ConflictFate = scopedFate
-	}
-	if summaryErr == nil {
-		d.AssessmentSummary = &summary
-	}
-
-	writeJSON(w, r, http.StatusOK, d)
 }
 
 // Scope before LIMIT, OFFSET and COUNT. Post-filtering alone lets an
@@ -649,15 +599,10 @@ func (h *Handlers) HandleCheck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if req.DecisionType == "" {
+	decisionType := strings.ToLower(strings.TrimSpace(req.DecisionType))
+	if decisionType == "" {
 		writeError(w, r, http.StatusBadRequest, model.ErrCodeInvalidInput, "decision_type is required")
 		return
-	}
-
-	// Record after request validation so a malformed or empty-type body cannot
-	// open the PreToolUse hook gate.
-	if claims != nil {
-		h.hookChecks.Record(claims.AgentID)
 	}
 
 	granted, err := authz.LoadGrantedSet(r.Context(), h.db, claims, h.grantCache)
@@ -668,7 +613,7 @@ func (h *Handlers) HandleCheck(w http.ResponseWriter, r *http.Request) {
 
 	resp, err := h.decisionSvc.Check(r.Context(), orgID, decisions.CheckInput{
 		Granted:      granted,
-		DecisionType: req.DecisionType,
+		DecisionType: decisionType,
 		Query:        req.Query,
 		AgentID:      req.AgentID,
 		Project:      req.Project,
@@ -677,6 +622,12 @@ func (h *Handlers) HandleCheck(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		h.writeInternalError(w, r, "check failed", err)
 		return
+	}
+
+	// Record after Check succeeds so a malformed or failed check cannot
+	// open the PreToolUse hook gate (matches MCP handleCheck).
+	if claims != nil {
+		h.hookChecks.Record(claims.AgentID)
 	}
 
 	authz.FilterCheckResponse(r.Context(), h.db, orgID, &resp, granted)

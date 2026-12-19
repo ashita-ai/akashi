@@ -117,7 +117,7 @@ func TestLocalhostOnly(t *testing.T) {
 	})
 
 	t.Run("localhost IPv4 allowed", func(t *testing.T) {
-		handler := localhostOnly("", inner)
+		handler := localhostOnly("", false, inner)
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest("POST", "/hooks/session-start", nil)
 		req.RemoteAddr = "127.0.0.1:54321"
@@ -126,7 +126,7 @@ func TestLocalhostOnly(t *testing.T) {
 	})
 
 	t.Run("localhost IPv6 allowed", func(t *testing.T) {
-		handler := localhostOnly("", inner)
+		handler := localhostOnly("", false, inner)
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest("POST", "/hooks/session-start", nil)
 		req.RemoteAddr = "[::1]:54321"
@@ -135,7 +135,7 @@ func TestLocalhostOnly(t *testing.T) {
 	})
 
 	t.Run("remote IP rejected without key", func(t *testing.T) {
-		handler := localhostOnly("", inner)
+		handler := localhostOnly("", false, inner)
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest("POST", "/hooks/session-start", nil)
 		req.RemoteAddr = "192.168.1.1:54321"
@@ -144,7 +144,7 @@ func TestLocalhostOnly(t *testing.T) {
 	})
 
 	t.Run("remote IP allowed with valid key", func(t *testing.T) {
-		handler := localhostOnly("secret-key", inner)
+		handler := localhostOnly("secret-key", false, inner)
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest("POST", "/hooks/session-start", nil)
 		req.RemoteAddr = "192.168.1.1:54321"
@@ -154,7 +154,7 @@ func TestLocalhostOnly(t *testing.T) {
 	})
 
 	t.Run("remote IP rejected with wrong key", func(t *testing.T) {
-		handler := localhostOnly("secret-key", inner)
+		handler := localhostOnly("secret-key", false, inner)
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest("POST", "/hooks/session-start", nil)
 		req.RemoteAddr = "192.168.1.1:54321"
@@ -166,13 +166,34 @@ func TestLocalhostOnly(t *testing.T) {
 	t.Run("empty header rejected even when key is configured", func(t *testing.T) {
 		// Ensures constant-time compare of empty vs non-empty returns false,
 		// not a length-mismatch short-circuit leak.
-		handler := localhostOnly("secret-key", inner)
+		handler := localhostOnly("secret-key", false, inner)
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest("POST", "/hooks/session-start", nil)
 		req.RemoteAddr = "192.168.1.1:54321"
 		// No X-Akashi-Hook-Key header set.
 		handler.ServeHTTP(rec, req)
 		assert.Equal(t, http.StatusForbidden, rec.Code)
+	})
+
+	t.Run("loopback proxy forwarding remote IP rejected when trustProxy is true", func(t *testing.T) {
+		handler := localhostOnly("secret-key", true, inner)
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest("POST", "/hooks/session-start", nil)
+		req.RemoteAddr = "127.0.0.1:54321"
+		req.Header.Set("X-Forwarded-For", "203.0.113.10")
+		handler.ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusForbidden, rec.Code)
+	})
+
+	t.Run("loopback proxy forwarding remote IP allowed with valid key when trustProxy is true", func(t *testing.T) {
+		handler := localhostOnly("secret-key", true, inner)
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest("POST", "/hooks/session-start", nil)
+		req.RemoteAddr = "127.0.0.1:54321"
+		req.Header.Set("X-Forwarded-For", "203.0.113.10")
+		req.Header.Set("X-Akashi-Hook-Key", "secret-key")
+		handler.ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusOK, rec.Code)
 	})
 }
 
@@ -446,6 +467,11 @@ func TestHelpers(t *testing.T) {
 			{"single-quoted message", "git commit -m 'fix bug'", "fix bug"},
 			{"double-quoted message", `git commit -m "add feature"`, "add feature"},
 			{"with flags before -m", "git commit -a -m 'fix'", "fix"},
+			{"first paragraph only", "git commit -m 'Fix the queue' -m 'Co-Authored-By: Simon <s@example.org>'", "Fix the queue"},
+			{"body omitted", "git commit -m 'Queue\n\nReasoning'", "Queue"},
+			{"apostrophe", "git commit -m \"Don't delay the queue\"", "Don't delay the queue"},
+			{"stop at command boundary", "git commit --amend && other -m 'ignore'", ""},
+			{"unquoted subject", "git commit -m subject -m 'ignore'", ""},
 			{"amend without message", "git commit --amend", ""},
 			{"no commit", "git status", ""},
 			{"empty string", "", ""},
@@ -823,7 +849,7 @@ func TestHandlePostCommit_NoMessageParsed(t *testing.T) {
 	require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
 	assert.True(t, resp.Continue)
 	require.NotNil(t, resp.HookSpecificOutput)
-	// Should include a generic commit message since parsing failed
+	// Leave the decision to the caller when the subject is missing.
 	assert.Contains(t, resp.HookSpecificOutput.Message, "akashi_trace")
 }
 
@@ -879,38 +905,13 @@ func TestStripBranchPrefix(t *testing.T) {
 	}
 }
 
-func TestGitCommitSubject_EmptyCWD(t *testing.T) {
-	assert.Empty(t, gitCommitSubject(""))
-}
-
-func TestGitCommitSubject_InvalidPath(t *testing.T) {
-	assert.Empty(t, gitCommitSubject("/nonexistent/path/that/does/not/exist"))
-}
-
-func TestGitCommitSubject_CurrentRepo(t *testing.T) {
-	// Running in a real git repo with an absolute path should return the latest commit subject.
-	wd, err := os.Getwd()
-	require.NoError(t, err)
-	subject := gitCommitSubject(wd)
-	assert.NotEmpty(t, subject, "current repo should have at least one commit")
-	// Relative paths must be rejected by CWD validation.
-	assert.Empty(t, gitCommitSubject("."), "relative cwd must be rejected")
-}
-
-func TestGitDiffNameOnly_EmptyCWD(t *testing.T) {
-	assert.Empty(t, gitDiffNameOnly(""))
-}
-
-func TestGitDiffNameOnly_InvalidPath(t *testing.T) {
-	assert.Empty(t, gitDiffNameOnly("/nonexistent/path/that/does/not/exist"))
-}
-
-func TestGitCommitBody_EmptyCWD(t *testing.T) {
-	assert.Empty(t, gitCommitBody(""))
-}
-
-func TestGitCommitBody_InvalidPath(t *testing.T) {
-	assert.Empty(t, gitCommitBody("/nonexistent/path/that/does/not/exist"))
+func TestHookCommitInvalidDirectory(t *testing.T) {
+	for _, dir := range []string{"", ".", "/nonexistent/path/that/does/not/exist"} {
+		assert.Empty(t, readHookCommit(dir))
+		body, files := (hookCommit{id: "HEAD"}).details(t.Context(), dir)
+		assert.Empty(t, body)
+		assert.Empty(t, files)
+	}
 }
 
 func TestGitBranchTask_EmptyCWD(t *testing.T) {
@@ -1082,7 +1083,7 @@ func TestInferProjectFromHook(t *testing.T) {
 		// url.Parse rejects inputs with an unparseable scheme. SessionStart
 		// callers feed the result into a project-equality filter, so a
 		// non-empty garbage string would just match no rows — but returning
-		// "" is cleaner and matches repoNameFromURL's documented contract
+		// "" is cleaner and matches ProjectFromOrigin's documented contract
 		// for malformed inputs.
 		assert.Empty(t, inferProjectFromHook("", "://malformed"))
 	})
@@ -1355,14 +1356,14 @@ func TestHookRemoteNonLoopbackSkipsLocalGit(t *testing.T) {
 	t.Run("remote post-commit does not pass local cwd to autoTraceCommit", func(t *testing.T) {
 		wd, err := os.Getwd()
 		require.NoError(t, err)
-		require.NotEmpty(t, gitCommitSubject(wd), "precondition: current repo has a commit")
+		require.NotEmpty(t, readHookCommit(wd).subject, "precondition: current repo has a commit")
 
 		var gotLocalCWD, gotMsg string
 		done := make(chan struct{})
 		h := NewHandlers(HandlersDeps{Logger: quietLogger(), AutoTrace: true})
-		h.autoTraceFn = func(_ hookPostToolUseInput, localCWD, commitMsg string) {
+		h.autoTraceFn = func(_ hookPostToolUseInput, localCWD string, commit hookCommit) {
 			gotLocalCWD = localCWD
-			gotMsg = commitMsg
+			gotMsg = commit.subject
 			close(done)
 		}
 
@@ -1393,7 +1394,7 @@ func TestAutoTraceCommit_BoundedConcurrencyAndWaitHooks(t *testing.T) {
 	var maxObserved atomic.Int32
 
 	h := NewHandlers(HandlersDeps{Logger: quietLogger(), AutoTrace: true})
-	h.autoTraceFn = func(_ hookPostToolUseInput, _, _ string) {
+	h.autoTraceFn = func(_ hookPostToolUseInput, _ string, _ hookCommit) {
 		cur := running.Add(1)
 		for {
 			prev := maxObserved.Load()
@@ -1421,7 +1422,7 @@ func TestAutoTraceCommit_BoundedConcurrencyAndWaitHooks(t *testing.T) {
 	for range maxHookAutoTraceConcurrency {
 		resp := postCommit()
 		require.NotNil(t, resp.HookSpecificOutput)
-		assert.Contains(t, resp.HookSpecificOutput.Message, "auto-traced commit")
+		assert.Contains(t, resp.HookSpecificOutput.Message, "Queued commit")
 	}
 	for range maxHookAutoTraceConcurrency {
 		select {
@@ -1465,4 +1466,49 @@ func TestHookReviewLine(t *testing.T) {
 	assert.Contains(t, hookReviewLabel(d, false), "without a winner")
 	d.ConflictFate.Lost = 1
 	assert.Contains(t, hookReviewLabel(d, false), "overridden")
+}
+
+func TestHookCommitEvidence(t *testing.T) {
+	dir := makeTestGitRepo(t)
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", dir, "-c", "user.name=Test", "-c", "user.email=test@example.org", "-c", "commit.gpgSign=false", "-c", "core.hooksPath=/dev/null"}, args...)...)
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", out)
+	}
+	add := func(name string) {
+		t.Helper()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(name), 0600))
+		git("add", "--", name)
+	}
+	add("base")
+	git("commit", "-m", "First")
+	base := readHookCommit(dir)
+	require.Equal(t, "First", base.subject)
+	_, files := base.details(t.Context(), dir)
+	assert.Equal(t, "base", files)
+	add("tracked")
+	git("commit", "-m", "Second", "-m", "Details")
+	recorded := readHookCommit(dir)
+	require.Equal(t, "Second", recorded.subject)
+	add("unrelated")
+	git("commit", "-m", "Next", "-m", "Later work")
+	add("dirty")
+	body, files := recorded.details(t.Context(), dir)
+	assert.Equal(t, "Details", body)
+	assert.Equal(t, "tracked", files)
+}
+
+func TestHookNoSubjectSkipsAutomaticTrace(t *testing.T) {
+	h := NewHandlers(HandlersDeps{Logger: quietLogger(), AutoTrace: true})
+	h.autoTraceFn = func(_ hookPostToolUseInput, _ string, _ hookCommit) { t.Error("traced an empty subject") }
+	rec := httptest.NewRecorder()
+	h.handlePostCommit(rec, hookPostToolUseInput{ToolInput: map[string]any{"command": "git commit"}}, "")
+	h.handlePostCommit(httptest.NewRecorder(), hookPostToolUseInput{ToolInput: map[string]any{"command": "git commit -m 'Co-authored-by: Alex <alex@example.org>'"}}, "")
+	require.NoError(t, h.WaitHooks(t.Context()))
+	var resp hookResponse
+	require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
+	require.NotNil(t, resp.HookSpecificOutput)
+	assert.Contains(t, resp.HookSpecificOutput.Message, "akashi_trace")
+	assert.NotContains(t, resp.HookSpecificOutput.Message, "message not parsed")
 }

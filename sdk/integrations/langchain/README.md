@@ -9,9 +9,10 @@ Check each tool selection reported by the agent and trace tool results and final
 ## Install
 
 ```bash
-pip install akashi-langchain
-# or from source:
-pip install -e sdk/integrations/langchain
+pip install "git+https://github.com/ashita-ai/akashi.git#subdirectory=sdk/python" \
+            "git+https://github.com/ashita-ai/akashi.git#subdirectory=sdk/integrations/langchain"
+# or from a local checkout:
+pip install -e sdk/python -e sdk/integrations/langchain
 ```
 
 ## Quick start

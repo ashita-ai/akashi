@@ -54,6 +54,9 @@ docker/.env.*
 docker/*.test.yml
 docker-compose.override.yml
 
+# Generated site build output
+_pages/
+
 # Generated index
 PROJECT_INDEX.md
 PROJECT_INDEX.json

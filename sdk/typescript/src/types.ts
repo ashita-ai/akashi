@@ -25,6 +25,7 @@ export interface Decision {
   reasoning?: string;
   metadata: Record<string, unknown>;
   completeness_score: number;
+  // Stored score includes historical automatic assessments.
   outcome_score?: number | null;
   precedent_ref?: string;
   precedent_reason?: string;
@@ -340,9 +341,15 @@ export interface GetRunResponse {
 /** Response from GET /v1/verify/{decisionId} — integrity verification. */
 export interface VerifyResponse {
   decision_id: string;
-  valid: boolean;
-  stored_hash: string;
-  computed_hash: string;
+  status: string;
+  verified?: boolean;
+  valid?: boolean;
+  content_hash?: string;
+  message?: string;
+  retracted_at?: string;
+  original_hash?: string;
+  erased_at?: string;
+  erased_by?: string;
 }
 
 /** Response from GET /v1/decisions/{decisionId}/revisions — revision chain. */
@@ -404,6 +411,7 @@ export interface SupersedesSuggestion {
 export interface CheckResponse {
   has_precedent: boolean;
   decisions: Decision[];
+  recent_activity?: Decision[];
   conflicts?: DecisionConflict[];
   partial_match?: boolean;
   conflicts_unavailable?: boolean;
@@ -411,6 +419,41 @@ export interface CheckResponse {
   scoring_warning?: string;
   prior_resolutions?: ConflictResolution[];
   supersedes_suggestions?: SupersedesSuggestion[];
+}
+
+/** A concise check contains excerpts, with no run, tenant or validity fields. */
+export type ConciseDecision = Pick<Decision,
+  | "id" | "agent_id" | "decision_type" | "outcome" | "confidence" | "reasoning"
+  | "precedent_ref" | "precedent_reason" | "created_at" | "session_id" | "bindings"
+  | "tool" | "model" | "project" | "agreement_count" | "conflict_count"
+  | "assessment_summary" | "assessment_unavailable" | "consensus_weight"
+> & {
+  task?: string;
+  context_note?: string;
+  occurrences?: number;
+  outcome_truncated?: boolean;
+};
+
+export type ConciseConflict = Pick<DecisionConflict,
+  | "id" | "agent_a" | "agent_b" | "status" | "detected_at" | "category"
+  | "severity" | "scoring_method" | "explanation" | "disputed_question"
+  | "outcome_a" | "outcome_b" | "winning_decision_id" | "reopens_resolution_id"
+> & {
+  decision_a_id?: string;
+  decision_b_id?: string;
+  consensus_note?: string;
+};
+
+export interface ConciseCheckResponse extends Omit<CheckResponse, "decisions" | "recent_activity" | "conflicts" | "prior_resolutions"> {
+  decisions: ConciseDecision[];
+  recent_activity?: ConciseDecision[];
+  conflicts: ConciseConflict[];
+  prior_resolutions: Array<Omit<ConflictResolution, "id"> & { conflict_id?: string }>;
+  summary: string;
+  relevant_count: number;
+  action_needed: boolean;
+  /** Verify the decision applies before citing it. */
+  precedent_ref_hint?: string;
 }
 
 export interface QueryResponse {
@@ -495,19 +538,22 @@ export interface ConflictDetail extends DecisionConflict {
 
 export interface LineageEntry {
   id: string;
+  run_id?: string;
   decision_type: string;
   outcome: string;
   confidence: number;
   agent_id: string;
+  project?: string;
+  created_at?: string;
   valid_from: string;
-  precedent_reason?: string;
+  valid_to?: string | null;
 }
 
 export interface LineageResponse {
   decision_id: string;
-  precedent_ref?: string;
-  precedent?: LineageEntry;
-  cites: LineageEntry[];
+  preceded_by: LineageEntry | null;
+  cited_by: LineageEntry[];
+  cited_by_has_more: boolean;
 }
 
 export interface TimelineDecisionSummary {
@@ -792,15 +838,48 @@ export interface IntegrityViolationsResponse {
   count: number;
 }
 
-export interface TraceHealthResponse {
+export interface TraceHealthCompleteness {
   total_decisions: number;
-  total_assessments: number;
-  total_conflicts: number;
   avg_completeness: number;
-  avg_confidence: number;
-  assessment_rate: number;
-  conflict_rate: number;
-  compliance_score: number;
+  below_half: number;
+  below_third: number;
+  with_reasoning: number;
+  reasoning_pct: number;
+  with_alternatives: number;
+  alternatives_pct: number;
+}
+
+export interface TraceHealthEvidence {
+  total_decisions: number;
+  total_records: number;
+  avg_per_decision: number;
+  with_evidence: number;
+  without_evidence: number;
+  coverage_pct: number;
+}
+
+export interface TraceHealthConflicts {
+  total_groups: number;
+  open_groups: number;
+  total_individual: number;
+  open_individual: number;
+  resolved: number;
+  false_positive: number;
+  resolved_pct: number;
+}
+
+export interface TraceHealthResponse {
+  status: string;
+  completeness: TraceHealthCompleteness | null;
+  evidence: TraceHealthEvidence | null;
+  conflicts?: TraceHealthConflicts;
+  outcome_signals?: Record<string, unknown>;
+  confidence_distribution?: Record<string, unknown>;
+  high_conf_outcome_signals?: Record<string, unknown>;
+  confidence_calibration?: Record<string, unknown>;
+  decision_type_distribution?: Array<Record<string, unknown>>;
+  completeness_by_type?: Array<Record<string, unknown>>;
+  gaps: string[];
 }
 
 export interface UsageByKey {
@@ -982,4 +1061,78 @@ export interface ScorerMetrics {
 export interface ScorerEvalResponse extends ScorerMetrics {
   by_scoring_method?: Record<string, ScorerMetrics>;
   message?: string;
+}
+
+export interface PendingAssessment {
+  decision_id: string;
+  run_id: string;
+  agent_id: string;
+  decision_type: string;
+  outcome: string;
+  confidence: number;
+  project?: string;
+  created_at: string;
+  valid_from: string;
+  age_hours?: number;
+}
+
+export interface PendingAssessmentsResponse {
+  decisions: PendingAssessment[];
+  count: number;
+}
+
+export interface ResolutionPreviewRelated {
+  conflict_id: string;
+  decision_a_id: string;
+  decision_b_id: string;
+  agent_a: string;
+  agent_b: string;
+  outcome_a: string;
+  outcome_b: string;
+  question?: string;
+  winning_decision_id?: string;
+  similarity_a?: number;
+  similarity_b?: number;
+}
+
+export interface ResolutionPreview {
+  token: string;
+  related: ResolutionPreviewRelated[];
+}
+
+export interface ReviewRecord {
+  id: string;
+  mode: string;
+  conflict_id: string;
+  question?: string;
+  active_ms: number;
+  resolution_ms?: number;
+  reviewed_at: string;
+  undone_at?: string;
+  count: number;
+  changed: number;
+  reopened: boolean;
+  confirmed: boolean;
+  synthesis: boolean;
+}
+
+export interface UndoReviewResponse {
+  reopened: number;
+  skipped: number;
+}
+
+export interface MerkleProofStep {
+  hash: string;
+  position: string;
+}
+
+export interface IntegrityProofResponse {
+  decision_id: string;
+  content_hash: string;
+  proof_id: string;
+  root_hash: string;
+  batch_start: string;
+  batch_end: string;
+  proof_path: MerkleProofStep[];
+  verified: boolean;
 }

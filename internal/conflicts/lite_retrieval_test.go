@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/ashita-ai/akashi/internal/model"
 	sqlitestorage "github.com/ashita-ai/akashi/internal/storage/sqlite"
 )
 
@@ -42,6 +43,7 @@ func TestLiteRetrievalBeyondRecentWindow(t *testing.T) {
 		name, source, older string
 		want                bool
 	}{
+		{"attributed toggle", "Enable TLS.\n\nSigned-off-by: Sam <sam@example.org>", "Disable TLS.\r\nCo-authored-by: Lee <lee@example.org>", true},
 		{"toggle", "Enable invoice watermarking.", "Disable invoice watermarking.", true},
 		{"opposing toggles", "Release agents must enable branch protection.", "Release agents must disable branch protection.", true},
 		{"other actor", "Guests must disable comments.", "Members must enable comments.", false},
@@ -173,4 +175,39 @@ func TestLiteRetrievalCapsWork(t *testing.T) {
 	rows, err = scorer.loadCandidates(t.Context(), org, source, nil)
 	require.NoError(t, err)
 	require.Len(t, rows, liteRecentLimit)
+}
+
+func TestLiteAttributionKeepsBindingAndOriginalEvidence(t *testing.T) {
+	db := openTestDB(t)
+	org, a, b := uuid.New(), uuid.New(), uuid.New()
+	const one = "Co-Authored-By: Example Service Worker <alice@example.org>"
+	const two = "Co-Authored-By: Example Service Worker <bob@example.org>"
+	insertTestDecision(t, db, a, org, "left", "policy", one)
+	insertTestDecision(t, db, b, org, "right", "policy", two)
+	scorer := NewLiteScorer(db, slog.Default())
+	require.NoError(t, scorer.ScoreLocal(t.Context(), a, org))
+	var count int
+	require.NoError(t, db.QueryRow("SELECT count(*) FROM scored_conflicts WHERE org_id=?", org.String()).Scan(&count))
+	require.Zero(t, count)
+	bindLiteSetting(t, db, org, a, "options.active", "true")
+	bindLiteSetting(t, db, org, b, "options.active", "false")
+	require.NoError(t, scorer.ScoreLocal(t.Context(), b, org))
+	var x, y, method string
+	require.NoError(t, db.QueryRow("SELECT outcome_a,outcome_b,scoring_method FROM scored_conflicts WHERE org_id=?", org.String()).Scan(&x, &y, &method))
+	assert.Equal(t, "binding_v1", method)
+	assert.ElementsMatch(t, []string{one, two}, []string{x, y})
+}
+
+func TestLiteComparisonText(t *testing.T) {
+	const byline = "Co-authored-by: Sam <sam@example.org>"
+	for raw, want := range map[string]string{
+		byline: "",
+		"Enable TLS.\r\n\r\n" + byline + "\nSigned-off-by: Lee <lee@example.org>\n": "Enable TLS.",
+		"Require " + byline:              "Require " + byline,
+		byline + "\nEnable TLS.":         byline + "\nEnable TLS.",
+		"Reviewed-by: enable TLS":        "Reviewed-by: enable TLS",
+		"Signed-off-by: team <required>": "Signed-off-by: team <required>",
+	} {
+		assert.Equal(t, want, model.WithoutGitTrailers(raw))
+	}
 }

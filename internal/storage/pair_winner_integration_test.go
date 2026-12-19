@@ -26,6 +26,9 @@ func TestPairWinnerPostgres(t *testing.T) {
 			SET status=$3, winning_decision_id=$4, resolved_at='2026-01-01 00:00:00+00'
 			WHERE org_id=$1 AND id=$2`, org, id, tc.status, tc.recorded)
 		require.NoError(t, err)
+		high, err := testDB.GetHighConfOutcomeSignals(ctx, org, nil, nil)
+		require.NoError(t, err)
+		assert.Equal(t, tc.fate.Won+tc.fate.Lost, high.ConflictsLost)
 		single, err := testDB.GetDecisionOutcomeSignals(ctx, a, org)
 		require.NoError(t, err)
 		assert.Equal(t, tc.fate, single.ConflictFate)

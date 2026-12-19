@@ -2,13 +2,14 @@ package conflicts
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/ashita-ai/akashi/internal/model"
+	"github.com/ashita-ai/akashi/internal/storage"
 )
 
 const (
@@ -18,14 +19,18 @@ const (
 	liteInstructionBytes = 512
 )
 
-const liteCandidateColumns = "d.id, d.agent_id, d.decision_type, d.outcome, d.project, d.transaction_time"
+const liteCandidateColumns = `d.id, d.agent_id, d.decision_type, d.outcome, d.project, d.transaction_time,
+ CASE WHEN json_valid(d.agent_context) THEN
+   json_extract(d.agent_context, '$.source') IS 'auto-hook' OR
+   json_extract(d.agent_context, '$.client.source') IS 'auto-hook'
+ ELSE 0 END`
 
 // SQLite's IS treats two NULL projects as equal, while tagged decisions
 // require the same project. Apply both project and lineage before LIMIT so
 // a long run of related revisions cannot evict an independent candidate.
 const liteCandidateScope = `
  WHERE d.org_id = ? AND d.decision_type = ? AND d.project IS ?
-   AND d.id != ? AND d.valid_to IS NULL`
+   AND d.id != ? AND d.valid_to IS NULL AND d.outcome <> ?`
 
 // One bound value avoids SQLite's variable limit for wide revision graphs.
 func liteExcludedIDs(chain map[uuid.UUID]struct{}) (string, error) {
@@ -41,24 +46,21 @@ func liteExcludedIDs(chain map[uuid.UUID]struct{}) (string, error) {
 }
 
 func (s *LiteScorer) loadCandidates(ctx context.Context, orgID uuid.UUID, src liteDecision, chain map[uuid.UUID]struct{}) ([]liteDecision, error) {
-	scope := liteCandidateScope
-	args := []any{orgID.String(), src.decisionType, src.project, src.id.String()}
-	if len(chain) > 0 {
-		excluded, err := liteExcludedIDs(chain)
-		if err != nil {
-			return nil, err
-		}
-		scope += " AND d.id NOT IN (SELECT value FROM json_each(?))"
-		args = append(args, excluded)
+	excluded, err := liteExcludedIDs(chain)
+	if err != nil {
+		return nil, err
 	}
 
 	limit := liteRecentLimit
-	if liteSingleInstruction(src.outcome) {
+	source := model.WithoutGitTrailers(src.outcome)
+	if liteSingleInstruction(source) {
 		limit += liteOlderLimit
 	}
-	q := "SELECT " + liteCandidateColumns + " FROM decisions d" + scope + " ORDER BY d.valid_from DESC, d.id LIMIT ?"
-	args = append(args, limit)
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	const q = "SELECT " + liteCandidateColumns + " FROM decisions d" + liteCandidateScope + `
+        AND d.id NOT IN (SELECT value FROM json_each(?))
+        ORDER BY ` + storage.SQLiteDecisionOrder + " LIMIT ?"
+	rows, err := s.db.QueryContext(ctx, q, orgID.String(), src.decisionType, src.project,
+		src.id.String(), model.ErasedSentinel, excluded, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -75,9 +77,11 @@ func (s *LiteScorer) loadCandidates(ctx context.Context, orgID uuid.UUID, src li
 			return nil, err
 		}
 		scanned++
-		if scanned > liteRecentLimit &&
-			(!liteSingleInstruction(d.outcome) || !explicitlyOppose(src.outcome, d.outcome)) {
-			continue
+		if scanned > liteRecentLimit {
+			other := model.WithoutGitTrailers(d.outcome)
+			if !liteSingleInstruction(other) || !explicitlyOppose(source, other) {
+				continue
+			}
 		}
 		out = append(out, d)
 	}
@@ -98,12 +102,12 @@ func liteSingleInstruction(raw string) bool {
 	return len(claims) == 1 && normalizeInstruction(claims[0]) == text
 }
 
-func scanLiteCandidate(rows *sql.Rows, d *liteDecision, extra ...any) error {
+func scanLiteCandidate(rows interface{ Scan(...any) error }, d *liteDecision, extra ...any) error {
 	var txTime string
-	fields := []any{&d.id, &d.agentID, &d.decisionType, &d.outcome, &d.project, &txTime}
+	fields := []any{&d.id, &d.agentID, &d.decisionType, &d.outcome, &d.project, &txTime, &d.autoHook}
 	if err := rows.Scan(append(fields, extra...)...); err != nil {
 		return err
 	}
-	d.transactionTime, _ = time.Parse(time.RFC3339Nano, txTime)
+	d.transactionTime = storage.ParseSQLiteTime(txTime)
 	return nil
 }

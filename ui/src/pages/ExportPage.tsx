@@ -23,6 +23,8 @@ export default function ExportPage() {
   const [to, setTo] = useState("");
   const [agentId, setAgentId] = useState("");
   const [decisionType, setDecisionType] = useState("");
+  const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState<string | null>(null);
 
   const { data: agents } = useQuery({
     queryKey: ["agents"],
@@ -30,7 +32,7 @@ export default function ExportPage() {
     staleTime: 60_000,
   });
 
-  function handleExport(e: FormEvent) {
+  async function handleExport(e: FormEvent) {
     e.preventDefault();
     const params = new URLSearchParams();
     if (from) params.set("from", new Date(from).toISOString());
@@ -41,27 +43,37 @@ export default function ExportPage() {
     const qs = params.toString();
     const url = `/v1/export/decisions${qs ? `?${qs}` : ""}`;
 
-    // Use fetch with auth header to trigger download
-    fetch(url, {
-      headers: { Authorization: `Bearer ${token}` },
-    })
-      .then((res) => {
-        if (!res.ok) throw new Error(`Export failed: ${res.status}`);
-        const disposition = res.headers.get("Content-Disposition");
-        const match = disposition?.match(/filename="(.+?)"/);
-        const filename = match?.[1] ?? "akashi-export.ndjson";
-        return res.blob().then((blob) => ({ blob, filename }));
-      })
-      .then(({ blob, filename }) => {
-        const a = document.createElement("a");
-        a.href = URL.createObjectURL(blob);
-        a.download = filename;
-        a.click();
-        URL.revokeObjectURL(a.href);
-      })
-      .catch((err) => {
-        console.error("Export failed:", err);
+    setExporting(true);
+    setExportError(null);
+    try {
+      const res = await fetch(url, {
+        headers: { Authorization: `Bearer ${token}` },
       });
+      if (!res.ok) {
+        let message = `Export failed (${res.status})`;
+        try {
+          const body = (await res.json()) as { error?: { message?: string } };
+          if (body?.error?.message) message = body.error.message;
+        } catch {
+          // Non-JSON error body
+        }
+        throw new Error(message);
+      }
+      const disposition = res.headers.get("Content-Disposition");
+      const match = disposition?.match(/filename="(.+?)"/);
+      const filename = match?.[1] ?? "akashi-export.ndjson";
+      const blob = await res.blob();
+      const objectUrl = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = objectUrl;
+      a.download = filename;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+    } catch (err) {
+      setExportError(err instanceof Error ? err.message : "Export failed");
+    } finally {
+      setExporting(false);
+    }
   }
 
   return (
@@ -131,9 +143,15 @@ export default function ExportPage() {
               </div>
             </div>
 
-            <Button type="submit">
+            {exportError && (
+              <p role="alert" className="text-sm text-destructive">
+                {exportError}
+              </p>
+            )}
+
+            <Button type="submit" disabled={exporting}>
               <Download className="h-4 w-4 mr-2" />
-              Download NDJSON
+              {exporting ? "Exporting\u2026" : "Download NDJSON"}
             </Button>
           </form>
         </CardContent>

@@ -296,3 +296,34 @@ func TestLiteScopedSetting(t *testing.T) {
 		assert.Equal(t, value, b[0].Value)
 	}
 }
+
+func TestLiteLiteralSettingNames(t *testing.T) {
+	ctx := t.Context()
+	db, svc, call := openLiteJourney(t, filepath.Join(t.TempDir(), "literal.db"))
+	defer db.Close(ctx)
+	require.NoError(t, db.EnsureDefaultOrg(ctx))
+	trace := func(outcome, bindings string) {
+		t.Helper()
+		call(ctx, "akashi_trace", map[string]any{
+			"repo_url": "https://example.invalid/org/inventory.git", "decision_type": "architecture",
+			"confidence": .8, "outcome": outcome, "bindings": bindings,
+		})
+	}
+	trace("Use independent inventory refresh schedules.", `[{"parameter":"Cache lifetime","value":"5m"},{"parameter":"pool._retry_delay","value":"30s"}]`)
+	trace("Increase the cache lifetime for the API.", `[{"parameter":"cache.lifetime","value":"60m"}]`)
+	require.NoError(t, svc.DrainAsync(ctx))
+	for name, value := range map[string]string{"Cache lifetime": "5m", "pool._retry_delay": "30s"} {
+		raw := call(ctx, "akashi_check", map[string]any{"project": "inventory", "query": name, "limit": 1})
+		var result model.CheckResponse
+		require.NoError(t, json.Unmarshal([]byte(raw), &result))
+		require.Len(t, result.Decisions, 1)
+		require.Len(t, result.Decisions[0].Bindings, 1, name)
+		assert.Equal(t, name, result.Decisions[0].Bindings[0].Parameter)
+		assert.Equal(t, value, result.Decisions[0].Bindings[0].Value)
+		assert.True(t, result.PartialMatch)
+		assert.NotContains(t, string(raw), "precedent_ref_hint")
+	}
+	raw := call(ctx, "akashi_check", map[string]any{"project": "inventory", "query": "cache.lifetime"})
+	assert.Contains(t, string(raw), "Declared values differ")
+	assert.NotContains(t, string(raw), "precedent_ref_hint")
+}

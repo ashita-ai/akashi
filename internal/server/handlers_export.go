@@ -44,10 +44,6 @@ func (h *Handlers) HandleExportDecisions(w http.ResponseWriter, r *http.Request)
 	// Filename with timestamp.
 	filename := fmt.Sprintf("akashi-export-%s.ndjson", time.Now().UTC().Format("20060102-150405"))
 
-	w.Header().Set("Content-Type", "application/x-ndjson")
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
-	w.Header().Set("Cache-Control", "no-cache")
-
 	// Stream in pages using keyset (cursor-based) pagination to avoid O(offset)
 	// degradation. Each page uses (valid_from, id) > (last_seen) instead of OFFSET,
 	// so every page is O(1) regardless of position in the result set.
@@ -60,12 +56,13 @@ func (h *Handlers) HandleExportDecisions(w http.ResponseWriter, r *http.Request)
 	encoder := json.NewEncoder(w)
 	flusher, _ := w.(http.Flusher)
 	var cursor *storage.ExportCursor
+	headersSet := false
 
 	for {
 		decisions, err := h.db.ExportDecisionsCursor(r.Context(), orgID, filters, cursor, pageSize)
 		if err != nil {
-			if cursor == nil {
-				// Headers not yet sent — we can still return a proper error response.
+			if !headersSet {
+				// Headers not yet sent — we can still return a proper JSON error response.
 				h.writeInternalError(w, r, "export failed", err)
 			} else {
 				h.logger.Error("export failed mid-stream",
@@ -86,6 +83,12 @@ func (h *Handlers) HandleExportDecisions(w http.ResponseWriter, r *http.Request)
 				}
 			}
 			return
+		}
+		if !headersSet {
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+			w.Header().Set("Cache-Control", "no-cache")
+			headersSet = true
 		}
 
 		for _, d := range decisions {

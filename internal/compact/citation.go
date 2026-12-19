@@ -14,6 +14,7 @@ const (
 	CheckKindTopic           CheckKind = "topic"
 	CheckKindDeclaredSetting CheckKind = "declared_setting"
 	CheckKindBrowse          CheckKind = "browse"
+	CheckKindDecisionID      CheckKind = "decision_id"
 	CheckKindTaskReference   CheckKind = "task_reference"
 	CheckKindEvidencePath    CheckKind = "evidence_path"
 	CheckKindPartial         CheckKind = "partial"
@@ -30,6 +31,7 @@ const (
 	CitationConflictsUnavailable  CitationReason = "conflicts_unavailable"
 	CitationSignalsUnavailable    CitationReason = "signals_unavailable"
 	CitationBrowseOnly            CitationReason = "browse_only"
+	CitationIDLookup              CitationReason = "decision_id_lookup"
 	CitationTaskReferenceLead     CitationReason = "task_reference_lead"
 	CitationEvidencePathLead      CitationReason = "evidence_path_lead"
 	CitationPartialMatch          CitationReason = "partial_match"
@@ -113,6 +115,8 @@ func classifyCheck(resp model.CheckResponse) CheckKind {
 	switch {
 	case resp.BrowseOnly:
 		return CheckKindBrowse
+	case resp.DecisionIDLookup:
+		return CheckKindDecisionID
 	case resp.TaskReferenceMatch:
 		return CheckKindTaskReference
 	case resp.EvidencePathMatch:
@@ -146,6 +150,8 @@ func selectCitationCandidate(resp model.CheckResponse, kind CheckKind) (*model.D
 		return nil, CitationSignalsUnavailable
 	case kind == CheckKindBrowse:
 		return nil, CitationBrowseOnly
+	case kind == CheckKindDecisionID:
+		return nil, CitationIDLookup
 	case kind == CheckKindTaskReference:
 		return nil, CitationTaskReferenceLead
 	case kind == CheckKindEvidencePath:

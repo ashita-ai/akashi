@@ -75,7 +75,7 @@ func RelationshipEquivalent(expected, actual string) bool {
 // limit <= 0 loads every eligible pair.
 func LoadGoldPairs(ctx context.Context, db goldQuerier, orgID string, limit int) ([]EvalPair, error) {
 	const query = `
-SELECT sc.id, g.label,
+SELECT sc.id, sc.decision_a_id::text, sc.decision_b_id::text, g.label,
        sc.outcome_a, sc.outcome_b,
        sc.decision_type_a, sc.decision_type_b,
        sc.agent_a, sc.agent_b,
@@ -109,20 +109,20 @@ ORDER BY sc.detected_at`
 	var pairs []EvalPair
 	for rows.Next() {
 		var (
-			id, label       string
-			in              ValidateInput
-			createdA        time.Time
-			createdB        time.Time
-			topicSim        float64
-			sessA, sessB    string
-			projA, projB    string
-			reasonA, reaB   string
-			ctxA, ctxB      map[string]any
-			precedentLinked bool
-			outcomeDiv      float64
-			scoringMethod   string
+			id, decA, decB, label string
+			in                    ValidateInput
+			createdA              time.Time
+			createdB              time.Time
+			topicSim              float64
+			sessA, sessB          string
+			projA, projB          string
+			reasonA, reaB         string
+			ctxA, ctxB            map[string]any
+			precedentLinked       bool
+			outcomeDiv            float64
+			scoringMethod         string
 		)
-		if err := rows.Scan(&id, &label,
+		if err := rows.Scan(&id, &decA, &decB, &label,
 			&in.OutcomeA, &in.OutcomeB,
 			&in.TypeA, &in.TypeB,
 			&in.AgentA, &in.AgentB,
@@ -164,8 +164,11 @@ ORDER BY sc.detected_at`
 		if len(shortID) > 8 {
 			shortID = shortID[:8]
 		}
+		ca, cb := CanonicalPairKey(decA, decB)
 		pairs = append(pairs, EvalPair{
 			Label:                fmt.Sprintf("gold/%s/%s", label, shortID),
+			DecisionAID:          ca,
+			DecisionBID:          cb,
 			Input:                in,
 			ExpectedRelationship: expected,
 			ScoringMethod:        scoringMethod,

@@ -1,4 +1,7 @@
-# Building and releasing Akashi
+# Building and Releasing Akashi
+
+!!! info "Maintainer guide"
+    This page covers how CI builds release candidates, how to verify release checksums and container images offline, and how stable tags are published. If you just want to run Akashi, see [Self-Hosting & Docker](self-hosting.md).
 
 Pull requests, merge queue entries, pushes to main, weekly checks and manual
 CI runs build candidates. The weekly check shuffles integration tests. To
@@ -39,7 +42,7 @@ A successful check prints the nine public checksums. Pick the archive for
 your operating system (`linux` or `darwin`) and architecture (`amd64` or `arm64`).
 To run Akashi self-contained, use `akashi-local` for MCP over stdio with SQLite.
 To run with services, use `akashi` for HTTP and the dashboard with PostgreSQL.
-See [self-hosting](self-hosting.md) and the [chart guide](../charts/akashi/README.md).
+See [self-hosting](self-hosting.md) and the [chart guide](https://github.com/ashita-ai/akashi/blob/main/charts/akashi/README.md).
 
 Each Linux runner boots its own server image against disposable TimescaleDB,
 checks migrations, login, UI assets and a conflict review, and exercises the

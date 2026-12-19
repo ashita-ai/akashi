@@ -258,30 +258,3 @@ func CorrectedBaseRate(observed float64, cal LabelCalibration) (float64, error) 
 	}
 	return theta, nil
 }
-
-// WilsonInterval returns the Wilson score interval for k successes in n trials
-// at the given z. Wilson rather than the normal approximation because the rates
-// here sit near zero, where the normal interval runs below it and stops meaning
-// anything.
-//
-// The interval is exact at the boundaries: k=0 gives a lower bound of exactly 0
-// and k=n an upper bound of exactly 1, which is the behaviour the boundary
-// tests pin.
-func WilsonInterval(k, n int, z float64) (lo, hi float64, err error) {
-	if n <= 0 {
-		return 0, 0, fmt.Errorf("wilson interval needs at least one trial, got n=%d", n)
-	}
-	if k < 0 || k > n {
-		return 0, 0, fmt.Errorf("wilson interval needs 0 <= k <= n, got k=%d n=%d", k, n)
-	}
-	if z <= 0 {
-		return 0, 0, fmt.Errorf("wilson interval needs a positive z, got %v", z)
-	}
-	fn := float64(n)
-	p := float64(k) / fn
-	z2 := z * z
-	denom := 1 + z2/fn
-	center := (p + z2/(2*fn)) / denom
-	half := z / denom * math.Sqrt(p*(1-p)/fn+z2/(4*fn*fn))
-	return math.Max(0, center-half), math.Min(1, center+half), nil
-}

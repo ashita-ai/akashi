@@ -2,9 +2,6 @@ import { TokenManager } from "./auth.js";
 import { AuthenticationError, AuthorizationError, ConflictError, AkashiError, NotFoundError, RateLimitError, ServerError, ValidationError, } from "./errors.js";
 import { DEFAULT_MAX_RETRIES, DEFAULT_RETRY_BASE_DELAY_MS, isRetryableStatus, retryDelayMs, parseRetryAfter, checkResponseSize, sleep, } from "./retry.js";
 const USER_AGENT = "akashi-typescript/0.2.0";
-// ---------------------------------------------------------------------------
-// Shared body builders — single source of truth for request shapes.
-// ---------------------------------------------------------------------------
 function buildCheckBody(decisionType, query, agentId, limit, project, format) {
     const body = {
         decision_type: decisionType,
@@ -155,6 +152,8 @@ function buildCreateAgentBody(req) {
         role: req.role,
         api_key: req.apiKey,
     };
+    if (req.tags !== undefined)
+        body.tags = req.tags;
     if (req.metadata !== undefined)
         body.metadata = req.metadata;
     return body;
@@ -295,7 +294,6 @@ export class AkashiClient {
         this.maxRetries = config.maxRetries ?? DEFAULT_MAX_RETRIES;
         this.retryBaseDelayMs = config.retryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS;
     }
-    /** Check for existing decisions before making a new one. */
     async check(decisionType, query, options) {
         return this.post("/v1/check", buildCheckBody(decisionType, query, options?.agentId, options?.limit ?? 5, options?.project, options?.format));
     }
@@ -382,7 +380,8 @@ export class AkashiClient {
     // --- Temporal query ---
     /** Query decisions as of a specific point in time. */
     async temporalQuery(asOf, filters) {
-        return this.post("/v1/query/temporal", buildTemporalQueryBody(asOf, filters));
+        const resp = await this.post("/v1/query/temporal", buildTemporalQueryBody(asOf, filters));
+        return Array.isArray(resp) ? resp : (resp.decisions ?? []);
     }
     // --- Agent history ---
     /** Get decision history for a specific agent. */
@@ -392,7 +391,8 @@ export class AkashiClient {
             params.set("limit", String(limit));
         const qs = params.toString();
         const path = `/v1/agents/${encodeURIComponent(agentId)}/history${qs ? `?${qs}` : ""}`;
-        return this.get(path);
+        const resp = await this.get(path);
+        return Array.isArray(resp) ? resp : (resp.decisions ?? []);
     }
     // --- Grants ---
     /** Create an access grant. */
@@ -436,8 +436,63 @@ export class AkashiClient {
     }
     /** Return the full assessment history for a decision, newest first. */
     async listAssessments(decisionId) {
-        const envelope = await this.getList(`/v1/decisions/${encodeURIComponent(decisionId)}/assessments`);
-        return envelope.items;
+        const resp = await this.get(`/v1/decisions/${encodeURIComponent(decisionId)}/assessments`);
+        return Array.isArray(resp) ? resp : (resp.assessments ?? []);
+    }
+    /** List decisions past their assessment window awaiting an assessment. */
+    async listPendingAssessments(options) {
+        const params = new URLSearchParams();
+        if (options?.agentId)
+            params.set("agent_id", options.agentId);
+        if (options?.decisionType)
+            params.set("decision_type", options.decisionType);
+        if (options?.project)
+            params.set("project", options.project);
+        if (options?.limit !== undefined)
+            params.set("limit", String(options.limit));
+        const qs = params.toString();
+        return this.get(`/v1/decisions/pending-assessment${qs ? `?${qs}` : ""}`);
+    }
+    /** Retrieve daily changes for a bounded [from, to) window (at most 26 hours). */
+    async getChanges(from, to, options) {
+        const params = new URLSearchParams({
+            from: from instanceof Date ? from.toISOString() : from,
+            to: to instanceof Date ? to.toISOString() : to,
+        });
+        if (options?.project)
+            params.set("project", options.project);
+        return this.get(`/v1/changes?${params.toString()}`);
+    }
+    /** Preview cascade or replacement impact before resolving a conflict. */
+    async previewConflictResolution(conflictId, options) {
+        const body = {};
+        if (options?.winningDecisionId)
+            body.winning_decision_id = options.winningDecisionId;
+        if (options?.replaceBoth)
+            body.replace_both = true;
+        return this.post(`/v1/conflicts/${encodeURIComponent(conflictId)}/preview`, body);
+    }
+    /** List recent conflict review batches for the caller. */
+    async listResolutionBatches() {
+        const resp = await this.get("/v1/resolution-batches");
+        return Array.isArray(resp) ? resp : [];
+    }
+    /** Reopen conflicts resolved in a previous review batch. */
+    async undoResolutionBatch(batchId) {
+        return this.post(`/v1/resolution-batches/${encodeURIComponent(batchId)}/undo`, {});
+    }
+    /** List pending detector-inferred supersession suggestions. */
+    async listSupersedesSuggestions(options) {
+        const params = new URLSearchParams();
+        if (options?.limit !== undefined)
+            params.set("limit", String(options.limit));
+        const qs = params.toString();
+        const resp = await this.get(`/v1/supersedes-suggestions${qs ? `?${qs}` : ""}`);
+        return Array.isArray(resp) ? resp : [];
+    }
+    /** Retrieve the Merkle inclusion proof for a decision. */
+    async getIntegrityProof(decisionId) {
+        return this.get(`/v1/integrity/proof/${encodeURIComponent(decisionId)}`);
     }
     // --- Phase 2: Decision details ---
     /** Get a single decision by ID. */
@@ -870,11 +925,13 @@ export class AkashiClient {
                         dataBuf.length = 0;
                         continue;
                     }
-                    if (line.startsWith("event: ")) {
-                        eventType = line.slice(7);
+                    if (line.startsWith("event:")) {
+                        const val = line.slice(6);
+                        eventType = val.startsWith(" ") ? val.slice(1) : val;
                     }
-                    else if (line.startsWith("data: ")) {
-                        dataBuf.push(line.slice(6));
+                    else if (line.startsWith("data:")) {
+                        const val = line.slice(5);
+                        dataBuf.push(val.startsWith(" ") ? val.slice(1) : val);
                     }
                 }
             }

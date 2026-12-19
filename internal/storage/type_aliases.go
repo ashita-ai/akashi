@@ -27,18 +27,3 @@ func (db *DB) ResolveDecisionTypeAlias(ctx context.Context, orgID uuid.UUID, ali
 	}
 	return canonical, nil
 }
-
-// CreateDecisionTypeAlias upserts an alias→canonical mapping for decision types.
-// Idempotent: if the alias already exists, updates the canonical target.
-func (db *DB) CreateDecisionTypeAlias(ctx context.Context, orgID uuid.UUID, alias, canonical, createdBy string) error {
-	_, err := db.pool.Exec(ctx,
-		`INSERT INTO decision_type_aliases (org_id, alias, canonical, created_by)
-		 VALUES ($1, $2, $3, $4)
-		 ON CONFLICT (org_id, alias) DO UPDATE SET canonical = EXCLUDED.canonical`,
-		orgID, alias, canonical, createdBy,
-	)
-	if err != nil {
-		return fmt.Errorf("storage: create decision type alias: %w", err)
-	}
-	return nil
-}

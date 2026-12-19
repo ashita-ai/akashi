@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -444,4 +445,37 @@ func TestGrantEndpoints_UnauthenticatedDenied(t *testing.T) {
 				"unauthenticated request should get 401")
 		})
 	}
+}
+
+func TestGrantEnforcement_DecisionCitationCount(t *testing.T) {
+	owner := "detail-" + uuid.NewString()[:8]
+	createAgent(testSrv.URL, adminToken, owner, "Detail", "agent", owner+"-key")
+	token := getToken(testSrv.URL, owner, owner+"-key")
+	id := traceDecisionCritical(t, testSrv.URL, token, owner, "architecture", "Archive signed receipts.")
+	cite := func(agent, as string) {
+		t.Helper()
+		resp, err := authedRequest("POST", testSrv.URL+"/v1/trace", as, model.TraceRequest{
+			AgentID:  agent,
+			Decision: model.TraceDecision{DecisionType: "implementation", Outcome: "Use the receipt archive for reports by " + agent, Confidence: .75}, PrecedentRef: &id,
+			Context: map[string]any{"project": "test-project"}})
+		require.NoError(t, err)
+		defer func() { _ = resp.Body.Close() }()
+		require.Equal(t, http.StatusCreated, resp.StatusCode)
+	}
+	count := func(as string) int {
+		t.Helper()
+		resp, err := authedRequest("GET", testSrv.URL+"/v1/decisions/"+id.String(), as, nil)
+		require.NoError(t, err)
+		defer func() { _ = resp.Body.Close() }()
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		var result struct {
+			Data model.Decision `json:"data"`
+		}
+		require.NoError(t, json.NewDecoder(resp.Body).Decode(&result))
+		return result.Data.PrecedentCitationCount
+	}
+	cite(owner, token)
+	cite("admin", adminToken)
+	assert.Equal(t, 2, count(adminToken))
+	assert.Equal(t, 1, count(token), "only one citing decision belongs to a visible agent")
 }

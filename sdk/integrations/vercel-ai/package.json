@@ -14,9 +14,12 @@
   "files": ["dist"],
   "scripts": {
     "build": "tsc",
+    "prepare": "npm run build",
+    "prepack": "npm run build",
     "test": "vitest run",
     "typecheck": "tsc -p tsconfig.tests.json"
   },
+  "license": "Apache-2.0",
   "peerDependencies": {
     "ai": ">=4.0.0",
     "akashi": ">=0.1.0"

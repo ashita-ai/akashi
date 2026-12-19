@@ -89,6 +89,7 @@ export interface Decision {
   conflict_fate?: ConflictFate;
   // Assessment summary
   assessment_summary?: AssessmentSummary | null;
+  assessment_unavailable?: boolean;
   // Precedent
   precedent_reason?: string | null;
   supersedes_id?: string | null;
@@ -148,6 +149,7 @@ export interface AgentRun {
   decisions?: Decision[];
   decision_enrichments?: Record<string, DecisionEnrichments>;
   truncated?: boolean;
+  truncated_events?: boolean;
   truncated_decisions?: boolean;
   total_decisions?: number;
   truncated_enrichments?: boolean;
@@ -615,6 +617,7 @@ export interface DecisionLineage {
 
 // Decision enrichments (returned by GET /v1/runs/{run_id}?include=enrichments)
 export interface IntegrityStatus {
+  message?: string;
   status: "verified" | "tampered" | "no_hash";
   content_hash?: string;
 }
@@ -633,6 +636,7 @@ export interface EnrichmentConflicts {
 }
 
 export interface DecisionEnrichments {
+  legacy_reported_confidence?: number;
   revisions: EnrichmentRevisions;
   lineage: DecisionLineage;
   conflicts: EnrichmentConflicts;

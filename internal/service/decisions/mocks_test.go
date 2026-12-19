@@ -1,6 +1,7 @@
 package decisions
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -443,8 +444,8 @@ func TestSetClaimExtractor(t *testing.T) {
 type mockStore struct {
 	storage.Store // embed interface; unused methods panic
 
-	conflictCount      int
-	conflictCountErr   error
+	conflictCount int
+
 	conflictCounts     map[uuid.UUID]int
 	conflictCountsErr  error
 	embeddings         map[uuid.UUID][2]pgvector.Vector
@@ -464,32 +465,14 @@ type mockStore struct {
 	insertAuditErr     error
 
 	// Tracking calls.
-	markFailedCalls              []uuid.UUID
-	clearFailureCalls            []uuid.UUID
-	insertClaimsCalls            int
-	createDecisionTypeAliasCalls []decisionTypeAliasCall
-	insertAuditCalls             []storage.MutationAuditEntry
-}
-
-type decisionTypeAliasCall struct {
-	OrgID     uuid.UUID
-	Alias     string
-	Canonical string
-	CreatedBy string
+	markFailedCalls   []uuid.UUID
+	clearFailureCalls []uuid.UUID
+	insertClaimsCalls int
+	insertAuditCalls  []storage.MutationAuditEntry
 }
 
 func (m *mockStore) ResolveDecisionTypeAlias(_ context.Context, _ uuid.UUID, _ string) (string, error) {
 	return "", nil
-}
-
-func (m *mockStore) CreateDecisionTypeAlias(_ context.Context, orgID uuid.UUID, alias, canonical, createdBy string) error {
-	m.createDecisionTypeAliasCalls = append(m.createDecisionTypeAliasCalls, decisionTypeAliasCall{
-		OrgID:     orgID,
-		Alias:     alias,
-		Canonical: canonical,
-		CreatedBy: createdBy,
-	})
-	return nil
 }
 
 func (m *mockStore) InsertMutationAudit(_ context.Context, entry storage.MutationAuditEntry) error {
@@ -500,12 +483,16 @@ func (m *mockStore) InsertMutationAudit(_ context.Context, entry storage.Mutatio
 	return nil
 }
 
-func (m *mockStore) GetConflictCount(_ context.Context, _ uuid.UUID, _ uuid.UUID) (int, error) {
-	return m.conflictCount, m.conflictCountErr
-}
-
-func (m *mockStore) GetConflictCountsBatch(_ context.Context, _ []uuid.UUID, _ uuid.UUID) (map[uuid.UUID]int, error) {
-	return m.conflictCounts, m.conflictCountsErr
+func (m *mockStore) GetConflictSignalsBatchScoped(_ context.Context, ids []uuid.UUID, _ uuid.UUID, _ map[string]bool) (map[uuid.UUID]storage.ConflictSignals, error) {
+	result := make(map[uuid.UUID]storage.ConflictSignals)
+	for _, id := range ids {
+		n := m.conflictCount
+		if m.conflictCounts != nil {
+			n = m.conflictCounts[id]
+		}
+		result[id] = storage.ConflictSignals{Open: n}
+	}
+	return result, m.conflictCountsErr
 }
 
 func (m *mockStore) GetDecisionEmbeddings(_ context.Context, _ []uuid.UUID, _ uuid.UUID) (map[uuid.UUID][2]pgvector.Vector, error) {
@@ -640,9 +627,9 @@ func TestConsensusScores(t *testing.T) {
 
 	t.Run("conflict count error propagates", func(t *testing.T) {
 		t.Parallel()
-		ms := &mockStore{conflictCountErr: fmt.Errorf("db down")}
+		ms := &mockStore{conflictCountsErr: fmt.Errorf("db down")}
 		svc := newTestService(ms, &mockSearcher{}, nil)
-		_, _, err := svc.ConsensusScores(context.Background(), model.Decision{ID: decID, AgentID: "author"}, orgID)
+		err := svc.EnrichScopedConsensus(t.Context(), orgID, []model.Decision{model.Decision{ID: decID, AgentID: "author"}}, nil)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "db down")
 	})
@@ -651,7 +638,9 @@ func TestConsensusScores(t *testing.T) {
 		t.Parallel()
 		ms := &mockStore{conflictCount: 3}
 		svc := newTestService(ms, nonCandidateSearcher{}, nil)
-		agreement, conflicts, err := svc.ConsensusScores(context.Background(), model.Decision{ID: decID, AgentID: "author"}, orgID)
+		page := []model.Decision{model.Decision{ID: decID, AgentID: "author"}}
+		err := svc.EnrichScopedConsensus(t.Context(), orgID, page, nil)
+		agreement, conflicts := page[0].AgreementCount, page[0].ConflictCount
 		require.NoError(t, err)
 		assert.Equal(t, 0, agreement)
 		assert.Equal(t, 3, conflicts)
@@ -662,7 +651,9 @@ func TestConsensusScores(t *testing.T) {
 		ms := &mockStore{conflictCount: 2}
 		searcher := &mockSearcher{healthy: fmt.Errorf("qdrant down")}
 		svc := newTestService(ms, searcher, nil)
-		agreement, conflicts, err := svc.ConsensusScores(context.Background(), model.Decision{ID: decID, AgentID: "author"}, orgID)
+		page := []model.Decision{model.Decision{ID: decID, AgentID: "author"}}
+		err := svc.EnrichScopedConsensus(t.Context(), orgID, page, nil)
+		agreement, conflicts := page[0].AgreementCount, page[0].ConflictCount
 		require.NoError(t, err)
 		assert.Equal(t, 0, agreement)
 		assert.Equal(t, 2, conflicts)
@@ -676,7 +667,9 @@ func TestConsensusScores(t *testing.T) {
 		}
 		searcher := &mockSearcher{}
 		svc := newTestService(ms, searcher, nil)
-		agreement, conflicts, err := svc.ConsensusScores(context.Background(), model.Decision{ID: decID, AgentID: "author"}, orgID)
+		page := []model.Decision{model.Decision{ID: decID, AgentID: "author"}}
+		err := svc.EnrichScopedConsensus(t.Context(), orgID, page, nil)
+		agreement, conflicts := page[0].AgreementCount, page[0].ConflictCount
 		require.NoError(t, err)
 		assert.Equal(t, 0, agreement)
 		assert.Equal(t, 1, conflicts)
@@ -690,7 +683,9 @@ func TestConsensusScores(t *testing.T) {
 		}
 		searcher := &mockSearcher{findResults: nil}
 		svc := newTestService(ms, searcher, nil)
-		agreement, conflicts, err := svc.ConsensusScores(context.Background(), model.Decision{ID: decID, AgentID: "author"}, orgID)
+		page := []model.Decision{model.Decision{ID: decID, AgentID: "author"}}
+		err := svc.EnrichScopedConsensus(t.Context(), orgID, page, nil)
+		agreement, conflicts := page[0].AgreementCount, page[0].ConflictCount
 		require.NoError(t, err)
 		assert.Equal(t, 0, agreement)
 		assert.Equal(t, 0, conflicts)
@@ -720,7 +715,9 @@ func TestConsensusScores(t *testing.T) {
 			},
 		}
 		svc := newTestService(ms, searcher, nil)
-		agreement, conflicts, err := svc.ConsensusScores(context.Background(), model.Decision{ID: decID, AgentID: "author"}, orgID)
+		page := []model.Decision{model.Decision{ID: decID, AgentID: "author"}}
+		err := svc.EnrichScopedConsensus(t.Context(), orgID, page, nil)
+		agreement, conflicts := page[0].AgreementCount, page[0].ConflictCount
 		require.NoError(t, err)
 		assert.Equal(t, 2, agreement, "neighborHigh and neighborMid have cosine >= 0.75")
 		assert.Equal(t, 1, conflicts)
@@ -751,7 +748,7 @@ func TestConsensusScores(t *testing.T) {
 		add(uuid.New(), "", project, high)
 		source := model.Decision{ID: decID, AgentID: "author", Project: &project}
 		svc := newTestService(ms, searcher, nil)
-		got, err := svc.ConsensusScoresBatch(t.Context(), []model.Decision{source, source}, orgID)
+		got, err := pageCounts(t, svc, orgID, []model.Decision{source, source})
 		require.NoError(t, err)
 		assert.Equal(t, [2]int{1, 0}, got[decID])
 		assert.Equal(t, int32(1), searcher.findCallCount.Load())
@@ -767,7 +764,9 @@ func TestConsensusScores(t *testing.T) {
 		}
 		searcher := &mockSearcher{findErr: fmt.Errorf("qdrant timeout")}
 		svc := newTestService(ms, searcher, nil)
-		agreement, conflicts, err := svc.ConsensusScores(context.Background(), model.Decision{ID: decID, AgentID: "author"}, orgID)
+		page := []model.Decision{model.Decision{ID: decID, AgentID: "author"}}
+		err := svc.EnrichScopedConsensus(t.Context(), orgID, page, nil)
+		agreement, conflicts := page[0].AgreementCount, page[0].ConflictCount
 		require.NoError(t, err)
 		assert.Equal(t, 0, agreement)
 		assert.Equal(t, 0, conflicts)
@@ -784,7 +783,9 @@ func TestConsensusScores(t *testing.T) {
 			findResults: []search.Result{{DecisionID: uuid.New(), Score: 0.9}},
 		}
 		svc := newTestService(ms, searcher, nil)
-		agreement, conflicts, err := svc.ConsensusScores(context.Background(), model.Decision{ID: decID, AgentID: "author"}, orgID)
+		page := []model.Decision{model.Decision{ID: decID, AgentID: "author"}}
+		err := svc.EnrichScopedConsensus(t.Context(), orgID, page, nil)
+		agreement, conflicts := page[0].AgreementCount, page[0].ConflictCount
 		require.NoError(t, err)
 		assert.Equal(t, 0, agreement, "should gracefully return 0 on neighbor fetch error")
 		assert.Equal(t, 2, conflicts)
@@ -795,6 +796,18 @@ func TestConsensusScores(t *testing.T) {
 // ---------------------------------------------------------------------------
 // ConsensusScoresBatch
 // ---------------------------------------------------------------------------
+
+func pageCounts(t *testing.T, svc *Service, org uuid.UUID, page []model.Decision) (map[uuid.UUID][2]int, error) {
+	t.Helper()
+	if err := svc.EnrichScopedConsensus(t.Context(), org, page, nil); err != nil {
+		return nil, err
+	}
+	result := map[uuid.UUID][2]int{}
+	for _, d := range page {
+		result[d.ID] = [2]int{d.AgreementCount, d.ConflictCount}
+	}
+	return result, nil
+}
 
 func TestConsensusScoresBatch(t *testing.T) {
 	t.Parallel()
@@ -812,7 +825,7 @@ func TestConsensusScoresBatch(t *testing.T) {
 		t.Parallel()
 		ms := &mockStore{conflictCountsErr: fmt.Errorf("batch conflict error")}
 		svc := newTestService(ms, &mockSearcher{}, nil)
-		_, err := svc.ConsensusScoresBatch(context.Background(), []model.Decision{{ID: uuid.New()}}, orgID)
+		_, err := pageCounts(t, svc, orgID, []model.Decision{{ID: uuid.New()}})
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "batch conflict error")
 	})
@@ -824,7 +837,7 @@ func TestConsensusScoresBatch(t *testing.T) {
 			conflictCounts: map[uuid.UUID]int{id1: 2, id2: 0},
 		}
 		svc := newTestService(ms, nonCandidateSearcher{}, nil)
-		result, err := svc.ConsensusScoresBatch(context.Background(), []model.Decision{{ID: id1}, {ID: id2}}, orgID)
+		result, err := pageCounts(t, svc, orgID, []model.Decision{{ID: id1}, {ID: id2}})
 		require.NoError(t, err)
 		assert.Equal(t, 2, result[id1][1], "id1 conflict count")
 		assert.Equal(t, 0, result[id1][0], "id1 agreement count without CandidateFinder")
@@ -838,7 +851,7 @@ func TestConsensusScoresBatch(t *testing.T) {
 		}
 		searcher := &mockSearcher{healthy: fmt.Errorf("qdrant down")}
 		svc := newTestService(ms, searcher, nil)
-		result, err := svc.ConsensusScoresBatch(context.Background(), []model.Decision{{ID: id}}, orgID)
+		result, err := pageCounts(t, svc, orgID, []model.Decision{{ID: id}})
 		require.NoError(t, err)
 		assert.Equal(t, 5, result[id][1])
 		assert.Equal(t, 0, result[id][0])
@@ -853,7 +866,7 @@ func TestConsensusScoresBatch(t *testing.T) {
 		}
 		searcher := &mockSearcher{}
 		svc := newTestService(ms, searcher, nil)
-		result, err := svc.ConsensusScoresBatch(context.Background(), []model.Decision{{ID: id}}, orgID)
+		result, err := pageCounts(t, svc, orgID, []model.Decision{{ID: id}})
 		require.NoError(t, err)
 		assert.Equal(t, 1, result[id][1])
 		assert.Equal(t, 0, result[id][0])
@@ -878,7 +891,7 @@ func TestConsensusScoresBatch(t *testing.T) {
 			findResults: []search.Result{{DecisionID: neighbor, Score: 0.9}},
 		}
 		svc := newTestService(ms, searcher, nil)
-		result, err := svc.ConsensusScoresBatch(context.Background(), []model.Decision{{ID: dec1, AgentID: "author"}, {ID: dec2, AgentID: "author"}}, orgID)
+		result, err := pageCounts(t, svc, orgID, []model.Decision{{ID: dec1, AgentID: "author"}, {ID: dec2, AgentID: "author"}})
 		require.NoError(t, err)
 		assert.Equal(t, [][]uuid.UUID{{neighbor}}, ms.neighborBatches)
 		// dec1 outcome [1,0,0] vs neighbor [1,0,0] => cosine 1.0 >= 0.75 => agreement 1
@@ -893,7 +906,7 @@ func TestConsensusScoresBatch(t *testing.T) {
 		t.Parallel()
 		ms := &mockStore{conflictCounts: map[uuid.UUID]int{}}
 		svc := newTestService(ms, &mockSearcher{}, nil)
-		result, err := svc.ConsensusScoresBatch(context.Background(), []model.Decision{}, orgID)
+		result, err := pageCounts(t, svc, orgID, []model.Decision{})
 		require.NoError(t, err)
 		assert.Empty(t, result)
 	})
@@ -2010,7 +2023,7 @@ type hydrateStore struct {
 	decisionsErr   error
 	signals        map[uuid.UUID]model.OutcomeSignals
 	signalsErr     error
-	assessments    map[uuid.UUID]model.AssessmentSummary
+	assessments    map[uuid.UUID]storage.DecisionFeedback
 	assessmentsErr error
 }
 
@@ -2022,7 +2035,7 @@ func (m *hydrateStore) GetDecisionOutcomeSignalsBatch(_ context.Context, _ []uui
 	return m.signals, m.signalsErr
 }
 
-func (m *hydrateStore) GetManualAssessmentSummaryBatch(_ context.Context, _ uuid.UUID, _ []uuid.UUID) (map[uuid.UUID]model.AssessmentSummary, error) {
+func (m *hydrateStore) GetDecisionFeedbackBatch(_ context.Context, _ uuid.UUID, _ []uuid.UUID) (map[uuid.UUID]storage.DecisionFeedback, error) {
 	return m.assessments, m.assessmentsErr
 }
 
@@ -2120,9 +2133,10 @@ func TestHydrateAndReScore_AssessmentErrorNonFatal(t *testing.T) {
 func TestHydrateAndReScore_WithSignalsAndAssessments(t *testing.T) {
 	t.Parallel()
 	decID := uuid.New()
+	prior, current := float32(1), float32(2.0/3)
 	velHours := float64(48.0)
 	ms := &hydrateStore{
-		decisions: map[uuid.UUID]model.Decision{decID: {ID: decID, Outcome: "test"}},
+		decisions: map[uuid.UUID]model.Decision{decID: {ID: decID, Outcome: "test", OutcomeScore: &prior}},
 		signals: map[uuid.UUID]model.OutcomeSignals{
 			decID: {
 				SupersessionVelocityHours: &velHours,
@@ -2131,8 +2145,8 @@ func TestHydrateAndReScore_WithSignalsAndAssessments(t *testing.T) {
 				ConflictCount:             1,
 			},
 		},
-		assessments: map[uuid.UUID]model.AssessmentSummary{
-			decID: {Total: 3, Correct: 2},
+		assessments: map[uuid.UUID]storage.DecisionFeedback{
+			decID: {AssessmentSummary: model.AssessmentSummary{Total: 3, Correct: 2, Incorrect: 1}, StoredScore: &current},
 		},
 	}
 	srch := &mockSearcherForHydrate{
@@ -2144,6 +2158,8 @@ func TestHydrateAndReScore_WithSignalsAndAssessments(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, results, 1)
 	assert.Equal(t, decID, results[0].Decision.ID)
+	assert.Equal(t, &current, results[0].Decision.OutcomeScore)
+	assert.Equal(t, 1, results[0].Decision.AssessmentSummary.Incorrect)
 }
 
 // ---------------------------------------------------------------------------
@@ -2163,7 +2179,7 @@ func TestConsensusScoresBatch_FindSimilarError(t *testing.T) {
 	srch := &mockSearcher{findErr: fmt.Errorf("qdrant down")}
 	svc := newTestService(ms, srch, nil)
 
-	result, err := svc.ConsensusScoresBatch(context.Background(), []model.Decision{{ID: decID, AgentID: "author"}}, uuid.Nil)
+	result, err := pageCounts(t, svc, uuid.Nil, []model.Decision{{ID: decID, AgentID: "author"}})
 	require.NoError(t, err)
 	assert.Equal(t, 0, result[decID][0], "agreement should be 0 on qdrant error")
 	assert.Equal(t, 1, result[decID][1])
@@ -2179,7 +2195,7 @@ func TestConsensusScoresBatch_EmbeddingsError(t *testing.T) {
 	srch := &mockSearcher{}
 	svc := newTestService(ms, srch, nil)
 
-	result, err := svc.ConsensusScoresBatch(context.Background(), []model.Decision{{ID: decID, AgentID: "author"}}, uuid.Nil)
+	result, err := pageCounts(t, svc, uuid.Nil, []model.Decision{{ID: decID, AgentID: "author"}})
 	require.NoError(t, err)
 	assert.Equal(t, 0, result[decID][0])
 	assert.Equal(t, 2, result[decID][1])
@@ -2200,7 +2216,7 @@ func TestConsensusScoresBatch_NeighborEmbeddingsError(t *testing.T) {
 	srch := &mockSearcher{findResults: []search.Result{{DecisionID: neighborID, Score: 0.9}}}
 	svc := newTestService(ms, srch, nil)
 
-	result, err := svc.ConsensusScoresBatch(context.Background(), []model.Decision{{ID: decID, AgentID: "author"}}, uuid.Nil)
+	result, err := pageCounts(t, svc, uuid.Nil, []model.Decision{{ID: decID, AgentID: "author"}})
 	require.NoError(t, err)
 	assert.Equal(t, [2]int{0, 3}, result[decID])
 	assert.Equal(t, [][]uuid.UUID{{neighborID}}, ms.neighborBatches)
@@ -2211,7 +2227,9 @@ func TestConsensusScores_EmbeddingsFetchError(t *testing.T) {
 	ms := &mockStore{conflictCount: 1, embeddingsErr: fmt.Errorf("unavailable")}
 	svc := newTestService(ms, &mockSearcher{}, nil)
 
-	agreement, conflicts, err := svc.ConsensusScores(context.Background(), model.Decision{ID: uuid.New()}, uuid.Nil)
+	page := []model.Decision{model.Decision{ID: uuid.New()}}
+	err := svc.EnrichScopedConsensus(t.Context(), uuid.Nil, page, nil)
+	agreement, conflicts := page[0].AgreementCount, page[0].ConflictCount
 	require.NoError(t, err)
 	assert.Equal(t, 0, agreement)
 	assert.Equal(t, 1, conflicts)
@@ -2394,7 +2412,7 @@ func TestPrepareTrace_CompletenessRejectSkipsEmbedding(t *testing.T) {
 	assert.Equal(t, int64(0), embedder.calls.Load(), "reject mode should gate before embedding work")
 }
 
-func TestPrepareTrace_CompletenessRejectDoesNotCreateAlias(t *testing.T) {
+func TestPrepareTrace_CustomTypeStillSubjectToGlobalGate(t *testing.T) {
 	t.Parallel()
 	ms := &traceStore{}
 	svc := New(ms, fakeEmbedder{dims: 3}, nil, testLogger(), nil)
@@ -2413,8 +2431,7 @@ func TestPrepareTrace_CompletenessRejectDoesNotCreateAlias(t *testing.T) {
 	})
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrCompletenessBelowThreshold)
-	assert.Empty(t, ms.createDecisionTypeAliasCalls,
-		"rejected traces must not persist auto-created aliases")
+
 }
 
 func TestPrepareTrace_CompletenessRejectWritesAudit(t *testing.T) {
@@ -2597,6 +2614,23 @@ func (w *wrongDimsSingleEmbedder) EmbedBatch(_ context.Context, texts []string) 
 }
 
 func (w *wrongDimsSingleEmbedder) Dimensions() int { return w.reportedDims }
+
+func TestTraceSkipsUnconfiguredEmbedding(t *testing.T) {
+	for _, provider := range []embedding.Provider{embedding.NewNoopProvider(3), nil, &failingSingleEmbedder{dims: 3}} {
+		var logs bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn}))
+		svc := New(&traceStore{}, provider, nil, logger, nil)
+		params, _, err := svc.prepareTrace(t.Context(), uuid.Nil, TraceInput{AgentID: "owner", Decision: model.TraceDecision{DecisionType: "policy", Outcome: "Archive receipts", Confidence: 0.8}})
+		require.NoError(t, err)
+		assert.Nil(t, params.Decision.Embedding)
+		assert.Nil(t, params.Decision.OutcomeEmbedding)
+		if _, fails := provider.(*failingSingleEmbedder); fails {
+			assert.Contains(t, logs.String(), "embedding unavailable")
+		} else {
+			assert.Empty(t, logs.String())
+		}
+	}
+}
 
 func TestPrepareTrace_EmbeddingFailureWarnsButContinues(t *testing.T) {
 	t.Parallel()
@@ -2785,7 +2819,7 @@ func TestCheck_RetryFullTextAfterWeakVectors(t *testing.T) {
 	input := CheckInput{Query: "Redis sessions", DecisionType: "architecture", AgentID: "author", Project: "checkout", Limit: 3}
 	wantLookup := textLookup{orgID, input.Query, model.QueryFilters{
 		DecisionType: &input.DecisionType, AgentIDs: []string{input.AgentID}, Project: &input.Project,
-	}, input.Limit}
+	}, 20}
 	// Even a perfect vector match falls below 0.3 after the recency adjustment.
 	old := model.Decision{
 		ID: uuid.New(), ValidFrom: time.Now().Add(-100 * 24 * time.Hour),
@@ -2890,7 +2924,7 @@ func TestEnrichCheckUnavailableHistory(t *testing.T) {
 
 type checkWinnerStore struct {
 	hydrateStore
-	countQueries     int
+
 	outcomes, scoped [][]uuid.UUID
 	visible          map[uuid.UUID]storage.ConflictSignals
 	historyErr       error
@@ -2906,17 +2940,12 @@ func (m *checkWinnerStore) GetDecisionOutcomeSignalsBatch(_ context.Context, ids
 	return m.signals, m.signalsErr
 }
 
-func (m *checkWinnerStore) GetConflictCountsBatch(context.Context, []uuid.UUID, uuid.UUID) (map[uuid.UUID]int, error) {
-	m.countQueries++
-	return nil, errors.New("unexpected second count query")
-}
-
 func TestEnrichCheckHistoryOnly(t *testing.T) {
 	winner := uuid.New()
 	db := &checkWinnerStore{}
 	db.visible = map[uuid.UUID]storage.ConflictSignals{winner: {Fate: model.ConflictFate{Won: 1}}}
-	db.assessments = map[uuid.UUID]model.AssessmentSummary{
-		winner: {Total: 2, Correct: 1, Incorrect: 1},
+	db.assessments = map[uuid.UUID]storage.DecisionFeedback{
+		winner: {AssessmentSummary: model.AssessmentSummary{Total: 2, Correct: 1, Incorrect: 1}},
 	}
 	svc := newTestService(db, nil, nil)
 	resp := model.CheckResponse{PriorResolutions: []model.ConflictResolution{{WinningDecisionID: winner}}}
@@ -2964,7 +2993,7 @@ func TestEnrichCheckSharedWinnerBatch(t *testing.T) {
 				}
 			}
 			newTestService(db, nil, nil).EnrichCheck(t.Context(), uuid.Nil, &resp, tc.grants)
-			assert.Zero(t, db.countQueries)
+
 			wantIDs := []uuid.UUID{onPage}
 			if tc.history && tc.grants == nil {
 				wantIDs = append(wantIDs, offPage)
@@ -3069,4 +3098,39 @@ func TestSearchScoped_OnlyVisibleLossRemovesCitationBoost(t *testing.T) {
 	assert.Equal(t, selected, top(nil))
 	assert.Equal(t, old, top(map[string]bool{"first": true, "second": true}))
 	assert.Equal(t, selected, top(map[string]bool{"first": true, "second": true, "third": true}))
+}
+
+// Neither batch depends on the other. Use a rendezvous instead of
+// asserting timings, which vary considerably under the race detector.
+type overlappingCheckStore struct {
+	checkWinnerStore
+	feedbackStarted chan struct{}
+}
+
+func (db *overlappingCheckStore) GetDecisionOutcomeSignalsBatch(ctx context.Context, ids []uuid.UUID, org uuid.UUID, g map[string]bool) (map[uuid.UUID]model.OutcomeSignals, error) {
+	select {
+	case <-db.feedbackStarted:
+		return db.checkWinnerStore.GetDecisionOutcomeSignalsBatch(ctx, ids, org, g)
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+func (db *overlappingCheckStore) GetDecisionFeedbackBatch(ctx context.Context, org uuid.UUID, ids []uuid.UUID) (map[uuid.UUID]storage.DecisionFeedback, error) {
+	close(db.feedbackStarted)
+	return db.checkWinnerStore.GetDecisionFeedbackBatch(ctx, org, ids)
+}
+func TestCheckReadsFeedbackAlongsideOutcomes(t *testing.T) {
+	id := uuid.New()
+	db := &overlappingCheckStore{feedbackStarted: make(chan struct{})}
+	db.signals = map[uuid.UUID]model.OutcomeSignals{id: {ConflictCount: 1}}
+	db.assessments = map[uuid.UUID]storage.DecisionFeedback{id: {AssessmentSummary: model.AssessmentSummary{Total: 1, Incorrect: 1}}}
+	resp := model.CheckResponse{Decisions: []model.Decision{{ID: id, AgentID: "owner"}}}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	newTestService(db, nil, nil).EnrichCheck(ctx, uuid.Nil, &resp, nil)
+	assert.False(t, resp.ConflictsUnavailable)
+	assert.Equal(t, 1, resp.Decisions[0].ConflictCount)
+	require.NotNil(t, resp.Decisions[0].AssessmentSummary)
+	assert.Equal(t, 1, resp.Decisions[0].AssessmentSummary.Incorrect)
+	assert.NotContains(t, compact.CheckResult(resp, true), "precedent_ref_hint")
 }

@@ -27,4 +27,22 @@ describe("SearchPage", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(fetchMock.mock.calls[1]?.[1].body).toEqual(fetchMock.mock.calls[0]?.[1].body);
   });
+
+  it("allows switching to keyword search mode", async () => {
+    const user = userEvent.setup();
+    const fetchMock = vi.fn()
+      .mockResolvedValue({ ok: true, json: async () => ({ data: [], total: 0 }) });
+    vi.stubGlobal("fetch", fetchMock);
+    renderWithProviders(<SearchPage />);
+
+    await user.click(screen.getByRole("button", { name: "Keyword" }));
+    const input = screen.getByRole("textbox", { name: "Search decisions" });
+    await user.type(input, "cache.ttl{enter}");
+    expect(await screen.findByText(/No results found for "cache\.ttl"/)).toBeInTheDocument();
+    expect(JSON.parse(fetchMock.mock.calls[0]?.[1].body as string)).toEqual({
+      query: "cache.ttl",
+      semantic: false,
+      limit: 20,
+    });
+  });
 });

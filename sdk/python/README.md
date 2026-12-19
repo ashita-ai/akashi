@@ -7,10 +7,12 @@ Python client for the [Akashi](../../README.md) decision audit API -- version co
 ## Install
 
 ```bash
-pip install git+https://github.com/ashita-ai/akashi.git#subdirectory=sdk/python
+pip install "git+https://github.com/ashita-ai/akashi.git#subdirectory=sdk/python"
 # or from a local checkout:
 pip install -e sdk/python
 ```
+
+> **API surface:** The quick start below covers the core workflow (`check`, `trace`, `query`, `search`, `recent`). Both `AkashiClient` and `AkashiSyncClient` expose 75+ methods covering assessments, conflicts, agents, grants, runs, integrity verification, retention, and SSE subscriptions — see [`src/akashi/client.py`](src/akashi/client.py) for the full list.
 
 ## Quick start
 
@@ -70,13 +72,27 @@ Both `AkashiClient` (async) and `AkashiSyncClient` (sync) expose the same method
 
 | Method | Description |
 |--------|-------------|
-| `check(decision_type, query?, agent_id?, limit?)` | Look up precedents before deciding |
+| `check(decision_type, query?, agent_id?, project?, limit?, format?)` | Look up precedents before deciding |
 | `trace(request: TraceRequest)` | Record a decision |
 | `query(filters?, limit?, offset?, order_by?, order_dir?)` | Structured query with pagination |
 | `search(query, limit?)` | Semantic similarity search |
 | `recent(limit?, agent_id?, decision_type?)` | Get recent decisions |
 
 ### Reading server feedback
+
+Both clients return a `ConciseCheckResponse` for `format="concise"`.
+A short check can contain excerpts. Request the full records to verify
+exceptions before applying a rule.
+
+```python
+page = client.check("policy", "archive.workers", project="library", format="concise")
+print(page.summary)
+for item in page.decisions:
+    print(item.id, item.outcome, item.context_note)
+```
+
+Treat `precedent_ref_hint` as optional. A missing hint is normal for
+partial matches and recent activity. A hint never substitutes for review.
 
 Before citing a decision from a full `check()`, inspect `scoring_warning` for
 unfinished comparisons and `decision.assessment_unavailable` for failed
@@ -85,7 +101,7 @@ ruling needs verification. A suggested replacement remains unconfirmed.
 Compare its `superseding_outcome` and `superseded_outcome` before acting.
 
 A successful `trace()` can still return `warnings` or mark `embedding_skipped`.
-If `confidence_adjusted` is true, inspect `original_confidence`,
+On older servers, if `confidence_adjusted` is true, inspect `original_confidence`,
 `stored_confidence` and `confidence_reasons`. These fields describe the
 recorded decision. A warning alone does not require another write.
 
@@ -110,11 +126,11 @@ class ModelChoice:
         )
 
 async def choose_model(precedents: CheckResponse, **kwargs) -> ModelChoice:
-    if precedents.has_precedent:
-        # Reuse a prior decision if confidence is high enough.
-        best = max(precedents.decisions, key=lambda d: d.confidence)
-        if best.confidence > 0.8:
-            return ModelChoice(model=best.outcome, confidence=best.confidence)
+    # Only reuse a precedent when there are no open conflicts or scoring warnings.
+    if precedents.has_precedent and not precedents.conflicts and not precedents.scoring_warning:
+        top = precedents.decisions[0]
+        if not top.assessment_unavailable:
+            return ModelChoice(model=top.outcome.removeprefix("chose "), confidence=top.confidence)
     return ModelChoice(model="gpt-4o", confidence=0.85)
 
 client = AkashiClient(base_url="...", agent_id="...", api_key="...")

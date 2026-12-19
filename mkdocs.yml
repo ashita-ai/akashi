@@ -1,0 +1,104 @@
+site_name: Akashi
+site_description: Version control for AI decisions. Record choices, detect conflicts, and cite reviewed precedents over MCP or HTTP.
+site_url: https://ashita.ai/akashi/
+repo_url: https://github.com/ashita-ai/akashi
+repo_name: ashita-ai/akashi
+edit_uri: edit/main/docs/
+
+exclude_docs: |
+  README.md
+
+theme:
+  name: material
+  palette:
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: blue
+      accent: blue
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: blue
+      accent: blue
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+  features:
+    - navigation.instant
+    - navigation.tracking
+    - navigation.sections
+    - navigation.expand
+    - navigation.top
+    - search.highlight
+    - search.share
+    - content.code.copy
+    - content.code.annotate
+  icon:
+    repo: fontawesome/brands/github
+
+validation:
+  links:
+    anchors: warn
+
+plugins:
+  - search
+
+markdown_extensions:
+  - admonition
+  - pymdownx.details
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+  - pymdownx.highlight:
+      anchor_linenums: true
+      line_spans: __span
+      pygments_lang_class: true
+  - pymdownx.inlinehilite
+  - pymdownx.tabbed:
+      alternate_style: true
+  - tables
+  - attr_list
+  - toc:
+      permalink: true
+
+nav:
+  - Home: index.md
+  - Getting Started:
+    - Self-Hosting & Docker: self-hosting.md
+    - IDE Hooks: hooks.md
+    - Daily Changes: changes.md
+    - FAQ: faq.md
+  - Core Concepts:
+    - Decisions & Trace Flow: decisions.md
+    - Checking Decisions & Citations: checking-decisions.md
+    - Conflict Detection & Resolution: conflicts.md
+    - Reviewing & Undoing Resolutions: reviewed-resolutions.md
+    - Assessments & Quality Scoring: quality-scoring.md
+    - GDPR Erasure: erasure.md
+  - Operations:
+    - Configuration Reference: configuration.md
+    - Production Runbook: runbook.md
+    - Data Lifecycle & Retention: operations/data-lifecycle.md
+    - Scoring Retries & Recovery: scoring-retries.md
+    - Releases: releases.md
+    - Release Shadow Verification: release-shadow.md
+  - Architecture:
+    - Subsystems: subsystems.md
+    - Diagrams & Schema: diagrams.md
+  - Evaluation & Research:
+    - Detector Internals & Operating Point: conflict-detection.md
+    - Blind Labeling Study Protocol: conflict-study.md
+    - Conflict Quality Plan: quality-plan.md
+  - Experimental:
+    - Signed Action Receipts: action-receipts.md
+
+extra:
+  social:
+    - icon: fontawesome/brands/github
+      link: https://github.com/ashita-ai/akashi
+    - icon: material/web
+      link: https://ashita.ai/projects/akashi/

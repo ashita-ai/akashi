@@ -1,8 +1,6 @@
 # Conflict Detection: Operator and Contributor Reference
 
-> `conflict_gold_labels` (migration 107), `--mode=gold`, `AKASHI_CONFLICT_OPENAI_MODEL` and
-> `AKASHI_CONFLICT_LLM_TIMEOUT` arrived in PR #740 and are on `main`. On an older checkout,
-> none of this page's evaluation instructions apply.
+> **Audience:** Contributors and operators tuning or evaluating the conflict detection pipeline. For the everyday user guide (declared settings, conflict lifecycle, resolution, and metrics), start with [conflicts.md](conflicts.md).
 
 This document is about **tuning and evaluating** conflict detection quality. For the
 mechanism reference — significance formula, claim extraction, metrics, admin endpoints —
@@ -18,7 +16,7 @@ pairs as contradictions. The true prevalence remains uncertain. At 50.5% recall
 and a 2.00% majority-class false-positive rate, assumed prevalence of 0.50% to
 3.35% gives modeled queue precision of **11.3% to 46.7%**. This range describes
 scenarios. It does not estimate a confidence interval or current production quality.
-See [ADR-019](../adrs/ADR-019-label-noise-floor-and-prefilter-routing.md) for the
+See [ADR-019](https://github.com/ashita-ai/akashi/blob/main/adrs/ADR-019-label-noise-floor-and-prefilter-routing.md) for the
 calibration design and [the quality plan](quality-plan.md) for rollout criteria.
 
 ---
@@ -169,11 +167,11 @@ collapsed to 1.1%. If you edit this prompt, run the gold eval (§3). Do not eyeb
   same group, the pair is dropped (`transitiveGroupFiltered`). This is what prevents the
   O(n²) explosion from supersession chains.
 - **Supersession routing.** A `supersession` verdict is recorded as a row in
-  `supersedes_suggestions` instead of opening a conflict — the scorer intercepts the verdict
-  before `IsConflict()` and hands it to `internal/conflicts/supersedes_suggestions.go`
-  (shipped in #729; direction taken from the judge rather than the clock since #749). The
-  validator still *returns* `supersession`, so precision/recall evals are unaffected — only
-  the scorer's handling changes.
+  `decision_supersedes` with `relationship = 'suggested'` instead of opening a conflict — the
+  scorer intercepts the verdict before `IsConflict()` and records the suggestion via
+  `internal/conflicts/supersedes_suggestions.go` (direction taken from the judge rather than
+  the clock). The validator still *returns* `supersession`, so precision/recall evals are
+  unaffected — only the scorer's handling changes.
 
 Auto-resolution policy lives in `internal/conflicts/autoresolve.go` (`ClassifyTier`,
 `ShouldAutoResolve`, `DetermineWinner`).
@@ -303,6 +301,19 @@ The report counts TP, FP, TN and FN and shows precision, recall and F1.
 It breaks down true and false alerts by the evidence that triggered them.
 `pattern` covers opposing instructions, incompatible settings and conflicting
 review findings. `word_overlap` flags similar wording with different details.
+For local comparisons, Git attribution lines such as
+`Co-authored-by: Sam <sam@example.org>` at the end of an outcome are
+ignored. The original text stays in the decision and its evidence.
+
+When **both** decisions came from the automatic commit hook
+(`agent_context.source` or `agent_context.client.source` is `auto-hook`),
+similar wording alone does not open a conflict. Branch names, ticket IDs
+and merge titles repeat across unrelated changes. Opposing instructions
+and incompatible bindings still qualify. This can miss a real change
+expressed only in prose. Trace important choices directly and declare
+the setting when possible. A pair with a manual decision retains normal
+wording checks. The offline JSONL test treats both decisions as manual.
+
 The detector discounts a repeated event such as “during regional recovery” when
 two short instructions ask for independent checks on different objects.
 Explicit opposition and conflicting bindings still take precedence.
@@ -314,6 +325,19 @@ With `--check-order` it scores both directions separately and exits
 nonzero if swapping the outcomes changes any alert. For custom pairs,
 `--save` identifies predictions by line number and omits the supplied
 text, notes and scorer explanations.
+
+Pair symmetry does not guarantee the same alerts after importing a
+history in a different order. Lite compares text against a limited window
+of current decisions. A pair can fall outside that window by the time the
+second decision arrives. Rechecking the full database can still miss it.
+
+In a December 2026 replay on two private copies of 12,871 current decisions,
+we kept the existing reviews and made decisions visible one at a time.
+Processing them in transaction order and then rescoring the full copy added
+72 alerts. Reversing the order produced 34, all included in the first 72.
+Another full pass changed neither copy. These counts measure which pairs
+surfaced, not their accuracy. Preserve reviewed conflicts during a restore.
+Evaluate new alerts on a separate copy before merging any into a review queue.
 
 To reproduce the second regression set, run
 
@@ -524,7 +548,7 @@ base rate, and therefore inflates precision, for *every* judge. It is useful onl
 comparing per-class behaviour.
 
 The **corpus-projected** number re-weights each class's flag rate by its true corpus size
-(`goldCorpusSizes` in `cmd/eval-conflicts/main.go:558`: contradiction 93, supersession 627,
+(in the historical gold corpus: contradiction 93, supersession 627,
 complementary 2,017, unrelated 35), then recomputes precision on the reweighted totals.
 That is the queue an operator would actually see. **Report this one** — for `gpt-5` it
 reads 113 pairs at 41.5% precision, lift 12.4×.
@@ -764,10 +788,22 @@ below it.
 
 ### Re-measuring after any change
 
-1. Full gold run for headline numbers:
-   `go run ./cmd/eval-conflicts --mode=gold --gold-limit=0 --gold-model=<m> --gold-timeout=120s --save`
-2. Majority-class FPR on ≥300 pairs: add `--gold-classes=related_not_contradicting`.
-3. Read the **corpus-projected** line, never the stratified-sample line.
-4. Recompute break-even as `(1 − precision) / precision` and compare against your cost ratio.
-5. Confirm the run was not silently truncated by timeouts: the `errors=` field in the eval
+1. Use deterministic three-way candidate-pair splits (`dev` 60% / `validation` 20% / `locked-blind` 20%) so prompt and threshold iteration never leaks into the holdout:
+   - Error analysis & prompt iteration: `go run ./cmd/eval-conflicts --mode=gold --split=dev --gold-limit=0 --gold-model=<m> --gold-timeout=120s --save`
+   - Threshold / cascade selection: `--split=validation`
+   - Release-candidate check only: `--split=locked-blind --release-candidate` (`locked-blind` is rejected unless `--release-candidate` is passed explicitly).
+2. Candidate-level IPW & Wilson CI audit (combining surviving `conflict_gold_labels` at `w=1` with labeled `suppressed_pair_samples` at `w=1/p` for unbiased end-to-end recall and per-rule false-negative Wilson CIs):
+   - Against PostgreSQL: `AKASHI_DB_DSN=... go run ./cmd/eval-conflicts --mode=audit --split=dev --suppression-rate=0.05 --save`
+   - Against a local JSONL file: `go run ./cmd/eval-conflicts --mode=audit --pairs path/to/audit.jsonl --split=dev`
+3. Majority-class FPR on ≥300 pairs: add `--gold-classes=related_not_contradicting`.
+4. Read the **corpus-projected** line, never the stratified-sample line.
+5. Recompute break-even as `(1 − precision) / precision` and compare against your cost ratio.
+6. Confirm the run was not silently truncated by timeouts: the `errors=` field in the eval
    header and `akashi.conflicts.llm_calls{result="timeout"}` in production must both be near zero.
+
+### Typed `bindings` conflict-join contract
+
+Both the PostgreSQL and SQLite scorers share the single-pass typed value parser in `internal/conflicts/binding_contract.go` (wired into `IsNonContradictoryBindingMismatch`):
+
+- **Exact rational unit equivalence (`*big.Rat`):** Explicit durations (`15s` ≡ `15000ms`, `1h 30m` ≡ `5400s`, `5m` ≡ `300s`), exact byte sizes (`1024 MiB` ≡ `1 GiB`, `1000 MB` ≡ `1 GB` — keeping SI and IEC strictly distinct and rejecting bit symbols like `Mb` or bare `b`), and percentages (`50%` ≡ `50.0 percent`) are recognized as equivalent rather than opening false-positive `binding_v1` conflicts.
+- **Ambiguity safety:** Bare `m` resolves as minutes only when paired with an unambiguous duration unit or a duration-suffixed parameter key (`.timeout`, `.ttl`, `.interval`, etc.). Bare numbers (`1` vs `1.0`), booleans (`true` vs `yes`), and prose stay uninterpreted.

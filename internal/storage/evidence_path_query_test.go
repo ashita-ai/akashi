@@ -16,14 +16,16 @@ import (
 )
 
 func TestQueryEvidencePathIsInternal(t *testing.T) {
-	data, err := json.Marshal(model.QueryRequest{EvidencePath: "docs/cache.md", TaskReference: "BOOK-42"})
+	data, err := json.Marshal(model.QueryRequest{EvidencePath: "docs/cache.md", TaskReference: "BOOK-42", TaskTitle: "exact title"})
 	require.NoError(t, err)
 	assert.NotContains(t, string(data), "docs/cache.md")
 	assert.NotContains(t, string(data), "BOOK-42")
+	assert.NotContains(t, string(data), "exact title")
 	var public model.QueryRequest
-	require.NoError(t, json.Unmarshal([]byte(`{"EvidencePath":"docs/cache.md","evidence_path":"docs/cache.md","TaskReference":"BOOK-42","task_reference":"BOOK-42"}`), &public))
+	require.NoError(t, json.Unmarshal([]byte(`{"EvidencePath":"docs/cache.md","evidence_path":"docs/cache.md","TaskReference":"BOOK-42","task_reference":"BOOK-42","task_title":"exact title","TaskTitle":"exact title"}`), &public))
 	assert.Empty(t, public.EvidencePath)
 	assert.Empty(t, public.TaskReference)
+	assert.Empty(t, public.TaskTitle)
 }
 
 func TestSQLiteQueryEvidencePath(t *testing.T) {
@@ -36,6 +38,25 @@ func TestSQLiteQueryEvidencePath(t *testing.T) {
 	_, err = db.RawDB().ExecContext(ctx, "INSERT INTO organizations(id,name,slug) VALUES(?, 'other', 'other')", other.String())
 	require.NoError(t, err)
 	checkReferenceQueries(t, db, uuid.Nil, other)
+
+	// Older JSON writers may have escaped otherwise literal characters.
+	org := uuid.Nil
+	_, row, err := db.CreateTraceTx(ctx, storage.CreateTraceParams{
+		OrgID: org, AgentID: "visible", AgentContext: map[string]any{"project": "catalog"},
+		Decision: model.Decision{DecisionType: "task", Outcome: "Keep the previous index.", Confidence: .8},
+	})
+	require.NoError(t, err)
+	_, err = db.RawDB().ExecContext(ctx, `UPDATE decisions SET agent_context=? WHERE org_id=? AND id=?`,
+		`{"client":{"task":"Review #\u0037\u0036"}}`, org.String(), row.ID.String())
+	require.NoError(t, err)
+	project := "catalog"
+	for _, req := range []model.QueryRequest{{TaskReference: "#76"}, {TaskTitle: "Review #76"}} {
+		req.Filters.Project = &project
+		rows, _, err := db.QueryDecisions(ctx, org, req)
+		require.NoError(t, err)
+		require.Len(t, rows, 1)
+		assert.Equal(t, row.ID, rows[0].ID)
+	}
 }
 
 func checkReferenceQueries(t *testing.T, db storage.Store, org, other uuid.UUID) {
@@ -117,6 +138,33 @@ func checkReferenceQueries(t *testing.T, db storage.Store, org, other uuid.UUID)
 	assert.Equal(t, 2, total)
 
 	t.Run("TaskReference", func(t *testing.T) { checkTaskReference(t, db, org, other) })
+	t.Run("SearchAndQueryAgree", func(t *testing.T) {
+		p := makeTrace(path)
+		session := uuid.New()
+		p.SessionID = &session
+		p.AgentContext["client"] = map[string]any{"task": "index catalog", "model": "local"}
+		p.Decision.Outcome = "Select quartzledger for the catalog."
+		why := "Keep the historical record available."
+		p.Decision.Reasoning = &why
+		p.Decision.Metadata = map[string]any{"scope": "retail"}
+		id := add(p).ID
+		scope := model.QueryFilters{Project: &project, SessionID: &session}
+		page, count, err := db.QueryDecisions(ctx, org, model.QueryRequest{Filters: scope, Limit: 1})
+		require.NoError(t, err)
+		require.Equal(t, 1, count)
+		require.Len(t, page, 1)
+		assert.Equal(t, id, page[0].ID)
+		assert.Equal(t, &why, page[0].Reasoning)
+		assert.Equal(t, &session, page[0].SessionID)
+		hits, err := db.SearchDecisionsByText(ctx, org, "quartzledger", scope, 1)
+		require.NoError(t, err)
+		require.Len(t, hits, 1)
+		assert.True(t, hits[0].FullTextMatch)
+		assert.Equal(t, page[0], hits[0].Decision)
+		byID, err := db.GetDecisionsByIDs(ctx, org, []uuid.UUID{id})
+		require.NoError(t, err)
+		assert.Equal(t, page[0], byID[id])
+	})
 }
 
 func checkTaskReference(t *testing.T, db storage.Store, org, other uuid.UUID) {
@@ -129,6 +177,11 @@ func checkTaskReference(t *testing.T, db storage.Store, org, other uuid.UUID) {
 		matched bool
 	}{
 		{map[string]any{"task": "BOOK-42: review"}, "A", true},
+		{map[string]any{"task": "Review notes #42."}, "Issue", false},
+		{map[string]any{"task": "##42 other/repo#42 #420 #42.1"}, "Lookalikes", false},
+		{map[string]any{"task": "Errors & warnings"}, "Escapes", false},
+		{map[string]any{"task": "Same title", "client": map[string]any{"task": "Same title"}}, "Once", false},
+		{map[string]any{"task": "Old title", "client": map[string]any{"task": "New title"}}, "Either", false},
 		{map[string]any{"client": map[string]any{"task": "See book-42"}}, "B", true},
 		{map[string]any{"server": map[string]any{"git_branch": "repo/book-42-pricing"}}, "C", true},
 		{map[string]any{"client": map[string]any{"git_branch": "BOOK-42"}}, "D", true},
@@ -162,4 +215,21 @@ func checkTaskReference(t *testing.T, db storage.Store, org, other uuid.UUID) {
 		ids = append(ids, d.ID)
 	}
 	assert.ElementsMatch(t, want, ids)
+	issues, total, err := db.QueryDecisions(t.Context(), org, model.QueryRequest{TaskReference: "#42", Filters: model.QueryFilters{Project: &project, AgentIDs: []string{"visible"}}})
+	require.NoError(t, err)
+	require.Len(t, issues, 1)
+	assert.Equal(t, 1, total)
+	assert.Equal(t, "Issue", issues[0].Outcome)
+	for title, wantOutcome := range map[string]string{"Same title": "Once", "Old title": "Either", "New title": "Either", "Errors & warnings": "Escapes", "BOOK-42: review": "A", "See book-42": "B", "See book": "", "BOOK-42*": "", "repo/book-42-pricing": ""} {
+		rows, total, err := db.QueryDecisions(t.Context(), org, model.QueryRequest{TaskTitle: title, Filters: model.QueryFilters{Project: &project, AgentIDs: []string{"visible"}}})
+		require.NoError(t, err)
+		if wantOutcome == "" {
+			assert.Empty(t, rows)
+			assert.Zero(t, total)
+			continue
+		}
+		require.Len(t, rows, 1)
+		assert.Equal(t, 1, total)
+		assert.Equal(t, wantOutcome, rows[0].Outcome)
+	}
 }

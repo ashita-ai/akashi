@@ -79,11 +79,6 @@ type mutationAuditWriter interface {
 	InsertMutationAudit(context.Context, storage.MutationAuditEntry) error
 }
 
-type decisionTypeAliasCandidate struct {
-	Alias     string
-	Canonical string
-}
-
 // ConflictScorer scores semantic conflicts for new decisions.
 type ConflictScorer interface {
 	ScoreForDecision(ctx context.Context, decisionID, orgID uuid.UUID)
@@ -122,12 +117,10 @@ type Service struct {
 
 	percentileCache  *search.PercentileCache  // nil = use log fallback in ReScore.
 	rescoreMetrics   *search.ReScoreMetrics   // nil = skip signal contribution recording.
-	standardTypes    map[string]bool          // nil = use quality.DefaultStandardDecisionTypes.
-	autoAssessor     AutoAssessor             // nil = skip auto-assessment.
 	completenessGate quality.CompletenessGate // zero value = gate disabled.
 	scoreTimeout     time.Duration            // 0 = defaultScoreTimeout (5m).
 
-	// asyncSem bounds concurrent postTraceAsync claim-extraction + conflict-scoring
+	// asyncSem bounds concurrent compareAsync claim-extraction + conflict-scoring
 	// goroutines so trace bursts don't saturate DB/LLM connection pools.
 	asyncSem chan struct{}
 	// asyncWg tracks in-flight post-trace goroutines (claim generation,
@@ -135,7 +128,7 @@ type Service struct {
 	asyncWg sync.WaitGroup
 	// shutdownCtx is cancelled during DrainAsync to signal background
 	// goroutines to abandon work. Replaces context.Background() in
-	// postTraceAsync so goroutines respect shutdown.
+	// compareAsync so goroutines respect shutdown.
 	shutdownCtx  context.Context
 	shutdownStop context.CancelFunc
 }
@@ -147,41 +140,14 @@ func (s *Service) SetPercentileCache(c *search.PercentileCache) { s.percentileCa
 // SetReScoreMetrics configures per-signal contribution metrics for ReScore.
 func (s *Service) SetReScoreMetrics(m *search.ReScoreMetrics) { s.rescoreMetrics = m }
 
-// AutoAssessor generates outcome assessments from observable signals.
-type AutoAssessor interface {
-	OnSuperseded(ctx context.Context, orgID, supersededID, newID uuid.UUID)
-	OnCitationThreshold(ctx context.Context, orgID, decisionID uuid.UUID, citationCount int)
-	OnConflictResolved(ctx context.Context, orgID, winnerID, loserID uuid.UUID)
-}
-
-// SetAutoAssessor configures automatic assessment generation from
-// supersession, citation, and conflict resolution signals.
-func (s *Service) SetAutoAssessor(a AutoAssessor) { s.autoAssessor = a }
-
 // SetCompletenessGate configures the ingest gate that refuses or warns on
 // low-completeness traces (issue #715). Pass quality.CompletenessGate{} to
 // disable. Safe to call before Run(); reading the gate is not synchronized
 // because it's expected to be set once at startup, never reconfigured.
 func (s *Service) SetCompletenessGate(g quality.CompletenessGate) { s.completenessGate = g }
 
-// SetStandardTypes configures the canonical decision types used for
-// Levenshtein typo auto-aliasing (AKASHI_STANDARD_DECISION_TYPES). Passing
-// nil or an empty slice restores quality.DefaultStandardDecisionTypes.
-func (s *Service) SetStandardTypes(types []string) {
-	if len(types) == 0 {
-		s.standardTypes = nil
-		return
-	}
-	built := quality.BuildStandardTypes(types)
-	if len(built) == 0 {
-		s.standardTypes = nil
-		return
-	}
-	s.standardTypes = built
-}
-
 // SetScoreTimeout configures the per-decision timeout for asynchronous
-// conflict scoring in postTraceAsync. Non-positive values are ignored.
+// conflict scoring in compareAsync. Non-positive values are ignored.
 func (s *Service) SetScoreTimeout(d time.Duration) {
 	if d > 0 {
 		s.scoreTimeout = d
@@ -201,22 +167,6 @@ func (s *Service) isNoopEmbedder() bool {
 	}
 	_, isNoop := s.embedder.(*embedding.NoopProvider)
 	return isNoop
-}
-
-// AssessConflictResolution delegates to the auto-assessor to record outcome
-// assessments for conflict winners and losers. No-op when auto-assessor is nil.
-func (s *Service) AssessConflictResolution(ctx context.Context, orgID, winnerID, loserID uuid.UUID) {
-	if s.autoAssessor != nil {
-		s.autoAssessor.OnConflictResolved(ctx, orgID, winnerID, loserID)
-	}
-}
-
-// effectiveStandardTypes returns the configured standard types or the defaults.
-func (s *Service) effectiveStandardTypes() map[string]bool {
-	if s.standardTypes != nil {
-		return s.standardTypes
-	}
-	return quality.DefaultStandardDecisionTypes
 }
 
 // bootstrapMetadata populates the trace metadata with fields derived from
@@ -409,11 +359,7 @@ func (s *Service) Recent(ctx context.Context, orgID uuid.UUID, filters model.Que
 // provider are configured. Used by the config endpoint so the UI can accurately
 // show whether semantic (vector) search is available.
 func (s *Service) SemanticSearchAvailable() bool {
-	if s.searcher == nil {
-		return false
-	}
-	_, isNoop := s.embedder.(*embedding.NoopProvider)
-	return !isNoop
+	return s.searcher != nil && !s.isNoopEmbedder()
 }
 
 // ErrAgentNotFound indicates the agent does not exist and the caller lacks

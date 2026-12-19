@@ -1,7 +1,6 @@
 package mcp
 
 import (
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -11,6 +10,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/ashita-ai/akashi/internal/compact"
 	"github.com/ashita-ai/akashi/internal/model"
 )
 
@@ -34,7 +34,7 @@ func TestCompactDecision(t *testing.T) {
 		AgentContext:      map[string]any{"tool": "claude-code", "model": "claude-opus-4-6", "task": "session infra redesign", "operator": "System Admin"},
 	}
 
-	m := compactDecision(d)
+	m := compact.Decision(d)
 
 	// Kept fields.
 	assert.Equal(t, d.ID, m["id"])
@@ -73,10 +73,10 @@ func TestCompactDecision_TruncatesReasoning(t *testing.T) {
 		Reasoning:    &long,
 	}
 
-	m := compactDecision(d)
+	m := compact.Decision(d)
 	r := m["reasoning"].(string)
 	assert.True(t, strings.HasSuffix(r, "..."), "should be truncated")
-	assert.LessOrEqual(t, len(r), maxCompactReasoning+3, "should be at most maxCompactReasoning + ellipsis")
+	assert.LessOrEqual(t, len(r), compact.MaxCompactReasoning+3, "should be at most compact.MaxCompactReasoning + ellipsis")
 }
 
 func TestCompactConflict(t *testing.T) {
@@ -101,7 +101,7 @@ func TestCompactConflict(t *testing.T) {
 		DetectedAt:        time.Now(),
 	}
 
-	m := compactConflict(c, "")
+	m := compact.Conflict(c, "")
 
 	// Kept fields.
 	assert.Equal(t, c.ID, m["id"])
@@ -126,7 +126,7 @@ func TestCompactConflict(t *testing.T) {
 }
 
 func TestGenerateCheckSummary_NoPrecedents(t *testing.T) {
-	s := generateCheckSummary(nil, nil)
+	s := compact.GenerateCheckSummary(nil, nil)
 	assert.Contains(t, s, "No prior decisions found")
 }
 
@@ -135,10 +135,10 @@ func TestGenerateCheckSummary_WithDecisions(t *testing.T) {
 		{Outcome: "chose Redis", Confidence: 0.85, DecisionType: "architecture"},
 		{Outcome: "chose PostgreSQL", Confidence: 0.9, DecisionType: "architecture"},
 	}
-	s := generateCheckSummary(decs, nil)
-	assert.Contains(t, s, "2 prior decision(s)")
-	assert.Contains(t, s, "chose Redis")
-	assert.Contains(t, s, "85%")
+	s := compact.GenerateCheckSummary(decs, nil)
+	assert.Contains(t, s, "2 prior decisions")
+	assert.NotContains(t, s, "chose Redis", "avoid repeating the outcome")
+	assert.NotContains(t, s, "85%", "confidence is already shown on the decision")
 }
 
 func TestGenerateCheckSummary_WithConflicts(t *testing.T) {
@@ -149,7 +149,7 @@ func TestGenerateCheckSummary_WithConflicts(t *testing.T) {
 	conflicts := []model.DecisionConflict{
 		{Status: "open", Severity: &sev},
 	}
-	s := generateCheckSummary(decs, conflicts)
+	s := compact.GenerateCheckSummary(decs, conflicts)
 	assert.Contains(t, s, "1 open conflict(s)")
 	assert.Contains(t, s, "high")
 }
@@ -173,7 +173,7 @@ func TestActionNeeded(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, actionNeeded(tt.conflicts))
+			assert.Equal(t, tt.want, compact.ActionNeeded(tt.conflicts))
 		})
 	}
 }
@@ -206,7 +206,7 @@ func TestCompactConflictGroup(t *testing.T) {
 				Status:      "open",
 			},
 		}
-		m := compactConflictGroup(g)
+		m := compact.ConflictGroup(g)
 
 		assert.Equal(t, g.ID, m["id"])
 		assert.Equal(t, "planner", m["agent_a"])
@@ -235,7 +235,7 @@ func TestCompactConflictGroup(t *testing.T) {
 			FirstDetectedAt: now,
 			LastDetectedAt:  now,
 		}
-		m := compactConflictGroup(g)
+		m := compact.ConflictGroup(g)
 
 		assert.Equal(t, g.ID, m["id"])
 		_, hasSev := m["severity"]
@@ -261,7 +261,7 @@ func TestCompactConflictGroup(t *testing.T) {
 				Status:   "open",
 			},
 		}
-		m := compactConflictGroup(g)
+		m := compact.ConflictGroup(g)
 		_, hasSev := m["severity"]
 		_, hasCat := m["category"]
 		_, hasExpl := m["explanation"]
@@ -288,7 +288,7 @@ func TestCompactSearchResult(t *testing.T) {
 		SimilarityScore: 0.87,
 	}
 
-	m := compactSearchResult(sr)
+	m := compact.SearchResult(sr)
 
 	// Should include all compactDecision fields plus similarity_score.
 	assert.Equal(t, d.ID, m["id"])
@@ -348,7 +348,7 @@ func TestBuildConsensusNote(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := buildConsensusNote(c, tt.counts)
+			got := compact.BuildConsensusNote(c, tt.counts)
 			assert.Equal(t, tt.want, got)
 		})
 	}
@@ -374,7 +374,7 @@ func TestCompactResolution(t *testing.T) {
 			ResolutionNote:    &note,
 			ResolvedAt:        now,
 		}
-		m := compactResolution(r)
+		m := compact.Resolution(r)
 
 		assert.Equal(t, "architecture", m["decision_type"])
 		assert.Equal(t, winID, m["winning_decision_id"])
@@ -397,7 +397,7 @@ func TestCompactResolution(t *testing.T) {
 			LosingOutcome:     "skip mTLS",
 			ResolvedAt:        now,
 		}
-		m := compactResolution(r)
+		m := compact.Resolution(r)
 
 		_, hasExpl := m["explanation"]
 		_, hasNote := m["resolution_note"]
@@ -418,7 +418,7 @@ func TestCompactResolution(t *testing.T) {
 			ResolutionNote:    &empty,
 			ResolvedAt:        now,
 		}
-		m := compactResolution(r)
+		m := compact.Resolution(r)
 
 		_, hasExpl := m["explanation"]
 		_, hasNote := m["resolution_note"]
@@ -437,13 +437,13 @@ func TestCompactResolution(t *testing.T) {
 			LosingOutcome:     longOutcome,
 			ResolvedAt:        now,
 		}
-		m := compactResolution(r)
+		m := compact.Resolution(r)
 
 		winOut := m["winning_outcome"].(string)
 		loseOut := m["losing_outcome"].(string)
 		assert.True(t, strings.HasSuffix(winOut, "..."), "winning outcome should be truncated")
 		assert.True(t, strings.HasSuffix(loseOut, "..."), "losing outcome should be truncated")
-		assert.LessOrEqual(t, len(winOut), maxCompactReasoning+3)
+		assert.LessOrEqual(t, len(winOut), compact.MaxCompactReasoning+3)
 	})
 }
 
@@ -455,7 +455,7 @@ func TestCompactDecision_ConsensusWeight(t *testing.T) {
 			ID: uuid.New(), AgentID: "a", DecisionType: "t", Outcome: "o",
 			AgreementCount: 0, ConflictCount: 0,
 		}
-		m := compactDecision(d)
+		m := compact.Decision(d)
 		_, has := m["consensus_weight"]
 		assert.False(t, has, "consensus_weight should be omitted when total is 0")
 	})
@@ -465,7 +465,7 @@ func TestCompactDecision_ConsensusWeight(t *testing.T) {
 			ID: uuid.New(), AgentID: "a", DecisionType: "t", Outcome: "o",
 			AgreementCount: 5, ConflictCount: 0,
 		}
-		m := compactDecision(d)
+		m := compact.Decision(d)
 		assert.Equal(t, 1.0, m["consensus_weight"])
 	})
 
@@ -474,7 +474,7 @@ func TestCompactDecision_ConsensusWeight(t *testing.T) {
 			ID: uuid.New(), AgentID: "a", DecisionType: "t", Outcome: "o",
 			AgreementCount: 0, ConflictCount: 3,
 		}
-		m := compactDecision(d)
+		m := compact.Decision(d)
 		assert.Equal(t, 0.5, m["consensus_weight"])
 	})
 }
@@ -486,7 +486,7 @@ func TestCompactDecision_AssessmentSummary(t *testing.T) {
 		d := model.Decision{
 			ID: uuid.New(), AgentID: "a", DecisionType: "t", Outcome: "o",
 		}
-		m := compactDecision(d)
+		m := compact.Decision(d)
 		_, has := m["assessment_summary"]
 		assert.False(t, has)
 	})
@@ -496,7 +496,7 @@ func TestCompactDecision_AssessmentSummary(t *testing.T) {
 			ID: uuid.New(), AgentID: "a", DecisionType: "t", Outcome: "o",
 			AssessmentSummary: &model.AssessmentSummary{Total: 0},
 		}
-		m := compactDecision(d)
+		m := compact.Decision(d)
 		_, has := m["assessment_summary"]
 		assert.False(t, has)
 	})
@@ -506,7 +506,7 @@ func TestCompactDecision_AssessmentSummary(t *testing.T) {
 			ID: uuid.New(), AgentID: "a", DecisionType: "t", Outcome: "o",
 			AssessmentSummary: &model.AssessmentSummary{Total: 5, Correct: 3, Incorrect: 1, PartiallyCorrect: 1},
 		}
-		m := compactDecision(d)
+		m := compact.Decision(d)
 		as, ok := m["assessment_summary"].(map[string]any)
 		assert.True(t, ok)
 		assert.Equal(t, 5, as["total"])
@@ -528,7 +528,7 @@ func TestCompactConflict_WithConsensusNote(t *testing.T) {
 		Status:   "open",
 	}
 	note := "Decision A has 5 corroborating decision(s)."
-	m := compactConflict(c, note)
+	m := compact.Conflict(c, note)
 	assert.Equal(t, note, m["consensus_note"])
 }
 
@@ -545,7 +545,7 @@ func TestCompactConflict_WinningDecisionID(t *testing.T) {
 		DecisionBID:       uuid.New(),
 		WinningDecisionID: &winID,
 	}
-	m := compactConflict(c, "")
+	m := compact.Conflict(c, "")
 	assert.Equal(t, winID, m["winning_decision_id"])
 }
 
@@ -558,7 +558,7 @@ func TestCompactConflict_NilOptionalFields(t *testing.T) {
 		OutcomeB: "y",
 		Status:   "open",
 	}
-	m := compactConflict(c, "")
+	m := compact.Conflict(c, "")
 
 	_, hasCat := m["category"]
 	_, hasSev := m["severity"]
@@ -579,7 +579,7 @@ func TestGenerateCheckSummary_MultipleTypes(t *testing.T) {
 		{Outcome: "chose Redis", Confidence: 0.85, DecisionType: "architecture"},
 		{Outcome: "enforce mTLS", Confidence: 0.9, DecisionType: "security"},
 	}
-	s := generateCheckSummary(decs, nil)
+	s := compact.GenerateCheckSummary(decs, nil)
 	assert.Contains(t, s, "2 prior decisions across 2 types")
 }
 
@@ -591,7 +591,7 @@ func TestGenerateCheckSummary_ResolvedConflicts(t *testing.T) {
 		conflicts := []model.DecisionConflict{
 			{Status: "resolved", DecisionAID: winID, DecisionBID: uuid.New(), WinningDecisionID: &winID},
 		}
-		s := generateCheckSummary(decs, conflicts)
+		s := compact.GenerateCheckSummary(decs, conflicts)
 		assert.Contains(t, s, "1 conflict(s) resolved with winner declared")
 	})
 
@@ -599,7 +599,7 @@ func TestGenerateCheckSummary_ResolvedConflicts(t *testing.T) {
 		conflicts := []model.DecisionConflict{
 			{Status: "resolved"},
 		}
-		s := generateCheckSummary(decs, conflicts)
+		s := compact.GenerateCheckSummary(decs, conflicts)
 		assert.Contains(t, s, "1 conflict(s) resolved.")
 	})
 
@@ -607,7 +607,7 @@ func TestGenerateCheckSummary_ResolvedConflicts(t *testing.T) {
 		conflicts := []model.DecisionConflict{
 			{Status: "false_positive"},
 		}
-		s := generateCheckSummary(decs, conflicts)
+		s := compact.GenerateCheckSummary(decs, conflicts)
 		assert.Contains(t, s, "1 conflict(s) resolved.")
 	})
 }
@@ -627,10 +627,10 @@ func TestGenerateCheckSummary_OutcomeSignals(t *testing.T) {
 			AssessmentSummary:      &model.AssessmentSummary{Total: 5, Correct: correct},
 		},
 	}
-	s := generateCheckSummary(decs, nil)
-	assert.Contains(t, s, "cited 3 times", "should include citation count")
+	s := compact.GenerateCheckSummary(decs, nil)
+	assert.NotContains(t, s, "cited 3 times")
 	assert.Contains(t, s, "assessed correct 3/5", "should include assessment summary")
-	assert.Contains(t, s, "never superseded", "should note never superseded")
+	assert.NotContains(t, s, "never superseded")
 }
 
 // TestGenerateCheckSummary_SupersededDecision verifies that superseded decisions
@@ -645,7 +645,7 @@ func TestGenerateCheckSummary_SupersededDecision(t *testing.T) {
 			SupersessionVelocityHours: &vel,
 		},
 	}
-	s := generateCheckSummary(decs, nil)
+	s := compact.GenerateCheckSummary(decs, nil)
 	assert.NotContains(t, s, "never superseded",
 		"superseded decisions should not get the 'never superseded' signal")
 }
@@ -662,7 +662,7 @@ func TestGenerateCheckSummary_OpenAndResolvedMixed(t *testing.T) {
 		{Status: "open", Severity: &sev},
 		{Status: "resolved", DecisionAID: winID, DecisionBID: uuid.New(), WinningDecisionID: &winID},
 	}
-	s := generateCheckSummary(decs, conflicts)
+	s := compact.GenerateCheckSummary(decs, conflicts)
 	assert.Contains(t, s, "1 open conflict(s)")
 	assert.Contains(t, s, "critical")
 	assert.NotContains(t, s, "resolved with winner",
@@ -679,9 +679,8 @@ func TestCompactDecision_ContextNote(t *testing.T) {
 		Outcome:                "chose Redis",
 		Confidence:             0.9,
 		PrecedentCitationCount: 3,
-		// vel is nil → "never superseded" rule fires
 	}
-	m := compactDecision(d)
+	m := compact.Decision(d)
 	note, ok := m["context_note"]
 	assert.True(t, ok, "context_note should be present for decisions with citations")
 	assert.Contains(t, note, "Cited as precedent 3 times")
@@ -696,7 +695,7 @@ func TestCompactDecision_TaskIncludedWhenSet(t *testing.T) {
 		Outcome:      "chose Redis",
 		AgentContext: map[string]any{"task": "codebase review"},
 	}
-	m := compactDecision(d)
+	m := compact.Decision(d)
 	assert.Equal(t, "codebase review", m["task"])
 }
 
@@ -709,7 +708,7 @@ func TestCompactDecision_TaskOmittedWhenAbsent(t *testing.T) {
 		Outcome:      "chose Redis",
 		AgentContext: map[string]any{"tool": "claude-code"},
 	}
-	m := compactDecision(d)
+	m := compact.Decision(d)
 	_, hasTask := m["task"]
 	assert.False(t, hasTask, "task should be omitted when not in agent_context")
 }
@@ -724,7 +723,7 @@ func TestCompactDecision_NoContextNoteWhenNoSignals(t *testing.T) {
 		Outcome:      "chose Redis",
 		Confidence:   0.9,
 	}
-	m := compactDecision(d)
+	m := compact.Decision(d)
 	_, ok := m["context_note"]
 	assert.False(t, ok, "context_note should be omitted when no rules fire")
 }
@@ -735,7 +734,7 @@ func TestActionNeeded_NilSeverity(t *testing.T) {
 	conflicts := []model.DecisionConflict{
 		{Status: "open", Severity: nil},
 	}
-	assert.False(t, actionNeeded(conflicts), "nil severity should not trigger action_needed")
+	assert.False(t, compact.ActionNeeded(conflicts), "nil severity should not trigger action_needed")
 }
 
 // TestActionNeeded_LowSeverity verifies that low-severity open conflicts
@@ -745,7 +744,7 @@ func TestActionNeeded_LowSeverity(t *testing.T) {
 	conflicts := []model.DecisionConflict{
 		{Status: "open", Severity: &low},
 	}
-	assert.False(t, actionNeeded(conflicts), "low severity should not trigger action_needed")
+	assert.False(t, compact.ActionNeeded(conflicts), "low severity should not trigger action_needed")
 }
 
 // ---------- rootsCache tests ----------
@@ -840,69 +839,4 @@ func TestRootURIs_ExtractsURIs(t *testing.T) {
 	assert.Equal(t, "file:///a", uris[0])
 	assert.Equal(t, "file:///b", uris[1])
 	assert.Equal(t, "https://example.com", uris[2])
-}
-
-// ---------- inferProjectFromRootsWithGit tests ----------
-
-func TestInferProjectFromRootsWithGit_NonGitDirReturnsEmpty(t *testing.T) {
-	// Use a path that is definitely not a git repo.
-	tmpDir := t.TempDir()
-	roots := []mcplib.Root{
-		{URI: "file://" + tmpDir},
-	}
-	result := inferProjectFromRootsWithGit(roots)
-	// Must NOT fall back to directory basename — that leaks workspace names.
-	assert.Empty(t, result)
-}
-
-func TestInferProjectFromRootsWithGit_EmptyRoots(t *testing.T) {
-	assert.Equal(t, "", inferProjectFromRootsWithGit(nil))
-}
-
-func TestInferProjectFromRootsWithGit_SkipsNonFileRoots(t *testing.T) {
-	roots := []mcplib.Root{
-		{URI: "https://example.com/repo"},
-	}
-	assert.Equal(t, "", inferProjectFromRootsWithGit(roots))
-}
-
-// ---------- gitRepoName tests ----------
-
-func TestGitRepoName_NonGitDir(t *testing.T) {
-	// A temp dir with no git repo should return empty.
-	assert.Equal(t, "", gitRepoName(t.TempDir()))
-}
-
-func TestGitRepoName_NonExistentDir(t *testing.T) {
-	assert.Equal(t, "", gitRepoName("/nonexistent/path/that/does/not/exist"))
-}
-
-func TestGitRepoName_RealGitRepo(t *testing.T) {
-	// This test runs inside the akashi repo, which is a git repo with a remote.
-	// The gitRepoName function should extract "kyoto" or the actual repo name
-	// from the remote URL.
-	name := gitRepoName(".")
-	// We're in a git repo, so name should be non-empty.
-	assert.NotEmpty(t, name, "gitRepoName should extract a name from the current git repo")
-}
-
-func TestInferProjectFromRootsWithGit_RealGitRepo(t *testing.T) {
-	// Use the current working directory (which is inside a git repo) to test
-	// the git detection path rather than the fallback-to-basename path.
-	cwd, err := os.Getwd()
-	require.NoError(t, err)
-	roots := []mcplib.Root{
-		{URI: "file://" + cwd},
-	}
-	result := inferProjectFromRootsWithGit(roots)
-	assert.NotEmpty(t, result, "should detect project name from git repo")
-}
-
-func TestInferProjectFromRootsWithGit_RootPathIsSlash(t *testing.T) {
-	// A file:// URI pointing to "/" should be skipped (path == "/" guard).
-	roots := []mcplib.Root{
-		{URI: "file:///"},
-	}
-	result := inferProjectFromRootsWithGit(roots)
-	assert.Equal(t, "", result, "root path '/' should be skipped")
 }

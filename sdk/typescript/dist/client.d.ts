@@ -1,4 +1,10 @@
-import type { AdjudicateConflictRequest, Agent, AgentRun, AgentStatsResponse, APIKeyInfo, APIKeyWithRawKey, AssessRequest, AssessResponse, CheckResponse, CompleteRunRequest, ConfigResponse, ConflictAnalyticsResponse, ConflictDetail, ConflictEvalResponse, ConflictGroup, ConflictLabelRecord, ConflictResolutionNoteUpdate, ConflictStatusUpdate, CreateAgentRequest, CreateGrantRequest, CreateHoldRequest, CreateKeyRequest, CreateProjectLinkRequest, CreateRunRequest, Decision, DecisionConflict, EraseDecisionResponse, EventInput, FacetsResponse, GetRunResponse, Grant, HealthResponse, IntegrityViolationsResponse, AkashiConfig, LineageResponse, ListConflictLabelsResponse, OrgSettingsData, ProjectLink, PurgeRequest, PurgeResponse, QueryFilters, QueryResponse, ResolveConflictGroupRequest, ResolveConflictGroupResponse, RetentionHold, RetentionPolicy, RevisionsResponse, RotateKeyResponse, ScopedTokenRequest, ScopedTokenResponse, ScorerEvalResponse, SearchResponse, SessionViewResponse, SetRetentionRequest, SignupRequest, SignupResponse, SubscriptionEvent, TimelineResponse, TraceHealthResponse, TraceRequest, TraceResponse, UpdateAgentRequest, UpsertConflictLabelRequest, UsageResponse, ValidatePairRequest, ValidatePairResponse, VerifyResponse } from "./types.js";
+import type { AdjudicateConflictRequest, Agent, AgentRun, AgentStatsResponse, APIKeyInfo, APIKeyWithRawKey, AssessRequest, AssessResponse, CheckResponse, ConciseCheckResponse, CompleteRunRequest, ConfigResponse, ConflictAnalyticsResponse, ConflictDetail, ConflictEvalResponse, ConflictGroup, ConflictLabelRecord, ConflictResolutionNoteUpdate, ConflictStatusUpdate, CreateAgentRequest, CreateGrantRequest, CreateHoldRequest, CreateKeyRequest, CreateProjectLinkRequest, CreateRunRequest, Decision, DecisionConflict, EraseDecisionResponse, EventInput, FacetsResponse, GetRunResponse, Grant, HealthResponse, IntegrityProofResponse, IntegrityViolationsResponse, AkashiConfig, LineageResponse, ListConflictLabelsResponse, OrgSettingsData, PendingAssessmentsResponse, ProjectLink, PurgeRequest, PurgeResponse, QueryFilters, QueryResponse, ResolutionPreview, ResolveConflictGroupRequest, ResolveConflictGroupResponse, RetentionHold, RetentionPolicy, ReviewRecord, RevisionsResponse, RotateKeyResponse, ScopedTokenRequest, ScopedTokenResponse, ScorerEvalResponse, SearchResponse, SessionViewResponse, SetRetentionRequest, SignupRequest, SignupResponse, SubscriptionEvent, SupersedesSuggestion, TimelineResponse, TraceHealthResponse, TraceRequest, TraceResponse, UndoReviewResponse, UpdateAgentRequest, UpsertConflictLabelRequest, UsageResponse, ValidatePairRequest, ValidatePairResponse, VerifyResponse } from "./types.js";
+type CheckOptions = {
+    agentId?: string;
+    limit?: number;
+    project?: string;
+    format?: string;
+};
 /** @internal Supply a deterministic project for tests. */
 export declare function _resetProjectCache(value?: string): void;
 /**
@@ -35,12 +41,13 @@ export declare class AkashiClient {
     private readonly retryBaseDelayMs;
     constructor(config: AkashiConfig);
     /** Check for existing decisions before making a new one. */
-    check(decisionType: string, query?: string, options?: {
-        agentId?: string;
-        limit?: number;
-        project?: string;
-        format?: string;
+    check(decisionType: string, query: string | undefined, options: CheckOptions & {
+        format: "concise";
+    }): Promise<ConciseCheckResponse>;
+    check(decisionType: string, query?: string, options?: CheckOptions & {
+        format?: "full";
     }): Promise<CheckResponse>;
+    check(decisionType: string, query: string | undefined, options: CheckOptions): Promise<CheckResponse | ConciseCheckResponse>;
     /** Record a decision trace. */
     trace(request: TraceRequest): Promise<TraceResponse>;
     /** Query past decisions with structured filters. */
@@ -104,6 +111,32 @@ export declare class AkashiClient {
     assess(decisionId: string, req: AssessRequest): Promise<AssessResponse>;
     /** Return the full assessment history for a decision, newest first. */
     listAssessments(decisionId: string): Promise<AssessResponse[]>;
+    /** List decisions past their assessment window awaiting an assessment. */
+    listPendingAssessments(options?: {
+        agentId?: string;
+        decisionType?: string;
+        project?: string;
+        limit?: number;
+    }): Promise<PendingAssessmentsResponse>;
+    /** Retrieve daily changes for a bounded [from, to) window (at most 26 hours). */
+    getChanges(from: string | Date, to: string | Date, options?: {
+        project?: string;
+    }): Promise<Record<string, unknown>>;
+    /** Preview cascade or replacement impact before resolving a conflict. */
+    previewConflictResolution(conflictId: string, options?: {
+        winningDecisionId?: string;
+        replaceBoth?: boolean;
+    }): Promise<ResolutionPreview>;
+    /** List recent conflict review batches for the caller. */
+    listResolutionBatches(): Promise<ReviewRecord[]>;
+    /** Reopen conflicts resolved in a previous review batch. */
+    undoResolutionBatch(batchId: string): Promise<UndoReviewResponse>;
+    /** List pending detector-inferred supersession suggestions. */
+    listSupersedesSuggestions(options?: {
+        limit?: number;
+    }): Promise<SupersedesSuggestion[]>;
+    /** Retrieve the Merkle inclusion proof for a decision. */
+    getIntegrityProof(decisionId: string): Promise<IntegrityProofResponse>;
     /** Get a single decision by ID. */
     getDecision(decisionId: string): Promise<Decision>;
     /** List conflicts for a specific decision. */
@@ -281,4 +314,5 @@ export declare class AkashiClient {
     private postNoAuth;
     private del_with_body;
 }
+export {};
 //# sourceMappingURL=client.d.ts.map

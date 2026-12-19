@@ -73,9 +73,7 @@ be disputed. Look for `WinnerWarning` on the prior resolution.
 A setting's `Provenance` distinguishes a declaration from an inference.
 
 Check `Warnings` after a successful trace. For example, the server can
-save a decision while ignoring an unavailable citation. When
-`ConfidenceAdjusted` is true, inspect `ConfidenceReasons` and
-`StoredConfidence`. Compare trace IDs when testing identity. The
+save a decision while ignoring an unavailable citation. Older servers can also return confidence adjustments. Compare trace IDs when testing identity. The
 `Warnings` and `ConfidenceReasons` slices make `TraceResponse` unsuitable
 for direct comparison with `==` or as a map key.
 
@@ -95,7 +93,7 @@ Creates a client. Returns an error if any required field is empty.
 
 ## API reference
 
-All methods take `context.Context` as the first argument and are safe for concurrent use. JWT tokens are acquired and refreshed automatically.
+All methods take `context.Context` as the first argument and are safe for concurrent use. JWT tokens are acquired and refreshed automatically. The tables below highlight the core workflow; `Client` exposes 80+ methods covering assessments (`Assess`, `ListAssessments`, `ListPendingAssessments`), daily changes (`GetChanges`), conflict reviews & undo (`PreviewConflictResolution`, `ListResolutionBatches`, `UndoResolutionBatch`), supersession suggestions, Merkle integrity proofs (`GetIntegrityProof`), SSE subscriptions (`Subscribe`), NDJSON exports (`ExportDecisions`), agents, grants, retention, and admin endpoints—see [`client.go`](client.go), [`client_endpoints.go`](client_endpoints.go), and [`client_reviews.go`](client_reviews.go).
 
 ### Decision tracing
 
@@ -103,6 +101,13 @@ All methods take `context.Context` as the first argument and are safe for concur
 |--------|-------------|
 | `Trace(ctx, TraceRequest) (*TraceResponse, error)` | Record a decision with alternatives, evidence, and reasoning. The client's AgentID is included automatically. |
 | `Check(ctx, CheckRequest) (*CheckResponse, error)` | Look up existing decisions before making a new one. Performs semantic search if `Query` is set; structured lookup otherwise. |
+
+For a short check, pass `Format: "concise"` in `CheckRequest`. Read
+`Summary`, `ActionNeeded` and the optional `PrecedentRefHint`. Verify a
+hint applies before citing it. If `OutcomeTruncated` is true, read the
+full record first. Full-only fields such as `RunID` are zero in concise
+rows. The conflict reference on a prior ruling is `ConflictID` in concise
+format and `ID` in full format.
 
 ### Run lifecycle
 
@@ -179,16 +184,13 @@ Helper functions:
 
 | Function | Matches |
 |----------|---------|
-| `IsNotFound(err)` | HTTP 404 |
+| `IsValidation(err)` | HTTP 400 |
 | `IsUnauthorized(err)` | HTTP 401 |
 | `IsForbidden(err)` | HTTP 403 |
-| `IsRateLimited(err)` | HTTP 429 |
+| `IsNotFound(err)` | HTTP 404 |
 | `IsConflict(err)` | HTTP 409 |
+| `IsRateLimited(err)` | HTTP 429 |
 
 ## Retry and rate limiting
 
 The SDK automatically retries failed requests using exponential backoff with jitter. By default, up to 3 retries are attempted for HTTP 429 (rate limited) and 5xx (server error) responses. The base delay is 500ms, doubling each attempt up to a 30s cap. Disable retries by setting `MaxRetries` to `&n` (where `n := 0`) in the client `Config`. When the server returns a `Retry-After` header, that value takes precedence over the computed delay.
-
-| Error helper | Status code |
-|---|---|
-| `IsValidation(err)` | HTTP 400 |

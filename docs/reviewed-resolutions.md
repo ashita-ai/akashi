@@ -1,10 +1,15 @@
-# Review and undo conflict resolutions
+# Reviewing and Undoing Conflict Resolutions
 
-When running with services, Akashi records reviews when you resolve a conflict,
-dismiss a false positive or reconcile two decisions. Open **Conflicts → Your reviews** or use
-**View or undo** after saving. The history shows your latest 100 visible reviews
-in this organization. Access to both sides of every pair is required for a batch
-to appear. Older writes and automated resolutions have no review receipt.
+When running with services, Akashi records a **review batch** whenever you resolve a conflict, dismiss a false positive, or reconcile two decisions with a synthesis choice. Open **Conflicts → Your reviews** (or click **View or undo** right after saving) to inspect your latest 100 reviews and undo a mistake safely.
+
+| Action | Effect on original decisions | Undo behavior |
+| --- | --- | --- |
+| **Resolve single pair** | Marks the pair `resolved` with an optional winner; originals stay active. | Reopens unchanged conflicts and removes unchanged review labels. |
+| **Cascade (`Also resolve`)** | Resolves eligible related conflicts in the same project after you inspect a preview token. | Reopens unchanged members; skips any member edited independently afterward. |
+| **Reconcile (synthesis)** | Records a new decision; optionally retires both originals (`replace_both`) after previewing closed conflicts. | Atomic all-or-nothing undo: retracts the synthesis, restores retired originals, and reopens affected conflicts unless a later dependency blocks it. |
+| **Dismiss (`false_positive`)** | Marks the pair `false_positive` without picking a winner. | Reopens the pair if unchanged. |
+
+*(Access to both sides of every pair in a batch is required for it to appear in **Your reviews**. Legacy writes without a `review` object and automated resolutions do not create review batches.)*
 
 ## Before saving
 
@@ -112,7 +117,7 @@ For a stale preview, refresh it and check the changes before saving.
 A successful save returns
 `data.resolution_batch_id`. List receipts with `GET /v1/resolution-batches`.
 Send `POST /v1/resolution-batches/{batch}/undo` to undo a review and inspect
-`data.reopened` and `data.skipped`. See the [OpenAPI contract](../api/openapi.yaml).
+`data.reopened` and `data.skipped`. See the [OpenAPI contract](https://github.com/ashita-ai/akashi/blob/main/api/openapi.yaml).
 
 ## Reading the metrics
 

@@ -18,6 +18,20 @@ import (
 	"github.com/ashita-ai/akashi/internal/model"
 )
 
+// DecisionFeedback keeps the summary and cached all-source score at the
+// same revision. Only explicit assessments drive ranking and citation advice.
+type DecisionFeedback struct {
+	model.AssessmentSummary
+	StoredScore *float32
+}
+
+// ApplyTo replaces the score from the earlier decision read. A reviewer
+// may have changed their verdict between that read and the feedback lookup.
+func (f DecisionFeedback) ApplyTo(d *model.Decision) {
+	d.AssessmentSummary = &f.AssessmentSummary
+	d.OutcomeScore = f.StoredScore
+}
+
 // ConsensusNeighbor is the current evidence for one candidate returned by
 // vector search. An empty project represents an untagged decision.
 type ConsensusNeighbor struct {
@@ -101,8 +115,6 @@ type Store interface {
 	ListConflictGroups(ctx context.Context, orgID uuid.UUID, filters ConflictGroupFilters, limit, offset int) ([]model.ConflictGroup, error)
 	CountConflictGroups(ctx context.Context, orgID uuid.UUID, filters ConflictGroupFilters) (int, error)
 	GetConflict(ctx context.Context, id, orgID uuid.UUID) (*model.DecisionConflict, error)
-	GetConflictCount(ctx context.Context, decisionID, orgID uuid.UUID) (int, error)
-	GetConflictCountsBatch(ctx context.Context, ids []uuid.UUID, orgID uuid.UUID) (map[uuid.UUID]int, error)
 	GetConflictSignalsBatchScoped(ctx context.Context, ids []uuid.UUID, orgID uuid.UUID, granted map[string]bool) (map[uuid.UUID]ConflictSignals, error)
 	ListCheckResolutions(ctx context.Context, orgID uuid.UUID, scope ResolutionScope, limit int) ([]model.ConflictResolution, error)
 	GetResolvedConflictsByType(ctx context.Context, orgID uuid.UUID, decisionType, project string, limit int) ([]model.ConflictResolution, error)
@@ -124,13 +136,9 @@ type Store interface {
 	// ---- Signals & Assessments ----
 
 	GetDecisionOutcomeSignalsBatch(ctx context.Context, ids []uuid.UUID, orgID uuid.UUID, granted map[string]bool) (map[uuid.UUID]model.OutcomeSignals, error)
-	GetAssessmentSummaryBatch(ctx context.Context, orgID uuid.UUID, decisionIDs []uuid.UUID) (map[uuid.UUID]model.AssessmentSummary, error)
-	GetManualAssessmentSummaryBatch(ctx context.Context, orgID uuid.UUID, decisionIDs []uuid.UUID) (map[uuid.UUID]model.AssessmentSummary, error)
+	GetDecisionFeedbackBatch(ctx context.Context, orgID uuid.UUID, decisionIDs []uuid.UUID) (map[uuid.UUID]DecisionFeedback, error)
 	GetAssessmentSummary(ctx context.Context, orgID, decisionID uuid.UUID) (model.AssessmentSummary, error)
 	CreateAssessment(ctx context.Context, orgID uuid.UUID, a model.DecisionAssessment) (model.DecisionAssessment, error)
-	UpdateOutcomeScore(ctx context.Context, orgID, decisionID uuid.UUID, score *float32) error
-	GetPrecedentCitationCount(ctx context.Context, orgID uuid.UUID, decisionID uuid.UUID) (int, error)
-	HasAssessmentFromSource(ctx context.Context, orgID, decisionID uuid.UUID, source string) (bool, error)
 	ListPendingAssessments(ctx context.Context, orgID uuid.UUID, opts ListPendingAssessmentsOpts) ([]model.PendingAssessment, error)
 
 	// ---- Claims ----
@@ -149,15 +157,6 @@ type Store interface {
 	// alias (via project_links with link_type='alias'). Returns "" if no
 	// alias mapping exists.
 	ResolveProjectAlias(ctx context.Context, orgID uuid.UUID, alias string) (string, error)
-
-	// CreateProjectAlias upserts an alias→canonical mapping (link_type='alias').
-	// Idempotent: if the alias already maps to the same canonical, it is a
-	// no-op. If the canonical differs, the mapping is updated (last-write-wins).
-	CreateProjectAlias(ctx context.Context, orgID uuid.UUID, alias, canonical, createdBy string) error
-
-	// IsAliasTarget reports whether the given name is the canonical target
-	// (project_b) of any existing alias. Used to prevent alias chains.
-	IsAliasTarget(ctx context.Context, orgID uuid.UUID, name string) (bool, error)
 
 	// ProjectKnownOrFirst accepts a known project or an org without any
 	// active named projects. Evaluate both conditions in the same snapshot.
@@ -204,10 +203,6 @@ type Store interface {
 	// alias. Returns "" if no alias mapping exists.
 	ResolveDecisionTypeAlias(ctx context.Context, orgID uuid.UUID, alias string) (string, error)
 
-	// CreateDecisionTypeAlias upserts an alias→canonical mapping.
-	// Idempotent: if the alias already exists, updates the canonical target.
-	CreateDecisionTypeAlias(ctx context.Context, orgID uuid.UUID, alias, canonical, createdBy string) error
-
 	// ---- Idempotency ----
 
 	BeginIdempotency(ctx context.Context, orgID uuid.UUID, agentID, endpoint, key, requestHash string) (IdempotencyLookup, error)
@@ -238,21 +233,6 @@ type Store interface {
 	GetFalsePositiveRate(ctx context.Context, orgID uuid.UUID) (FalsePositiveRate, error)
 	// GetOutcomeSignalsSummary filters decisions by valid_from and pairs by resolved_at.
 	GetOutcomeSignalsSummary(ctx context.Context, orgID uuid.UUID, from, to *time.Time) (OutcomeSignalsSummary, error)
-	// GetConfidenceDistribution returns confidence histogram and per-agent stats. from/to scope decisions by valid_from.
-	GetConfidenceDistribution(ctx context.Context, orgID uuid.UUID, from, to *time.Time) (ConfidenceDistribution, error)
-	// GetHighConfOutcomeSignals returns behavioral signals for decisions with confidence >= 0.85. from/to scope by valid_from.
-	GetHighConfOutcomeSignals(ctx context.Context, orgID uuid.UUID, from, to *time.Time) (HighConfOutcomeSignals, error)
-	// GetConfidenceCalibration returns per-tier and per-agent calibration signals
-	// correlating declared confidence with revision rates and assessment outcomes.
-	// When from/to are non-nil, only decisions with valid_from in [from, to) are included.
-	GetConfidenceCalibration(ctx context.Context, orgID uuid.UUID, from, to *time.Time) (ConfidenceCalibration, error)
-	// GetDecisionTypeDistribution returns counts grouped by decision_type.
-	// When from/to are non-nil, only decisions with valid_from in [from, to) are included.
-	GetDecisionTypeDistribution(ctx context.Context, orgID uuid.UUID, from, to *time.Time) ([]DecisionTypeCount, error)
-	// GetCompletenessByDecisionType returns per-type average completeness for current decisions.
-	// Ordered by avg completeness ascending so the worst types surface first.
-	GetCompletenessByDecisionType(ctx context.Context, orgID uuid.UUID, from, to *time.Time) ([]DecisionTypeCompleteness, error)
-
 	// ---- Error classification ----
 
 	// IsDuplicateKey returns true if the error represents a unique constraint

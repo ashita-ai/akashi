@@ -14,8 +14,7 @@ reaching the handler. The handler delegates to the shared `decisions.Service`.
 
 Order matters here and is easy to get backwards. The completeness score is computed
 **first**, on exactly what the agent submitted, so the optional ingest gate can refuse a
-thin trace before any embedding latency or quota is spent. Confidence deflation runs
-**after** the gate, so the gate judges the submitted value, not the deflated one.
+thin trace before any embedding latency or quota is spent.
 Notification and conflict scoring happen after the transaction commits and are non-fatal on
 failure.
 
@@ -42,7 +41,7 @@ sequenceDiagram
     H->>H: verify agent_id exists in caller's org
     H->>DS: Trace(ctx, orgID, TraceInput)
 
-    DS->>DS: normalize decision_type; resolve alias<br/>or Levenshtein-canonicalize (dist <= 2),<br/>keep original in metadata
+    DS->>DS: normalize decision_type and resolve existing aliases
     DS->>Q: Score(decision)
     Q-->>DS: completeness_score (0.0-1.0)
     DS->>Q: completenessGate.Evaluate(score, decision_type)
@@ -65,8 +64,6 @@ sequenceDiagram
     DS->>E: Embed(evidence[i].content) for each evidence
     E-->>DS: evidence vectors
 
-    DS->>Q: AdjustConfidence(confidence, evidence, alts, reasoningLen)
-    Q-->>DS: deflated confidence; original kept in metadata
     DS->>DS: bootstrap metadata; canonicalize bindings
 
     DS->>DB: CreateTraceTx(params)
@@ -113,12 +110,12 @@ flowchart TD
     ANN --> HYD[Hydrate from PostgreSQL<br/>GetDecisionsByIDs]
     HYD --> RESCORE["ReScore:<br/>relevance = similarity<br/>* (0.5 + 0.5 * outcome_weight)<br/>* 1/(1 + age_days/90)"]
     RESCORE --> FILTER
-    CHK -- No --> ILIKE[PostgreSQL ILIKE fallback<br/>keyword match on outcome,<br/>reasoning, decision_type]
+    CHK -- No --> ILIKE[PostgreSQL text fallback<br/>tsvector GIN + ILIKE match on<br/>outcome, reasoning, decision_type]
     ILIKE --> RESCORE2["SQL relevance:<br/>(0.5 + 0.5 * outcome_weight)<br/>* 1/(1 + age_days/90)"]
     RESCORE2 --> FILTER
 
     Q3[POST /v1/query/temporal] --> PARSE3[Parse TemporalQueryRequest<br/>as_of timestamp + filters]
-    PARSE3 --> SQL3["SQL WHERE org_id = ?<br/>AND transaction_time <= as_of<br/>AND (valid_to IS NULL<br/>&nbsp;&nbsp;&nbsp;&nbsp;OR valid_to > as_of)<br/>+ filter predicates"]
+    PARSE3 --> SQL3["SQL WHERE org_id = ?<br/>AND transaction_time <= as_of<br/>AND valid_from <= as_of<br/>AND (valid_to IS NULL<br/>&nbsp;&nbsp;&nbsp;&nbsp;OR valid_to > as_of)<br/>+ filter predicates"]
     SQL3 --> FILTER
 
     FILTER[filterDecisionsByAccess<br/>admin: sees all in org<br/>agent: own + granted] --> RESP[JSON Response]
@@ -433,9 +430,10 @@ erDiagram
         uuid id PK
         uuid decision_id FK
         uuid org_id FK
-        text agent_id
-        text correctness "correct | incorrect | partially_correct"
-        text note "nullable"
+        text assessor_agent_id
+        text outcome "correct | incorrect | partially_correct"
+        text notes "nullable"
+        text source "manual | citation | ..."
         timestamptz created_at
     }
 
@@ -458,7 +456,7 @@ erDiagram
         real topic_similarity
         real outcome_divergence
         real significance
-        text scoring_method "embedding | claim"
+        text scoring_method "embedding | claim | binding_v1 | binding_extracted_v1 | text_claims"
         text relationship "nullable, from LLM"
         text category "nullable"
         text severity "nullable"
@@ -544,7 +542,7 @@ erDiagram
         uuid superseding_id PK "composite PK with superseded_id"
         uuid superseded_id PK
         uuid org_id FK
-        text relationship "supersedes | reconciles"
+        text relationship "supersedes | reconciles | suggested"
         bool is_primary
         text suggested_by "nullable; set when detector-inferred"
         real suggested_confidence "nullable"
@@ -602,7 +600,7 @@ standalone ledgers or buffers with no interesting relationships to draw:
 | `deletion_audit_log` | Row-level archive for destructive admin deletes | [data-lifecycle.md](operations/data-lifecycle.md) |
 | `search_outbox_dead_letters` | Archive for outbox entries past 10 attempts and 7 days | [subsystems.md](subsystems.md) |
 | `agent_events_archive` | Historical events moved out of the hot hypertable | [data-lifecycle.md](operations/data-lifecycle.md) |
-| `integrity_proofs`, `proof_leaves`, `integrity_violations` | Merkle batch proofs and audit results | [ADR-013](../adrs/ADR-013-merkle-integrity-proofs.md) |
+| `integrity_proofs`, `proof_leaves`, `integrity_violations` | Merkle batch proofs and audit results | [ADR-013](https://github.com/ashita-ai/akashi/blob/main/adrs/ADR-013-merkle-integrity-proofs.md) |
 | `conflict_gold_labels` | Blind four-way labels used by `--mode=gold` | [conflict-detection.md](conflict-detection.md) |
 | `suppressed_pair_samples` | Sampled structurally-suppressed pairs, for measuring suppressor recall | [conflict-detection.md](conflict-detection.md) |
 | `idempotency_keys` | Replay safety for write APIs | [configuration.md](configuration.md#write-idempotency) |

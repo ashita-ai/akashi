@@ -22,8 +22,8 @@ func TestLiteParallelInstructions(t *testing.T) {
 		{"opposite", "Apply order index cleanup during the staged recovery", "Never apply order index cleanup during the staged recovery", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			a := prepareLiteOutcome(liteClaims(tc.left), tc.left)
-			b := prepareLiteOutcome(liteClaims(tc.right), tc.right)
+			a := parseLiteOutcome(tc.left)
+			b := parseLiteOutcome(tc.right)
 			for _, ev := range []liteEvidence{scoreLiteOutcomes(a, b), scoreLiteOutcomes(b, a)} {
 				assert.Equal(t, tc.want, meetsLiteThreshold(ev.topic, ev.divergence), ev.explanation)
 			}
@@ -37,7 +37,7 @@ func TestLiteTemplateDoesNotCreateConflictClique(t *testing.T) {
 		for _, system := range []string{"portal", "invoice", "catalog", "warehouse"} {
 			for _, task := range []string{"replication", "rotation", "archiving"} {
 				text := fmt.Sprintf("Apply %s %s %s during recovery from regional outages.", team, system, task)
-				cases = append(cases, prepareLiteOutcome(liteClaims(text), text))
+				cases = append(cases, parseLiteOutcome(text))
 			}
 		}
 	}

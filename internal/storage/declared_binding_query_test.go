@@ -113,6 +113,16 @@ func checkDeclaredBindingQuery(t *testing.T, db storage.Store, org, other uuid.U
 	assert.Empty(t, got)
 	assert.Equal(t, 2, total)
 	req.Offset = 0
+	req.DeclaredParameter = "cache ttl"
+	got, total, err = db.QueryDecisions(ctx, org, req)
+	require.NoError(t, err)
+	assert.Empty(t, got, "a free-form label must match its spelling")
+	assert.Zero(t, total)
+	req.DeclaredParameter = "cacheTTL"
+	got, total, err = db.QueryDecisions(ctx, org, req)
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	assert.Equal(t, 2, total)
 	req.DeclaredBindingKey = "cache.tt%"
 	got, total, err = db.QueryDecisions(ctx, org, req)
 	require.NoError(t, err)
@@ -124,9 +134,11 @@ func checkDeclaredBindingQuery(t *testing.T, db storage.Store, org, other uuid.U
 	data, err := json.Marshal(req)
 	require.NoError(t, err)
 	assert.NotContains(t, string(data), "cache.ttl")
+	assert.NotContains(t, string(data), "cacheTTL")
 	var public model.QueryRequest
-	require.NoError(t, json.Unmarshal([]byte(`{"DeclaredBindingKey":"cache.ttl","declared_binding_key":"cache.ttl","include":["bindings","all"]}`), &public))
+	require.NoError(t, json.Unmarshal([]byte(`{"DeclaredBindingKey":"cache.ttl","DeclaredParameter":"cacheTTL","declared_binding_key":"cache.ttl","include":["bindings","all"]}`), &public))
 	assert.Empty(t, public.DeclaredBindingKey)
+	assert.Empty(t, public.DeclaredParameter)
 	got, _, err = db.QueryDecisions(ctx, org, public)
 	require.NoError(t, err)
 	require.NotEmpty(t, got)

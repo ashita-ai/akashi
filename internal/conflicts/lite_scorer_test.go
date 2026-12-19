@@ -37,6 +37,7 @@ func openTestDB(t *testing.T) *sql.DB {
 			outcome TEXT NOT NULL,
 			confidence REAL NOT NULL,
 			reasoning TEXT,
+            agent_context TEXT,
 			embedding BLOB,
 			supersedes_id TEXT,
 			valid_from TEXT NOT NULL,
@@ -1022,6 +1023,49 @@ func TestLiteScorer_ClaimAgreementAndNegation(t *testing.T) {
 			var n int
 			require.NoError(t, db.QueryRow("SELECT COUNT(*) FROM scored_conflicts WHERE org_id = ?", org.String()).Scan(&n))
 			assert.Equal(t, tc.expected, n)
+		})
+	}
+}
+
+func TestLiteAutomaticCommitEvidence(t *testing.T) {
+	const hook = `{"source":"auto-hook"}`
+	const client = `{"client":{"source":"auto-hook"}}`
+	const mergeA = "Merge feature/checkout-primary into release/checkout"
+	const mergeB = "Merge bugfix/checkout-button into release/checkout"
+	for _, tc := range []struct {
+		name, left, right, contextA, contextB, method string
+	}{
+		{"automatic commits", mergeA, mergeB, hook, client, ""},
+		{"manual decisions", pgProjectOutcome, mongoProjectOutcome, "{}", "{}", "text_claims"},
+		{"one manual decision", pgProjectOutcome, mongoProjectOutcome, client, "{}", "text_claims"},
+		{"unreadable metadata", pgProjectOutcome, mongoProjectOutcome, "invalid", hook, "text_claims"},
+		{"opposing instructions", "Enable TLS.", "Disable TLS.", hook, client, "text_claims"},
+		{"explicit settings", mergeA, mergeB, hook, client, "binding_v1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := openTestDB(t)
+			org, a, b := uuid.New(), uuid.New(), uuid.New()
+			for _, d := range []struct {
+				id                uuid.UUID
+				outcome, metadata string
+			}{{a, tc.left, tc.contextA}, {b, tc.right, tc.contextB}} {
+				insertTestDecision(t, db, d.id, org, "person", "implementation", d.outcome)
+				_, err := db.Exec("UPDATE decisions SET agent_context=? WHERE org_id=? AND id=?", d.metadata, org.String(), d.id.String())
+				require.NoError(t, err)
+			}
+			if tc.method == "binding_v1" {
+				bindLiteSetting(t, db, org, a, "queue.size", "12")
+				bindLiteSetting(t, db, org, b, "queue.size", "15")
+			}
+			scorer := NewLiteScorer(db, slog.Default())
+			for _, id := range []uuid.UUID{a, b} {
+				require.NoError(t, scorer.ScoreLocal(t.Context(), id, org))
+				var method string
+				require.NoError(t, db.QueryRow("SELECT coalesce(max(scoring_method),'') FROM scored_conflicts WHERE org_id=?", org.String()).Scan(&method))
+				assert.Equal(t, tc.method, method)
+				_, err := db.Exec("DELETE FROM scored_conflicts WHERE org_id=?", org.String())
+				require.NoError(t, err)
+			}
 		})
 	}
 }

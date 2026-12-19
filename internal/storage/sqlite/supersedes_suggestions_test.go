@@ -581,3 +581,34 @@ func TestAdjudicationRequiresAccessToEveryRetiredPair(t *testing.T) {
 	_, _, err = db.CreateTraceAndAdjudicateConflictTx(ctx, params, req)
 	require.NoError(t, err)
 }
+
+func TestSuggestionTimeBoundary(t *testing.T) {
+	ctx := t.Context()
+	db := newTestDB(t)
+	require.NoError(t, db.EnsureDefaultOrg(ctx))
+	current := createTestDecision(t, db, uuid.Nil, "agent", "current")
+	cutoff := time.Date(2026, 1, 1, 0, 0, 0, 1, time.UTC)
+	var newest uuid.UUID
+	for _, stamp := range []string{"2026-01-01T00:00:00Z", cutoff.Format(time.RFC3339Nano)} {
+		old := createTestDecision(t, db, uuid.Nil, "agent", "previous")
+		mustInsertSuggestion(t, db, ctx, storage.SupersedesSuggestionInsert{OrgID: uuid.Nil, SupersedingID: current.ID, SupersededID: old.ID, SuggestedBy: "test"})
+		_, err := db.RawDB().ExecContext(ctx, "UPDATE decision_supersedes SET recorded_at=? WHERE org_id=? AND superseded_id=?", stamp, uuid.Nil.String(), old.ID.String())
+		require.NoError(t, err)
+		newest = old.ID
+	}
+	pending, err := db.ListPendingSupersedesSuggestions(ctx, uuid.Nil, 1)
+	require.NoError(t, err)
+	require.Len(t, pending, 1)
+	assert.Equal(t, newest, pending[0].SupersededID)
+	rows, err := db.ListSupersedesSuggestionsForCheck(ctx, uuid.Nil, []uuid.UUID{current.ID})
+	require.NoError(t, err)
+	require.Len(t, rows, 2)
+	assert.Equal(t, newest, rows[0].SupersededID)
+	n, err := db.DeleteOldSupersedesSuggestions(ctx, cutoff)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), n)
+	rows, err = db.ListPendingSupersedesSuggestions(ctx, uuid.Nil, 10)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	assert.Equal(t, newest, rows[0].SupersededID)
+}

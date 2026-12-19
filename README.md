@@ -2,62 +2,31 @@
 [![Go](https://img.shields.io/badge/Go-1.26-00ADD8.svg)](https://go.dev/)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-18-336791.svg)](https://www.postgresql.org/)
 
+# Akashi
+
 **Version control for AI decisions.**
 
-Multi-agent AI systems make decisions across sessions with no shared history—contradicting earlier work, relitigating settled choices, and leaving no audit trail. Starting with coding agents over MCP, Akashi gives every agent a shared record of what was decided, why, and whether it still applies. When an agent makes a new choice, it leaves the evidence for whoever comes next.
+On Tuesday, your team tried 12 export workers. Disk I/O saturated, so a reviewer approved 4. On Friday, a new coding agent searches the repo, finds the proposal for 12 first, and ships the wrong number.
 
-## How it works
+Akashi records every proposal, its rationale, and how reviewers resolved disagreements. When Friday's agent calls `akashi_check` for `export.concurrency`, Akashi points it to the approved value (`4`)—and if a search turns up only the rejected proposal (`12`), Akashi warns against using it.
 
-Imagine a team reviewed two inventory cache lifetimes. The newer proposal
-says 60 minutes. The reviewer chose 15 minutes because stock changes quickly.
-An agent reading the latest proposal could ship the rejected value.
+[Documentation (ashita.ai/akashi)](https://ashita.ai/akashi/) · [Interactive demos](https://ashita.ai/akashi/demos/) · [OpenAPI spec](api/openapi.yaml)
 
-1. **Check before deciding.** Call `akashi_check` with the project and
-   `cache.ttl`. If both decisions declared that setting, one concise reply
-   can show the disagreement and point to the reviewed winner. While review
-   is open, verify the choice before acting.
-2. **Record the decision.** Call `akashi_trace` with the outcome, rationale,
-   confidence and evidence. Cite the earlier decision if it informed the
-   choice. Use `bindings` for settings the decision actually fixes.
-3. **Check the outcome.** When you observe the result, use `akashi_assess`
-   to record what held up. Feedback can affect future search rankings
-   and citation advice.
+---
 
-A search can miss relevant history, and similar wording can flag compatible
-decisions. A partial match is a lead. An empty result establishes no default.
-The [quality plan](docs/quality-plan.md) explains how to test whether agents
-make fewer mistakes with fewer calls and less context.
+## Quickstart
 
-[See the same coding task with two different approved rules](https://akashi.ai/#experiment).
-The agents wrote different code and cited the decisions behind it. A third
-agent left the code alone while the decision was still open.
+Akashi runs in two modes—both expose the exact same nine MCP tools:
 
-To check which key approved a particular operation, try the experimental
-[action receipts demo](docs/action-receipts.md). It links a local decision
-to a signed request, a time-limited approval, an execution report and a
-separate observation. The demo refuses a changed set of records even
-when the count stays the same. A [second example](docs/action-receipts.md#use-separate-signing-tools)
-uses four signing processes and supports review without database access.
-
-**An empty conflict queue does not prove agreement.** Akashi checks selected
-pairs. With services, [failed comparisons](docs/scoring-retries.md) can
-produce a `scoring_warning` even when the list is empty. Verify the rule
-before relying on it.
-
-See [Conflict Detection](docs/conflicts.md) and [Subsystems](docs/subsystems.md) for internals.
-
-## Run Akashi
-
-Run Akashi [self-contained](#self-contained) for a local MCP client or
-[with services](#with-services) for a shared HTTP endpoint and dashboard.
+1. **[Self-contained (`akashi-local`)](#self-contained-sqlite)** — A single binary with SQLite. Zero Docker, database server, or API keys. Best for coding agents on one machine.
+2. **[With services (`akashi`)](#with-services-postgresql-dashboard)** — Shared HTTP server, Streamable HTTP MCP, and React audit dashboard backed by PostgreSQL 18+, with optional Qdrant and Ollama/OpenAI for semantic search.
 
 <a name="try-it-in-60-seconds"></a>
+<a name="self-contained"></a>
 
-### Self-contained
+### Self-contained (SQLite)
 
-`akashi-local` speaks MCP over stdio and stores decisions in SQLite.
-It needs no Docker, database server, Qdrant or API keys.
-See [ADR-009](adrs/ADR-009-distribution-local-lite-and-cloud-mcp.md).
+Requires Go and Make. `akashi-local` speaks MCP over stdio and stores history in `~/.akashi/local.db` ([ADR-009](adrs/ADR-009-distribution-local-lite-and-cloud-mcp.md)).
 
 ```bash
 make build-local
@@ -65,49 +34,74 @@ make build-local
 ./bin/akashi-local doctor   # verifies binary, SQLite DB, project scope, and MCP registration
 ```
 
-Pass `--dry-run`, `--client cursor`, or `--scope user` to customize `init`, or register the binary manually in Claude Code:
+Pass `--dry-run`, `--client cursor`, or `--scope user` to customize `init`, or register manually in Claude Code:
 
 ```bash
 claude mcp add akashi -- /absolute/path/to/bin/akashi-local
 ```
 
-`akashi_check` and `akashi_trace` work immediately. Akashi compares outcome
-text and flags conflicting [declared settings](docs/conflicts.md#declared-settings-with-sqlite).
+You can also query a local database directly from the terminal (read-only) without running `init`:
 
-**Before upgrading `akashi-local`**, stop all clients and back up the database
-with SQLite’s `.backup` command. On first open, the binary upgrades earlier
-SQLite schemas in a transaction. It preserves decision history, review notes and
-confirmed revision links. Schema version 2 separates new conflict groups by
-project. Keep the backup if you need to roll back to an older binary.
-If the upgrade fails, keep the original database
-and check the reported error. You can try the upgrade on your backup copy
-by setting `AKASHI_DB_PATH` to the copy's absolute path.
+```bash
+./bin/akashi-local check --resume library "archive exports"
+./bin/akashi-local check <decision-uuid>    # follow a specific citation across projects
+```
+
+Pass `--json` for the concise MCP reply or `-` to read the query from stdin. Upgrading an existing `~/.akashi/local.db`? See [Upgrading akashi-local](docs/self-hosting.md#upgrading-akashi-local-sqlite).
 
 <a name="quick-start-full-stack"></a>
+<a name="with-services"></a>
 
-### With services
+### With services (PostgreSQL + dashboard)
 
-Run `akashi` with [PostgreSQL alone](docs/self-hosting.md#1-postgresql-only)
-or start PostgreSQL, Qdrant and Ollama together with Docker Compose.
+Start PostgreSQL 18 (pgvector + TimescaleDB), Qdrant, Ollama, the NLI pre-filter, and Akashi together with Docker Compose—no external API keys needed:
 
 ```bash
 docker compose -f docker-compose.complete.yml up -d
+curl http://localhost:8080/health       # verify API health
+open http://localhost:8080              # open audit dashboard
 ```
 
-This command runs all services locally. On first launch, Ollama downloads
-models in the background. Text search works during the download. No external
-accounts or model API keys are required.
+On first launch, Ollama downloads embedding and judge models in the background (~7 GB); text search and declared-setting conflict checks work immediately during the download.
 
-```bash
-curl http://localhost:8080/health       # verify
-open http://localhost:8080              # audit dashboard
+Prefer to bring your own PostgreSQL without Qdrant or Ollama? See [PostgreSQL-only self-hosting](docs/self-hosting.md#1-postgresql-only).
+
+---
+
+## How It Works
+
+Agents follow a three-step loop:
+
+1. **Check before deciding (`akashi_check`)** — Search by project and topic, declared setting, ticket ID, or file path. Add `resume=true` when picking up recent work. See [Checking Decisions & Citations](docs/checking-decisions.md).
+2. **Record the choice (`akashi_trace`)** — Log what you chose, why, rejected alternatives, evidence, and any structured settings (`bindings`). Cite an earlier decision with `precedent_ref` only if it actually influenced the choice.
+3. **Record the outcome (`akashi_assess`)** — Mark past decisions `correct`, `partially_correct`, or `incorrect` once you observe the result. Direct assessments feed back into search ranking and citation advice.
+
+> **Note on conflict detection:** An empty conflict queue does not prove agreement. Text search can miss paraphrases, and similar wording can flag compatible choices. Always check for [scoring warnings](docs/scoring-retries.md), and use consistent names and units in `bindings` for critical settings.
+
+### Try the offline handoff demo
+
+Run a self-contained demonstration with Go and Python 3 (temporary SQLite files, no running server or API keys):
+
+```sh
+python3 -m examples.python.handoff.write_demo
 ```
 
-## When is Qdrant needed?
+The script tests two conflicting proposals for `preview.minutes` (`17` vs `43`) and shows how a host client verifies the approved value and citation before writing a file:
 
-Both setups support text search and can flag conflicting values for the same
-declared setting. The server needs **Qdrant and embeddings** to search by meaning and
-find potential conflicts between similar decisions.
+| Review state | Result |
+| --- | --- |
+| Both proposals open | File unchanged |
+| Reviewer approves `17` | Writes `17` and decision ID |
+| Reviewer marks that choice `incorrect` | File unchanged |
+| Reviewer corrects the assessment | Writes `17` and decision ID |
+
+See [`examples/python/handoff/`](examples/python/handoff/) for details, or explore [three recorded coding runs in the interactive demos](https://ashita.ai/akashi/demos/#experiment).
+
+---
+
+## When Is Qdrant Needed?
+
+Both setups support full-text search and catch conflicting values for the same declared setting (`bindings`). Add **Qdrant + embeddings** (Ollama or OpenAI) on the server when you want semantic search across paraphrased wording and similarity-based conflict detection.
 
 ```mermaid
 flowchart LR
@@ -117,16 +111,13 @@ flowchart LR
     server -. vector search .-> index[(Qdrant)]
 ```
 
-The dashed lines show the optional services. PostgreSQL stores the server's
-decision history and requires pgvector and TimescaleDB even for text search
-alone. See the [self-hosting guide](docs/self-hosting.md) and
-[configuration reference](docs/configuration.md).
+Dashed lines are optional. PostgreSQL stores the server's decision history and requires pgvector and TimescaleDB even for text search alone. See [Self-Hosting](docs/self-hosting.md) and [Configuration](docs/configuration.md).
 
-## MCP integration
+---
 
-For the [self-contained setup](#self-contained), register `akashi-local` with
-your client. When running with services, use the HTTP endpoint below.
-An `ApiKey` survives server restarts.
+## MCP Integration
+
+For the [self-contained setup](#self-contained), `akashi-local init` configures your client over stdio. For a shared server, connect over Streamable HTTP (`/mcp`) using an `ApiKey` (which survives server restarts):
 
 ### Claude Code
 
@@ -150,65 +141,76 @@ claude mcp add --transport http --scope user akashi http://localhost:8080/mcp \
 }
 ```
 
-### Tools
+### MCP Tools
 
 | Tool | Purpose |
-|------|---------|
-| `akashi_check` | Find precedents and conflicts before deciding |
-| `akashi_trace` | Record a decision with reasoning and confidence |
-| `akashi_assess` | Record whether a past decision was correct |
-| `akashi_pending_assessments` | List decisions still awaiting an assessment |
-| `akashi_query` | Search decisions by filters or semantics |
-| `akashi_conflicts` | List conflict groups, open pair counts and the scope of the result |
-| `akashi_resolve` | Resolve a conflict, or mark it a false positive |
-| `akashi_reconcile` | Resolve a conflict with a synthesis decision that retires both sides |
-| `akashi_stats` | Decision trail health metrics |
+| --- | --- |
+| `akashi_check` | Find precedents, conflicts, and prior rulings before deciding |
+| `akashi_trace` | Record a decision with rationale, evidence, alternatives, and `bindings` |
+| `akashi_assess` | Record whether a past decision was correct, partially correct, or incorrect |
+| `akashi_pending_assessments` | List earlier decisions awaiting an outcome assessment |
+| `akashi_query` | Search decisions by filters, session ID, or text |
+| `akashi_conflicts` | List conflict groups, open pair counts, and result scope |
+| `akashi_resolve` | Resolve a conflict by picking a winner or dismissing a false positive |
+| `akashi_reconcile` | Replace both sides of a conflict with a new synthesis decision |
+| `akashi_stats` | Organization totals, evidence coverage, conflicts, and citation counts |
 
-## SDKs
+---
 
-| Language | Install |
-|----------|---------|
-| [Go](sdk/go/) | `go get github.com/ashita-ai/akashi/sdk/go/akashi` |
-| [Python](sdk/python/) | `pip install git+https://github.com/ashita-ai/akashi.git#subdirectory=sdk/python` |
-| [TypeScript](sdk/typescript/) | `npm install github:ashita-ai/akashi#path:sdk/typescript` |
+## SDKs and Framework Integrations
 
-## Docs
+| Language | Package | Install |
+| --- | --- | --- |
+| **Go** | [`sdk/go`](sdk/go/) | `go get github.com/ashita-ai/akashi/sdk/go/akashi` |
+| **Python** | [`sdk/python`](sdk/python/) | `pip install "git+https://github.com/ashita-ai/akashi.git#subdirectory=sdk/python"` |
+| **TypeScript** | [`sdk/typescript`](sdk/typescript/) | Clone repo and build (`cd sdk/typescript && npm install && npm run build`) |
+| **Integrations** | [`sdk/integrations`](sdk/integrations/) | LangChain (`akashi-langchain`), CrewAI (`akashi-crewai`), Vercel AI SDK (`akashi-vercel-ai`) |
 
-| | |
-|---|---|
-| [FAQ](docs/faq.md) | Setup, concepts, auth, integrity, SDKs, architecture |
-| [Self-Hosting](docs/self-hosting.md) | Run Akashi with PostgreSQL and optional Qdrant and Ollama |
-| [Releases](docs/releases.md) | Download CI builds, verify archives and publish stable versions |
-| [Configuration](docs/configuration.md) | Every environment variable |
-| [Daily Changes](docs/changes.md) | Catch up on a project, compare replacements and review unresolved changes |
-| [Conflict Detection](docs/conflicts.md) | Scoring, LLM validation, resolution |
-| [Detector Internals](docs/conflict-detection.md) | Operating point, judge models, evaluation, rejected alternatives |
-| [Conflict Quality Plan](docs/quality-plan.md) | How to measure missed conflicts, reviewer effort and resolution quality |
-| [Quality Scoring](docs/quality-scoring.md) | Completeness scores and anti-gaming |
-| [GDPR Erasure](docs/erasure.md) | Tombstone erasure for right-to-be-forgotten |
-| [IDE Hooks](docs/hooks.md) | Claude Code and Cursor integration |
-| [Decisions](docs/decisions.md) | The decision model, trace flow, and embeddings |
-| [Subsystems](docs/subsystems.md) | Embeddings, rate limiting, Qdrant pipeline |
-| [Runbook](docs/runbook.md) | Health checks, monitoring, troubleshooting |
-| [Data Lifecycle](docs/operations/data-lifecycle.md) | Retention, archival, reconciliation, restore drills |
-| [Diagrams](docs/diagrams.md) | Write path, read path, auth flow, schema |
-| [ADRs](adrs/) | Architecture decision records |
-| [OpenAPI](api/openapi.yaml) | Full API spec (also at `GET /openapi.yaml`) |
-| [Contributing](CONTRIBUTING.md) | Local setup, the pre-commit gate, and the invariants a PR is judged against |
+---
+
+## Documentation
+
+Browse the full searchable docs at **[ashita.ai/akashi](https://ashita.ai/akashi/)** or start locally in [`docs/`](docs/):
+
+### Getting Started
+- [Self-Hosting & Docker](docs/self-hosting.md) — PostgreSQL-only, full Docker Compose stack, and SQLite upgrades
+- [IDE Hooks](docs/hooks.md) — Claude Code and Cursor hook setup
+- [Daily Changes](docs/changes.md) — Catch up on project activity and unresolved changes
+- [FAQ](docs/faq.md) — Setup, auth, integrity proofs, and architecture
+
+### Core Concepts
+- [Decisions & Trace Flow](docs/decisions.md) — Bi-temporal model, trace ingestion, and embeddings
+- [Checking Decisions & Citations](docs/checking-decisions.md) — Querying by topic, setting, ticket, or file path, plus citation rules
+- [Conflict Detection & Resolution](docs/conflicts.md) — Declared settings, semantic checks, LLM validation, and review workflows
+- [Reviewing & Undoing Resolutions](docs/reviewed-resolutions.md) — Cascade previews and reversible batches
+- [Assessments & Quality Scoring](docs/quality-scoring.md) — Direct feedback, ranking impact, and optional ingest gate
+- [GDPR Erasure](docs/erasure.md) — Cryptographic tombstone erasure and legal holds
+
+### Operations & Architecture
+- [Configuration](docs/configuration.md) — Complete environment variable reference
+- [Production Runbook](docs/runbook.md) — Health checks, metrics, shutdown, and troubleshooting
+- [Data Lifecycle](docs/operations/data-lifecycle.md) — Retention, archival, Qdrant reconciliation, and restore drills
+- [Scoring Retries](docs/scoring-retries.md) — Diagnosing and replaying incomplete conflict scoring
+- [Subsystems](docs/subsystems.md) & [Diagrams](docs/diagrams.md) — Embeddings, rate limiting, outbox sync, and schema ERD
+- [Releases](docs/releases.md) & [OpenAPI Spec](api/openapi.yaml) — Release verification and full REST API spec (`GET /openapi.yaml`)
+
+### Evaluation, ADRs & Experimental
+- [Detector Internals](docs/conflict-detection.md) · [Blind Labeling Study](docs/conflict-study.md) · [Conflict Quality Plan](docs/quality-plan.md)
+- [Architecture Decision Records (`adrs/`)](adrs/)
+- [Action Receipts (Experimental)](docs/action-receipts.md) — Multi-key Ed25519 approval, execution, and observation receipts
+
+---
 
 ## Contributing
 
-Contributions are welcome. The fast path needs no Docker, no database, and no API keys:
+Contributions are welcome. Unit tests require no Docker, database, or API keys:
 
 ```bash
 go build ./...
-go test -race ./...     # unit tests only; every container-backed test is behind a build tag
+go test -race ./...     # unit tests only; container-backed tests use -tags integration
 ```
 
-That is the whole loop for most changes, and it takes seconds. Read
-[CONTRIBUTING.md](CONTRIBUTING.md) before opening a PR — it names the two invariants
-(`org_id` scoping and `valid_to IS NULL`) that a reviewer will check first, and points at
-[AGENTS.md](AGENTS.md), which is normative for conventions.
+Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a PR—it explains the two core invariants (`org_id` scoping and `valid_to IS NULL`) and points to [AGENTS.md](AGENTS.md) for repo conventions.
 
 ## License
 

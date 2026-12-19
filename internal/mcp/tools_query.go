@@ -11,6 +11,7 @@ import (
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 
 	"github.com/ashita-ai/akashi/internal/authz"
+	"github.com/ashita-ai/akashi/internal/compact"
 	"github.com/ashita-ai/akashi/internal/ctxutil"
 	"github.com/ashita-ai/akashi/internal/model"
 	"github.com/ashita-ai/akashi/internal/service/pendingassess"
@@ -124,11 +125,11 @@ func (s *Server) handleQuery(ctx context.Context, request mcplib.CallToolRequest
 		case query != "" && full:
 			items = append(items, &hits[i])
 		case query != "":
-			items = append(items, compactSearchResult(hits[i]))
+			items = append(items, compact.SearchResult(hits[i]))
 		case full:
 			items = append(items, d)
 		default:
-			items = append(items, compactDecision(*d))
+			items = append(items, compact.Decision(*d))
 		}
 	}
 	return queryResponse(items, total), nil
@@ -239,11 +240,11 @@ func (s *Server) handleConflicts(ctx context.Context, request mcplib.CallToolReq
 		payload["scoring_warning"] = warning
 	}
 	if format != "full" {
-		compact := make([]map[string]any, len(groups))
+		items := make([]map[string]any, len(groups))
 		for i, g := range groups {
-			compact[i] = compactConflictGroup(g)
+			items[i] = compact.ConflictGroup(g)
 		}
-		payload["conflicts"] = compact
+		payload["conflicts"] = items
 	}
 
 	resultData, err := json.Marshal(payload)

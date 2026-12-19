@@ -1,8 +1,8 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useLocation, useParams, Link } from "react-router";
 import { useQuery } from "@tanstack/react-query";
 import { ApiError, getRun, getDecision } from "@/lib/api";
-import type { Decision, DecisionConflict, DecisionEnrichments, LineageEntry } from "@/types/api";
+import type { AgentEvent, Decision, DecisionConflict, DecisionEnrichments, LineageEntry } from "@/types/api";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge, decisionTypeBadgeVariant } from "@/components/ui/badge";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -19,15 +19,11 @@ import { cn, formatDate, formatRelativeTime, truncate } from "@/lib/utils";
 import {
   AlertTriangle,
   ArrowLeft,
-  CheckCircle2,
-  Clock,
   GitBranch,
   Hash,
   Shield,
   ShieldCheck,
   ShieldX,
-  Trophy,
-  XCircle,
 } from "lucide-react";
 
 // ---------------------------------------------------------------------------
@@ -79,14 +75,61 @@ const evidenceSourceColors: Record<string, string> = {
 };
 
 // ---------------------------------------------------------------------------
-// Run status icons
+// Render event payloads only on demand. A run can have 10,000 of them.
 // ---------------------------------------------------------------------------
 
-const statusIcon = {
-  running: <Clock className="h-4 w-4 text-amber-500" />,
-  completed: <CheckCircle2 className="h-4 w-4 text-emerald-500" />,
-  failed: <XCircle className="h-4 w-4 text-destructive" />,
-};
+function EventTimeline({ events, truncated, initiallyOpen }: {
+  events: AgentEvent[];
+  truncated?: boolean;
+  initiallyOpen: boolean;
+}) {
+  const [open, setOpen] = useState(initiallyOpen);
+  const [offset, setOffset] = useState(0);
+  const size = 50;
+  const start = offset < events.length ? offset : 0;
+  const end = Math.min(start + size, events.length);
+  return (
+    <section className="space-y-2">
+      {truncated && <p className="text-sm text-amber-700 dark:text-amber-300">The event list may be incomplete.</p>}
+      <details className="rounded-lg border bg-card" open={open} onToggle={e => setOpen(e.currentTarget.open)}>
+        <summary className="cursor-pointer px-4 py-3 text-sm font-medium">
+          Event timeline ({events.length})
+        </summary>
+        {open && events.length > size && (
+          <div className="flex flex-wrap items-center gap-2 px-4 pb-2">
+            <Button variant="outline" size="sm" disabled={!start} onClick={() => setOffset(start - size)}>
+              Previous events
+            </Button>
+            <Button variant="outline" size="sm" disabled={end === events.length} onClick={() => setOffset(end)}>
+              Next events
+            </Button>
+            <span className="text-xs text-muted-foreground" aria-live="polite">
+              {start + 1}–{end} of {events.length}
+            </span>
+          </div>
+        )}
+        {open && (
+          <ol className="divide-y px-4">
+            {events.slice(start, end).map(event => (
+              <li key={event.id} className="space-y-2 py-3">
+                <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                  #{event.sequence_num}
+                  <Badge variant="outline">{event.event_type}</Badge>
+                  <time dateTime={event.occurred_at}>{formatDate(event.occurred_at)}</time>
+                </div>
+                {event.payload && Object.keys(event.payload).length > 0 && (
+                  <pre className="overflow-x-auto rounded-md bg-muted p-2 text-xs">
+                    {JSON.stringify(event.payload, null, 2)}
+                  </pre>
+                )}
+              </li>
+            ))}
+          </ol>
+        )}
+      </details>
+    </section>
+  );
+}
 
 // ---------------------------------------------------------------------------
 // Integrity badge — reads from pre-fetched enrichments
@@ -100,7 +143,7 @@ function IntegrityBadge({ enrichments }: { enrichments?: DecisionEnrichments }) 
     return (
       <Badge variant="success" className="text-xs gap-1">
         <ShieldCheck className="h-3 w-3" />
-        Verified
+        Hash matches
       </Badge>
     );
   }
@@ -108,7 +151,7 @@ function IntegrityBadge({ enrichments }: { enrichments?: DecisionEnrichments }) 
     return (
       <Badge variant="destructive" className="text-xs gap-1">
         <ShieldX className="h-3 w-3" />
-        Tampered
+        Hash mismatch
       </Badge>
     );
   }
@@ -422,7 +465,9 @@ export function SessionContext({ decision }: { decision: Decision }) {
 
   return (
     <div className="space-y-2">
-      <h4 className="text-xs font-medium text-muted-foreground mb-1">Session Context</h4>
+      <h4 className="text-xs font-medium text-muted-foreground mb-1">
+        {sessionId || tool || model ? "Session Context" : "Project"}
+      </h4>
       <div className="flex flex-wrap gap-2">
         {sessionId && (
           <Link
@@ -454,73 +499,41 @@ export function SessionContext({ decision }: { decision: Decision }) {
 }
 
 // ---------------------------------------------------------------------------
-// Outcome signals card — assessment summary, conflict fate, citation count,
-// supersession velocity, consensus counts
+// Feedback and review history
 // ---------------------------------------------------------------------------
 
-function OutcomeSignals({ decision }: { decision: Decision }) {
-  const hasFate = decision.conflict_fate && (decision.conflict_fate.won > 0 || decision.conflict_fate.lost > 0 || decision.conflict_fate.resolved_no_winner > 0);
-  const hasAssessment = decision.assessment_summary && decision.assessment_summary.total > 0;
-  const hasCitations = (decision.precedent_citation_count ?? 0) > 0;
-  const hasSupersession = decision.supersession_velocity_hours != null;
-  const hasConsensus = (decision.agreement_count ?? 0) > 0 || (decision.conflict_count ?? 0) > 0;
+function Feedback({ decision }: { decision: Decision }) {
+  const { assessment_summary: summary, conflict_fate: fate, supersession_velocity_hours: hours } = decision;
+  const assessments = [];
+  if (summary?.correct) assessments.push(`${summary.correct} correct`);
+  if (summary?.partially_correct) assessments.push(`${summary.partially_correct} partially correct`);
+  if (summary?.incorrect) assessments.push(`${summary.incorrect} incorrect`);
 
-  if (!hasFate && !hasAssessment && !hasCitations && !hasSupersession && !hasConsensus) return null;
+  const history = [];
+  const reviews = (n: number) => `${n} review${n === 1 ? "" : "s"}`;
+  if (fate?.won) history.push(`Selected in ${reviews(fate.won)}`);
+  if (fate?.lost) history.push(`Another decision selected in ${reviews(fate.lost)}`);
+  if (fate?.resolved_no_winner) history.push(`${reviews(fate.resolved_no_winner)} with no winner`);
+  const { precedent_citation_count: citations, agreement_count: similar, conflict_count: conflicts } = decision;
+  if (citations) history.push(`Cited ${citations} time${citations === 1 ? "" : "s"}`);
+  if (similar) history.push(`${similar} other agent${similar === 1 ? "" : "s"} with similar outcomes`);
+  if (conflicts) history.push(`${conflicts} open conflict${conflicts === 1 ? "" : "s"}`);
+  if (hours != null && hours >= 0) {
+    const duration = hours < 1 ? `${Math.round(hours * 60)}m` : `${hours.toFixed(1)}h`;
+    history.push(hours < 1 / 60 ? "Superseded within a minute" : `Superseded after ${duration}`);
+  }
+  const showFeedback = summary && (summary.total > 0 || decision.outcome_score != null);
+  if (!showFeedback && !decision.assessment_unavailable && !history.length) return null;
 
   return (
-    <div className="space-y-2">
-      <h4 className="text-xs font-medium text-muted-foreground mb-1">Outcome Signals</h4>
-      <div className="flex flex-wrap gap-3">
-        {/* Assessment summary */}
-        {hasAssessment && (
-          <div className="flex items-center gap-1.5 text-xs">
-            <Trophy className="h-3 w-3 text-amber-500" />
-            <span>
-              {decision.assessment_summary!.correct} correct
-              {decision.assessment_summary!.incorrect > 0 && `, ${decision.assessment_summary!.incorrect} incorrect`}
-              {decision.assessment_summary!.partially_correct > 0 && `, ${decision.assessment_summary!.partially_correct} partial`}
-              <span className="text-muted-foreground ml-1">({decision.assessment_summary!.total} total)</span>
-            </span>
-          </div>
-        )}
-
-        {/* Conflict fate */}
-        {hasFate && (
-          <div className="flex items-center gap-1.5 text-xs">
-            <span className="font-medium">Conflict record:</span>
-            <span className="text-emerald-600">{decision.conflict_fate!.won}W</span>
-            <span className="text-destructive">{decision.conflict_fate!.lost}L</span>
-            {decision.conflict_fate!.resolved_no_winner > 0 && (
-              <span className="text-muted-foreground">{decision.conflict_fate!.resolved_no_winner}D</span>
-            )}
-          </div>
-        )}
-
-        {/* Citation count */}
-        {hasCitations && (
-          <div className="text-xs">
-            <span className="font-medium">Cited {decision.precedent_citation_count} time{decision.precedent_citation_count !== 1 ? "s" : ""}</span>
-          </div>
-        )}
-
-        {/* Supersession velocity */}
-        {hasSupersession && (
-          <div className="text-xs text-muted-foreground">
-            Superseded after {decision.supersession_velocity_hours! < 1
-              ? `${Math.round(decision.supersession_velocity_hours! * 60)}m`
-              : `${decision.supersession_velocity_hours!.toFixed(1)}h`}
-          </div>
-        )}
-
-        {/* Consensus counts */}
-        {hasConsensus && (
-          <div className="text-xs text-muted-foreground">
-            {(decision.agreement_count ?? 0) > 0 && <span>{decision.agreement_count} other {decision.agreement_count === 1 ? "agent" : "agents"} with similar outcomes</span>}
-            {(decision.agreement_count ?? 0) > 0 && (decision.conflict_count ?? 0) > 0 && " / "}
-            {(decision.conflict_count ?? 0) > 0 && <span className="text-amber-600">{decision.conflict_count} conflict</span>}
-          </div>
-        )}
-      </div>
+    <div className="space-y-1 text-xs">
+      <h4 className="font-medium text-muted-foreground">Feedback and review</h4>
+      {decision.assessment_unavailable ? (
+        <p>Direct feedback unavailable</p>
+      ) : summary && (
+        <p>{assessments.join(", ") || "No direct assessments"}</p>
+      )}
+      {history.map(item => <p className="text-muted-foreground" key={item}>{item}</p>)}
     </div>
   );
 }
@@ -629,98 +642,28 @@ export default function DecisionDetail() {
 
   return (
     <div className="space-y-5 sm:space-y-8 animate-page [overflow-wrap:anywhere]">
-      <div className="page-header flex flex-wrap items-center gap-3">
-        <Link ref={back} to={origin.to} state={backState} className="inline-flex min-h-10 items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground transition-colors">
-          <ArrowLeft className="h-3.5 w-3.5" />
-          {origin.label === "Changes" ? "Back to changes" : origin.label}
-        </Link>
-        <span className="text-muted-foreground/30">/</span>
-        <h1 className="text-2xl font-semibold">Agent Run</h1>
-      </div>
-
-      {/* Run header */}
-      <Card>
-        <CardHeader>
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <CardTitle className="font-mono text-sm">
-              {run.id}
-            </CardTitle>
-            <div className="flex items-center gap-2">
-              {statusIcon[run.status]}
-              <Badge
-                variant={
-                  run.status === "completed"
-                    ? "success"
-                    : run.status === "failed"
-                      ? "destructive"
-                      : "warning"
-                }
-              >
-                {run.status}
-              </Badge>
-            </div>
-          </div>
-        </CardHeader>
-        <CardContent>
-          <dl className="grid grid-cols-2 gap-4 text-sm sm:grid-cols-4">
-            <div>
-              <dt className="text-muted-foreground">Agent</dt>
-              <dd className="font-medium">{run.agent_id}</dd>
-            </div>
-            <div>
-              <dt className="text-muted-foreground">Started</dt>
-              <dd>{formatDate(run.started_at)}</dd>
-            </div>
-            <div>
-              <dt className="text-muted-foreground">Completed</dt>
-              <dd>{run.completed_at ? formatDate(run.completed_at) : "\u2014"}</dd>
-            </div>
-            {run.trace_id && (
-              <div>
-                <dt className="text-muted-foreground">Trace ID</dt>
-                <dd className="font-mono text-xs">{run.trace_id}</dd>
-              </div>
-            )}
-          </dl>
-        </CardContent>
-      </Card>
-
-      {/* Events timeline */}
-      {run.events && run.events.length > 0 && (
-        <Card>
-          <CardHeader>
-            <CardTitle className="text-sm font-medium">Event Timeline</CardTitle>
-          </CardHeader>
-          <CardContent>
-            <div className="relative space-y-4 pl-6 before:absolute before:left-[11px] before:top-2 before:h-[calc(100%-16px)] before:w-px before:bg-gradient-to-b before:from-primary/60 before:to-border">
-              {run.events.map((event) => (
-                <div key={event.id} className="relative">
-                  <div className="absolute -left-6 top-1 h-2.5 w-2.5 rounded-full border-2 border-background bg-primary" />
-                  <div className="space-y-1">
-                    <div className="flex items-center gap-2">
-                      <Badge variant="outline" className="text-xs">
-                        {event.event_type}
-                      </Badge>
-                      <span className="text-xs text-muted-foreground">
-                        #{event.sequence_num}
-                      </span>
-                      <span className="text-xs text-muted-foreground">
-                        {formatDate(event.occurred_at)}
-                      </span>
-                    </div>
-                    {event.payload &&
-                      Object.keys(event.payload).length > 0 && (
-                        <pre className="rounded-md bg-muted p-2 text-xs overflow-x-auto">
-                          {JSON.stringify(event.payload, null, 2)}
-                        </pre>
-                      )}
-                  </div>
-                </div>
-              ))}
-            </div>
-          </CardContent>
-        </Card>
-      )}
+      <header className="page-header space-y-1">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+          <Link ref={back} to={origin.to} state={backState} className="inline-flex min-h-10 items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground transition-colors">
+            <ArrowLeft className="h-3.5 w-3.5" />
+            {origin.label === "Changes" ? "Back to changes" : origin.label}
+          </Link>
+          <span className="text-muted-foreground/30">/</span>
+          <h1 className="text-2xl font-semibold">Agent Run</h1>
+          <Badge variant={run.status === "completed" ? "success" : run.status === "failed" ? "destructive" : "warning"}>
+            {run.status}
+          </Badge>
+        </div>
+        <p className="text-sm text-muted-foreground">
+          <span className="font-medium text-foreground">{run.agent_id}</span>
+          {" · Started "}{formatDate(run.started_at)}
+          {run.completed_at && ` · Completed ${formatDate(run.completed_at)}`}
+        </p>
+        <div className="flex flex-wrap gap-x-4 text-xs text-muted-foreground">
+          <span>Run <code>{run.id}</code></span>
+          {run.trace_id && <span>Trace <code>{run.trace_id}</code></span>}
+        </div>
+      </header>
 
       {/* Decision truncation warning */}
       {run.truncated_decisions && (
@@ -783,27 +726,33 @@ export default function DecisionDetail() {
                     <h4 className="text-xs font-medium text-muted-foreground mb-1">
                       Outcome
                     </h4>
-                    <p className="whitespace-pre-wrap text-sm">{decision.outcome}</p>
+                    <p className="whitespace-pre-wrap text-base font-medium leading-relaxed">{decision.outcome}</p>
                   </div>
 
-                  {/* Decision metadata grid */}
-                  <div className="grid grid-cols-2 gap-x-6 gap-y-2 text-sm sm:grid-cols-4">
-                    {decision.project && (
-                      <div>
-                        <dt className="text-xs text-muted-foreground">Project</dt>
-                        <dd className="font-mono text-xs">{decision.project}</dd>
-                      </div>
-                    )}
+                  {enrichments?.integrity.status === "tampered" && enrichments.integrity.message && (
+                    <p className="text-sm text-destructive">{enrichments.integrity.message}</p>
+                  )}
+                  {enrichments?.legacy_reported_confidence != null && (
+                    <p className="text-sm text-muted-foreground">
+                      Run metadata records {Number((enrichments.legacy_reported_confidence * 100).toFixed(4))}% confidence before automatic adjustment.
+                      The stored value is used for filtering.
+                    </p>
+                  )}
+
+                  {decision.reasoning && (
                     <div>
-                      <dt className="text-xs text-muted-foreground">Completeness</dt>
-                      <dd className="font-mono text-xs">{(decision.completeness_score * 100).toFixed(0)}%</dd>
+                      <h4 className="text-xs font-medium text-muted-foreground mb-1">
+                        Reasoning
+                      </h4>
+                      <p className="text-sm whitespace-pre-wrap">
+                        {decision.reasoning}
+                      </p>
                     </div>
-                    {decision.outcome_score != null && (
-                      <div>
-                        <dt className="text-xs text-muted-foreground">Outcome Score</dt>
-                        <dd className="font-mono text-xs">{(decision.outcome_score * 100).toFixed(0)}%</dd>
-                      </div>
-                    )}
+                  )}
+
+                  <Feedback decision={decision} />
+
+                  <dl className="grid grid-cols-2 gap-x-6 gap-y-2 text-sm sm:grid-cols-4">
                     <div>
                       <dt className="text-xs text-muted-foreground">Valid From</dt>
                       <dd className="text-xs">{formatDate(decision.valid_from)}</dd>
@@ -822,6 +771,16 @@ export default function DecisionDetail() {
                       <div className="col-span-2">
                         <dt className="text-xs text-muted-foreground">Content Hash</dt>
                         <dd className="font-mono text-[10px] text-muted-foreground break-all">{enrichments.integrity.content_hash}</dd>
+                        <dd className="mt-1 text-xs text-muted-foreground">
+                          <details>
+                            <summary className="cursor-pointer w-fit">What does this hash cover?</summary>
+                            <p className="mt-1 max-w-prose">
+                              The check covers the decision ID, type, outcome, confidence, reasoning and validity start.
+                              Evidence, agent identity and project are outside this hash.
+                              A match alone cannot establish authorization or execution.
+                            </p>
+                          </details>
+                        </dd>
                       </div>
                     )}
                     {decision.precedent_ref && (
@@ -836,23 +795,8 @@ export default function DecisionDetail() {
                         <dd className="text-xs">{decision.precedent_reason}</dd>
                       </div>
                     )}
-                  </div>
+                  </dl>
 
-                  {/* Outcome signals */}
-                  <OutcomeSignals decision={decision} />
-
-                  {decision.reasoning && (
-                    <div>
-                      <h4 className="text-xs font-medium text-muted-foreground mb-1">
-                        Reasoning
-                      </h4>
-                      <p className="text-sm whitespace-pre-wrap">
-                        {decision.reasoning}
-                      </p>
-                    </div>
-                  )}
-
-                  {/* Session context */}
                   <SessionContext decision={decision} />
 
                   {/* Alternatives */}
@@ -941,6 +885,9 @@ export default function DecisionDetail() {
             );
           })}
         </>
+      )}
+      {run.events && run.events.length > 0 && (
+        <EventTimeline key={run.id} events={run.events} truncated={run.truncated_events} initiallyOpen={!decisions?.length} />
       )}
     </div>
   );

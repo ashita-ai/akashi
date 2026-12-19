@@ -9,7 +9,7 @@
 // score discontinuities when profiles change.
 //
 // Per-type differentiation happens in two places:
-//   - Tips (computeMissingFields in mcp/tools.go) are profile-aware: agents
+//   - MCP reminders are profile-aware: agents
 //     only get tips relevant to their decision type.
 //   - Health thresholds (TypeExpectation) define per-type acceptable levels.
 //     The stats breakdown shows which types fall below their threshold.
@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"strconv"
 	"strings"
 
 	"github.com/ashita-ai/akashi/internal/model"
@@ -61,65 +60,6 @@ func BuildStandardTypes(overrides []string) map[string]bool {
 	return m
 }
 
-// SuggestStandardType returns the closest standard type if the edit distance
-// is <= maxDist, or empty string if no close match exists. Exact matches
-// (distance 0) are not returned since they need no suggestion.
-func SuggestStandardType(input string, standardTypes map[string]bool, maxDist int) string {
-	// Short inputs produce false matches: "bug" (3 chars) is within distance 2
-	// of "build" (5 chars). Require the input to be long enough that a match
-	// represents a plausible typo, not a coincidence.
-	if len(input) < maxDist+3 {
-		return ""
-	}
-	best := ""
-	bestDist := maxDist + 1
-	for std := range standardTypes {
-		d := levenshtein(input, std)
-		if d > 0 && d < bestDist {
-			bestDist = d
-			best = std
-		}
-	}
-	return best
-}
-
-// levenshtein computes the Levenshtein edit distance between two strings.
-// It operates on runes (Unicode code points) so that multi-byte characters
-// such as CJK or accented text are counted as single edits.
-func levenshtein(a, b string) int {
-	ra, rb := []rune(a), []rune(b)
-	if len(ra) == 0 {
-		return len(rb)
-	}
-	if len(rb) == 0 {
-		return len(ra)
-	}
-
-	// Use single-row DP to minimize allocations.
-	prev := make([]int, len(rb)+1)
-	for j := range prev {
-		prev[j] = j
-	}
-
-	for i := range len(ra) {
-		curr := make([]int, len(rb)+1)
-		curr[0] = i + 1
-		for j := range len(rb) {
-			cost := 1
-			if ra[i] == rb[j] {
-				cost = 0
-			}
-			curr[j+1] = min(
-				curr[j]+1,    // insertion
-				prev[j+1]+1,  // deletion
-				prev[j]+cost, // substitution
-			)
-		}
-		prev = curr
-	}
-	return prev[len(rb)]
-}
-
 // CompletenessProfile defines per-decision-type expectations for tip filtering.
 // Profiles control which completeness tips are surfaced to agents — they do NOT
 // affect the completeness score itself (scoring is uniform).
@@ -128,8 +68,7 @@ type CompletenessProfile struct {
 	// When 0, evidence tips are suppressed for this type.
 	MinEvidence int `json:"min_evidence"`
 
-	// AlternativesExpected controls whether alternatives tips are surfaced.
-	// When false, agents for this type don't get "add alternatives" tips.
+	// AlternativesExpected enables a reminder for explicitly configured profiles.
 	AlternativesExpected bool `json:"alternatives_expected"`
 
 	// MaxConfidenceNoEvidence is the confidence threshold above which a
@@ -341,68 +280,6 @@ func Score(d model.TraceDecision, hasPrecedentRef bool) float32 {
 	return score
 }
 
-// ReasoningMaxGain returns the maximum completeness score contribution of the
-// reasoning factor (0.30). Scoring is uniform across all decision types.
-func ReasoningMaxGain() float32 {
-	return maxReasoningWeight
-}
-
-// ReasoningGain returns the exact score increase gained by expanding reasoning
-// to >100 trimmed characters (the maximum reasoning tier).
-func ReasoningGain(reasoning string) float32 {
-	return maxReasoningWeight - reasoningFactorStr(reasoning)
-}
-
-// AlternativesGain returns the exact score increase gained by raising the
-// number of alternatives with substantive rejection reasons (>20 trimmed chars)
-// from currentSubstantive to targetSubstantive. Returns 0 if currentSubstantive
-// already meets or exceeds targetSubstantive's score tier.
-func AlternativesGain(currentSubstantive, targetSubstantive int) float32 {
-	gain := alternativesFactorCount(targetSubstantive) - alternativesFactorCount(currentSubstantive)
-	if gain < 0 {
-		return 0
-	}
-	return gain
-}
-
-// CountSubstantiveRejections returns the number of alternatives that have a
-// rejection reason longer than 20 characters after trimming whitespace.
-func CountSubstantiveRejections(alts []model.TraceAlternative) int {
-	return countSubstantiveRejections(alts)
-}
-
-// EvidenceGain returns the exact score increase gained by increasing the
-// evidence count from current to target. Returns 0 if current already meets
-// or exceeds target's score tier.
-func EvidenceGain(current, target int) float32 {
-	gain := evidenceFactorCount(target) - evidenceFactorCount(current)
-	if gain < 0 {
-		return 0
-	}
-	return gain
-}
-
-// ConfidenceGain returns the exact score increase gained by adjusting current
-// confidence into the mid-range tier (0.05 < c < 0.95).
-func ConfidenceGain(current float32) float32 {
-	return maxConfidenceWeight - confidenceFactor(current)
-}
-
-// OutcomeGain returns the exact score increase gained by rewriting outcome
-// into the concise tier (21-300 trimmed chars).
-func OutcomeGain(outcome string) float32 {
-	return maxOutcomeWeight - outcomeFactor(outcome)
-}
-
-// PrecedentGain returns the exact score increase gained by attaching a
-// precedent_ref (0.10 when absent, 0 when already present).
-func PrecedentGain(hasPrecedentRef bool) float32 {
-	if hasPrecedentRef {
-		return 0
-	}
-	return maxPrecedentWeight
-}
-
 // confidenceFactor returns the confidence contribution (0, 0.10, or 0.15).
 func confidenceFactor(confidence float32) float32 {
 	if confidence > 0.05 && confidence < 0.95 {
@@ -420,11 +297,7 @@ func reasoningFactor(reasoning *string) float32 {
 	if reasoning == nil {
 		return 0
 	}
-	return reasoningFactorStr(*reasoning)
-}
-
-func reasoningFactorStr(reasoning string) float32 {
-	reasoningLen := len(strings.TrimSpace(reasoning))
+	reasoningLen := len(strings.TrimSpace(*reasoning))
 	switch {
 	case reasoningLen > 100:
 		return maxReasoningWeight
@@ -438,10 +311,7 @@ func reasoningFactorStr(reasoning string) float32 {
 
 // alternativesFactor returns the alternatives contribution (0, 0.10, 0.15, or 0.20).
 func alternativesFactor(alts []model.TraceAlternative) float32 {
-	return alternativesFactorCount(countSubstantiveRejections(alts))
-}
-
-func alternativesFactorCount(substantiveAlts int) float32 {
+	substantiveAlts := countSubstantiveRejections(alts)
 	switch {
 	case substantiveAlts >= 3:
 		return maxAlternativesWeight
@@ -455,23 +325,15 @@ func alternativesFactorCount(substantiveAlts int) float32 {
 
 // evidenceFactor returns the evidence contribution (0, 0.10, or 0.15).
 func evidenceFactor(evidence []model.TraceEvidence) float32 {
-	return evidenceFactorCount(len(evidence))
-}
-
-func evidenceFactorCount(count int) float32 {
-	if count >= 2 {
+	if len(evidence) >= 2 {
 		return maxEvidenceWeight
 	}
-	if count >= 1 {
+	if len(evidence) == 1 {
 		return 0.10
 	}
 	return 0
 }
 
-// outcomeFactor returns the outcome contribution (0, 0.04, 0.07, or 0.10).
-// Concise decision statements (20-300 chars) get full credit. Longer outcomes
-// are penalized because they tend to be commit-log rewrites rather than
-// decision statements.
 func outcomeFactor(outcome string) float32 {
 	n := len(strings.TrimSpace(outcome))
 	switch {
@@ -496,75 +358,4 @@ func countSubstantiveRejections(alts []model.TraceAlternative) int {
 		}
 	}
 	return count
-}
-
-// ConfidenceAdjustment holds the result of AdjustConfidence.
-type ConfidenceAdjustment struct {
-	Adjusted    float32
-	Original    float32
-	WasAdjusted bool
-	Reasons     []string
-}
-
-// AdjustConfidence applies evidence-weighted deflation to self-reported confidence.
-// Agents consistently over-report confidence (avg 0.867 across 824 decisions).
-// Rather than relying on warnings that agents ignore, this adjusts the stored
-// value and preserves the original for auditability.
-//
-// Rules apply in order. Each threshold uses the result of the previous rule:
-//   - conf >= 0.8 with 0 evidence items → reduce by 0.15
-//   - conf >= 0.85 with 0 alternatives → reduce by 0.10
-//   - conf >= 0.8 with reasoning < 50 chars → reduce by 0.10
-//
-// The adjusted value is floored at 0.3 to avoid penalizing an otherwise
-// reasonable decision into absurdly low confidence.
-func AdjustConfidence(confidence float32, evidenceCount, altCount, reasoningLen int) ConfidenceAdjustment {
-	original := confidence
-
-	// Only adjust values in valid range. Out-of-range values should be
-	// rejected by the HTTP/MCP validation layers; if they reach here,
-	// pass them through unchanged so the DB CHECK constraint can catch them.
-	if confidence < 0 || confidence > 1 {
-		return ConfidenceAdjustment{
-			Adjusted:    confidence,
-			Original:    original,
-			WasAdjusted: false,
-		}
-	}
-
-	var reasons []string
-
-	if confidence >= 0.8 && evidenceCount == 0 {
-		confidence = subtractConfidence(confidence, 0.15)
-		reasons = append(reasons, "confidence >= 0.8 with no evidence: reduced by 0.15")
-	}
-	if confidence >= 0.85 && altCount == 0 {
-		confidence = subtractConfidence(confidence, 0.10)
-		reasons = append(reasons, "confidence >= 0.85 with no alternatives: reduced by 0.10")
-	}
-	if confidence >= 0.8 && reasoningLen < 50 {
-		confidence = subtractConfidence(confidence, 0.10)
-		reasons = append(reasons, "confidence >= 0.8 with reasoning < 50 chars: reduced by 0.10")
-	}
-
-	if confidence < 0.3 {
-		confidence = 0.3
-	}
-
-	return ConfidenceAdjustment{
-		Adjusted:    confidence,
-		Original:    original,
-		WasAdjusted: confidence != original,
-		Reasons:     reasons,
-	}
-}
-
-// Subtract from the decimal value a JSON client sees. Direct float32
-// subtraction gives 0.79999995 for 0.90 - 0.10, missing both the next
-// rule and an inclusive confidence_min=0.8 query. Use the shortest
-// round-tripping decimal so finer-grained scores retain their precision.
-func subtractConfidence(score float32, penalty float64) float32 {
-	text := strconv.FormatFloat(float64(score), 'f', -1, 32)
-	decimal, _ := strconv.ParseFloat(text, 64) // FormatFloat always emits a valid number.
-	return float32(decimal - penalty)
 }

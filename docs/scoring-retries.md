@@ -1,11 +1,9 @@
-# Recover failed conflict scoring
+# Recovering Failed Conflict Scoring
 
-Akashi records each external pair score or LLM validation in PostgreSQL.
-A validator outage leaves the affected pair in the retry queue. The original
-decision can finish discovery, so the outage cannot block later decisions
-behind it. A completed positive or negative verdict is reused when either
-decision rediscovers the pair. The self-contained setup checks text and
-declared settings locally, without a validation queue.
+!!! info "Operator playbook"
+    Use this guide when `akashi_conflicts` or `akashi_check` returns a `scoring_warning`, or after an Ollama/OpenAI outage or model change. It applies only when running **with services** (PostgreSQL + LLM validation); the self-contained SQLite setup checks text and declared settings locally without a retry queue.
+
+Akashi records every external pair validation in PostgreSQL (`conflict_scoring_pairs`). If a validator call fails or times out, the pair enters a retry queue so the outage never blocks subsequent traces. Completed verdicts (positive or negative) are cached per scorer version and reused automatically.
 
 ## Inspect pending work
 

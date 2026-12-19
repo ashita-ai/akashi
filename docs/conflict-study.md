@@ -1,4 +1,7 @@
-# A blind conflict study
+# Blind Conflict Labeling Study Protocol
+
+!!! info "Internal evaluation protocol"
+    This document describes how maintainers and researchers run blind human-labeling studies against PostgreSQL snapshots to measure conflict precision and recall. For everyday conflict usage, start with [Conflict Detection & Resolution](conflicts.md).
 
 Use this workflow to [audit recorded alerts](#audit-recorded-queue-precision),
 calibrate historical labels or compare a proposed change on the same unseen
@@ -137,7 +140,7 @@ together.
 ### Historical calibration
 
 Use an authorized frozen snapshot containing the decision texts for
-[ADR-019](../adrs/ADR-019-label-noise-floor-and-prefilter-routing.md).
+[ADR-019](https://github.com/ashita-ai/akashi/blob/main/adrs/ADR-019-label-noise-floor-and-prefilter-routing.md).
 The published feature-only CSV cannot support human review. The repository does
 not contain the private corpus.
 
@@ -208,7 +211,7 @@ For example, use `D="$W/study"` for the first replay example or
 This manifest connects a blind pair ID to both source IDs for internal audit.
 Give one reviewer only `a.json`, and a different reviewer only `b.json`. Neither
 packet discloses old labels, detector results, sampling strata or reviewer answers.
-Give reviewers the standalone [blind review form](../scripts/conflict_review.html)
+Give reviewers the standalone [blind review form](https://github.com/ashita-ai/akashi/blob/main/scripts/conflict_review.html)
 alongside their own packets. Open the downloaded HTML file directly in a current
 browser. No server, network or account is needed.
 

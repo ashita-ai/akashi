@@ -2,6 +2,8 @@ package decisions
 
 import (
 	"context"
+	"slices"
+	"sync"
 
 	"github.com/google/uuid"
 
@@ -17,61 +19,60 @@ func (s *Service) EnrichCheck(ctx context.Context, orgID uuid.UUID, resp *model.
 		return
 	}
 
-	// Unrestricted outcome batches include both open counts and rulings.
-	// Restricted batches omit both, so only the scoped query can provide
-	// them. A history-only result needs no velocity or citation lookups.
+	// Read independent batches concurrently. Nothing mutates the page
+	// until all reads finish, including the scoped neighbor comparison.
 	allIDs := checkFeedbackIDs(ids, resp.PriorResolutions)
-	outcomeIDs := allIDs
+	var feedback map[uuid.UUID]storage.DecisionFeedback
 	var conflicts map[uuid.UUID]storage.ConflictSignals
-	var countErr error
+	var signals map[uuid.UUID]model.OutcomeSignals
+	var feedbackErr, countErr, signalErr error
+	var wg sync.WaitGroup
+	wg.Go(func() { feedback, feedbackErr = s.db.GetDecisionFeedbackBatch(ctx, orgID, allIDs) })
+	// Unrestricted outcome batches already include counts and rulings.
+	// Restricted readers need the scoped history even for off-page winners.
+	outcomeIDs := allIDs
 	if granted != nil || len(ids) == 0 {
 		outcomeIDs = ids
-		conflicts, countErr = s.enrichScopedConsensus(ctx, orgID, resp.Decisions, granted, allIDs[len(ids):])
-		if countErr != nil {
-			conflicts = nil
-			resp.ConflictsUnavailable = true
-			s.logger.Warn("check: conflict counts", "error", countErr)
-		}
+		wg.Go(func() { conflicts, countErr = s.db.GetConflictSignalsBatchScoped(ctx, allIDs, orgID, granted) })
 	}
-	if len(ids) == 0 {
-		s.enrichCheckFeedback(ctx, orgID, resp, allIDs, conflicts)
-		return
+	var agreements map[uuid.UUID]int
+	if len(ids) > 0 {
+		wg.Go(func() { agreements = s.agreementCounts(ctx, orgID, ids, sources, granted) })
+		signals, signalErr = s.db.GetDecisionOutcomeSignalsBatch(ctx, outcomeIDs, orgID, granted)
 	}
-	signals, signalErr := s.db.GetDecisionOutcomeSignalsBatch(ctx, outcomeIDs, orgID, granted)
+	wg.Wait()
+	if countErr != nil {
+		conflicts, agreements = nil, nil
+		resp.ConflictsUnavailable = true
+		s.logger.Warn("check: conflict counts", "error", countErr)
+	}
 	if signalErr != nil {
-		signals = nil
+		signals, agreements = nil, nil
 		resp.ConflictsUnavailable = true
 		s.logger.Warn("check: decision outcomes", "error", signalErr)
 	}
-
-	var agreements map[uuid.UUID][2]int
-	if granted == nil && signalErr == nil {
-		agreements = make(map[uuid.UUID][2]int, len(ids))
-		s.addAgreements(ctx, orgID, ids, sources, agreements, nil)
-		if len(resp.PriorResolutions) > 0 {
-			conflicts = make(map[uuid.UUID]storage.ConflictSignals, len(resp.PriorResolutions))
-			for _, r := range resp.PriorResolutions {
-				sig := signals[r.WinningDecisionID]
-				conflicts[r.WinningDecisionID] = storage.ConflictSignals{Open: sig.ConflictCount, Fate: sig.ConflictFate}
-			}
+	if granted == nil && len(ids) > 0 {
+		conflicts = make(map[uuid.UUID]storage.ConflictSignals, len(signals))
+		for id, sig := range signals {
+			conflicts[id] = storage.ConflictSignals{Open: sig.ConflictCount, Fate: sig.ConflictFate}
 		}
 	}
-	s.enrichCheckFeedback(ctx, orgID, resp, allIDs, conflicts)
+	s.applyCheckFeedback(resp, feedback, feedbackErr, conflicts)
+	if len(ids) == 0 {
+		return
+	}
 	for i := range resp.Decisions {
 		d := &resp.Decisions[i]
 		sig, ok := signals[d.ID]
-		// A partial or failed lookup must clear any earlier search signals.
 		d.SupersessionVelocityHours = sig.SupersessionVelocityHours
 		d.PrecedentCitationCount = sig.PrecedentCitationCount
-		if granted == nil {
-			d.ConsensusWeight = nil
-			d.ConflictCount, d.ConflictFate = sig.ConflictCount, sig.ConflictFate
-			d.AgreementCount = agreements[d.ID][0]
-			d.ConflictCitationBlocked = false
-		}
-		if !ok || countErr != nil {
+		d.ConsensusWeight = nil
+		d.AgreementCount = agreements[d.ID]
+		history := conflicts[d.ID]
+		d.ConflictCount, d.ConflictFate = history.Open, history.Fate
+		d.ConflictCitationBlocked = history.BlockCitation || !ok || countErr != nil
+		if !ok {
 			resp.ConflictsUnavailable = true
-			d.ConflictCitationBlocked = true
 		}
 	}
 
@@ -79,13 +80,8 @@ func (s *Service) EnrichCheck(ctx context.Context, orgID uuid.UUID, resp *model.
 	// results. Failures involving unrelated hits must not block that advice.
 	top := resp.Decisions[0]
 	affected := []uuid.UUID{top.ID}
-	if winner := top.ConflictFate.OverriddenBy; winner != uuid.Nil {
-		for _, id := range ids {
-			if id == winner {
-				affected = append(affected, id)
-				break
-			}
-		}
+	if winner := top.ConflictFate.OverriddenBy; winner != uuid.Nil && slices.Contains(ids, winner) {
+		affected = append(affected, winner)
 	}
 	resp.ScoringWarning = storage.ConflictScoringWarning(ctx, s.db, orgID, storage.ConflictGroupFilters{
 		Granted: granted, ScoringDecisionIDs: affected,
@@ -110,8 +106,7 @@ func checkFeedbackIDs(ids []uuid.UUID, resolutions []model.ConflictResolution) [
 	return ids
 }
 
-func (s *Service) enrichCheckFeedback(ctx context.Context, orgID uuid.UUID, resp *model.CheckResponse, ids []uuid.UUID, conflicts map[uuid.UUID]storage.ConflictSignals) {
-	assessments, err := s.db.GetManualAssessmentSummaryBatch(ctx, orgID, ids)
+func (s *Service) applyCheckFeedback(resp *model.CheckResponse, assessments map[uuid.UUID]storage.DecisionFeedback, err error, conflicts map[uuid.UUID]storage.ConflictSignals) {
 	if err != nil {
 		resp.PrecedentSignalsUnavailable = true
 		s.logger.Warn("check: assessment summaries", "error", err)
@@ -121,7 +116,7 @@ func (s *Service) enrichCheckFeedback(ctx context.Context, orgID uuid.UUID, resp
 		d.AssessmentSummary = nil
 		d.AssessmentUnavailable = err != nil
 		if assessment, ok := assessments[d.ID]; ok && err == nil {
-			d.AssessmentSummary = &assessment
+			assessment.ApplyTo(d)
 		}
 	}
 	for i := range resp.PriorResolutions {
@@ -133,7 +128,7 @@ func (s *Service) enrichCheckFeedback(ctx context.Context, orgID uuid.UUID, resp
 		if sig.Fate.Won == 0 {
 			resp.ConflictsUnavailable = true
 		}
-		r.WinnerWarning = winnerWarning(assessments[id], err, sig)
+		r.WinnerWarning = winnerWarning(assessments[id].AssessmentSummary, err, sig)
 	}
 }
 

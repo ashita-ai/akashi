@@ -140,8 +140,7 @@ func (r GateResult) WarningMessage(decisionType string) string {
 }
 
 // ParseGateByType parses a JSON object mapping decision_type strings to
-// float thresholds. Returns an empty (non-nil) map for empty input so
-// downstream lookups never panic on nil. Keys are normalized to lowercase
+// float thresholds. Returns nil for empty input. Keys are normalized to lowercase
 // and trimmed; values must be in [0.0, 1.0]. Out-of-range values return an
 // error rather than being silently clamped — silent clamping would mask
 // operator typos like "0.85" written as "85".

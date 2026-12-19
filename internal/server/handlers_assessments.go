@@ -17,8 +17,7 @@ import (
 // Records an outcome assessment for a decision. Assessments are append-only:
 // each call creates a new row. An assessor changing their verdict over time
 // is itself an auditable event — prior assessments are never overwritten.
-// GetAssessmentSummary uses DISTINCT ON to count only each assessor's latest
-// verdict when computing summary statistics.
+// Only each assessor's latest verdict counts toward the summary.
 func (h *Handlers) HandleAssessDecision(w http.ResponseWriter, r *http.Request) {
 	claims := ClaimsFromContext(r.Context())
 	orgID := OrgIDFromContext(r.Context())
@@ -247,14 +246,24 @@ func (h *Handlers) HandleListAssessments(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	summary, err := h.db.GetAssessmentSummary(r.Context(), orgID, decisionID)
-	if err != nil {
-		if isNotFoundError(err) {
-			writeError(w, r, http.StatusNotFound, model.ErrCodeNotFound, "decision not found")
-			return
+	// Count each assessor's newest row in this very response. A second
+	// database read could include a correction missing from the history.
+	var summary model.AssessmentSummary
+	seen := make(map[string]bool)
+	for _, a := range assessments {
+		if seen[a.AssessorAgentID] {
+			continue
 		}
-		h.writeInternalError(w, r, "failed to get assessment summary", err)
-		return
+		seen[a.AssessorAgentID] = true
+		summary.Total++
+		switch a.Outcome {
+		case model.AssessmentCorrect:
+			summary.Correct++
+		case model.AssessmentIncorrect:
+			summary.Incorrect++
+		case model.AssessmentPartiallyCorrect:
+			summary.PartiallyCorrect++
+		}
 	}
 
 	writeJSON(w, r, http.StatusOK, model.AssessmentListResponse{

@@ -45,9 +45,8 @@ function makeDatabaseChoice(
         outcome: `chose ${database}`,
         confidence,
         reasoning,
-        alternatives: DATABASES.map((db) => ({
+        alternatives: DATABASES.filter((db) => db !== database).map((db) => ({
           label: db,
-          selected: db === database,
         })),
       };
     },

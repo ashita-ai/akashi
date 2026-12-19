@@ -19,6 +19,7 @@ import type {
   AssessRequest,
   AssessResponse,
   CheckResponse,
+  ConciseCheckResponse,
   CompleteRunRequest,
   ConfigResponse,
   ConflictAnalyticsResponse,
@@ -42,20 +43,24 @@ import type {
   GetRunResponse,
   Grant,
   HealthResponse,
+  IntegrityProofResponse,
   IntegrityViolationsResponse,
   AkashiConfig,
   LineageResponse,
   ListConflictLabelsResponse,
   OrgSettingsData,
+  PendingAssessmentsResponse,
   ProjectLink,
   PurgeRequest,
   PurgeResponse,
   QueryFilters,
   QueryResponse,
+  ResolutionPreview,
   ResolveConflictGroupRequest,
   ResolveConflictGroupResponse,
   RetentionHold,
   RetentionPolicy,
+  ReviewRecord,
   RevisionsResponse,
   RotateKeyResponse,
   ScopedTokenRequest,
@@ -68,10 +73,12 @@ import type {
   SignupRequest,
   SignupResponse,
   SubscriptionEvent,
+  SupersedesSuggestion,
   TimelineResponse,
   TraceHealthResponse,
   TraceRequest,
   TraceResponse,
+  UndoReviewResponse,
   UpdateAgentRequest,
   UpsertConflictLabelRequest,
   UsageResponse,
@@ -94,6 +101,8 @@ const USER_AGENT = "akashi-typescript/0.2.0";
 // ---------------------------------------------------------------------------
 // Shared body builders — single source of truth for request shapes.
 // ---------------------------------------------------------------------------
+
+type CheckOptions = { agentId?: string; limit?: number; project?: string; format?: string };
 
 function buildCheckBody(
   decisionType: string,
@@ -274,6 +283,7 @@ function buildCreateAgentBody(
     role: req.role,
     api_key: req.apiKey,
   };
+  if (req.tags !== undefined) body.tags = req.tags;
   if (req.metadata !== undefined) body.metadata = req.metadata;
   return body;
 }
@@ -487,12 +497,19 @@ export class AkashiClient {
   }
 
   /** Check for existing decisions before making a new one. */
+  check(
+    decisionType: string, query: string | undefined, options: CheckOptions & { format: "concise" },
+  ): Promise<ConciseCheckResponse>;
+  check(
+    decisionType: string, query?: string, options?: CheckOptions & { format?: "full" },
+  ): Promise<CheckResponse>;
+  check(
+    decisionType: string, query: string | undefined, options: CheckOptions,
+  ): Promise<CheckResponse | ConciseCheckResponse>;
   async check(
-    decisionType: string,
-    query?: string,
-    options?: { agentId?: string; limit?: number; project?: string; format?: string },
-  ): Promise<CheckResponse> {
-    return this.post<CheckResponse>(
+    decisionType: string, query?: string, options?: CheckOptions,
+  ): Promise<CheckResponse | ConciseCheckResponse> {
+    return this.post<CheckResponse | ConciseCheckResponse>(
       "/v1/check",
       buildCheckBody(decisionType, query, options?.agentId, options?.limit ?? 5, options?.project, options?.format),
     );
@@ -668,10 +685,11 @@ export class AkashiClient {
     asOf: string | Date,
     filters?: QueryFilters,
   ): Promise<Decision[]> {
-    return this.post<Decision[]>(
+    const resp = await this.post<Decision[] | { as_of?: string; decisions?: Decision[] }>(
       "/v1/query/temporal",
       buildTemporalQueryBody(asOf, filters),
     );
+    return Array.isArray(resp) ? resp : (resp.decisions ?? []);
   }
 
   // --- Agent history ---
@@ -682,7 +700,8 @@ export class AkashiClient {
     if (limit !== undefined) params.set("limit", String(limit));
     const qs = params.toString();
     const path = `/v1/agents/${encodeURIComponent(agentId)}/history${qs ? `?${qs}` : ""}`;
-    return this.get<Decision[]>(path);
+    const resp = await this.get<Decision[] | { decisions?: Decision[] }>(path);
+    return Array.isArray(resp) ? resp : (resp.decisions ?? []);
   }
 
   // --- Grants ---
@@ -745,10 +764,88 @@ export class AkashiClient {
 
   /** Return the full assessment history for a decision, newest first. */
   async listAssessments(decisionId: string): Promise<AssessResponse[]> {
-    const envelope = await this.getList<AssessResponse>(
+    const resp = await this.get<AssessResponse[] | { assessments?: AssessResponse[] }>(
       `/v1/decisions/${encodeURIComponent(decisionId)}/assessments`,
     );
-    return envelope.items;
+    return Array.isArray(resp) ? resp : (resp.assessments ?? []);
+  }
+
+  /** List decisions past their assessment window awaiting an assessment. */
+  async listPendingAssessments(options?: {
+    agentId?: string;
+    decisionType?: string;
+    project?: string;
+    limit?: number;
+  }): Promise<PendingAssessmentsResponse> {
+    const params = new URLSearchParams();
+    if (options?.agentId) params.set("agent_id", options.agentId);
+    if (options?.decisionType) params.set("decision_type", options.decisionType);
+    if (options?.project) params.set("project", options.project);
+    if (options?.limit !== undefined) params.set("limit", String(options.limit));
+    const qs = params.toString();
+    return this.get<PendingAssessmentsResponse>(
+      `/v1/decisions/pending-assessment${qs ? `?${qs}` : ""}`,
+    );
+  }
+
+  /** Retrieve daily changes for a bounded [from, to) window (at most 26 hours). */
+  async getChanges(
+    from: string | Date,
+    to: string | Date,
+    options?: { project?: string },
+  ): Promise<Record<string, unknown>> {
+    const params = new URLSearchParams({
+      from: from instanceof Date ? from.toISOString() : from,
+      to: to instanceof Date ? to.toISOString() : to,
+    });
+    if (options?.project) params.set("project", options.project);
+    return this.get<Record<string, unknown>>(`/v1/changes?${params.toString()}`);
+  }
+
+  /** Preview cascade or replacement impact before resolving a conflict. */
+  async previewConflictResolution(
+    conflictId: string,
+    options?: { winningDecisionId?: string; replaceBoth?: boolean },
+  ): Promise<ResolutionPreview> {
+    const body: Record<string, unknown> = {};
+    if (options?.winningDecisionId) body.winning_decision_id = options.winningDecisionId;
+    if (options?.replaceBoth) body.replace_both = true;
+    return this.post<ResolutionPreview>(
+      `/v1/conflicts/${encodeURIComponent(conflictId)}/preview`,
+      body,
+    );
+  }
+
+  /** List recent conflict review batches for the caller. */
+  async listResolutionBatches(): Promise<ReviewRecord[]> {
+    const resp = await this.get<ReviewRecord[]>("/v1/resolution-batches");
+    return Array.isArray(resp) ? resp : [];
+  }
+
+  /** Reopen conflicts resolved in a previous review batch. */
+  async undoResolutionBatch(batchId: string): Promise<UndoReviewResponse> {
+    return this.post<UndoReviewResponse>(
+      `/v1/resolution-batches/${encodeURIComponent(batchId)}/undo`,
+      {},
+    );
+  }
+
+  /** List pending detector-inferred supersession suggestions. */
+  async listSupersedesSuggestions(options?: { limit?: number }): Promise<SupersedesSuggestion[]> {
+    const params = new URLSearchParams();
+    if (options?.limit !== undefined) params.set("limit", String(options.limit));
+    const qs = params.toString();
+    const resp = await this.get<SupersedesSuggestion[]>(
+      `/v1/supersedes-suggestions${qs ? `?${qs}` : ""}`,
+    );
+    return Array.isArray(resp) ? resp : [];
+  }
+
+  /** Retrieve the Merkle inclusion proof for a decision. */
+  async getIntegrityProof(decisionId: string): Promise<IntegrityProofResponse> {
+    return this.get<IntegrityProofResponse>(
+      `/v1/integrity/proof/${encodeURIComponent(decisionId)}`,
+    );
   }
 
   // --- Phase 2: Decision details ---
@@ -1267,10 +1364,12 @@ export class AkashiClient {
             dataBuf.length = 0;
             continue;
           }
-          if (line.startsWith("event: ")) {
-            eventType = line.slice(7);
-          } else if (line.startsWith("data: ")) {
-            dataBuf.push(line.slice(6));
+          if (line.startsWith("event:")) {
+            const val = line.slice(6);
+            eventType = val.startsWith(" ") ? val.slice(1) : val;
+          } else if (line.startsWith("data:")) {
+            const val = line.slice(5);
+            dataBuf.push(val.startsWith(" ") ? val.slice(1) : val);
           }
         }
       }

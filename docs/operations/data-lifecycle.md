@@ -148,5 +148,5 @@ DATABASE_URL=postgres://... make verify-exit-criteria
 
 ## Related Documents
 
-- `docs/runbook.md`
-- `docs/configuration.md`
+- [Production Runbook](../runbook.md)
+- [Configuration Reference](../configuration.md)

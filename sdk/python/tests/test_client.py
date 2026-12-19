@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 import uuid
 from datetime import datetime, timezone
+from pathlib import Path
 
 import httpx
 import pytest
 import respx
+from pydantic import ValidationError as PydanticValidationError
 
 from akashi import (
     AdjudicateConflictRequest,
@@ -37,6 +39,7 @@ from akashi.types import (
     AssessRequest,
     AssessResponse,
     CheckResponse,
+    ConciseCheckResponse,
     CreateAgentRequest,
     CreateGrantRequest,
     DecisionConflict,
@@ -171,6 +174,59 @@ def _conflict_json() -> dict:
 
 
 class TestCheck:
+    def test_concise_handoff_replay(self) -> None:
+        fixture = Path(__file__).resolve().parents[3] / "examples/python/handoff/cases.jsonl"
+        cases = [json.loads(line) for line in fixture.read_text().splitlines()]
+        for row in cases:
+            result = ConciseCheckResponse.model_validate(row["check"])
+            assert len(result.decisions) == result.relevant_count
+            assert result.action_needed is (row["state"] in ("open", "incorrect"))
+            assert result.precedent_ref_hint == (
+                None if result.action_needed else uuid.UUID(row["id"])
+            )
+            assert all(d.bindings[0].parameter == row["setting"] for d in result.decisions)
+            if row["state"] == "open":
+                assert result.conflicts[0].decision_a_id is not None
+        assert len(cases) == 96
+
+    @respx.mock
+    @pytest.mark.asyncio
+    async def test_concise_checks_keep_excerpts_and_rulings(self) -> None:
+        _mock_auth(respx)
+        payload = {
+            "has_precedent": True, "partial_match": True, "action_needed": False,
+            "summary": "Read the full outcome.", "relevant_count": 1,
+            "decisions": [{
+                "id": DECISION_ID, "agent_id": "editor", "decision_type": "policy",
+                "outcome": "Limit exports...", "outcome_truncated": True,
+                "task": "Archive limits", "confidence": 0.8, "created_at": NOW,
+                "context_note": "Verify scope.", "occurrences": 2,
+            }],
+            "prior_resolutions": [{
+                "conflict_id": RUN_ID, "decision_type": "policy",
+                "winning_decision_id": DECISION_ID, "winning_agent": "editor",
+                "winning_outcome": "Keep exports small.", "losing_agent": "worker",
+                "losing_outcome": "Allow large exports.", "resolved_at": NOW,
+                "winner_warning": "Verify the rule.",
+            }],
+        }
+        endpoint = respx.post(f"{BASE_URL}/v1/check").respond(200, json={"data": payload})
+        with _make_client() as sync:
+            first = sync.check("policy", format="concise")
+        async with _make_async_client() as client:
+            second = await client.check("policy", format="concise")
+        assert first == second
+        assert isinstance(first, ConciseCheckResponse)
+        assert first.decisions[0].outcome_truncated
+        assert first.decisions[0].task == "Archive limits"
+        assert first.decisions[0].occurrences == 2
+        assert first.prior_resolutions[0].conflict_id == uuid.UUID(RUN_ID)
+        assert first.prior_resolutions[0].winner_warning == "Verify the rule."
+        assert first.precedent_ref_hint is None
+        assert all(json.loads(c.request.content)["format"] == "concise" for c in endpoint.calls)
+        with pytest.raises(PydanticValidationError):
+            CheckResponse.model_validate(payload)
+
     @respx.mock
     def test_check_returns_check_response(self) -> None:
         _mock_auth(respx)
@@ -1304,21 +1360,22 @@ class TestAsyncClient:
         respx.get(f"{BASE_URL}/v1/decisions/{decision_id}/assessments").respond(
             200,
             json={
-                "data": [
-                    {
-                        "id": str(uuid.uuid4()),
-                        "decision_id": DECISION_ID,
-                        "org_id": ORG_ID,
-                        "assessor_agent_id": "reviewer",
-                        "outcome": "partially_correct",
-                        "notes": "needs more context",
-                        "created_at": NOW,
-                    }
-                ],
-                "total": 1,
-                "has_more": False,
-                "limit": 50,
-                "offset": 0,
+                "data": {
+                    "decision_id": DECISION_ID,
+                    "summary": {"total": 1, "correct": 0, "incorrect": 0, "partially_correct": 1},
+                    "assessments": [
+                        {
+                            "id": str(uuid.uuid4()),
+                            "decision_id": DECISION_ID,
+                            "org_id": ORG_ID,
+                            "assessor_agent_id": "reviewer",
+                            "outcome": "partially_correct",
+                            "notes": "needs more context",
+                            "created_at": NOW,
+                        }
+                    ],
+                    "count": 1,
+                },
             },
         )
 
@@ -1401,30 +1458,31 @@ class TestAssess:
         respx.get(f"{BASE_URL}/v1/decisions/{decision_id}/assessments").respond(
             200,
             json={
-                "data": [
-                    {
-                        "id": str(uuid.uuid4()),
-                        "decision_id": DECISION_ID,
-                        "org_id": ORG_ID,
-                        "assessor_agent_id": "reviewer",
-                        "outcome": "partially_correct",
-                        "notes": "needs more evidence",
-                        "created_at": NOW,
-                    },
-                    {
-                        "id": str(uuid.uuid4()),
-                        "decision_id": DECISION_ID,
-                        "org_id": ORG_ID,
-                        "assessor_agent_id": "reviewer",
-                        "outcome": "correct",
-                        "notes": "updated verdict",
-                        "created_at": NOW,
-                    },
-                ],
-                "total": 2,
-                "has_more": False,
-                "limit": 50,
-                "offset": 0,
+                "data": {
+                    "decision_id": DECISION_ID,
+                    "summary": {"total": 1, "correct": 0, "incorrect": 0, "partially_correct": 1},
+                    "assessments": [
+                        {
+                            "id": str(uuid.uuid4()),
+                            "decision_id": DECISION_ID,
+                            "org_id": ORG_ID,
+                            "assessor_agent_id": "reviewer",
+                            "outcome": "partially_correct",
+                            "notes": "needs more evidence",
+                            "created_at": NOW,
+                        },
+                        {
+                            "id": str(uuid.uuid4()),
+                            "decision_id": DECISION_ID,
+                            "org_id": ORG_ID,
+                            "assessor_agent_id": "reviewer",
+                            "outcome": "correct",
+                            "notes": "updated verdict",
+                            "created_at": NOW,
+                        },
+                    ],
+                    "count": 2,
+                },
             },
         )
 
@@ -1441,7 +1499,14 @@ class TestAssess:
         decision_id = uuid.UUID(DECISION_ID)
         respx.get(f"{BASE_URL}/v1/decisions/{decision_id}/assessments").respond(
             200,
-            json={"data": [], "total": 0, "has_more": False, "limit": 50, "offset": 0},
+            json={
+                "data": {
+                    "decision_id": DECISION_ID,
+                    "summary": {"total": 0, "correct": 0, "incorrect": 0, "partially_correct": 0},
+                    "assessments": [],
+                    "count": 0,
+                },
+            },
         )
 
         with _make_client() as client:
@@ -1504,9 +1569,9 @@ class TestVerifyDecision:
             json={
                 "data": {
                     "decision_id": DECISION_ID,
+                    "status": "verified",
                     "valid": True,
-                    "stored_hash": "sha256:abc123",
-                    "computed_hash": "sha256:abc123",
+                    "content_hash": "sha256:abc123",
                 }
             },
         )
@@ -1515,8 +1580,9 @@ class TestVerifyDecision:
             resp = client.verify_decision(decision_id)
 
         assert isinstance(resp, VerifyResponse)
+        assert resp.status == "verified"
         assert resp.valid is True
-        assert resp.stored_hash == "sha256:abc123"
+        assert resp.content_hash == "sha256:abc123"
 
 
 class TestGetDecisionRevisions:
@@ -1620,3 +1686,121 @@ class TestQueryFiltersProject:
 
         assert captured_body["filters"]["project"] == "ashita-ai/akashi"
         assert "repo" not in captured_body["filters"]
+
+
+class TestLineageTraceHealthAndReviewEndpoints:
+    @respx.mock
+    def test_lineage_and_trace_health_and_new_endpoints(self) -> None:
+        from datetime import datetime, timezone
+
+        _mock_auth(respx)
+        dec_id = uuid.UUID(DECISION_ID)
+        conflict_id = uuid.uuid4()
+        batch_id = uuid.uuid4()
+        proof_id = uuid.uuid4()
+
+        respx.get(f"{BASE_URL}/v1/decisions/{dec_id}/lineage").respond(
+            200,
+            json={
+                "data": {
+                    "decision_id": DECISION_ID,
+                    "preceded_by": {
+                        "id": DECISION_ID,
+                        "run_id": RUN_ID,
+                        "agent_id": "agent-a",
+                        "decision_type": "architecture",
+                        "outcome": "old",
+                        "confidence": 0.8,
+                        "created_at": NOW,
+                        "valid_from": NOW,
+                    },
+                    "cited_by": [],
+                    "cited_by_has_more": True,
+                }
+            },
+        )
+        respx.get(f"{BASE_URL}/v1/trace-health").respond(
+            200,
+            json={
+                "data": {
+                    "status": "healthy",
+                    "completeness": {"total_decisions": 7, "avg_completeness": 0.9},
+                    "evidence": {"total_decisions": 7, "coverage_pct": 85.0},
+                    "gaps": [],
+                }
+            },
+        )
+        respx.get(f"{BASE_URL}/v1/decisions/pending-assessment").respond(
+            200,
+            json={
+                "data": {
+                    "decisions": [{
+                        "decision_id": DECISION_ID,
+                        "run_id": RUN_ID,
+                        "agent_id": "agent-a",
+                        "decision_type": "architecture",
+                        "outcome": "use sqlite",
+                        "confidence": 0.8,
+                        "created_at": NOW,
+                        "valid_from": NOW,
+                    }],
+                    "count": 1,
+                }
+            },
+        )
+        respx.get(f"{BASE_URL}/v1/changes").respond(200, json={"data": {"decisions": []}})
+        respx.post(f"{BASE_URL}/v1/conflicts/{conflict_id}/preview").respond(
+            200, json={"data": {"token": "tok-1", "related": []}}
+        )
+        respx.get(f"{BASE_URL}/v1/resolution-batches").respond(
+            200,
+            json={"data": [{"id": str(batch_id), "mode": "single", "conflict_id": str(conflict_id), "active_ms": 500, "reviewed_at": NOW, "count": 1, "changed": 1}]},
+        )
+        respx.post(f"{BASE_URL}/v1/resolution-batches/{batch_id}/undo").respond(
+            200, json={"data": {"reopened": 1, "skipped": 0}}
+        )
+        respx.get(f"{BASE_URL}/v1/supersedes-suggestions").respond(200, json={"data": []})
+        respx.get(f"{BASE_URL}/v1/integrity/proof/{dec_id}").respond(
+            200,
+            json={
+                "data": {
+                    "decision_id": DECISION_ID,
+                    "content_hash": "abc",
+                    "proof_id": str(proof_id),
+                    "root_hash": "root",
+                    "batch_start": NOW,
+                    "batch_end": NOW,
+                    "proof_path": [{"hash": "sib", "position": "left"}],
+                    "verified": True,
+                }
+            },
+        )
+
+        with _make_client() as client:
+            lineage = client.get_decision_lineage(dec_id)
+            assert lineage.preceded_by is not None
+            assert lineage.cited_by_has_more is True
+
+            health = client.get_trace_health()
+            assert health.status == "healthy"
+            assert health.completeness is not None and health.completeness.total_decisions == 7
+
+            pending = client.list_pending_assessments(project="core", limit=5)
+            assert pending.count == 1
+
+            changes = client.get_changes(datetime(2026, 1, 1, tzinfo=timezone.utc), datetime(2026, 1, 2, tzinfo=timezone.utc))
+            assert "decisions" in changes
+
+            preview = client.preview_conflict_resolution(conflict_id, winning_decision_id=dec_id)
+            assert preview.token == "tok-1"
+
+            batches = client.list_resolution_batches()
+            assert len(batches) == 1 and batches[0].id == batch_id
+
+            undo = client.undo_resolution_batch(batch_id)
+            assert undo.reopened == 1
+
+            assert client.list_supersedes_suggestions(limit=10) == []
+
+            proof = client.get_integrity_proof(dec_id)
+            assert proof.verified is True and len(proof.proof_path) == 1

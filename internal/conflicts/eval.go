@@ -11,6 +11,8 @@ import (
 // EvalPair is a labeled decision pair for evaluating validator accuracy.
 type EvalPair struct {
 	Label                string        // Human-readable label for this pair.
+	DecisionAID          string        // Optional canonical decision A ID (for deterministic split assignment).
+	DecisionBID          string        // Optional canonical decision B ID (for deterministic split assignment).
 	Input                ValidateInput // The input to the validator.
 	ExpectedRelationship string        // Expected classification: contradiction, complementary, refinement, supersession, unrelated.
 	ScoringMethod        string        // Optional originating scoring_method channel (e.g. llm_v2, binding_v1, binding_extracted_v1).

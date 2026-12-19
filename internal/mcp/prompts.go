@@ -119,7 +119,7 @@ In read-only tasks, stop before writing. Otherwise, use akashi_trace for a conse
 
 Use an existing decision_type when known. Match confidence to supporting evidence. Record observed results with akashi_assess. Use akashi_pending_assessments to find decisions due for review.
 
-Resume a session with akashi_query and session_id. Use akashi_stats for aggregate trends.`,
+For a project handoff, use akashi_check with query, project and resume=true. Treat recent_activity as leads only. For an exact session, use akashi_query with session_id. Use akashi_stats for aggregate trends.`,
 				},
 			},
 		},

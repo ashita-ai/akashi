@@ -1609,10 +1609,10 @@ func TestVerifyDecision(t *testing.T) {
 		"GET /v1/verify/" + decisionID.String(): func(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, map[string]any{
 				"data": map[string]any{
-					"decision_id":   decisionID,
-					"valid":         true,
-					"stored_hash":   "sha256:abc123",
-					"computed_hash": "sha256:abc123",
+					"decision_id":  decisionID,
+					"status":       "verified",
+					"valid":        true,
+					"content_hash": "sha256:abc123",
 				},
 			})
 		},
@@ -1627,14 +1627,14 @@ func TestVerifyDecision(t *testing.T) {
 	if resp.DecisionID != decisionID {
 		t.Errorf("expected decision_id %s, got %s", decisionID, resp.DecisionID)
 	}
-	if !resp.Valid {
+	if resp.Status != "verified" {
+		t.Errorf("expected status 'verified', got %q", resp.Status)
+	}
+	if resp.Valid == nil || !*resp.Valid {
 		t.Error("expected valid to be true")
 	}
-	if resp.StoredHash != "sha256:abc123" {
-		t.Errorf("expected stored_hash 'sha256:abc123', got %q", resp.StoredHash)
-	}
-	if resp.ComputedHash != "sha256:abc123" {
-		t.Errorf("expected computed_hash 'sha256:abc123', got %q", resp.ComputedHash)
+	if resp.ContentHash != "sha256:abc123" {
+		t.Errorf("expected content_hash 'sha256:abc123', got %q", resp.ContentHash)
 	}
 }
 
@@ -1904,30 +1904,36 @@ func TestListAssessments(t *testing.T) {
 	srv := mockServer(t, map[string]http.HandlerFunc{
 		"GET /v1/decisions/" + decisionID.String() + "/assessments": func(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, map[string]any{
-				"data": []map[string]any{
-					{
-						"id":                uuid.New(),
-						"decision_id":       decisionID,
-						"org_id":            orgID,
-						"assessor_agent_id": "reviewer",
-						"outcome":           "partially_correct",
-						"notes":             "needs more evidence",
-						"created_at":        now,
+				"data": map[string]any{
+					"decision_id": decisionID,
+					"summary": map[string]any{
+						"total":             1,
+						"correct":           0,
+						"incorrect":         0,
+						"partially_correct": 1,
 					},
-					{
-						"id":                uuid.New(),
-						"decision_id":       decisionID,
-						"org_id":            orgID,
-						"assessor_agent_id": "reviewer",
-						"outcome":           "correct",
-						"notes":             "updated after review",
-						"created_at":        now.Add(-time.Hour),
+					"assessments": []map[string]any{
+						{
+							"id":                uuid.New(),
+							"decision_id":       decisionID,
+							"org_id":            orgID,
+							"assessor_agent_id": "reviewer",
+							"outcome":           "partially_correct",
+							"notes":             "needs more evidence",
+							"created_at":        now,
+						},
+						{
+							"id":                uuid.New(),
+							"decision_id":       decisionID,
+							"org_id":            orgID,
+							"assessor_agent_id": "reviewer",
+							"outcome":           "correct",
+							"notes":             "updated after review",
+							"created_at":        now.Add(-time.Hour),
+						},
 					},
+					"count": 2,
 				},
-				"total":    2,
-				"has_more": false,
-				"limit":    50,
-				"offset":   0,
 			})
 		},
 	})

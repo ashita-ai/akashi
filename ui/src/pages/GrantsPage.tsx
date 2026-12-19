@@ -142,7 +142,7 @@ export default function GrantsPage() {
       </div>
 
       {error && (
-        <div className="rounded-md bg-destructive/10 p-3 text-sm text-destructive">
+        <div role="alert" className="rounded-md bg-destructive/10 p-3 text-sm text-destructive">
           {error}
         </div>
       )}
@@ -151,7 +151,7 @@ export default function GrantsPage() {
         <CardHeader>
           <CardTitle className="text-sm font-medium flex items-center gap-2">
             <Shield className="h-4 w-4" />
-            Active Grants ({activeGrants.length} of {total})
+            Active Grants ({activeGrants.length}{total > activeGrants.length ? ` of ${total} total` : ""})
           </CardTitle>
         </CardHeader>
         <CardContent>
@@ -274,7 +274,9 @@ export default function GrantsPage() {
       {/* Delete confirmation dialog */}
       <Dialog
         open={deleteTarget !== null}
-        onOpenChange={() => setDeleteTarget(null)}
+        onOpenChange={(open) => {
+          if (!open && !deleting) setDeleteTarget(null);
+        }}
       >
         <DialogContent heading="Revoke Grant">
           <DialogDescription>

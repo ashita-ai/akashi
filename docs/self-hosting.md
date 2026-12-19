@@ -1,6 +1,6 @@
 # Self-Hosting Guide
 
-For a local MCP client, see the [self-contained setup](../README.md#self-contained)
+For a local MCP client, see the [self-contained setup](https://github.com/ashita-ai/akashi/blob/main/README.md#self-contained)
 with SQLite. This guide covers running Akashi **with services**. Start with
 PostgreSQL for a shared HTTP endpoint and dashboard.
 Add **both Qdrant and an embedding provider** for semantic search and
@@ -16,7 +16,7 @@ Akashi. Run the commands from the same repository directory so the services
 share a Compose network.
 
 For an existing PostgreSQL server, enable both extensions as in
-[`docker/init.sql`](../docker/init.sql). The [initial migration](../migrations/001_initial.sql)
+[`docker/init.sql`](https://github.com/ashita-ai/akashi/blob/main/docker/init.sql). The [initial migration](https://github.com/ashita-ai/akashi/blob/main/migrations/001_initial.sql)
 also enables `pg_trgm`. The schema uses pgvector columns even when embeddings
 are disabled.
 
@@ -63,11 +63,9 @@ Setting `AKASHI_EMBEDDING_PROVIDER=noop` explicitly disables embeddings. The def
 [Ollama](#3-with-ollama-local-embeddings) or [OpenAI](#4-with-openai-cloud-embeddings)
 to generate those vectors.
 
-For a fresh volume, set `QDRANT_IMAGE=qdrant/qdrant:v1.16.2` in `.env` to match
-the Go client and the end-to-end integration test. The complete Compose file
-keeps the existing v1.13.6 pin by default to avoid upgrading persistent volumes
-on restart. Check the upgrade path and back up existing data before changing
-the image for a populated volume.
+For a fresh Qdrant volume, set `QDRANT_IMAGE=qdrant/qdrant:v1.16.2` in `.env`
+(matching the Go client and integration tests). Existing deployments stay on the
+default image pin unless you back up your volume and opt in.
 
 ```bash
 docker compose -f docker-compose.complete.yml up -d --wait qdrant
@@ -169,14 +167,20 @@ Expected response (`qdrant` and `sse_broker` appear only when those subsystems a
 
 ```json
 {
-  "status": "healthy",
-  "version": "1.0.0",
-  "postgres": "connected",
-  "qdrant": "connected",
-  "buffer_depth": 0,
-  "buffer_status": "ok",
-  "sse_broker": "running",
-  "uptime_seconds": 42
+  "data": {
+    "status": "healthy",
+    "version": "1.0.0",
+    "postgres": "connected",
+    "qdrant": "connected",
+    "buffer_depth": 0,
+    "buffer_status": "ok",
+    "sse_broker": "running",
+    "uptime_seconds": 42
+  },
+  "meta": {
+    "request_id": "...",
+    "timestamp": "..."
+  }
 }
 ```
 
@@ -303,3 +307,15 @@ Then restart:
 ```bash
 docker compose up -d
 ```
+
+## Upgrading akashi-local (SQLite)
+
+Before upgrading the `akashi-local` binary, stop all connected MCP clients and back up `~/.akashi/local.db` using SQLite's `.backup` command:
+
+```bash
+sqlite3 ~/.akashi/local.db ".backup ~/.akashi/local.db.bak"
+```
+
+- `akashi-local doctor` inspects the database read-only and never modifies schema.
+- On startup or `init`, `akashi-local` upgrades earlier SQLite schemas inside a single transaction, preserving decision history, review notes, and confirmed revision links. (Schema version 2 adds per-pair conflict review tracking.)
+- Keep the backup in case you need to roll back to an older binary. To test an upgrade on a copy first, point `AKASHI_DB_PATH` at the backup's absolute path.

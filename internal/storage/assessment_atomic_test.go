@@ -64,9 +64,9 @@ func checkAssessmentScore(t *testing.T, db, other storage.Store, org uuid.UUID) 
 	_, err = db.CreateAssessment(ctx, org, a)
 	require.NoError(t, err)
 	checkScore(1)
-	direct, err := db.GetManualAssessmentSummaryBatch(ctx, org, ids)
+	direct, err := db.GetDecisionFeedbackBatch(ctx, org, ids)
 	require.NoError(t, err)
-	assert.Equal(t, model.AssessmentSummary{Total: 1, Incorrect: 1}, direct[d.ID])
+	assert.Equal(t, model.AssessmentSummary{Total: 1, Incorrect: 1}, direct[d.ID].AssessmentSummary)
 	_, err = db.CreateAssessment(ctx, org, model.DecisionAssessment{
 		DecisionID: d.ID, AssessorAgentID: "observer", Outcome: model.AssessmentPartiallyCorrect,
 	})
@@ -160,9 +160,9 @@ func TestSQLiteAssessmentScoreTiedTimestamps(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, decisions[d.ID].OutcomeScore)
 	assert.Equal(t, float32(0.5), *decisions[d.ID].OutcomeScore)
-	direct, err := db.GetManualAssessmentSummaryBatch(ctx, d.OrgID, ids)
+	direct, err := db.GetDecisionFeedbackBatch(ctx, d.OrgID, ids)
 	require.NoError(t, err)
-	assert.Equal(t, model.AssessmentSummary{Total: 1, PartiallyCorrect: 1}, direct[d.ID])
+	assert.Equal(t, model.AssessmentSummary{Total: 1, PartiallyCorrect: 1}, direct[d.ID].AssessmentSummary)
 }
 
 func TestSQLitePendingAssessmentsSkipErased(t *testing.T) {

@@ -148,12 +148,19 @@ func TestLiteRegressionCorpora(t *testing.T) {
 		minHits, maxFalseAlerts int
 	}{
 		{"built-in", conflicts.DefaultEvalDataset(), 22, 1},
+		{"architecture", readCorpus("adr-prose", 38), 1, 0},
 		{"policies", readCorpus("policy", 120), 13, 6},
 		{"switches", readCorpus("switch", 100), 38, 25},
 		{"controls", readCorpus("control", 100), 24, 24},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			forward := conflicts.EvaluateLite(tc.pairs)
+			withAuthors := append([]conflicts.EvalPair(nil), tc.pairs...)
+			for i := range withAuthors {
+				withAuthors[i].Input.OutcomeA += "\n\nCo-authored-by: Sam <sam@example.org>"
+				withAuthors[i].Input.OutcomeB += "\r\nSigned-off-by: Lee <lee@example.org>\r\nCo-authored-by: Sam <sam@example.org>\r\n"
+			}
+			require.Equal(t, forward, conflicts.EvaluateLite(withAuthors))
 			m := conflicts.ComputeMetrics(forward)
 			require.GreaterOrEqual(t, m.TruePositives, tc.minHits)
 			require.LessOrEqual(t, m.FalsePositives, tc.maxFalseAlerts)

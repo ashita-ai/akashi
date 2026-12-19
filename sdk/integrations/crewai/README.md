@@ -9,9 +9,10 @@ Check crew inputs before kickoff, look up precedents for reported tool steps and
 ## Install
 
 ```bash
-pip install akashi-crewai
-# or from source:
-pip install -e sdk/integrations/crewai
+pip install "git+https://github.com/ashita-ai/akashi.git#subdirectory=sdk/python" \
+            "git+https://github.com/ashita-ai/akashi.git#subdirectory=sdk/integrations/crewai"
+# or from a local checkout:
+pip install -e sdk/python -e sdk/integrations/crewai
 ```
 
 ## Quick start

@@ -433,6 +433,10 @@ func authMiddleware(jwtMgr *auth.JWTManager, db *storage.DB, next http.Handler) 
 }
 
 func authMiddlewareWithTouchPool(jwtMgr *auth.JWTManager, db *storage.DB, touchPool *touchLastSeenPool, next http.Handler) http.Handler {
+	return authMiddlewareWithOptions(jwtMgr, db, touchPool, nil, nil, false, next)
+}
+
+func authMiddlewareWithOptions(jwtMgr *auth.JWTManager, db *storage.DB, touchPool *touchLastSeenPool, limiter ratelimit.Limiter, logger *slog.Logger, trustProxy bool, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !pathNeedsAuth(r.URL.Path) {
 			next.ServeHTTP(w, r)
@@ -462,6 +466,34 @@ func authMiddlewareWithTouchPool(jwtMgr *auth.JWTManager, db *storage.DB, touchP
 			var err error
 			claims, err = jwtMgr.ValidateToken(credential)
 			if err != nil {
+				// Compact Bearer tokens bypass preAuthRateLimitMiddleware; charge
+				// the IP rate limiter once on invalid signature to prevent unthrottled
+				// 401 floods without double-charging malformed tokens.
+				if limiter != nil && hasCompactJWTShape(credential) {
+					key := "ip:" + clientIP(r, trustProxy)
+					res, limErr := limiter.Allow(r.Context(), key)
+					if limErr != nil {
+						if logger != nil {
+							logger.Warn("bearer auth failure rate limiter error, permitting 401",
+								"error", limErr,
+								"key", key,
+								"request_id", RequestIDFromContext(r.Context()))
+						}
+					} else {
+						setRateLimitHeaders(w, res)
+						if !res.Allowed {
+							w.Header().Set("Retry-After", retryAfterSeconds(res))
+							if logger != nil {
+								logger.Warn("pre-auth rate limit exceeded on invalid bearer token",
+									"key", key,
+									"path", r.URL.Path,
+									"request_id", RequestIDFromContext(r.Context()))
+							}
+							writeError(w, r, http.StatusTooManyRequests, model.ErrCodeRateLimited, "rate limit exceeded")
+							return
+						}
+					}
+				}
 				writeError(w, r, http.StatusUnauthorized, model.ErrCodeUnauthorized, "invalid or expired token")
 				return
 			}
@@ -562,9 +594,17 @@ func authenticateAPIKey(ctx context.Context, db *storage.DB, agentID, apiKey, or
 	// LIMIT 1 collisions. For non-ak_ keys (legacy format), scan active keys.
 	var managedKeys []model.APIKey
 	if prefix, _, parseErr := model.ParseRawKey(apiKey); parseErr == nil {
-		managedKeys, _ = db.GetAPIKeysByPrefixAndAgent(ctx, agentID, prefix, requestedOrg)
+		var dbErr error
+		managedKeys, dbErr = db.GetAPIKeysByPrefixAndAgent(ctx, agentID, prefix, requestedOrg)
+		if dbErr != nil {
+			slog.Warn("auth: failed to query managed api keys by prefix", "agent_id", agentID, "error", dbErr)
+		}
 	} else {
-		managedKeys, _ = db.GetActiveAPIKeysByAgentIDGlobal(ctx, agentID)
+		var dbErr error
+		managedKeys, dbErr = db.GetActiveAPIKeysByAgentIDGlobal(ctx, agentID)
+		if dbErr != nil {
+			slog.Warn("auth: failed to query active managed api keys", "agent_id", agentID, "error", dbErr)
+		}
 	}
 
 	for _, k := range managedKeys {
@@ -783,19 +823,35 @@ func retryAfterSeconds(res ratelimit.Result) string {
 	return "1"
 }
 
+// hasCompactJWTShape reports whether token has the three non-empty dot-separated
+// segments of a compact JWS/JWT. Non-JWT strings (e.g. "Bearer x") are rate-limited
+// by IP before reaching authMiddleware.
+func hasCompactJWTShape(token string) bool {
+	i := strings.IndexByte(token, '.')
+	if i <= 0 {
+		return false
+	}
+	rest := token[i+1:]
+	j := strings.IndexByte(rest, '.')
+	if j <= 0 || j == len(rest)-1 {
+		return false
+	}
+	return strings.IndexByte(rest[j+1:], '.') == -1
+}
+
 // preAuthRateLimitMiddleware applies IP-based rate limiting BEFORE authMiddleware
-// for requests that do not carry a Bearer JWT on authenticated routes (i.e.,
-// ApiKey requests, unauthenticated requests, and /auth/token). This prevents
-// unauthenticated or ApiKey credential floods from burning Argon2id CPU before
-// rate limiting can reject them, while preserving Bearer JWT per-agent and
+// for requests that do not carry a compact Bearer JWT on authenticated routes (i.e.,
+// ApiKey requests, unauthenticated requests, malformed Bearer headers, and /auth/token).
+// This prevents unauthenticated or ApiKey credential floods from burning Argon2id CPU
+// before rate limiting can reject them, while preserving Bearer JWT per-agent and
 // platform_admin rate-limit semantics in the inner rateLimitMiddleware.
 func preAuthRateLimitMiddleware(limiter ratelimit.Limiter, logger *slog.Logger, trustProxy bool, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Authenticated routes using Bearer JWTs run cheap Ed25519 verification
-		// in authMiddleware and are rate-limited per-agent/key (or bypassed for
-		// platform_admin) in the inner rateLimitMiddleware.
+		// Authenticated routes using compact Bearer JWTs run cheap Ed25519
+		// verification in authMiddleware (which charges the IP limiter on invalid
+		// signatures) and per-agent/key limiting in the inner rateLimitMiddleware.
 		authHeader := r.Header.Get("Authorization")
-		if pathNeedsAuth(r.URL.Path) && len(authHeader) >= 7 && strings.EqualFold(authHeader[:7], "Bearer ") {
+		if pathNeedsAuth(r.URL.Path) && len(authHeader) >= 7 && strings.EqualFold(authHeader[:7], "Bearer ") && hasCompactJWTShape(authHeader[7:]) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -938,12 +994,14 @@ func securityHeadersMiddleware(next http.Handler) http.Handler {
 }
 
 // localhostOnly restricts an endpoint to loopback addresses (127.0.0.1, ::1).
+// When trustProxy is true, a loopback TCP peer behind a local reverse proxy
+// must also report a loopback client IP; otherwise remote traffic forwarded
+// through localhost must present a valid X-Akashi-Hook-Key.
 // If AKASHI_HOOKS_API_KEY is configured, non-loopback requests are permitted when
 // the X-Akashi-Hook-Key header matches. Returns 403 otherwise.
-func localhostOnly(apiKey string, next http.Handler) http.Handler {
+func localhostOnly(apiKey string, trustProxy bool, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		host, _, _ := net.SplitHostPort(r.RemoteAddr)
-		if host == "127.0.0.1" || host == "::1" {
+		if isLoopbackRemoteAddr(r.RemoteAddr) && (!trustProxy || isLoopbackIP(clientIP(r, true))) {
 			next.ServeHTTP(w, r)
 			return
 		}

@@ -105,6 +105,15 @@ func (q ConflictGroupQuery) memberScope(a *groupArgs) string {
 	return clause
 }
 
+// SQLite stores UTC timestamps with either a space or a T separator
+// and optional fractional seconds. datetime() would discard the fraction.
+func (q ConflictGroupQuery) timestamp(column string) string {
+	if q.SQLite {
+		return SQLiteTime(column)
+	}
+	return column
+}
+
 // scope is shared by count and list. Keep groups without members visible
 // when no member or lifecycle filter is applied.
 func (q ConflictGroupQuery) scope(a *groupArgs) string {
@@ -125,12 +134,11 @@ func (q ConflictGroupQuery) scope(a *groupArgs) string {
 	}
 	s += q.memberScope(a)
 	if f.DetectedSince != nil {
-		// SQLite stores both ISO timestamps and datetime('now') strings.
+		var since any = *f.DetectedSince
 		if q.SQLite {
-			s += " AND datetime(cg.last_detected_at) >= datetime(" + a.bind(f.DetectedSince.UTC().Format(time.RFC3339Nano)) + ")"
-		} else {
-			s += " AND cg.last_detected_at >= " + a.bind(*f.DetectedSince)
+			since = f.DetectedSince.UTC().Format(time.RFC3339Nano)
 		}
+		s += " AND " + q.timestamp("cg.last_detected_at") + " >= " + q.timestamp(a.bind(since))
 	}
 	s += " GROUP BY cg.id"
 	if f.Status != nil {
@@ -160,7 +168,7 @@ func (q ConflictGroupQuery) Page(limit, offset int) (string, []any) {
 		s += ", cg.times_reopened"
 	}
 	s += q.scope(a)
-	s += " ORDER BY cg.last_detected_at DESC, cg.id LIMIT " + a.bind(limit) + " OFFSET " + a.bind(offset)
+	s += " ORDER BY " + q.timestamp("cg.last_detected_at") + " DESC, cg.id LIMIT " + a.bind(limit) + " OFFSET " + a.bind(offset)
 	return s, a.values
 }
 
@@ -189,7 +197,7 @@ func (q ConflictGroupQuery) Members(ids any) (string, []any) {
 		JOIN (
 			SELECT sc.org_id, sc.id, row_number() OVER (
 				PARTITION BY sc.group_id
-				ORDER BY (` + priority + `) DESC, sc.significance DESC NULLS LAST, sc.detected_at DESC, sc.id
+				ORDER BY (` + priority + `) DESC, sc.significance DESC NULLS LAST, ` + q.timestamp("sc.detected_at") + ` DESC, sc.id
 			) AS pos
 			FROM scored_conflicts sc
 			WHERE sc.org_id = ` + org + " AND " + page + q.memberScope(a) + `
@@ -252,11 +260,19 @@ func (f ConflictFilters) PairWhere(orgID uuid.UUID, sqlite bool) (string, []any)
 		Severity: f.Severity, Category: f.Category,
 	}}
 	a := q.args()
+	// SQLite otherwise favors scanning the whole org and status index
+	// over the selective indexes on each decision in a check.
+	broad := func(expr string) string {
+		if sqlite && (f.DecisionID != nil || f.DecisionIDs != nil) {
+			return "likely(" + expr + ")"
+		}
+		return expr
+	}
 	org := "$1"
 	if sqlite {
 		org = "?1"
 	}
-	s := " WHERE sc.org_id = " + org + q.memberScope(a)
+	s := " WHERE " + broad("sc.org_id = "+org) + q.memberScope(a)
 	if f.AgentID != nil {
 		p := a.bind(*f.AgentID)
 		s += " AND (sc.agent_a = " + p + " OR sc.agent_b = " + p + ")"
@@ -266,11 +282,11 @@ func (f ConflictFilters) PairWhere(orgID uuid.UUID, sqlite bool) (string, []any)
 	}
 	switch {
 	case len(f.StatusIn) == 1:
-		s += " AND sc.status = " + a.bind(f.StatusIn[0])
+		s += " AND " + broad("sc.status = "+a.bind(f.StatusIn[0]))
 	case len(f.StatusIn) > 1:
-		s += " AND sc.status" + a.oneOf(f.StatusIn)
+		s += " AND " + broad("sc.status"+a.oneOf(f.StatusIn))
 	case f.Status != nil:
-		s += " AND sc.status = " + a.bind(*f.Status)
+		s += " AND " + broad("sc.status = "+a.bind(*f.Status))
 	}
 	if f.DecisionID != nil {
 		p := a.bind(*f.DecisionID)

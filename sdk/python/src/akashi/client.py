@@ -7,7 +7,7 @@ import json as _json
 import time as _time
 from collections.abc import AsyncIterator, Iterator
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal, overload
 from uuid import UUID, uuid4
 
 import httpx
@@ -44,6 +44,7 @@ from akashi.types import (
     AssessRequest,
     AssessResponse,
     CheckResponse,
+    ConciseCheckResponse,
     CompleteRunRequest,
     ConfigResponse,
     ConflictAnalyticsResponse,
@@ -66,19 +67,23 @@ from akashi.types import (
     GetRunResponse,
     Grant,
     HealthResponse,
+    IntegrityProofResponse,
     IntegrityViolationsResponse,
     LineageResponse,
     ListConflictLabelsResponse,
     OrgSettingsData,
+    PendingAssessmentsResponse,
     ProjectLink,
     PurgeRequest,
     PurgeResponse,
     QueryFilters,
     QueryResponse,
+    ResolutionPreview,
     ResolveConflictGroupRequest,
     ResolveConflictGroupResponse,
     RetentionHold,
     RetentionPolicy,
+    ReviewRecord,
     RevisionsResponse,
     RotateKeyResponse,
     ScopedTokenRequest,
@@ -91,10 +96,12 @@ from akashi.types import (
     SignupRequest,
     SignupResponse,
     SubscriptionEvent,
+    SupersedesSuggestion,
     TimelineResponse,
     TraceHealthResponse,
     TraceRequest,
     TraceResponse,
+    UndoReviewResponse,
     UpdateAgentRequest,
     UpsertConflictLabelRequest,
     UsageResponse,
@@ -299,6 +306,8 @@ def _build_create_agent_body(req: CreateAgentRequest) -> dict[str, Any]:
         "role": req.role,
         "api_key": req.api_key,
     }
+    if req.tags is not None:
+        body["tags"] = req.tags
     if req.metadata:
         body["metadata"] = req.metadata
     return body
@@ -477,6 +486,24 @@ class AkashiClient:
 
     # --- Core API methods ---
 
+    @overload
+    async def check(
+        self, decision_type: str, query: str | None = None, *, agent_id: str | None = None,
+        project: str | None = None, limit: int = 5, format: Literal["full"] | None = None,
+    ) -> CheckResponse: ...
+
+    @overload
+    async def check(
+        self, decision_type: str, query: str | None = None, *, agent_id: str | None = None,
+        project: str | None = None, limit: int = 5, format: Literal["concise"],
+    ) -> ConciseCheckResponse: ...
+
+    @overload
+    async def check(
+        self, decision_type: str, query: str | None = None, *, agent_id: str | None = None,
+        project: str | None = None, limit: int = 5, format: str | None,
+    ) -> CheckResponse | ConciseCheckResponse: ...
+
     async def check(
         self,
         decision_type: str,
@@ -486,9 +513,11 @@ class AkashiClient:
         project: str | None = None,
         limit: int = 5,
         format: str | None = None,
-    ) -> CheckResponse:
+    ) -> CheckResponse | ConciseCheckResponse:
         """Check for existing decisions before making a new one."""
         data = await self._post("/v1/check", _build_check_body(decision_type, query, agent_id, limit, project, format))
+        if format == "concise":
+            return ConciseCheckResponse.model_validate(data)
         return CheckResponse.model_validate(data)
 
     async def trace(self, request: TraceRequest, *, idempotency_key: str | None = None) -> TraceResponse:
@@ -696,8 +725,85 @@ class AkashiClient:
 
     async def list_assessments(self, decision_id: UUID) -> list[AssessResponse]:
         """Return the full assessment history for a decision, newest first."""
-        items, _ = await self._get_list(f"/v1/decisions/{decision_id}/assessments")
+        data = await self._get(f"/v1/decisions/{decision_id}/assessments")
+        items = data.get("assessments", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
         return [AssessResponse.model_validate(a) for a in items]
+
+    async def list_pending_assessments(
+        self,
+        *,
+        agent_id: str | None = None,
+        decision_type: str | None = None,
+        project: str | None = None,
+        limit: int | None = None,
+    ) -> PendingAssessmentsResponse:
+        """List decisions past their assessment window awaiting an assessment."""
+        params: dict[str, str] = {}
+        if agent_id:
+            params["agent_id"] = agent_id
+        if decision_type:
+            params["decision_type"] = decision_type
+        if project:
+            params["project"] = project
+        if limit is not None:
+            params["limit"] = str(limit)
+        data = await self._get("/v1/decisions/pending-assessment", params=params or None)
+        return PendingAssessmentsResponse.model_validate(data)
+
+    async def get_changes(
+        self,
+        from_time: datetime,
+        to_time: datetime,
+        *,
+        project: str | None = None,
+    ) -> dict[str, Any]:
+        """Retrieve daily changes for a bounded [from_time, to_time) window (<= 26h)."""
+        params: dict[str, str] = {
+            "from": from_time.isoformat(),
+            "to": to_time.isoformat(),
+        }
+        if project:
+            params["project"] = project
+        return await self._get("/v1/changes", params=params)
+
+    async def preview_conflict_resolution(
+        self,
+        conflict_id: UUID,
+        *,
+        winning_decision_id: UUID | None = None,
+        replace_both: bool = False,
+    ) -> ResolutionPreview:
+        """Preview cascade or replacement impact before resolving a conflict."""
+        body: dict[str, Any] = {}
+        if winning_decision_id is not None:
+            body["winning_decision_id"] = str(winning_decision_id)
+        if replace_both:
+            body["replace_both"] = True
+        data = await self._post(f"/v1/conflicts/{conflict_id}/preview", body)
+        return ResolutionPreview.model_validate(data)
+
+    async def list_resolution_batches(self) -> list[ReviewRecord]:
+        """List recent conflict review batches for the caller."""
+        data = await self._get("/v1/resolution-batches")
+        items = data if isinstance(data, list) else []
+        return [ReviewRecord.model_validate(r) for r in items]
+
+    async def undo_resolution_batch(self, batch_id: UUID) -> UndoReviewResponse:
+        """Reopen conflicts resolved in a previous review batch."""
+        data = await self._post(f"/v1/resolution-batches/{batch_id}/undo", {})
+        return UndoReviewResponse.model_validate(data)
+
+    async def list_supersedes_suggestions(self, *, limit: int | None = None) -> list[SupersedesSuggestion]:
+        """List pending detector-inferred supersession suggestions."""
+        params = {"limit": str(limit)} if limit is not None else None
+        data = await self._get("/v1/supersedes-suggestions", params=params)
+        items = data if isinstance(data, list) else []
+        return [SupersedesSuggestion.model_validate(s) for s in items]
+
+    async def get_integrity_proof(self, decision_id: UUID) -> IntegrityProofResponse:
+        """Retrieve the Merkle inclusion proof for a decision."""
+        data = await self._get(f"/v1/integrity/proof/{decision_id}")
+        return IntegrityProofResponse.model_validate(data)
 
     # --- Health (no auth) ---
 
@@ -1169,10 +1275,12 @@ class AkashiClient:
                     event_type = ""
                     data_buf = []
                     continue
-                if line.startswith("event: "):
-                    event_type = line[7:]
-                elif line.startswith("data: "):
-                    data_buf.append(line[6:])
+                if line.startswith("event:"):
+                    val = line[6:]
+                    event_type = val[1:] if val.startswith(" ") else val
+                elif line.startswith("data:"):
+                    val = line[5:]
+                    data_buf.append(val[1:] if val.startswith(" ") else val)
 
     # --- HTTP transport ---
 
@@ -1486,6 +1594,24 @@ class AkashiSyncClient:
         """Close the underlying HTTP client."""
         self._client.close()
 
+    @overload
+    def check(
+        self, decision_type: str, query: str | None = None, *, agent_id: str | None = None,
+        project: str | None = None, limit: int = 5, format: Literal["full"] | None = None,
+    ) -> CheckResponse: ...
+
+    @overload
+    def check(
+        self, decision_type: str, query: str | None = None, *, agent_id: str | None = None,
+        project: str | None = None, limit: int = 5, format: Literal["concise"],
+    ) -> ConciseCheckResponse: ...
+
+    @overload
+    def check(
+        self, decision_type: str, query: str | None = None, *, agent_id: str | None = None,
+        project: str | None = None, limit: int = 5, format: str | None,
+    ) -> CheckResponse | ConciseCheckResponse: ...
+
     def check(
         self,
         decision_type: str,
@@ -1495,9 +1621,11 @@ class AkashiSyncClient:
         project: str | None = None,
         limit: int = 5,
         format: str | None = None,
-    ) -> CheckResponse:
+    ) -> CheckResponse | ConciseCheckResponse:
         """Check for existing decisions before making a new one."""
         data = self._post("/v1/check", _build_check_body(decision_type, query, agent_id, limit, project, format))
+        if format == "concise":
+            return ConciseCheckResponse.model_validate(data)
         return CheckResponse.model_validate(data)
 
     def trace(self, request: TraceRequest, *, idempotency_key: str | None = None) -> TraceResponse:
@@ -1705,8 +1833,85 @@ class AkashiSyncClient:
 
     def list_assessments(self, decision_id: UUID) -> list[AssessResponse]:
         """Return the full assessment history for a decision, newest first."""
-        items, _ = self._get_list(f"/v1/decisions/{decision_id}/assessments")
+        data = self._get(f"/v1/decisions/{decision_id}/assessments")
+        items = data.get("assessments", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
         return [AssessResponse.model_validate(a) for a in items]
+
+    def list_pending_assessments(
+        self,
+        *,
+        agent_id: str | None = None,
+        decision_type: str | None = None,
+        project: str | None = None,
+        limit: int | None = None,
+    ) -> PendingAssessmentsResponse:
+        """List decisions past their assessment window awaiting an assessment."""
+        params: dict[str, str] = {}
+        if agent_id:
+            params["agent_id"] = agent_id
+        if decision_type:
+            params["decision_type"] = decision_type
+        if project:
+            params["project"] = project
+        if limit is not None:
+            params["limit"] = str(limit)
+        data = self._get("/v1/decisions/pending-assessment", params=params or None)
+        return PendingAssessmentsResponse.model_validate(data)
+
+    def get_changes(
+        self,
+        from_time: datetime,
+        to_time: datetime,
+        *,
+        project: str | None = None,
+    ) -> dict[str, Any]:
+        """Retrieve daily changes for a bounded [from_time, to_time) window (<= 26h)."""
+        params: dict[str, str] = {
+            "from": from_time.isoformat(),
+            "to": to_time.isoformat(),
+        }
+        if project:
+            params["project"] = project
+        return self._get("/v1/changes", params=params)
+
+    def preview_conflict_resolution(
+        self,
+        conflict_id: UUID,
+        *,
+        winning_decision_id: UUID | None = None,
+        replace_both: bool = False,
+    ) -> ResolutionPreview:
+        """Preview cascade or replacement impact before resolving a conflict."""
+        body: dict[str, Any] = {}
+        if winning_decision_id is not None:
+            body["winning_decision_id"] = str(winning_decision_id)
+        if replace_both:
+            body["replace_both"] = True
+        data = self._post(f"/v1/conflicts/{conflict_id}/preview", body)
+        return ResolutionPreview.model_validate(data)
+
+    def list_resolution_batches(self) -> list[ReviewRecord]:
+        """List recent conflict review batches for the caller."""
+        data = self._get("/v1/resolution-batches")
+        items = data if isinstance(data, list) else []
+        return [ReviewRecord.model_validate(r) for r in items]
+
+    def undo_resolution_batch(self, batch_id: UUID) -> UndoReviewResponse:
+        """Reopen conflicts resolved in a previous review batch."""
+        data = self._post(f"/v1/resolution-batches/{batch_id}/undo", {})
+        return UndoReviewResponse.model_validate(data)
+
+    def list_supersedes_suggestions(self, *, limit: int | None = None) -> list[SupersedesSuggestion]:
+        """List pending detector-inferred supersession suggestions."""
+        params = {"limit": str(limit)} if limit is not None else None
+        data = self._get("/v1/supersedes-suggestions", params=params)
+        items = data if isinstance(data, list) else []
+        return [SupersedesSuggestion.model_validate(s) for s in items]
+
+    def get_integrity_proof(self, decision_id: UUID) -> IntegrityProofResponse:
+        """Retrieve the Merkle inclusion proof for a decision."""
+        data = self._get(f"/v1/integrity/proof/{decision_id}")
+        return IntegrityProofResponse.model_validate(data)
 
     # --- Health (no auth) ---
 
@@ -2178,10 +2383,12 @@ class AkashiSyncClient:
                     event_type = ""
                     data_buf = []
                     continue
-                if line.startswith("event: "):
-                    event_type = line[7:]
-                elif line.startswith("data: "):
-                    data_buf.append(line[6:])
+                if line.startswith("event:"):
+                    val = line[6:]
+                    event_type = val[1:] if val.startswith(" ") else val
+                elif line.startswith("data:"):
+                    val = line[5:]
+                    data_buf.append(val[1:] if val.startswith(" ") else val)
 
     # --- HTTP transport ---
 

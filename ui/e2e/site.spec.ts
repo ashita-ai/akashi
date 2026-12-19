@@ -58,8 +58,13 @@ test("small screens keep setup and SDK commands readable and copyable", async ({
     );
     expect(clipped).toEqual([]);
   }
-  const python = page.locator(".sdk-install").filter({ hasText: "pip install" });
-  expect(await python.innerText()).toBe("pip install git+https://github.com/ashita-ai/akashi.git#subdirectory=sdk/python");
+  const installs = await page.locator(".sdk-install").allInnerTexts();
+  expect(installs).toEqual([
+    "go get github.com/ashita-ai/akashi/sdk/go/akashi",
+    "pip install git+https://github.com/ashita-ai/akashi.git#subdirectory=sdk/python",
+    "cd sdk/typescript && npm install && npm run build",
+  ]);
+  await expect(page.locator("nav a", { hasText: "Docs" })).toHaveAttribute("href", "../");
 });
 
 test("review outcome changes the recorded implementation, citation and result", async ({ page }) => {

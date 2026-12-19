@@ -12,12 +12,6 @@ export type Period = "7d" | "30d" | "90d";
 
 export const PERIOD_DAYS: Record<Period, number> = { "7d": 7, "30d": 30, "90d": 90 };
 
-export const healthStatusConfig: Record<string, { label: string; color: string; ring: string }> = {
-  healthy: { label: "Healthy", color: "text-emerald-500", ring: "stroke-emerald-500" },
-  needs_attention: { label: "Needs Attention", color: "text-amber-500", ring: "stroke-amber-500" },
-  insufficient_data: { label: "No Data", color: "text-muted-foreground", ring: "stroke-muted-foreground" },
-};
-
 // ── Helpers ──────────────────────────────────────────────────────────
 
 export function pct(n: number, total: number): string {
@@ -47,60 +41,14 @@ export function periodToTimeRange(period: Period): { from: string; to: string } 
   return { from: from.toISOString(), to: to.toISOString() };
 }
 
-/** Group decisions by date (YYYY-MM-DD) and compute daily averages. */
-export function buildDailyStats(
-  decisions: Decision[],
-): { date: string; count: number; avgCompleteness: number }[] {
-  const byDate: Record<string, { completeness: number[] }> = {};
+export function buildDailyStats(decisions: Decision[]) {
+  const counts = new Map<string, number>();
   for (const d of decisions) {
     const date = d.created_at.slice(0, 10);
-    if (!byDate[date]) byDate[date] = { completeness: [] };
-    byDate[date].completeness.push(d.completeness_score);
+    counts.set(date, (counts.get(date) ?? 0) + 1);
   }
-  return Object.entries(byDate)
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([date, vals]) => ({
-      date,
-      count: vals.completeness.length,
-      avgCompleteness:
-        vals.completeness.reduce((s, v) => s + v, 0) / vals.completeness.length,
-    }));
-}
-
-// ── Sub-components ───────────────────────────────────────────────────
-
-/** Tiny SVG ring that fills to a given percentage. */
-export function ProgressRing({ value, className }: { value: number; className?: string }) {
-  const r = 16;
-  const circumference = 2 * Math.PI * r;
-  const offset = circumference * (1 - Math.min(Math.max(value, 0), 1));
-  return (
-    <svg viewBox="0 0 40 40" className={className} aria-hidden="true">
-      <defs>
-        <filter id="ring-glow">
-          <feGaussianBlur stdDeviation="1.5" result="blur" />
-          <feMerge>
-            <feMergeNode in="blur" />
-            <feMergeNode in="SourceGraphic" />
-          </feMerge>
-        </filter>
-      </defs>
-      <circle cx="20" cy="20" r={r} fill="none" strokeWidth="4" className="stroke-muted/40" />
-      <circle
-        cx="20"
-        cy="20"
-        r={r}
-        fill="none"
-        strokeWidth="4"
-        strokeLinecap="round"
-        strokeDasharray={circumference}
-        strokeDashoffset={offset}
-        className="transition-[stroke-dashoffset] duration-700 ease-out"
-        transform="rotate(-90 20 20)"
-        filter="url(#ring-glow)"
-      />
-    </svg>
-  );
+  return Array.from(counts, ([date, value]) => ({ date, value }))
+    .sort((a, b) => a.date.localeCompare(b.date));
 }
 
 export function PeriodSelector({
@@ -201,16 +149,14 @@ export function resolutionTime(hours?: number | null) {
 export function TrendChart({
   data,
   label,
-  suffix = "",
 }: {
   data: { date: string; value: number }[];
   label: string;
-  suffix?: string;
 }) {
-  const max = suffix === "%" ? 100 : Math.max(...data.map((d) => d.value), 1);
+  const max = Math.max(...data.map((d) => d.value), 1);
   const rows = data.map(({ date, value }) => ({
     date,
-    text: suffix ? `${value}${suffix} complete` : `${value} decision${value === 1 ? "" : "s"}`,
+    text: `${value} decision${value === 1 ? "" : "s"}`,
   }));
   if (rows.length === 1) return <DailyValues rows={rows} />;
   return (
@@ -224,7 +170,7 @@ export function TrendChart({
             style={{ height: `${Math.max((d.value / max) * 100, 2)}%` }}
           >
             <span className="absolute -top-6 left-1/2 -translate-x-1/2 rounded bg-foreground/90 px-1.5 py-0.5 text-[10px] font-semibold text-background opacity-0 group-hover/bar:opacity-100 transition-opacity pointer-events-none whitespace-nowrap shadow-md">
-              {d.value}{suffix}
+              {d.value}
             </span>
           </div>
         ))}
@@ -433,4 +379,3 @@ export function AgentScorecard({ agents }: { agents: ScorecardAgent[] }) {
     </div>
   );
 }
-

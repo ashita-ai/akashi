@@ -17,11 +17,13 @@ import (
 
 type stubSupersessionHintStore struct {
 	storage.Store
-	recent  []model.Decision
-	visible map[uuid.UUID]bool
+	requested *model.QueryRequest
+	recent    []model.Decision
+	visible   map[uuid.UUID]bool
 }
 
-func (s *stubSupersessionHintStore) GetDecisionsByAgent(_ context.Context, _ uuid.UUID, _ string, _, _ int, _, _ *time.Time) ([]model.Decision, int, error) {
+func (s *stubSupersessionHintStore) QueryDecisions(_ context.Context, _ uuid.UUID, req model.QueryRequest) ([]model.Decision, int, error) {
+	s.requested = &req
 	return s.recent, len(s.recent), nil
 }
 
@@ -120,4 +122,35 @@ func TestDetectTraceSupersessionWarnings_SameAgentRapidRevision(t *testing.T) {
 		TransactionTime: now,
 	}, nil)
 	assert.Empty(t, w5)
+}
+
+func TestTraceRevisionScope(t *testing.T) {
+	now := time.Now().UTC()
+	project := "library"
+	d := model.Decision{ID: uuid.New(), AgentID: "editor", Project: &project, TransactionTime: now}
+	db := &stubSupersessionHintStore{}
+	svc := &Service{db: db}
+	hints := func() []string {
+		return svc.detectTraceSupersessionWarnings(t.Context(), uuid.Nil, TraceInput{}, d, nil)
+	}
+	d.Outcome = "Update exports"
+	assert.Empty(t, hints())
+	assert.Nil(t, db.requested)
+
+	d.Outcome = "Updated weekly library catalog exports"
+	old := d
+	old.ID = uuid.New()
+	db.recent = []model.Decision{old}
+	assert.Empty(t, hints(), "a duplicate does not establish a change")
+	require.NotNil(t, db.requested)
+	assert.True(t, db.requested.SkipTotal)
+	assert.Equal(t, &project, db.requested.Filters.Project)
+	assert.Equal(t, []string{d.AgentID}, db.requested.Filters.AgentIDs)
+	require.NotNil(t, db.requested.Filters.TimeRange)
+	assert.Equal(t, &now, db.requested.Filters.TimeRange.To)
+
+	db.recent[0].Outcome = "Updated daily library catalog exports"
+	require.Len(t, hints(), 1)
+	db.recent[0].AgentContext = map[string]any{"client": map[string]any{"source": "auto-hook"}}
+	assert.Empty(t, hints(), "a commit message is not a prior choice")
 }

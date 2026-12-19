@@ -93,6 +93,9 @@ async function request<T>(
     headers: buildRequestHeaders(options.headers as Record<string, string>),
   });
   await throwOnError(res);
+  if (res.status === 204) {
+    return undefined as T;
+  }
   const json = (await res.json()) as APIResponse<T>;
   return json.data;
 }
@@ -213,17 +216,19 @@ export async function getRun(runId: string, opts?: { includeEnrichments?: boolea
     events: AgentEvent[] | null;
     decision_enrichments?: Record<string, DecisionEnrichments>;
     truncated?: boolean;
+    truncated_events?: boolean;
     truncated_decisions?: boolean;
     total_decisions?: number;
     truncated_enrichments?: boolean;
     enriched_count?: number;
-  }>(`/v1/runs/${runId}${qs}`);
+  }>(`/v1/runs/${encodeURIComponent(runId)}${qs}`);
   return {
     ...result.run,
     decisions: result.decisions ?? undefined,
     events: result.events ?? undefined,
     decision_enrichments: result.decision_enrichments ?? undefined,
     truncated: result.truncated,
+    truncated_events: result.truncated_events,
     truncated_decisions: result.truncated_decisions,
     total_decisions: result.total_decisions,
     truncated_enrichments: result.truncated_enrichments,
@@ -251,21 +256,21 @@ export async function listAgentsWithStats(): Promise<AgentWithStats[]> {
 }
 
 export async function getAgent(agentId: string): Promise<Agent> {
-  return request<Agent>(`/v1/agents/${agentId}`);
+  return request<Agent>(`/v1/agents/${encodeURIComponent(agentId)}`);
 }
 
 export async function updateAgent(
   agentId: string,
   updates: { name?: string; metadata?: Record<string, unknown> },
 ): Promise<Agent> {
-  return request<Agent>(`/v1/agents/${agentId}`, {
+  return request<Agent>(`/v1/agents/${encodeURIComponent(agentId)}`, {
     method: "PATCH",
     body: JSON.stringify(updates),
   });
 }
 
 export async function getAgentStats(agentId: string): Promise<AgentStats> {
-  return request<AgentStats>(`/v1/agents/${agentId}/stats`);
+  return request<AgentStats>(`/v1/agents/${encodeURIComponent(agentId)}/stats`);
 }
 
 export async function createAgent(
@@ -278,7 +283,7 @@ export async function createAgent(
 }
 
 export async function deleteAgent(agentId: string): Promise<void> {
-  await request<unknown>(`/v1/agents/${agentId}`, {
+  await request<unknown>(`/v1/agents/${encodeURIComponent(agentId)}`, {
     method: "DELETE",
   });
 }
@@ -371,46 +376,46 @@ export async function getAgentHistory(
   if (params?.from) searchParams.set("from", params.from);
   if (params?.to) searchParams.set("to", params.to);
   const qs = searchParams.toString();
-  return request(`/v1/agents/${agentId}/history${qs ? `?${qs}` : ""}`);
+  return request(`/v1/agents/${encodeURIComponent(agentId)}/history${qs ? `?${qs}` : ""}`);
 }
 
 // Single decision
 export async function getDecision(id: string): Promise<Decision> {
-  return request<Decision>(`/v1/decisions/${id}`);
+  return request<Decision>(`/v1/decisions/${encodeURIComponent(id)}`);
 }
 
 // Revisions
 export async function getDecisionRevisions(
   id: string,
 ): Promise<{ decision_id: string; revisions: Decision[]; count: number }> {
-  return request(`/v1/decisions/${id}/revisions`);
+  return request(`/v1/decisions/${encodeURIComponent(id)}/revisions`);
 }
 
 // Decision integrity verification
 export async function verifyDecisionIntegrity(
   id: string,
 ): Promise<{ decision_id: string; status: string; valid?: boolean; content_hash?: string; message?: string }> {
-  return request(`/v1/verify/${id}`);
+  return request(`/v1/verify/${encodeURIComponent(id)}`);
 }
 
 // Decision lineage
 export async function getDecisionLineage(
   id: string,
 ): Promise<DecisionLineage> {
-  return request<DecisionLineage>(`/v1/decisions/${id}/lineage`);
+  return request<DecisionLineage>(`/v1/decisions/${encodeURIComponent(id)}/lineage`);
 }
 
 // Decision conflicts
 export async function getDecisionConflicts(
   id: string,
 ): Promise<{ conflicts: DecisionConflict[]; total: number }> {
-  const env = await requestListEnvelope<DecisionConflict>(`/v1/decisions/${id}/conflicts`);
+  const env = await requestListEnvelope<DecisionConflict>(`/v1/decisions/${encodeURIComponent(id)}/conflicts`);
   return { conflicts: env.data, total: env.total };
 }
 
 // Single conflict with recommendation
 export async function getConflictDetail(id: string): Promise<ConflictDetail> {
-  return request<ConflictDetail>(`/v1/conflicts/${id}`);
+  return request<ConflictDetail>(`/v1/conflicts/${encodeURIComponent(id)}`);
 }
 
 // Patch conflict status
@@ -425,7 +430,7 @@ export async function patchConflict(
     false_positive_label?: FalsePositiveLabel;
   },
 ): Promise<DecisionConflict> {
-  return request<DecisionConflict>(`/v1/conflicts/${id}`, {
+  return request<DecisionConflict>(`/v1/conflicts/${encodeURIComponent(id)}`, {
     method: "PATCH",
     body: JSON.stringify(body),
   });
@@ -442,7 +447,7 @@ export async function resolveConflictGroup(
   },
 ): Promise<{ group_id: string; status: string; resolved: number }> {
   return request<{ group_id: string; status: string; resolved: number }>(
-    `/v1/conflict-groups/${groupId}/resolve`,
+    `/v1/conflict-groups/${encodeURIComponent(groupId)}/resolve`,
     {
       method: "PATCH",
       body: JSON.stringify(body),
@@ -546,7 +551,7 @@ export async function getConflictAnalytics(params?: {
 
 // Session view
 export async function getSession(sessionId: string): Promise<SessionView> {
-  return request<SessionView>(`/v1/sessions/${sessionId}`);
+  return request<SessionView>(`/v1/sessions/${encodeURIComponent(sessionId)}`);
 }
 
 // Grants
@@ -578,7 +583,7 @@ export async function createGrant(
 }
 
 export async function deleteGrant(grantId: string): Promise<void> {
-  await request<unknown>(`/v1/grants/${grantId}`, {
+  await request<void>(`/v1/grants/${encodeURIComponent(grantId)}`, {
     method: "DELETE",
   });
 }
@@ -628,7 +633,7 @@ export interface ReviewRecord {
 }
 
 export function previewResolution(id: string, winner?: string) {
-  return request<ResolutionPreview>(`/v1/conflicts/${id}/preview`, {
+  return request<ResolutionPreview>(`/v1/conflicts/${encodeURIComponent(id)}/preview`, {
     method: "POST",
     body: JSON.stringify(winner ? { winning_decision_id: winner } : { replace_both: true }),
   });
@@ -639,7 +644,7 @@ export function reviewHistory() {
 }
 
 export function undoReview(batch: string) {
-  return request<{ reopened: number; skipped: number }>(`/v1/resolution-batches/${batch}/undo`, {
+  return request<{ reopened: number; skipped: number }>(`/v1/resolution-batches/${encodeURIComponent(batch)}/undo`, {
     method: "POST",
   });
 }

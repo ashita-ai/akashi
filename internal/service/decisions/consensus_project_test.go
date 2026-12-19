@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 	"testing"
 
 	"github.com/google/uuid"
@@ -38,20 +39,16 @@ func TestConsensusScores_ProjectIsolation(t *testing.T) {
 		inputs = append(inputs, d)
 	}
 	svc := decisions.New(db, embedding.NewNoopProvider(3), search.NewLocalSearcher(db.RawDB()), slog.Default(), nil)
-	scores, err := svc.ConsensusScoresBatch(ctx, inputs, uuid.Nil)
-	require.NoError(t, err)
-	for i, want := range []int{1, 1, 0, 2, 2, 2} {
-		got, _, err := svc.ConsensusScores(ctx, inputs[i], uuid.Nil)
-		require.NoError(t, err)
-		assert.Equal(t, want, got, "single decision %d", i)
-		assert.Equal(t, want, scores[inputs[i].ID][0], "batch decision %d", i)
-	}
-
-	page := model.CheckResponse{Decisions: inputs}
+	page := model.CheckResponse{Decisions: slices.Clone(inputs)}
 	svc.EnrichCheck(ctx, uuid.Nil, &page, nil)
 	assert.False(t, page.ConflictsUnavailable)
-	for _, d := range page.Decisions {
-		assert.Equal(t, scores[d.ID][0], d.AgreementCount)
+	require.NoError(t, svc.EnrichScopedConsensus(ctx, uuid.Nil, inputs, nil))
+	for i, want := range []int{1, 1, 0, 2, 2, 2} {
+		one := []model.Decision{inputs[i]}
+		require.NoError(t, svc.EnrichScopedConsensus(ctx, uuid.Nil, one, nil))
+		assert.Equal(t, want, one[0].AgreementCount, "single decision %d", i)
+		assert.Equal(t, want, inputs[i].AgreementCount, "batch decision %d", i)
+		assert.Equal(t, want, page.Decisions[i].AgreementCount, "check decision %d", i)
 	}
 
 	// Same-project neighbors from other agents require a grant, even

@@ -40,45 +40,58 @@ class DecisionBinding(BaseModel):
     provenance: str | None = None
 
 
-class Decision(BaseModel):
-    """A recorded decision with bi-temporal modeling."""
-
+class _DecisionFields(BaseModel):
     id: UUID
-    run_id: UUID
     agent_id: str
-    org_id: UUID
     decision_type: str
     outcome: str
     confidence: float = Field(ge=0.0, le=1.0)
     reasoning: str | None = None
-    metadata: dict[str, Any] = Field(default_factory=dict)
-    completeness_score: float = 0.0
-    outcome_score: float | None = None
     precedent_ref: UUID | None = None
     precedent_reason: str | None = None
-    supersedes_id: UUID | None = None
-    content_hash: str = ""
     session_id: UUID | None = None
-    agent_context: dict[str, Any] = Field(default_factory=dict)
     tool: str | None = None
     model: str | None = None
     project: str | None = None
+    created_at: datetime
+    bindings: list[DecisionBinding] = Field(default_factory=list)
+    agreement_count: int = 0
+    conflict_count: int = 0
+    consensus_weight: float | None = None
+    assessment_summary: AssessmentSummary | None = None
+    assessment_unavailable: bool = False
+
+
+class ConciseDecision(_DecisionFields):
+    """A check result can be an excerpt. Read the full outcome before relying on it."""
+
+    task: str | None = None
+    context_note: str | None = None
+    occurrences: int | None = None
+    outcome_truncated: bool = False
+
+
+class Decision(_DecisionFields):
+    """A recorded decision with bi-temporal modeling."""
+
+    run_id: UUID
+    org_id: UUID
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    completeness_score: float = 0.0
+    # Stored score includes historical automatic assessments.
+    outcome_score: float | None = None
+    supersedes_id: UUID | None = None
+    content_hash: str = ""
+    agent_context: dict[str, Any] = Field(default_factory=dict)
     api_key_id: UUID | None = None
     valid_from: datetime
     valid_to: datetime | None = None
     transaction_time: datetime
-    created_at: datetime
     alternatives: list[Alternative] = Field(default_factory=list)
-    bindings: list[DecisionBinding] = Field(default_factory=list)
     evidence: list[Evidence] = Field(default_factory=list)
-    agreement_count: int = 0
-    conflict_count: int = 0
-    consensus_weight: float | None = None
     supersession_velocity_hours: float | None = None
     precedent_citation_count: int = 0
     conflict_fate: ConflictFate = Field(default_factory=lambda: ConflictFate())
-    assessment_summary: AssessmentSummary | None = None
-    assessment_unavailable: bool = False
 
 
 class Alternative(BaseModel):
@@ -112,38 +125,50 @@ class ConflictKind(str, Enum):
     self_contradiction = "self_contradiction"
 
 
-class DecisionConflict(BaseModel):
+class _ConflictFields(BaseModel):
+    id: UUID
+    agent_a: str
+    agent_b: str
+    outcome_a: str
+    outcome_b: str
+    detected_at: datetime
+    scoring_method: str = ""
+    explanation: str | None = None
+    category: str | None = None
+    severity: str | None = None
+    status: str = "open"
+    winning_decision_id: UUID | None = None
+    disputed_question: str | None = None
+    reopens_resolution_id: UUID | None = None
+
+
+class ConciseConflict(_ConflictFields):
+    decision_a_id: UUID | None = None
+    decision_b_id: UUID | None = None
+    consensus_note: str | None = None
+
+
+class DecisionConflict(_ConflictFields):
     """A detected conflict between two decisions."""
 
-    id: UUID
     conflict_kind: ConflictKind
     decision_a_id: UUID
     decision_b_id: UUID
     org_id: UUID
-    agent_a: str
-    agent_b: str
     run_a: UUID
     run_b: UUID
     decision_type: str
     decision_type_a: str | None = None
     decision_type_b: str | None = None
-    outcome_a: str
-    outcome_b: str
     confidence_a: float
     confidence_b: float
     reasoning_a: str | None = None
     reasoning_b: str | None = None
     decided_at_a: datetime
     decided_at_b: datetime
-    detected_at: datetime
     topic_similarity: float | None = None
     outcome_divergence: float | None = None
     significance: float | None = None
-    scoring_method: str = ""
-    explanation: str | None = None
-    category: str | None = None
-    severity: str | None = None
-    status: str = "open"
     resolved_by: str | None = None
     resolved_at: datetime | None = None
     resolution_note: str | None = None
@@ -151,16 +176,9 @@ class DecisionConflict(BaseModel):
     confidence_weight: float | None = None
     temporal_decay: float | None = None
     resolution_decision_id: UUID | None = None
-    winning_decision_id: UUID | None = None
     group_id: UUID | None = None
     claim_text_a: str | None = None
     claim_text_b: str | None = None
-    # The single question both decisions answer differently, as named by the
-    # validator. Set only for contradictions: the judge must name the disputed
-    # question to return that verdict, so its presence means a dispute was
-    # identified rather than a pair merely scoring highly.
-    disputed_question: str | None = None
-    reopens_resolution_id: UUID | None = None
     project_a: str | None = None
     project_b: str | None = None
 
@@ -407,10 +425,7 @@ class TraceResponse(BaseModel):
     confidence_reasons: list[str] = Field(default_factory=list)
 
 
-class ConflictResolution(BaseModel):
-    """Summarises a resolved conflict: which approach prevailed and which was rejected."""
-
-    id: UUID
+class _ResolutionFields(BaseModel):
     decision_type: str
     winning_decision_id: UUID
     winning_agent: str
@@ -421,6 +436,16 @@ class ConflictResolution(BaseModel):
     explanation: str | None = None
     resolution_note: str | None = None
     resolved_at: datetime
+
+
+class ConciseResolution(_ResolutionFields):
+    conflict_id: UUID | None = None
+
+
+class ConflictResolution(_ResolutionFields):
+    """Summarises a resolved conflict: which approach prevailed and which was rejected."""
+
+    id: UUID
 
 
 class SupersedesSuggestion(BaseModel):
@@ -442,17 +467,34 @@ class SupersedesSuggestion(BaseModel):
     superseded_outcome: str | None = None
 
 
-class CheckResponse(BaseModel):
-    """Response from a precedent check."""
-
+class _CheckFields(BaseModel):
     has_precedent: bool
-    decisions: list[Decision]
-    conflicts: list[DecisionConflict] = Field(default_factory=list)
     partial_match: bool = False
     conflicts_unavailable: bool = False
     scoring_warning: str | None = None
-    prior_resolutions: list[ConflictResolution] = Field(default_factory=list)
     supersedes_suggestions: list[SupersedesSuggestion] = Field(default_factory=list)
+
+
+class ConciseCheckResponse(_CheckFields):
+    """Compact check with citation guidance. A hint still requires verification."""
+
+    decisions: list[ConciseDecision]
+    recent_activity: list[ConciseDecision] = Field(default_factory=list)
+    conflicts: list[ConciseConflict] = Field(default_factory=list)
+    prior_resolutions: list[ConciseResolution] = Field(default_factory=list)
+    summary: str
+    action_needed: bool
+    relevant_count: int
+    precedent_ref_hint: UUID | None = None
+
+
+class CheckResponse(_CheckFields):
+    """Response from a precedent check."""
+
+    decisions: list[Decision]
+    recent_activity: list[Decision] = Field(default_factory=list)
+    conflicts: list[DecisionConflict] = Field(default_factory=list)
+    prior_resolutions: list[ConflictResolution] = Field(default_factory=list)
 
     @model_validator(mode="before")
     @classmethod
@@ -501,9 +543,15 @@ class VerifyResponse(BaseModel):
     """Response from GET /v1/verify/{decision_id} — integrity verification."""
 
     decision_id: UUID
-    valid: bool
-    stored_hash: str
-    computed_hash: str
+    status: str = ""
+    verified: bool | None = None
+    valid: bool | None = None
+    content_hash: str | None = None
+    message: str | None = None
+    retracted_at: str | None = None
+    original_hash: str | None = None
+    erased_at: datetime | None = None
+    erased_by: str | None = None
 
 
 class RevisionsResponse(BaseModel):
@@ -563,19 +611,22 @@ class ConflictDetail(DecisionConflict):
 
 class LineageEntry(BaseModel):
     id: UUID
+    run_id: UUID | None = None
     decision_type: str
     outcome: str
     confidence: float
     agent_id: str
+    project: str | None = None
+    created_at: datetime | None = None
     valid_from: datetime
-    precedent_reason: str | None = None
+    valid_to: datetime | None = None
 
 
 class LineageResponse(BaseModel):
     decision_id: UUID
-    precedent_ref: UUID | None = None
-    precedent: LineageEntry | None = None
-    cites: list[LineageEntry] = Field(default_factory=list)
+    preceded_by: LineageEntry | None = None
+    cited_by: list[LineageEntry] = Field(default_factory=list)
+    cited_by_has_more: bool = False
 
 
 class TimelineDecisionSummary(BaseModel):
@@ -868,15 +919,48 @@ class IntegrityViolationsResponse(BaseModel):
     count: int = 0
 
 
-class TraceHealthResponse(BaseModel):
+class TraceHealthCompleteness(BaseModel):
     total_decisions: int = 0
-    total_assessments: int = 0
-    total_conflicts: int = 0
     avg_completeness: float = 0.0
-    avg_confidence: float = 0.0
-    assessment_rate: float = 0.0
-    conflict_rate: float = 0.0
-    compliance_score: float = 0.0
+    below_half: int = 0
+    below_third: int = 0
+    with_reasoning: int = 0
+    reasoning_pct: float = 0.0
+    with_alternatives: int = 0
+    alternatives_pct: float = 0.0
+
+
+class TraceHealthEvidence(BaseModel):
+    total_decisions: int = 0
+    total_records: int = 0
+    avg_per_decision: float = 0.0
+    with_evidence: int = 0
+    without_evidence: int = 0
+    coverage_pct: float = 0.0
+
+
+class TraceHealthConflicts(BaseModel):
+    total_groups: int = 0
+    open_groups: int = 0
+    total_individual: int = 0
+    open_individual: int = 0
+    resolved: int = 0
+    false_positive: int = 0
+    resolved_pct: float = 0.0
+
+
+class TraceHealthResponse(BaseModel):
+    status: str = ""
+    completeness: TraceHealthCompleteness | None = None
+    evidence: TraceHealthEvidence | None = None
+    conflicts: TraceHealthConflicts | None = None
+    outcome_signals: dict[str, Any] | None = None
+    confidence_distribution: dict[str, Any] | None = None
+    high_conf_outcome_signals: dict[str, Any] | None = None
+    confidence_calibration: dict[str, Any] | None = None
+    decision_type_distribution: list[dict[str, Any]] | None = None
+    completeness_by_type: list[dict[str, Any]] | None = None
+    gaps: list[str] = Field(default_factory=list)
 
 
 class UsageByKey(BaseModel):
@@ -1060,3 +1144,77 @@ class ScorerMetrics(BaseModel):
 class ScorerEvalResponse(ScorerMetrics):
     by_scoring_method: dict[str, ScorerMetrics] = Field(default_factory=dict)
     message: str = ""
+
+
+class PendingAssessment(BaseModel):
+    decision_id: UUID
+    run_id: UUID
+    agent_id: str
+    decision_type: str
+    outcome: str
+    confidence: float
+    project: str | None = None
+    created_at: datetime
+    valid_from: datetime
+    age_hours: float | None = None
+
+
+class PendingAssessmentsResponse(BaseModel):
+    decisions: list[PendingAssessment] = Field(default_factory=list)
+    count: int = 0
+
+
+class ResolutionPreviewRelated(BaseModel):
+    conflict_id: UUID
+    decision_a_id: UUID
+    decision_b_id: UUID
+    agent_a: str
+    agent_b: str
+    outcome_a: str
+    outcome_b: str
+    question: str | None = None
+    winning_decision_id: UUID | None = None
+    similarity_a: float | None = None
+    similarity_b: float | None = None
+
+
+class ResolutionPreview(BaseModel):
+    token: str
+    related: list[ResolutionPreviewRelated] = Field(default_factory=list)
+
+
+class ReviewRecord(BaseModel):
+    id: UUID
+    mode: str
+    conflict_id: UUID
+    question: str | None = None
+    active_ms: int = 0
+    resolution_ms: int | None = None
+    reviewed_at: datetime
+    undone_at: datetime | None = None
+    count: int = 0
+    changed: int = 0
+    reopened: bool = False
+    confirmed: bool = False
+    synthesis: bool = False
+
+
+class UndoReviewResponse(BaseModel):
+    reopened: int = 0
+    skipped: int = 0
+
+
+class MerkleProofStep(BaseModel):
+    hash: str
+    position: str
+
+
+class IntegrityProofResponse(BaseModel):
+    decision_id: UUID
+    content_hash: str
+    proof_id: UUID
+    root_hash: str
+    batch_start: datetime
+    batch_end: datetime
+    proof_path: list[MerkleProofStep] = Field(default_factory=list)
+    verified: bool = False

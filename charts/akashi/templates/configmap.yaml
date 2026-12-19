@@ -16,8 +16,10 @@ data:
   AKASHI_EMBEDDING_PROVIDER: {{ .Values.embedding.provider | quote }}
   AKASHI_EMBEDDING_MODEL: {{ .Values.embedding.model | quote }}
   AKASHI_EMBEDDING_DIMENSIONS: {{ .Values.embedding.dimensions | quote }}
+  {{- if .Values.ollama.enabled }}
   OLLAMA_URL: {{ include "akashi.ollamaUrl" . | quote }}
   OLLAMA_MODEL: {{ .Values.ollama.model | quote }}
+  {{- end }}
   {{- if .Values.qdrant.enabled }}
   QDRANT_URL: {{ .Values.qdrant.url | quote }}
   QDRANT_COLLECTION: {{ .Values.qdrant.collection | quote }}

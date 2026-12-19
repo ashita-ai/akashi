@@ -55,19 +55,14 @@ type enrichmentConflicts struct {
 	Degraded bool                     `json:"degraded,omitempty"`
 }
 
-// enrichmentIntegrity holds the integrity verification result.
-type enrichmentIntegrity struct {
-	Status      string `json:"status"`
-	ContentHash string `json:"content_hash,omitempty"`
-}
-
 // decisionEnrichment holds all enrichment data for a single decision.
 type decisionEnrichment struct {
-	Revisions enrichmentRevisions     `json:"revisions"`
-	Lineage   storage.DecisionLineage `json:"lineage"`
-	Conflicts enrichmentConflicts     `json:"conflicts"`
-	Integrity enrichmentIntegrity     `json:"integrity"`
-	Degraded  bool                    `json:"degraded,omitempty"`
+	Revisions                enrichmentRevisions     `json:"revisions"`
+	Lineage                  storage.DecisionLineage `json:"lineage"`
+	Conflicts                enrichmentConflicts     `json:"conflicts"`
+	Integrity                integrity.DecisionCheck `json:"integrity"`
+	LegacyReportedConfidence *float32                `json:"legacy_reported_confidence,omitempty"`
+	Degraded                 bool                    `json:"degraded,omitempty"`
 }
 
 // getRunResponse is the typed response for GET /v1/runs/{run_id}.
@@ -372,6 +367,17 @@ func (h *Handlers) HandleGetRun(w http.ResponseWriter, r *http.Request) {
 	var enrichmentsTruncated bool
 	if r.URL.Query().Get("include") == "enrichments" && len(decisions) > 0 {
 		enrichments, enrichmentsTruncated = h.buildDecisionEnrichments(r.Context(), orgID, claims, decisions)
+		if total == 1 && len(decisions) == 1 {
+			d := decisions[0]
+			if entry, ok := enrichments[d.ID.String()]; ok {
+				legacy, err := h.db.LegacyReportedConfidence(r.Context(), run, d)
+				if err != nil {
+					h.logger.Warn("enrichment: could not check legacy confidence", "error", err)
+				}
+				entry.LegacyReportedConfidence = legacy
+				enrichments[d.ID.String()] = entry
+			}
+		}
 	}
 
 	resp := getRunResponse{
@@ -463,13 +469,17 @@ func (h *Handlers) buildDecisionEnrichments(
 		decIDs[i] = d.ID
 	}
 
-	// Phase 1: Batch-fetch lineage and conflicts concurrently.
+	// Phase 1: Batch-fetch feedback, lineage and conflicts concurrently.
 	var batchLineage map[uuid.UUID]storage.DecisionLineage
 	var batchConflicts map[uuid.UUID][]model.DecisionConflict
 	var lineageDegraded, conflictsDegraded atomic.Bool
 
 	g, gctx := errgroup.WithContext(ctx)
 
+	g.Go(func() error {
+		h.addDirectFeedback(gctx, orgID, decIDs, toEnrich)
+		return nil
+	})
 	g.Go(func() error {
 		var err error
 		batchLineage, err = h.db.GetDecisionLineageBatch(gctx, decIDs, orgID, 20)
@@ -562,7 +572,7 @@ func (h *Handlers) buildDecisionEnrichments(
 					Revisions: enrichmentRevisions{Items: []model.Decision{}, Degraded: true},
 					Lineage:   storage.DecisionLineage{DecisionID: d.ID},
 					Conflicts: enrichmentConflicts{Items: []model.DecisionConflict{}, Degraded: true},
-					Integrity: enrichmentIntegrity{Status: "no_hash"},
+					Integrity: integrity.DecisionCheck{Status: "no_hash"},
 					Degraded:  true,
 				}
 			}
@@ -674,17 +684,6 @@ func (h *Handlers) buildSingleEnrichment(
 		entry.Conflicts = enrichmentConflicts{Items: []model.DecisionConflict{}}
 	}
 
-	// --- Integrity (CPU-only, no DB call) ---
-	if d.ContentHash == "" {
-		entry.Integrity = enrichmentIntegrity{Status: "no_hash"}
-	} else {
-		valid := integrity.VerifyContentHash(d.ContentHash, d.ID, d.DecisionType, d.Outcome, d.Confidence, d.Reasoning, d.ValidFrom)
-		status := "tampered"
-		if valid {
-			status = "verified"
-		}
-		entry.Integrity = enrichmentIntegrity{Status: status, ContentHash: d.ContentHash}
-	}
-
+	entry.Integrity = integrity.CheckDecision(d)
 	return entry, true
 }

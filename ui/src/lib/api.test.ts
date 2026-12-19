@@ -88,4 +88,23 @@ describe("request error handling", () => {
       "Request failed with status 500",
     );
   });
+
+  it("handles 204 No Content without parsing JSON", async () => {
+    const jsonSpy = vi.fn().mockRejectedValue(new SyntaxError("Unexpected end of JSON input"));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        status: 204,
+        json: jsonSpy,
+      }),
+    );
+
+    const { deleteGrant } = await import("./api");
+    await expect(deleteGrant("grant/with space")).resolves.toBeUndefined();
+    expect(jsonSpy).not.toHaveBeenCalled();
+    const [path, opts] = (fetch as ReturnType<typeof vi.fn>).mock.calls[0]!;
+    expect(path).toBe("/v1/grants/grant%2Fwith%20space");
+    expect(opts.method).toBe("DELETE");
+  });
 });

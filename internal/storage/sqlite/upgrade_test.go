@@ -3,7 +3,9 @@ package sqlite
 import (
 	"database/sql"
 	"log/slog"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -220,4 +222,49 @@ func checkScalar(t *testing.T, db *sql.DB, query, want string) {
 	var got string
 	require.NoError(t, db.QueryRow(query).Scan(&got))
 	assert.Equal(t, want, strings.TrimSpace(got), query)
+}
+
+func TestReadOnlyDatabase(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	name := "résumé %20 #1.db"
+	if runtime.GOOS != "windows" {
+		name = "ledger?mode=ro " + name
+	}
+	path := filepath.Join(dir, name)
+	logger := slog.Default()
+	_, err := OpenReadOnly(ctx, path, logger)
+	require.Error(t, err)
+	files, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Empty(t, files)
+	writer, err := New(ctx, path, logger)
+	require.NoError(t, err)
+	defer writer.Close(ctx)
+	require.FileExists(t, path)
+	reader, err := OpenReadOnly(ctx, path, logger)
+	require.NoError(t, err)
+	defer reader.Close(ctx)
+	require.NoError(t, writer.EnsureDefaultOrg(ctx))
+	var count int
+	require.NoError(t, reader.RawDB().QueryRowContext(ctx, "SELECT COUNT(*) FROM organizations").Scan(&count))
+	assert.Equal(t, 1, count, "read committed changes in the WAL")
+	_, err = reader.RawDB().ExecContext(ctx, "CREATE TABLE changed(n INTEGER)")
+	require.Error(t, err)
+}
+
+func TestReopenWithMalformedLegacyTask(t *testing.T) {
+	ctx := t.Context()
+	path := legacyPath(t, "reconciles")
+	raw, err := sql.Open("sqlite", path)
+	require.NoError(t, err)
+	_, err = raw.Exec(`UPDATE decisions SET agent_context='{"partial":' WHERE id='a' AND org_id='org'`)
+	require.NoError(t, err)
+	require.NoError(t, raw.Close())
+	db, err := New(ctx, path, slog.Default())
+	require.NoError(t, err)
+	defer db.Close(ctx)
+	var count int
+	require.NoError(t, db.RawDB().QueryRowContext(ctx, `SELECT count(*) FROM decisions WHERE org_id='org'`).Scan(&count))
+	assert.Equal(t, 3, count)
 }

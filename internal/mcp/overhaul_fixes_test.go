@@ -6,9 +6,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"math"
-	"regexp"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -114,10 +111,6 @@ func (m *mcpMockStore) PrecedentExists(_ context.Context, orgID, id uuid.UUID, g
 
 func (m *mcpMockStore) ResolveDecisionTypeAlias(_ context.Context, _ uuid.UUID, alias string) (string, error) {
 	return m.resolveTypeAlias[alias], nil
-}
-
-func (m *mcpMockStore) CreateDecisionTypeAlias(_ context.Context, _ uuid.UUID, _, _, _ string) error {
-	return nil
 }
 
 func (m *mcpMockStore) ResolveProjectAlias(_ context.Context, _ uuid.UUID, alias string) (string, error) {
@@ -710,283 +703,24 @@ func TestHandleReconcile_DistinguishesAlreadySupersededFromNotFound(t *testing.T
 }
 
 // ---------------------------------------------------------------------------
-// 5. Completeness Profiles (#765) & Exact Tip Math (#766)
-// ---------------------------------------------------------------------------
+// Trace receipts
 
-func TestComputeMissingFields_CustomProfilesHonored(t *testing.T) {
-	profiles, err := quality.ParseCompletenessProfiles(`{
-		"architecture": {"min_evidence": 0, "alternatives_expected": false},
-		"investigation": {"min_evidence": 2, "alternatives_expected": true}
-	}`)
+func TestTraceReminders(t *testing.T) {
+	srv, _ := newUnitMCPServer(newMCPMockStore())
+	args := parsedTraceArgs{confidence: 0.7, reasoning: "Disk saturated."}
+	assert.Empty(t, srv.traceReminders("planning", args))
+	tips := srv.traceReminders("architecture", args)
+	require.Len(t, tips, 1)
+	assert.Contains(t, tips[0], "evidence_files")
+	args.evidence = []model.TraceEvidence{{Content: "Benchmarked."}}
+	assert.Empty(t, srv.traceReminders("architecture", args))
+	profiles, err := quality.ParseCompletenessProfiles(`{"investigation":{"min_evidence":2,"alternatives_expected":true}}`)
 	require.NoError(t, err)
-
-	longReasoning := strings.Repeat("detailed reasoning ", 8)
-
-	// Overridden architecture suppresses alternatives and evidence tips.
-	archTips := computeMissingFields("architecture", "chose Redis with 5min TTL", 0.7, &longReasoning, nil, nil, true, true, true, quality.DefaultStandardDecisionTypes, profiles)
-	assert.Empty(t, archTips, "custom architecture profile should suppress alternatives and evidence tips")
-
-	// Overridden investigation enables both alternatives and evidence tips.
-	invTips := computeMissingFields("investigation", "root cause identified in pool", 0.7, &longReasoning, nil, nil, true, true, true, quality.DefaultStandardDecisionTypes, profiles)
-	joined := strings.Join(invTips, "\n")
-	assert.Contains(t, joined, "rejected alternatives")
-	assert.Contains(t, joined, "Add evidence")
-}
-
-var tipPctPattern = regexp.MustCompile(`\+(\d+)%`)
-
-func extractTipPct(t *testing.T, tip string) int {
-	t.Helper()
-	m := tipPctPattern.FindStringSubmatch(tip)
-	require.Len(t, m, 2, "expected +N%% in tip: %q", tip)
-	n, err := strconv.Atoi(m[1])
-	require.NoError(t, err)
-	return n
-}
-
-func TestComputeMissingFields_EveryTipPercentageEqualsExactScoreDelta(t *testing.T) {
-	longReasoning := strings.Repeat("r", 120)
-	medReasoning := strings.Repeat("r", 70)
-	shortReasoning := strings.Repeat("r", 30)
-	tinyReasoning := "too short"
-	substantiveRej := "this rejection reason is definitely longer than twenty chars"
-	fullAlts := []model.TraceAlternative{
-		{Label: "a1", RejectionReason: &substantiveRej},
-		{Label: "a2", RejectionReason: &substantiveRej},
-		{Label: "a3", RejectionReason: &substantiveRej},
-	}
-	fullEv := []model.TraceEvidence{
-		{SourceType: "document", Content: "ev1"},
-		{SourceType: "tool_output", Content: "ev2"},
-	}
-
-	type scenario struct {
-		name           string
-		decisionType   string
-		before         model.TraceDecision
-		beforeHasPrec  bool
-		after          model.TraceDecision
-		afterHasPrec   bool
-		tipMatchSubstr string
-	}
-
-	cases := []scenario{
-		{
-			name:           "reasoning nil (architecture)",
-			decisionType:   "architecture",
-			before:         model.TraceDecision{DecisionType: "architecture", Outcome: "chose Redis for sessions", Confidence: 0.7, Alternatives: fullAlts, Evidence: fullEv},
-			beforeHasPrec:  true,
-			after:          model.TraceDecision{DecisionType: "architecture", Outcome: "chose Redis for sessions", Confidence: 0.7, Reasoning: &longReasoning, Alternatives: fullAlts, Evidence: fullEv},
-			afterHasPrec:   true,
-			tipMatchSubstr: "Add reasoning",
-		},
-		{
-			name:           "reasoning nil (planning — uniform scoring, not 65%)",
-			decisionType:   "planning",
-			before:         model.TraceDecision{DecisionType: "planning", Outcome: "split rollout into two phases", Confidence: 0.7},
-			beforeHasPrec:  true,
-			after:          model.TraceDecision{DecisionType: "planning", Outcome: "split rollout into two phases", Confidence: 0.7, Reasoning: &longReasoning},
-			afterHasPrec:   true,
-			tipMatchSubstr: "Add reasoning",
-		},
-		{
-			name:           "reasoning tiny <=20 chars",
-			decisionType:   "architecture",
-			before:         model.TraceDecision{DecisionType: "architecture", Outcome: "chose Redis for sessions", Confidence: 0.7, Reasoning: &tinyReasoning, Alternatives: fullAlts, Evidence: fullEv},
-			beforeHasPrec:  true,
-			after:          model.TraceDecision{DecisionType: "architecture", Outcome: "chose Redis for sessions", Confidence: 0.7, Reasoning: &longReasoning, Alternatives: fullAlts, Evidence: fullEv},
-			afterHasPrec:   true,
-			tipMatchSubstr: "Add reasoning",
-		},
-		{
-			name:           "reasoning 30 chars (21-50 tier)",
-			decisionType:   "architecture",
-			before:         model.TraceDecision{DecisionType: "architecture", Outcome: "chose Redis for sessions", Confidence: 0.7, Reasoning: &shortReasoning, Alternatives: fullAlts, Evidence: fullEv},
-			beforeHasPrec:  true,
-			after:          model.TraceDecision{DecisionType: "architecture", Outcome: "chose Redis for sessions", Confidence: 0.7, Reasoning: &longReasoning, Alternatives: fullAlts, Evidence: fullEv},
-			afterHasPrec:   true,
-			tipMatchSubstr: "Expand reasoning",
-		},
-		{
-			name:           "reasoning 70 chars (51-100 tier)",
-			decisionType:   "architecture",
-			before:         model.TraceDecision{DecisionType: "architecture", Outcome: "chose Redis for sessions", Confidence: 0.7, Reasoning: &medReasoning, Alternatives: fullAlts, Evidence: fullEv},
-			beforeHasPrec:  true,
-			after:          model.TraceDecision{DecisionType: "architecture", Outcome: "chose Redis for sessions", Confidence: 0.7, Reasoning: &longReasoning, Alternatives: fullAlts, Evidence: fullEv},
-			afterHasPrec:   true,
-			tipMatchSubstr: "Expand reasoning",
-		},
-		{
-			name:           "0 substantive alternatives -> 3",
-			decisionType:   "architecture",
-			before:         model.TraceDecision{DecisionType: "architecture", Outcome: "chose Redis for sessions", Confidence: 0.7, Reasoning: &longReasoning, Evidence: fullEv},
-			beforeHasPrec:  true,
-			after:          model.TraceDecision{DecisionType: "architecture", Outcome: "chose Redis for sessions", Confidence: 0.7, Reasoning: &longReasoning, Alternatives: fullAlts, Evidence: fullEv},
-			afterHasPrec:   true,
-			tipMatchSubstr: "rejected alternatives",
-		},
-		{
-			name:           "1 substantive alternative -> 3",
-			decisionType:   "architecture",
-			before:         model.TraceDecision{DecisionType: "architecture", Outcome: "chose Redis for sessions", Confidence: 0.7, Reasoning: &longReasoning, Alternatives: fullAlts[:1], Evidence: fullEv},
-			beforeHasPrec:  true,
-			after:          model.TraceDecision{DecisionType: "architecture", Outcome: "chose Redis for sessions", Confidence: 0.7, Reasoning: &longReasoning, Alternatives: fullAlts, Evidence: fullEv},
-			afterHasPrec:   true,
-			tipMatchSubstr: "rejected alternatives",
-		},
-		{
-			name:           "2 substantive alternatives -> 3",
-			decisionType:   "architecture",
-			before:         model.TraceDecision{DecisionType: "architecture", Outcome: "chose Redis for sessions", Confidence: 0.7, Reasoning: &longReasoning, Alternatives: fullAlts[:2], Evidence: fullEv},
-			beforeHasPrec:  true,
-			after:          model.TraceDecision{DecisionType: "architecture", Outcome: "chose Redis for sessions", Confidence: 0.7, Reasoning: &longReasoning, Alternatives: fullAlts, Evidence: fullEv},
-			afterHasPrec:   true,
-			tipMatchSubstr: "rejected alternatives",
-		},
-		{
-			name:           "0 evidence -> 2",
-			decisionType:   "architecture",
-			before:         model.TraceDecision{DecisionType: "architecture", Outcome: "chose Redis for sessions", Confidence: 0.7, Reasoning: &longReasoning, Alternatives: fullAlts},
-			beforeHasPrec:  true,
-			after:          model.TraceDecision{DecisionType: "architecture", Outcome: "chose Redis for sessions", Confidence: 0.7, Reasoning: &longReasoning, Alternatives: fullAlts, Evidence: fullEv},
-			afterHasPrec:   true,
-			tipMatchSubstr: "Add evidence",
-		},
-		{
-			name:           "1 evidence -> 2",
-			decisionType:   "architecture",
-			before:         model.TraceDecision{DecisionType: "architecture", Outcome: "chose Redis for sessions", Confidence: 0.7, Reasoning: &longReasoning, Alternatives: fullAlts, Evidence: fullEv[:1]},
-			beforeHasPrec:  true,
-			after:          model.TraceDecision{DecisionType: "architecture", Outcome: "chose Redis for sessions", Confidence: 0.7, Reasoning: &longReasoning, Alternatives: fullAlts, Evidence: fullEv},
-			afterHasPrec:   true,
-			tipMatchSubstr: "Add 1 more evidence",
-		},
-		{
-			name:           "confidence 1.0 -> 0.7",
-			decisionType:   "architecture",
-			before:         model.TraceDecision{DecisionType: "architecture", Outcome: "chose Redis for sessions", Confidence: 1.0, Reasoning: &longReasoning, Alternatives: fullAlts, Evidence: fullEv},
-			beforeHasPrec:  true,
-			after:          model.TraceDecision{DecisionType: "architecture", Outcome: "chose Redis for sessions", Confidence: 0.7, Reasoning: &longReasoning, Alternatives: fullAlts, Evidence: fullEv},
-			afterHasPrec:   true,
-			tipMatchSubstr: "Confidence is at an extreme",
-		},
-		{
-			name:           "confidence 0.95 -> 0.7",
-			decisionType:   "architecture",
-			before:         model.TraceDecision{DecisionType: "architecture", Outcome: "chose Redis for sessions", Confidence: 0.95, Reasoning: &longReasoning, Alternatives: fullAlts, Evidence: fullEv},
-			beforeHasPrec:  true,
-			after:          model.TraceDecision{DecisionType: "architecture", Outcome: "chose Redis for sessions", Confidence: 0.7, Reasoning: &longReasoning, Alternatives: fullAlts, Evidence: fullEv},
-			afterHasPrec:   true,
-			tipMatchSubstr: "Confidence is at an extreme",
-		},
-		{
-			name:           "precedent_ref absent -> present",
-			decisionType:   "architecture",
-			before:         model.TraceDecision{DecisionType: "architecture", Outcome: "chose Redis for sessions", Confidence: 0.7, Reasoning: &longReasoning, Alternatives: fullAlts, Evidence: fullEv},
-			beforeHasPrec:  false,
-			after:          model.TraceDecision{DecisionType: "architecture", Outcome: "chose Redis for sessions", Confidence: 0.7, Reasoning: &longReasoning, Alternatives: fullAlts, Evidence: fullEv},
-			afterHasPrec:   true,
-			tipMatchSubstr: "Set precedent_ref",
-		},
-		{
-			name:           "short outcome <=20 chars -> concise",
-			decisionType:   "architecture",
-			before:         model.TraceDecision{DecisionType: "architecture", Outcome: "use Redis", Confidence: 0.7, Reasoning: &longReasoning, Alternatives: fullAlts, Evidence: fullEv},
-			beforeHasPrec:  true,
-			after:          model.TraceDecision{DecisionType: "architecture", Outcome: "chose Redis for sessions", Confidence: 0.7, Reasoning: &longReasoning, Alternatives: fullAlts, Evidence: fullEv},
-			afterHasPrec:   true,
-			tipMatchSubstr: "Make outcome more specific",
-		},
-		{
-			name:           "long outcome 350 chars -> concise",
-			decisionType:   "architecture",
-			before:         model.TraceDecision{DecisionType: "architecture", Outcome: strings.Repeat("x", 350), Confidence: 0.7, Reasoning: &longReasoning, Alternatives: fullAlts, Evidence: fullEv},
-			beforeHasPrec:  true,
-			after:          model.TraceDecision{DecisionType: "architecture", Outcome: "chose Redis for sessions", Confidence: 0.7, Reasoning: &longReasoning, Alternatives: fullAlts, Evidence: fullEv},
-			afterHasPrec:   true,
-			tipMatchSubstr: "Make outcome more concise",
-		},
-		{
-			name:           "very long outcome 600 chars -> concise",
-			decisionType:   "architecture",
-			before:         model.TraceDecision{DecisionType: "architecture", Outcome: strings.Repeat("x", 600), Confidence: 0.7, Reasoning: &longReasoning, Alternatives: fullAlts, Evidence: fullEv},
-			beforeHasPrec:  true,
-			after:          model.TraceDecision{DecisionType: "architecture", Outcome: "chose Redis for sessions", Confidence: 0.7, Reasoning: &longReasoning, Alternatives: fullAlts, Evidence: fullEv},
-			afterHasPrec:   true,
-			tipMatchSubstr: "Make outcome more concise",
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			tips := computeMissingFields(
-				tc.decisionType, tc.before.Outcome, tc.before.Confidence, tc.before.Reasoning,
-				tc.before.Alternatives, tc.before.Evidence, tc.beforeHasPrec,
-				true, true, quality.DefaultStandardDecisionTypes, nil,
-			)
-			var matched string
-			for _, tip := range tips {
-				if strings.Contains(tip, tc.tipMatchSubstr) {
-					matched = tip
-					break
-				}
-			}
-			require.NotEmpty(t, matched, "expected tip containing %q in %v", tc.tipMatchSubstr, tips)
-
-			statedPct := extractTipPct(t, matched)
-			expectedDelta := quality.Score(tc.after, tc.afterHasPrec) - quality.Score(tc.before, tc.beforeHasPrec)
-			expectedPct := int(math.Round(float64(expectedDelta) * 100))
-			assert.Equal(t, expectedPct, statedPct, "tip %q stated +%d%% but actual Score delta is +%d%%", matched, statedPct, expectedPct)
-		})
-	}
-}
-
-func TestTraceReminderRequiresAnUnconsumedCitationHint(t *testing.T) {
-	ms := newMCPMockStore()
-	prior := uuid.New()
-	ms.decisions = []model.Decision{{ID: prior, AgentID: "agent-1"}}
-	ms.agents["agent-1"] = model.Agent{AgentID: "agent-1", Role: model.RoleAgent}
-	srv, _ := newUnitMCPServer(ms)
-	sid := uuid.NewString()
-	ctx := withSession(unitClaimsCtx("agent-1", model.RoleAgent), sid)
-	trace := func(outcome string, cite bool) string {
-		t.Helper()
-		args := map[string]any{"decision_type": "architecture", "outcome": outcome, "confidence": 0.7}
-		if cite {
-			args["precedent_ref"] = prior.String()
-		}
-		res, err := srv.handleTrace(ctx, mcplib.CallToolRequest{Params: mcplib.CallToolParams{Arguments: args}})
-		require.NoError(t, err)
-		require.False(t, res.IsError, toolResultText(t, res))
-		return toolResultText(t, res)
-	}
-	assert.NotContains(t, trace("No recommendation was made", false), "precedent_ref")
-	srv.checkCache.Store(sid, true)
-	assert.NotContains(t, trace("Build on the recommended precedent", true), "precedent_ref_missed")
-	assert.Equal(t, &prior, ms.lastTraceParams.Decision.PrecedentRef)
-	assert.NotContains(t, trace("Independent decision after a citation", false), "precedent_ref")
-	srv.checkCache.Store(sid, true)
-	tip := trace("Review an earlier recommendation", false)
-	assert.Contains(t, tip, "precedent_ref_missed")
-	assert.Contains(t, tip, "only if this decision built on it")
-	assert.NotContains(t, trace("One reminder per check", false), "precedent_ref")
-}
-
-func TestTraceReminderConsumedByReplacement(t *testing.T) {
-	ms := newMCPMockStore()
-	ms.agents["agent-1"] = model.Agent{AgentID: "agent-1", Role: model.RoleAgent}
-	srv, _ := newUnitMCPServer(ms)
-	sid := uuid.NewString()
-	ctx := withSession(unitClaimsCtx("agent-1", model.RoleAgent), sid)
-	srv.checkCache.Store(sid, true)
-	res, err := srv.handleTrace(ctx, mcplib.CallToolRequest{Params: mcplib.CallToolParams{Arguments: map[string]any{
-		"decision_type": "architecture", "outcome": "Replace the previous routing policy", "confidence": 0.7,
-		"supersedes_id": uuid.NewString(),
-	}}})
-	require.NoError(t, err)
-	require.False(t, res.IsError, toolResultText(t, res))
-	assert.NotContains(t, toolResultText(t, res), "precedent_ref")
-	assert.False(t, srv.checkCache.TakeHint(sid), "a later trace should not inherit the reminder")
+	srv.SetCompletenessProfiles(profiles)
+	tips = srv.traceReminders("investigation", args)
+	require.Len(t, tips, 2)
+	assert.Contains(t, tips[0], "sources")
+	assert.Contains(t, tips[1], "alternative")
 }
 
 func TestTraceInvalidPrecedent(t *testing.T) {
@@ -1006,8 +740,7 @@ func TestTraceInvalidPrecedent(t *testing.T) {
 			require.NoError(t, err)
 			require.False(t, res.IsError, toolResultText(t, res))
 			var payload struct {
-				CompletenessScore string   `json:"completeness_score"`
-				Warnings          []string `json:"warnings"`
+				Warnings []string `json:"warnings"`
 			}
 			require.NoError(t, json.Unmarshal([]byte(toolResultText(t, res)), &payload))
 			require.Len(t, payload.Warnings, 1)
@@ -1021,21 +754,17 @@ func TestTraceInvalidPrecedent(t *testing.T) {
 			assert.Nil(t, stored.PrecedentReason)
 			want := quality.Score(d, false)
 			assert.Equal(t, want, stored.CompletenessScore)
-			assert.Equal(t, fmt.Sprintf("%.0f%%", want*100), payload.CompletenessScore)
 		})
 	}
 }
 
-func TestHandleTrace_PostNormalizedTypeUsedForTipsAndScoreMatchesDB(t *testing.T) {
+func TestHandleTrace_PostNormalizedTypeUsedForTips(t *testing.T) {
 	ms := newMCPMockStore()
 	ms.agents["agent-1"] = model.Agent{AgentID: "agent-1", Role: model.RoleAgent}
 	ms.resolveTypeAlias["investigating"] = "investigation"
 
 	srv, _ := newUnitMCPServer(ms)
-	sid := uuid.New().String()
-	srv.checkCache.Store(sid, true) // agent checked and got results, then omitted precedent_ref
-
-	ctx := withSession(unitClaimsCtx("agent-1", model.RoleAgent), sid)
+	ctx := unitClaimsCtx("agent-1", model.RoleAgent)
 	longReasoning := strings.Repeat("detailed root cause analysis ", 5)
 
 	res, err := srv.handleTrace(ctx, mcplib.CallToolRequest{
@@ -1052,25 +781,15 @@ func TestHandleTrace_PostNormalizedTypeUsedForTipsAndScoreMatchesDB(t *testing.T
 	require.False(t, res.IsError, toolResultText(t, res))
 
 	var payload struct {
-		CompletenessScore string   `json:"completeness_score"`
-		CompletenessTips  []string `json:"completeness_tips"`
-		PrecedentMissed   bool     `json:"precedent_ref_missed"`
-		Normalized        string   `json:"decision_type_normalized"`
+		CompletenessTips []string `json:"completeness_tips"`
+		Normalized       string   `json:"decision_type_normalized"`
 	}
 	require.NoError(t, json.Unmarshal([]byte(toolResultText(t, res)), &payload))
 
 	assert.Equal(t, "investigation", payload.Normalized)
-	assert.True(t, payload.PrecedentMissed, "should still emit precedent_ref_missed nudge")
 
-	// Score returned by MCP must match DB completeness_score exactly (no silent -5% subtraction).
-	wantDBScore := fmt.Sprintf("%.0f%%", ms.lastTraceParams.Decision.CompletenessScore*100)
-	assert.Equal(t, wantDBScore, payload.CompletenessScore, "MCP completeness_score must match stored DB completeness_score")
-
-	// Tips must use post-normalization "investigation" profile (suppressing alternatives & evidence).
-	for _, tip := range payload.CompletenessTips {
-		assert.NotContains(t, tip, "rejected alternatives")
-		assert.NotContains(t, tip, "Add evidence")
-	}
+	assert.Empty(t, payload.CompletenessTips)
+	assert.NotContains(t, toolResultText(t, res), "completeness_score")
 }
 
 // ---------------------------------------------------------------------------
@@ -1215,29 +934,6 @@ func TestHandleSessionCurrent_FiltersBySessionWithFallback(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(contents2[0].(mcplib.TextResourceContents).Text), &decs2))
 	require.Len(t, decs2, 1)
 	assert.Equal(t, "from earlier session", decs2[0].Outcome)
-}
-
-func TestCheckCache_BoundedEviction(t *testing.T) {
-	cc := newCheckCache()
-	cc.maxEntries = 3
-
-	cc.Store("s1", true)
-	time.Sleep(time.Millisecond)
-	cc.Store("s2", true)
-	time.Sleep(time.Millisecond)
-	cc.Store("s3", true)
-	time.Sleep(time.Millisecond)
-	cc.Store("s4", true)
-
-	cc.mu.Lock()
-	size := len(cc.cache)
-	_, hasOldest := cc.cache["s1"]
-	_, hasNewest := cc.cache["s4"]
-	cc.mu.Unlock()
-
-	assert.Equal(t, 3, size, "checkCache must not exceed maxEntries")
-	assert.False(t, hasOldest, "oldest entry should be evicted")
-	assert.True(t, hasNewest, "newest entry should be retained")
 }
 
 func TestRootsCache_BoundedEviction(t *testing.T) {

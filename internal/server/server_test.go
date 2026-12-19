@@ -11331,7 +11331,7 @@ func TestHandleTrace_ProjectNormalizedFromRepoURL(t *testing.T) {
 			},
 			"context": map[string]any{
 				"project":  "cairo-v1",
-				"repo_url": "https://github.com/ashita-ai/akashi.git",
+				"repo_url": "https://example.org/team/akashi.git?view=private-query#topic",
 			},
 		})
 	require.NoError(t, err)
@@ -11359,6 +11359,11 @@ func TestHandleTrace_ProjectNormalizedFromRepoURL(t *testing.T) {
 	body, _ = io.ReadAll(getResp.Body)
 	require.NoError(t, json.Unmarshal(body, &result))
 	require.NotNil(t, result.Data.Project, "project should be set")
+	client, ok := result.Data.AgentContext["client"].(map[string]any)
+	require.True(t, ok)
+	assert.NotContains(t, client, "repo_url")
+	assert.Equal(t, "cairo-v1", client["project_submitted"])
+	assert.NotContains(t, string(body), "private-query")
 	assert.Equal(t, "akashi", *result.Data.Project, "workspace name should be normalized to repo name via repo_url")
 }
 
@@ -11526,6 +11531,53 @@ func TestHandleTrace_LowConfNoEvidence_NoWarning(t *testing.T) {
 
 	body, _ := io.ReadAll(resp.Body)
 	assert.NotContains(t, string(body), "warnings", "no warning expected for confidence below threshold")
+}
+
+func TestDecisionFeedbackKeepsLegacyGradesInHistory(t *testing.T) {
+	ctx := t.Context()
+	id := seedPendingDecision(t, ctx, "test-agent", "architecture", time.Now().UTC())
+	path := "/v1/decisions/" + id.String()
+	get := func(path string, data any) {
+		t.Helper()
+		resp, err := authedRequest("GET", testSrv.URL+path, agentToken, nil)
+		require.NoError(t, err)
+		defer func() { _ = resp.Body.Close() }()
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		require.NoError(t, json.NewDecoder(resp.Body).Decode(&struct {
+			Data any `json:"data"`
+		}{Data: data}))
+	}
+	assess := func(author, source string, outcome model.AssessmentOutcome) {
+		t.Helper()
+		_, err := testDB.CreateAssessment(ctx, uuid.Nil, model.DecisionAssessment{
+			DecisionID: id, AssessorAgentID: author, Source: source, Outcome: outcome,
+		})
+		require.NoError(t, err)
+	}
+	assess("system:citation", model.AssessmentSourceCitation, model.AssessmentCorrect)
+	var d model.Decision
+	get(path, &d)
+	assert.Equal(t, &model.AssessmentSummary{}, d.AssessmentSummary)
+	assess("test-agent", model.AssessmentSourceManual, model.AssessmentPartiallyCorrect)
+	assess("test-agent", model.AssessmentSourceManual, model.AssessmentIncorrect)
+	get(path, &d)
+	direct := &model.AssessmentSummary{Total: 1, Incorrect: 1}
+	assert.Equal(t, direct, d.AssessmentSummary)
+	require.NotNil(t, d.OutcomeScore)
+	assert.Equal(t, float32(0.5), *d.OutcomeScore)
+	var run struct {
+		Decisions []model.Decision `json:"decisions"`
+	}
+	get("/v1/runs/"+d.RunID.String()+"?include=enrichments", &run)
+	require.Len(t, run.Decisions, 1)
+	assert.Equal(t, direct, run.Decisions[0].AssessmentSummary)
+	var history model.AssessmentListResponse
+	get(path+"/assessments", &history)
+	assert.Equal(t, model.AssessmentSummary{Total: 2, Correct: 1, Incorrect: 1}, history.Summary)
+	require.Len(t, history.Assessments, 3)
+	assert.Equal(t, len(history.Assessments), history.Count)
+	assert.Equal(t, model.AssessmentIncorrect, history.Assessments[0].Outcome)
+	assert.Equal(t, model.AssessmentPartiallyCorrect, history.Assessments[1].Outcome)
 }
 
 // ===========================================================================

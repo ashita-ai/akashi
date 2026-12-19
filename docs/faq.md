@@ -20,7 +20,7 @@ Yes. Akashi is released under the Apache 2.0 license.
 
 ### What AI agents and frameworks does Akashi work with?
 
-Akashi is agent-agnostic. Any agent that can make HTTP calls or use MCP (Model Context Protocol) can integrate. SDKs are available for Go, Python, and TypeScript. The MCP interface works with Claude Code, Cursor, Windsurf, and any other MCP-compatible client. End-to-end walkthroughs for LangChain, CrewAI, and the Vercel AI SDK live in [`examples/`](../examples/).
+Akashi is agent-agnostic. Any agent that can make HTTP calls or use MCP (Model Context Protocol) can integrate. SDKs are available for Go, Python, and TypeScript. The MCP interface works with Claude Code, Cursor, Windsurf, and any other MCP-compatible client. End-to-end walkthroughs for LangChain, CrewAI, and the Vercel AI SDK live in [`examples/`](https://github.com/ashita-ai/akashi/tree/main/examples).
 
 ---
 
@@ -30,8 +30,8 @@ Akashi is agent-agnostic. Any agent that can make HTTP calls or use MCP (Model C
 
 | Run Akashi | Connect through | Store decisions in |
 | --- | --- | --- |
-| [Self-contained](../README.md#self-contained) | MCP over stdio with `akashi-local` | SQLite |
-| [With services](../README.md#with-services) | MCP over HTTP, REST or the dashboard with `akashi` | PostgreSQL |
+| [Self-contained](https://github.com/ashita-ai/akashi/blob/main/README.md#self-contained) | MCP over stdio with `akashi-local` | SQLite |
+| [With services](https://github.com/ashita-ai/akashi/blob/main/README.md#with-services) | MCP over HTTP, REST or the dashboard with `akashi` | PostgreSQL |
 
 Both setups support full-text search and can flag conflicting values
 for a declared setting.
@@ -45,7 +45,7 @@ with services and configure Qdrant and embeddings from Ollama or OpenAI.
 
 ### What is the quickest way to get started?
 
-For a local MCP client, follow the [self-contained setup](../README.md#self-contained).
+For a local MCP client, follow the [self-contained setup](https://github.com/ashita-ai/akashi/blob/main/README.md#self-contained).
 To run Akashi with services on the same machine, use Docker Compose.
 
 ```bash
@@ -64,9 +64,9 @@ The initial migration also enables `pg_trgm`. See the
 
 ### How can an agent connect to Akashi?
 
-1. **MCP** — zero code changes. See [MCP integration](../README.md#mcp-integration) in the README.
+1. **MCP** — zero code changes. See [MCP integration](https://github.com/ashita-ai/akashi/blob/main/README.md#mcp-integration) in the README.
 2. **SDK** — Go, Python, or TypeScript clients. See [SDKs](#which-sdks-are-available) below.
-3. **HTTP API** — `POST /v1/trace` with any HTTP client. See the [OpenAPI spec](../api/openapi.yaml).
+3. **HTTP API** — `POST /v1/trace` with any HTTP client. See the [OpenAPI spec](https://github.com/ashita-ai/akashi/blob/main/api/openapi.yaml).
 
 ---
 
@@ -90,114 +90,32 @@ Decisions are immutable once recorded. Revisions create new records that superse
 1. **Before** making a decision, the agent calls `akashi_check` with a description of what it is about to decide. Akashi returns any relevant precedents and known conflicts, so the agent can avoid contradicting prior work.
 2. **After** making a decision, the agent calls `akashi_trace` with the full decision record. Akashi stores it, checks for conflicts and makes it searchable for future agents.
 
+### How do I follow a citation?
+
+Copy the full decision ID from `precedent_ref` or the terminal's `Cites`
+line. Use the project where the cited decision was made.
+
+```text
+akashi_check(project="library", query="af43406a-31b1-4cc9-98a8-7a8c88b0c315", format="full")
+```
+
+Replace the example UUID with yours. If the citation might cross
+projects, use `project="*"` and omit `resume`. The local terminal
+equivalent is `akashi-local check ID`. Include the project before the ID
+to restrict the lookup. A full hyphenated UUID as the entire query
+retrieves just that current decision. Akashi skips text search and
+citation hints. A retired or erased decision,
+a record you cannot read and a record outside your filters all give
+zero matches. If you add `resume=true`, other recent activity can still
+appear separately.
+
 ### Which result should an agent cite?
 
-In a concise `akashi_check` response, `has_precedent` means the search found
-history. Only pass `precedent_ref_hint` to `akashi_trace` if that decision
-actually informed your choice. A missing hint is a valid result.
-The [setting example](../examples/python/setting_guard.py) shows how a host
-can compare an integer proposal and its citation to that reply.
+In a concise `akashi_check` response, `has_precedent` means matching history exists, and `precedent_ref_hint` suggests a decision to cite when the evidence clearly supports it. Only pass `precedent_ref` to `akashi_trace` if that decision actually influenced your choice—a missing hint is normal and valid.
 
-Concise topic checks group repeated statements with matching author,
-rationale and context. `occurrences` counts the rows represented on this
-page, including the one shown. The first ranked ID stays available for
-citation. `relevant_count` counts the displayed rows. Use `format="full"`
-for individual records. A repeat does not count as independent approval.
-Browse, exact setting, ticket and file lookups retain individual matches.
+Akashi adjusts matching and citation hints depending on whether you search by topic, declared setting (`bindings`), ticket/PR ID, file path, UUID, or `resume=true`, and suppresses hints when conflicts are open, overridden, or disputed by direct assessments. See **[Checking Decisions & Citations](checking-decisions.md)** for the complete lookup rules, review verdict behavior, and response warning flags (`action_needed`, `winner_warning`, `scoring_warning`, `conflicts_unavailable`).
 
-A check without a query shows recent activity and omits citation hints.
-If you paste a task and strict matching misses, Akashi can return up to
-two decisions with `partial_match: true`. They share terms with your task.
-Verify scope and exceptions before relying on them. These results also
-omit citation hints. For precise lookup, use a short query with a concrete
-subject such as `Redis session replication`.
-
-For a work item, try `akashi_check(project="library", query="BOOK-42")`.
-Use an uppercase key. Akashi checks the recorded task, Git branch, outcome
-and rationale for the whole identifier, ignoring case. `BOOK-421` is
-not an exact match. Multiple choices can share the same work item, so verify
-which one applies before citing it.
-
-If you know the file, pass its project and exact repository-relative path,
-for example `akashi_check(project="library", query="internal/desk/reserve.go")`.
-Akashi looks for active decisions that cite this document, including paths
-recorded with `evidence_files`. Use the original spelling, with a directory
-and forward slashes. The first directory must contain no spaces.
-This lookup never reads the file. A reference can
-concern a different function, so these matches have `partial_match: true`
-and no suggested citation. If a declared setting also matches, it takes
-precedence. If exact lookup misses, Akashi drops substring matches like
-`reserve.go.bak` and marks remaining search results partial. Check the
-spelling before relying on them.
-
-For a setting, pass the project and the exact name, such as `cache.ttl`.
-Akashi looks for active decisions that explicitly declared that setting,
-even if the name never appears in their text. The concise result shows the
-matching `bindings` entry for each decision. `cache_ttl` and `CacheTTL`
-find the same setting. Numeric segments and scope markers are literal.
-For example, `cache.ttl[zone.2]` and `cache.ttl[zone.3]` are distinct,
-and `cache.<zone>.ttl` only finds that exact template.
-If the limit hides other declarations or different
-values still need review, check `action_needed` before choosing. If there
-are no matching declarations, Akashi uses ordinary search.
-
-When counting conflicts, check the scope of `akashi_conflicts` first.
-`project_scope` is `explicit` for a named project, `inferred` for a detected
-project or `all` for all accessible projects. `status_filter` defaults to
-`open`. An empty page describes only those filters. Check `scoring_warning`
-for incomplete scoring.
-
-`total` counts groups on the returned page. `open_pairs_in_groups` counts
-the open pairs inside them. For example, two groups may contain five open
-pairs. If `has_more` is true, raise `limit` up to 100 or narrow the filters.
-The concise result shows one representative per group. Use `format="full"`
-to inspect its other open pairs before acting on the group.
-
-Suppose a reviewer chose a 15-minute cache lifetime over a newer 60-minute
-proposal. Both records remain searchable. While the conflict is open,
-neither gets a hint. After review, if both match and the winner is eligible,
-the hint points to the 15-minute rule. A search matching only the rejected
-proposal sets `action_needed`, flags the override and leaves the hint out. Check
-`akashi_conflicts(status="resolved")` for the representative pair's
-`winning_decision_id` and `resolution_note`. Verify that the pair covers
-your decision before citing it.
-
-A reviewer can also replace both proposals with a third decision. Follow
-`resolution_decision_id` on the resolved pair to read that replacement
-when it is still current and accessible. This link does not select a
-winning side. For a prior ruling returned by `akashi_check`, `conflict_id`
-identifies the exact pair even if the same decision won multiple times.
-
-Closing a conflict without choosing a winner gives neither side approval.
-A check for either proposal asks for verification. Dismissing a false alarm
-leaves both decisions eligible. For a setting with two different declared
-values, a dismissal alone still cannot say which value to use.
-
-Akashi limits ordinary citation suggestions after five visible, active
-citations. An exact setting lookup can still recommend a reviewed winner
-when the losing declaration is also visible and all values are accounted
-for. New disputes, corrections and incomplete results still block that hint.
-
-For a decision with direct feedback, Akashi suggests a citation only when
-a majority of assessors marked it correct. A partial verdict may concern
-the exact detail you need. If the top match has only partial, negative or
-evenly split feedback, verify the relevant detail before acting. With no
-direct feedback, the usual checks for conflicts and replacements still apply.
-Both text and structured `akashi_query` history show the latest assessment
-per reviewer. The count excludes automatic feedback from citations.
-If a vector search returns `assessment_unavailable`, the feedback lookup
-failed. Verify the decision before acting on it.
-
-A prior resolution records what the reviewer chose at the time. Check
-`winner_warning` even when the search matched only the losing decision.
-The winner may have lost a different review, face an open conflict or
-have another review that closed without a winner. Direct assessments
-can also challenge the choice. The original ruling stays in history.
-Verify which rule applies before following a disputed winner.
-
-A typed search includes only prior resolutions involving a matched decision.
-If a specific search comes up empty, try fewer terms in the same project.
-If `conflicts_unavailable` is true, retry before relying on the result.
+For an example of how a host application verifies a proposed setting value and citation before applying a change, see [`examples/python/setting_guard.py`](https://github.com/ashita-ai/akashi/blob/main/examples/python/setting_guard.py).
 
 <a name="how-can-an-agent-resume-a-lite-session"></a>
 
@@ -213,7 +131,10 @@ connection and may span several tasks.
 
 Akashi can flag two current decisions that declare different values for
 the same setting. The self-contained setup also compares outcome text
-within a project and decision type.
+within a project and decision type. Local comparisons finish before
+`akashi_trace` returns. If the receipt warns that a comparison was
+incomplete, the decision is already stored. Inspect the originals before
+relying on the queue.
 
 With Qdrant and embeddings, the server finds similar decisions and scores
 how much their outcomes diverge. An optional language model can distinguish
@@ -231,22 +152,10 @@ These timestamps distinguish the decision in effect at a given time from the his
 
 ### What is a completeness score?
 
-Every traced decision receives a quality score (0.0–1.0) based on how much context the agent provided:
-
-| Factor | Max weight |
-|--------|-----------|
-| Reasoning length and detail | 0.30 |
-| Alternatives with rejection reasons | 0.20 |
-| Confidence (penalizes extremes of 0 or 1) | 0.15 |
-| Evidence items | 0.15 |
-| Outcome length (full credit at 21–300 chars, less above) | 0.10 |
-| Precedent reference | 0.10 |
-
-The scoring has anti-gaming measures — padding fields with filler text does not help, and an over-long `outcome` scores worse than a concise one.
-
-Completeness does **not** affect search ranking. It measures how thorough a trace is, not whether the decision was right; what surfaces a precedent higher is assessment feedback, citations, and stability. Its uses are the trace-health report and the optional ingest gate. See [quality-scoring.md](quality-scoring.md).
-
-Confidence is also adjusted downward at write time when it is not backed by evidence, alternatives, or reasoning — see [quality-scoring.md § Confidence deflation](quality-scoring.md#confidence-deflation).
+This historical measure counts fields and text length. It supports reports
+and an optional ingest gate. It cannot tell whether an explanation is true.
+Search ranking ignores it. Akashi stores new confidence values as reported.
+See [quality scoring](quality-scoring.md) for compatibility with older records.
 
 ### What is `akashi_assess`?
 
@@ -288,19 +197,28 @@ Five roles in descending privilege order:
 
 ### How does multi-tenancy work?
 
-Every query is scoped by `org_id`. Agents belong to exactly one organization, and all data access is filtered by the agent's org. There are over 500 `org_id` references across the storage layer. Within an org, fine-grained access grants let one agent share its decisions with specific other agents.
+Every query, join, count, and mutation is scoped by `org_id`. Agents belong to exactly one organization, and all data access is filtered to that organization. Within an org, fine-grained access grants let one agent share its decisions with specific other agents.
 
 ---
 
 ## Integrity and auditing
 
-### How does Akashi ensure decisions haven't been tampered with?
+### What does a matching decision hash establish?
 
-Three layers:
+Akashi recomputes a SHA-256 hash from the decision ID, type, outcome,
+confidence, reasoning and validity start. A match means those fields agree
+with the stored hash under the applicable encoding. Evidence, bindings,
+agent identity and project fall outside this check. Older records may
+have no hash. For an erased record the check covers the scrubbed fields.
 
-1. **Content hashing** — every decision, alternative, and evidence record gets a SHA-256 hash computed from its content.
-2. **Merkle tree proofs** — periodically (every 5 minutes by default), Akashi builds a Merkle tree from recent decision hashes and stores the root. An auditor can verify any individual decision against the tree.
-3. **Event audit trail** — every mutation is recorded as an immutable event, including erasures (for GDPR compliance).
+On the server, a [Merkle proof](https://github.com/ashita-ai/akashi/blob/main/adrs/ADR-013-merkle-integrity-proofs.md)
+can show that a decision hash belongs to a batch. Keep an independently
+trusted root for comparison if the storage operator is part of your threat
+model. Neither a matching hash nor batch membership establishes that a
+request was approved or executed.
+
+For an example of checking separate signed statements from a requester,
+approver, executor and observer, see [action receipts](action-receipts.md).
 
 ### Does Akashi support GDPR erasure?
 
@@ -352,8 +270,8 @@ still get checked. The server retries missing embeddings in the background.
 | Language | Install | Notes |
 |----------|---------|-------|
 | Go | `go get github.com/ashita-ai/akashi/sdk/go/akashi` | Zero external dependencies beyond `google/uuid` |
-| Python | `pip install akashi` | Async and sync clients, requires Python 3.10+ |
-| TypeScript | `npm install akashi` | Zero runtime dependencies, native `fetch` |
+| Python | `pip install "git+https://github.com/ashita-ai/akashi.git#subdirectory=sdk/python"` | Async and sync clients, requires Python 3.10+ |
+| TypeScript | Clone repo and build (`cd sdk/typescript && npm install && npm run build`) | Zero runtime dependencies, native `fetch` |
 
 All three cover the same core workflow — `check`, `trace`, `assess`, `query`, `search`, `recent` — and each carries roughly 75 methods spanning conflicts, agents, grants, runs, retention, and admin endpoints. Coverage is close but not identical across languages, and neither is a complete mapping of the OpenAPI spec; check the SDK source for the method you need.
 
@@ -363,7 +281,7 @@ Yes. The HTTP API at `/v1/...` is fully documented in the OpenAPI spec served at
 
 ### How does Claude Code connect to Akashi?
 
-See the [MCP integration](../README.md#mcp-integration) section of the README. Optionally run `make install-hooks` to enforce the check-before/trace-after workflow via IDE hooks (see [IDE Hooks](hooks.md)).
+See the [MCP integration](https://github.com/ashita-ai/akashi/blob/main/README.md#mcp-integration) section of the README. Optionally run `make install-hooks` to enforce the check-before/trace-after workflow via IDE hooks (see [IDE Hooks](hooks.md)).
 
 ---
 
@@ -371,19 +289,19 @@ See the [MCP integration](../README.md#mcp-integration) section of the README. O
 
 ### Why Go?
 
-Go compiles to a single static binary, has excellent concurrency primitives for the event ingestion pipeline, and a mature standard library for HTTP servers. See [ADR-001](../adrs/ADR-001-go-server-language.md) for the full rationale.
+Go compiles to a single static binary, has excellent concurrency primitives for the event ingestion pipeline, and a mature standard library for HTTP servers. See [ADR-001](https://github.com/ashita-ai/akashi/blob/main/adrs/ADR-001-go-server-language.md) for the full rationale.
 
 ### Why PostgreSQL instead of a dedicated event store?
 
 PostgreSQL stores decisions, evidence, review history and embeddings.
 TimescaleDB partitions events by time and pgvector supplies the vector
 columns. The server uses PostgreSQL for full-text search and Qdrant for
-nearest-neighbor search. See [ADR-002](../adrs/ADR-002-unified-postgres-storage.md).
+nearest-neighbor search. See [ADR-002](https://github.com/ashita-ai/akashi/blob/main/adrs/ADR-002-unified-postgres-storage.md).
 
 ### Why Ed25519 for JWTs instead of RS256?
 
-Ed25519 (EdDSA) is ~20x faster than RSA-2048 for signing and verification, produces smaller keys and signatures, and has no known timing side-channels. See [ADR-005](../adrs/ADR-005-auth-rbac.md).
+Ed25519 (EdDSA) is ~20x faster than RSA-2048 for signing and verification, produces smaller keys and signatures, and has no known timing side-channels. See [ADR-005](https://github.com/ashita-ai/akashi/blob/main/adrs/ADR-005-auth-rbac.md).
 
 ### How does the event-sourced architecture work?
 
-The `agent_events` table is an append-only TimescaleDB hypertable — the source of truth. Events (`DecisionMade`, `DecisionRevised`, `DecisionErased`, etc.) are flushed in batches via `COPY` for high throughput. Materialized tables (`decisions`, `alternatives`, `evidence`) are derived from events for efficient querying. See [ADR-003](../adrs/ADR-003-event-sourced-bitemporal-model.md).
+The `agent_events` table is an append-only TimescaleDB hypertable — the source of truth. Events (`DecisionMade`, `DecisionRevised`, `DecisionErased`, etc.) are flushed in batches via `COPY` for high throughput. Materialized tables (`decisions`, `alternatives`, `evidence`) are derived from events for efficient querying. See [ADR-003](https://github.com/ashita-ai/akashi/blob/main/adrs/ADR-003-event-sourced-bitemporal-model.md).

@@ -12,7 +12,6 @@ import (
 	mcpserver "github.com/mark3labs/mcp-go/server"
 
 	"github.com/ashita-ai/akashi/internal/authz"
-	"github.com/ashita-ai/akashi/internal/service/autoassess"
 	"github.com/ashita-ai/akashi/internal/service/decisions"
 	"github.com/ashita-ai/akashi/internal/service/pendingassess"
 	"github.com/ashita-ai/akashi/internal/service/quality"
@@ -35,14 +34,12 @@ type Server struct {
 	grantCache      *authz.GrantCache  // optional cache for LoadGrantedSet
 	logger          *slog.Logger
 	rootsCache      *rootsCache // caches MCP roots per session (one request per session)
-	checkCache      *checkCache // tracks whether akashi_check offered a citation hint
 	onCheck         func(agentID string)
 	onTraceComplete func(agentID string, isError bool, errMsg string)
 
 	highConfidenceWarnThreshold float32
 	standardTypes               map[string]bool
 	completenessProfiles        map[string]quality.CompletenessProfile // optional per-type tip profile overrides (AKASHI_COMPLETENESS_PROFILES)
-	autoAssessor                *autoassess.Assessor                   // optional auto-assessor for conflict resolution signals
 	pendingAssessor             *pendingassess.Service                 // optional outcome-assessment prompt source (issue #716)
 	allowLocalGit               bool                                   // default false: remote HTTP servers never probe local filesystem with client cwd/roots
 	gitExec                     gitCommandRunner                       // test hook; nil uses exec.CommandContext("git", ...)
@@ -62,11 +59,6 @@ func (s *Server) SetCheckNotify(f func(agentID string)) {
 // "agent burns attempts then silently commits" failure mode.
 func (s *Server) SetTraceCompleteNotify(f func(agentID string, isError bool, errMsg string)) {
 	s.onTraceComplete = f
-}
-
-// SetAutoAssessor registers the auto-assessor for conflict resolution signals.
-func (s *Server) SetAutoAssessor(a *autoassess.Assessor) {
-	s.autoAssessor = a
 }
 
 // SetPendingAssessor wires the pending-assessment prompt service. When nil,
@@ -106,7 +98,6 @@ func New(db storage.Store, decisionSvc *decisions.Service, grantCache *authz.Gra
 		grantCache:                  grantCache,
 		logger:                      logger,
 		rootsCache:                  newRootsCache(),
-		checkCache:                  newCheckCache(),
 		highConfidenceWarnThreshold: highConfWarnThreshold,
 		standardTypes:               standardTypes,
 	}

@@ -75,6 +75,8 @@ docker compose -f docker-compose.complete.yml logs -f ollama-init
 
 | File | Language | What it demonstrates | Requires full stack? |
 |---|---|---|---|
+| `python/handoff/write_demo.py` | Python + Go | Offline SQLite handoff demo — host verifies approved setting & citation before writing | No (local SQLite only) |
+| `receipts/` | Go | Experimental multi-key Ed25519 action receipts walkthrough | No (local SQLite only) |
 | `python/quickstart.py` | Python | Check, trace, query, recent | No (Postgres only) |
 | `typescript/quickstart.ts` | TypeScript | Check, trace, query, recent | No (Postgres only) |
 | `go/quickstart/main.go` | Go | Check, trace, query, recent | No (Postgres only) |
@@ -82,7 +84,7 @@ docker compose -f docker-compose.complete.yml logs -f ollama-init
 | `typescript/middleware.ts` | TypeScript | `withAkashi()` — automatic check/trace | No (Postgres only) |
 | `python/multi_agent_conflicts.py` | Python | Two agents, conflicting decisions, conflict detection | Yes (Qdrant + Ollama) |
 | `langchain/main.py` | Python | LangChain `AkashiCallbackHandler` — automatic check/trace | No (Postgres only) + `OPENAI_API_KEY` (live mode) |
-| `crewai/sdk_example.py` | Python | CrewAI integration with `make_hooks` + `run_with_akashi` | No (Postgres only) + `OPENAI_API_KEY` |
+| `crewai/sdk_example.py` | Python | CrewAI `AkashiCrew` integration (pre-scripted by default, or live with `OPENAI_API_KEY`) | No (Postgres only) |
 | `vercel-ai/main.ts` | TypeScript | Vercel AI SDK middleware — automatic check/trace | No (Postgres only) + `OPENAI_API_KEY` |
 
 ## Setup by language

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
 	"strings"
 	"time"
@@ -568,49 +569,90 @@ func (l *LiteDB) QueryDecisions(ctx context.Context, orgID uuid.UUID, req model.
 	where, whereArgs := buildDecisionWhere(orgID, req.Filters, req.TraceID, true)
 
 	// Order.
-	orderCol := "valid_from"
-	if req.OrderBy != "" {
-		orderCol = sanitizeOrderCol(req.OrderBy)
-	}
+	orderCol := sanitizeOrderCol(req.OrderBy)
 	orderDir := "DESC"
 	if strings.EqualFold(req.OrderDir, "asc") {
 		orderDir = "ASC"
 	}
 
-	order := orderCol + " " + orderDir
-	columns := decisionCols + ", COUNT(*) OVER()"
+	if orderCol == "valid_from" || orderCol == "created_at" {
+		orderCol = storage.SQLiteTime(orderCol)
+	}
+	order := orderCol + " " + orderDir + ", id"
+	totalExpr := "COUNT(*) OVER()"
+	if req.SkipTotal {
+		totalExpr = "0"
+	}
+	var bindingCols string
 	from := "decisions"
 	withBinding := req.DeclaredBindingKey != ""
 	if withBinding {
-		columns += storage.DeclaredBindingColumns
-		from += storage.DeclaredBindingJoin
+		bindingCols = storage.DeclaredBindingColumns
+		// SQLite preserves CROSS JOIN order. Look up the setting in
+		// idx_decision_bindings_lookup before fetching the matching owners.
+		from = storage.DeclaredBindings + " CROSS JOIN decisions" + storage.BindingOwner
 		where += " AND b.parameter_key = ?"
 		whereArgs = append(whereArgs, req.DeclaredBindingKey)
+		if req.DeclaredParameter != "" {
+			where += " AND b.parameter = ?"
+			whereArgs = append(whereArgs, req.DeclaredParameter)
+		}
 	}
 	if req.EvidencePath != "" {
-		// A decision can cite the same document more than once.
-		where += ` AND EXISTS (SELECT 1 FROM evidence e
-			WHERE e.org_id = decisions.org_id AND e.decision_id = decisions.id
-			AND e.source_type = 'document' AND e.source_uri = ?)`
-		whereArgs = append(whereArgs, req.EvidencePath)
+		// Look up the document once. DISTINCT also keeps a decision with
+		// repeated references from occupying several slots on the page.
+		from += ` JOIN (
+			SELECT DISTINCT org_id AS ref_org, decision_id AS ref_id FROM evidence
+			WHERE org_id = ? AND source_type = 'document' AND source_uri = ?
+		) refs ON refs.ref_org = decisions.org_id AND refs.ref_id = decisions.id`
+		whereArgs = append([]any{uuidStr(orgID), req.EvidencePath}, whereArgs...)
 	}
 	if req.TaskReference != "" {
-		// The service accepts only uppercase ASCII keys, digits and a hyphen.
+		// Reject obvious misses before decoding five JSON fields. The
+		// numeric suffix (or #number) survives case folding. Escaped
+		// JSON may encode the digits, so verify those rows in full.
+		marker := req.TaskReference[strings.LastIndexByte(req.TaskReference, '-')+1:]
+		where += ` AND (instr(outcome, ?) OR instr(reasoning, ?)
+            OR instr(agent_context, ?) OR instr(agent_context, '\'))`
+		whereArgs = append(whereArgs, marker, marker, marker)
+
+		// The service only supplies ASCII identifiers without glob operators.
 		// Match the whole key, including at the edges of individual fields.
-		where += ` AND upper(' ' || outcome || ' ' || coalesce(reasoning,'') || ' ' ||
+		// Normalize tab/CR/LF to spaces before collapsing ". " so multiline
+		// references like "Fix #42.\nFollow-up" match Postgres regex parity.
+		where += ` AND replace(replace(replace(replace(upper(' ' || outcome || ' ' || coalesce(reasoning,'') || ' ' ||
             CASE WHEN json_valid(agent_context) THEN
                 CASE WHEN json_type(agent_context,'$.client.task') = 'text' THEN json_extract(agent_context,'$.client.task') ELSE '' END || ' ' ||
                 CASE WHEN json_type(agent_context,'$.task') = 'text' THEN json_extract(agent_context,'$.task') ELSE '' END || ' ' ||
                 CASE WHEN json_type(agent_context,'$.client.git_branch') = 'text' THEN json_extract(agent_context,'$.client.git_branch') ELSE '' END || ' ' ||
                 CASE WHEN json_type(agent_context,'$.server.git_branch') = 'text' THEN json_extract(agent_context,'$.server.git_branch') ELSE '' END || ' ' ||
                 CASE WHEN json_type(agent_context,'$.git_branch') = 'text' THEN json_extract(agent_context,'$.git_branch') ELSE '' END
-            ELSE '' END || ' ') GLOB ?`
-		whereArgs = append(whereArgs, "*[^A-Z0-9]"+req.TaskReference+"[^A-Z0-9]*")
+            ELSE '' END || ' '), char(13), ' '), char(10), ' '), char(9), ' '), '. ', ' ') GLOB ?`
+		pattern := "*[^A-Z0-9]" + req.TaskReference + "[^A-Z0-9]*"
+		if strings.HasPrefix(req.TaskReference, "#") {
+			// Exclude repo#42, ##42 and numeric suffixes such as #42.1.
+			pattern = "*[ \t\r\n(]" + req.TaskReference + "[ \t\r\n),:?!;]*"
+		}
+		whereArgs = append(whereArgs, pattern)
 	}
-	if withBinding || req.EvidencePath != "" || req.TaskReference != "" {
+	if req.TaskTitle != "" {
+		// Match nested and legacy task names by rowid. UNION prevents
+		// duplicates when an old client wrote both fields.
+		from = `(
+    SELECT rowid AS task_id FROM decisions WHERE org_id=? AND valid_to IS NULL
+      AND CASE WHEN json_valid(agent_context) THEN json_type(agent_context,'$.client.task')='text' END
+      AND json_extract(agent_context,'$.client.task')=?
+    UNION
+    SELECT rowid FROM decisions WHERE org_id=? AND valid_to IS NULL
+      AND CASE WHEN json_valid(agent_context) THEN json_type(agent_context,'$.task')='text' END
+      AND json_extract(agent_context,'$.task')=?
+    ) AS tasks CROSS JOIN ` + from
+		where += " AND decisions.rowid=tasks.task_id"
+		whereArgs = append([]any{uuidStr(orgID), req.TaskTitle, uuidStr(orgID), req.TaskTitle}, whereArgs...)
+	}
+	if withBinding || req.EvidencePath != "" || req.TaskReference != "" || req.TaskTitle != "" {
 		where += " AND outcome <> ?"
 		whereArgs = append(whereArgs, model.ErasedSentinel)
-		order += ", id"
 	}
 
 	limit := req.Limit
@@ -622,11 +664,15 @@ func (l *LiteDB) QueryDecisions(ctx context.Context, orgID uuid.UUID, req model.
 		offset = 0
 	}
 
-	// Use COUNT(*) OVER() window function to get the total count alongside data
-	// rows in a single query, eliminating a separate COUNT(*) table scan.
-	q := fmt.Sprintf("SELECT %s FROM %s %s ORDER BY %s LIMIT ? OFFSET ?", //nolint:gosec // G201: interpolated values are sanitized constants
-		columns, from, where, order)
-	args := append(append([]any(nil), whereArgs...), limit, offset)
+	// Count and sort keys before fetching the text of the requested page.
+	// The outer ORDER BY also handles tied timestamps deterministically.
+	//nolint:gosec // G201: SQL fragments are fixed or allowlisted. Filter values are bound.
+	q := fmt.Sprintf(`SELECT %s, b.total%s FROM (
+		SELECT decisions.rowid AS rid, %s AS total%s FROM %s %s
+		ORDER BY %s LIMIT ? OFFSET ?
+	) b CROSS JOIN decisions ON decisions.rowid = b.rid AND decisions.org_id = ?
+	ORDER BY %s`, decisionCols, bindingCols, totalExpr, bindingCols, from, where, order, order)
+	args := append(append([]any(nil), whereArgs...), limit, offset, uuidStr(orgID))
 
 	rows, err := l.db.QueryContext(ctx, q, args...)
 	if err != nil {
@@ -641,7 +687,7 @@ func (l *LiteDB) QueryDecisions(ctx context.Context, orgID uuid.UUID, req model.
 
 	// COUNT(*) OVER() returns no rows (so total == 0) when offset >= total.
 	// Run a lightweight fallback COUNT(*) only for empty non-zero-offset pages.
-	if len(decisions) == 0 && offset > 0 {
+	if !req.SkipTotal && len(decisions) == 0 && offset > 0 {
 		countQ := "SELECT COUNT(*) FROM " + from + " " + where
 		if err := l.db.QueryRowContext(ctx, countQ, whereArgs...).Scan(&total); err != nil {
 			return nil, 0, fmt.Errorf("sqlite: count decisions fallback: %w", err)
@@ -655,7 +701,7 @@ func (l *LiteDB) QueryDecisions(ctx context.Context, orgID uuid.UUID, req model.
 			include[inc] = true
 		}
 		if include["alternatives"] || include["all"] {
-			if err := l.loadAlternatives(ctx, decisions); err != nil {
+			if err := l.loadAlternatives(ctx, orgID, decisions); err != nil {
 				return nil, 0, err
 			}
 		}
@@ -675,7 +721,8 @@ func (l *LiteDB) QueryDecisionsTemporal(ctx context.Context, orgID uuid.UUID, re
 
 	// Add temporal conditions: transaction_time <= asOf AND valid_from <= asOf AND (valid_to IS NULL OR valid_to > asOf).
 	asOfStr := timeStr(req.AsOf)
-	where += " AND transaction_time <= ? AND valid_from <= ? AND (valid_to IS NULL OR valid_to > ?)"
+	where += " AND " + storage.SQLiteTime("transaction_time") + " <= rtrim(?,'Z') AND " + storage.SQLiteTime("valid_from") + " <= rtrim(?,'Z')" +
+		" AND (valid_to IS NULL OR " + storage.SQLiteTime("valid_to") + " > rtrim(?,'Z'))"
 	args = append(args, asOfStr, asOfStr, asOfStr)
 
 	limit := req.Limit
@@ -683,7 +730,7 @@ func (l *LiteDB) QueryDecisionsTemporal(ctx context.Context, orgID uuid.UUID, re
 		limit = 20
 	}
 
-	q := fmt.Sprintf("SELECT %s FROM decisions %s ORDER BY valid_from DESC LIMIT ?", //nolint:gosec // G201
+	q := fmt.Sprintf("SELECT %s FROM decisions %s ORDER BY "+storage.SQLiteTime("valid_from")+" DESC, id LIMIT ?", //nolint:gosec // G201
 		decisionCols, where)
 	args = append(args, limit)
 
@@ -781,8 +828,9 @@ func (l *LiteDB) GetDecisionForScoring(ctx context.Context, id, orgID uuid.UUID)
 		precedentStr  sql.NullString
 		supersedesStr sql.NullString
 	)
+	var confidence float64
 	err := row.Scan(&idStr, &runIDStr, &d.AgentID, &orgIDStr, &d.DecisionType,
-		&d.Outcome, &d.Confidence, &d.Reasoning,
+		&d.Outcome, &confidence, &d.Reasoning,
 		&validFromStr, &embBlob, &outEmbBlob,
 		&sessionIDStr, &agentCtxJSON, &project, &txTimeStr,
 		&precedentStr, &supersedesStr)
@@ -793,6 +841,7 @@ func (l *LiteDB) GetDecisionForScoring(ctx context.Context, id, orgID uuid.UUID)
 		return model.Decision{}, fmt.Errorf("sqlite: get decision for scoring: %w", err)
 	}
 
+	d.Confidence = float32(confidence)
 	d.ID = parseUUID(idStr)
 	d.RunID = parseUUID(runIDStr)
 	d.OrgID = parseUUID(orgIDStr)
@@ -905,10 +954,17 @@ func questionKeywords(query string, hasQuestionMark bool) (string, []string) {
 	return strings.Join(terms, " AND "), exact
 }
 
+// Qualify the decision columns because FTS5 shares the text field names.
+const searchDecisionCols = `d.id, d.run_id, d.agent_id, d.org_id, d.decision_type, d.outcome,
+		        d.confidence, d.reasoning, d.metadata, d.completeness_score,
+		        d.outcome_score, d.precedent_ref, d.precedent_reason, d.supersedes_id, d.content_hash,
+		        d.valid_from, d.valid_to, d.transaction_time, d.created_at,
+		        d.session_id, d.agent_context, d.api_key_id, d.tool, d.model, d.project`
+
 // Keep the existing FTS5 rank at neutral (no review or partial credit).
 // Normalize the PostgreSQL text weight by its midpoint. The indexed EXISTS
 // avoids running a window per hit on the common unassessed path. A correction
-// in the same second wins by rowid, as in assessmentSummaryBatch.
+// in the same second wins by rowid, as in assessmentSummaries.
 const textFeedbackWeight = `CASE WHEN d.outcome <> '` + model.ErasedSentinel + `' AND EXISTS (
 	SELECT 1 FROM decision_assessments a
 	WHERE a.org_id = d.org_id AND a.decision_id = d.id AND a.source = 'manual'
@@ -940,18 +996,14 @@ func (l *LiteDB) queryDecisionMatches(ctx context.Context, orgID uuid.UUID, quer
 	// index, SQLite can otherwise run MATCH once per decision. Fetch the
 	// matching rowids first and enforce every scope predicate before LIMIT.
 	q := fmt.Sprintf( //nolint:gosec // G201
-		`SELECT d.id, d.run_id, d.agent_id, d.org_id, d.decision_type, d.outcome,
-		        d.confidence, d.reasoning, d.metadata, d.completeness_score,
-		        d.outcome_score, d.precedent_ref, d.precedent_reason, d.supersedes_id, d.content_hash,
-		        d.valid_from, d.valid_to, d.transaction_time, d.created_at,
-		        d.session_id, d.agent_context, d.api_key_id, d.tool, d.model, d.project,
+		`SELECT `+searchDecisionCols+`,
 		        -rank * `+textFeedbackWeight+` AS relevance
 		 FROM decisions_fts f
 		 CROSS JOIN decisions d ON d.rowid = f.rowid
 		 WHERE decisions_fts MATCH ?
 		   AND d.org_id = ? AND d.valid_to IS NULL
 		   %s
-		 ORDER BY relevance DESC, d.valid_from DESC, d.id
+		 ORDER BY relevance DESC, `+storage.SQLiteDecisionOrder+`
 		 LIMIT ?`,
 		filterWhere,
 	)
@@ -968,60 +1020,11 @@ func scanSearchResults(rows *sql.Rows, fullText bool) ([]model.SearchResult, err
 
 	results := make([]model.SearchResult, 0)
 	for rows.Next() {
-		var (
-			d            model.Decision
-			relevance    float32
-			idStr        string
-			runIDStr     string
-			orgIDStr     string
-			metaJSON     sql.NullString
-			precedent    sql.NullString
-			supersedes   sql.NullString
-			validFromStr string
-			validToStr   sql.NullString
-			txTimeStr    string
-			createdStr   string
-			sessionStr   sql.NullString
-			ctxJSON      sql.NullString
-			apiKeyStr    sql.NullString
-			tool         sql.NullString
-			modelStr     sql.NullString
-			project      sql.NullString
-		)
-		err := rows.Scan(&idStr, &runIDStr, &d.AgentID, &orgIDStr, &d.DecisionType,
-			&d.Outcome, &d.Confidence, &d.Reasoning, &metaJSON, &d.CompletenessScore,
-			&d.OutcomeScore, &precedent, &d.PrecedentReason, &supersedes, &d.ContentHash,
-			&validFromStr, &validToStr, &txTimeStr, &createdStr,
-			&sessionStr, &ctxJSON, &apiKeyStr, &tool, &modelStr, &project,
-			&relevance)
-		if err != nil {
-			return nil, fmt.Errorf("sqlite: scan search result: %w", err)
+		var d model.Decision
+		var relevance float32
+		if err := scanDecision(rows, &d, &relevance); err != nil {
+			return nil, err
 		}
-		d.ID = parseUUID(idStr)
-		d.RunID = parseUUID(runIDStr)
-		d.OrgID = parseUUID(orgIDStr)
-		d.PrecedentRef = parseNullUUID(precedent)
-		d.SupersedesID = parseNullUUID(supersedes)
-		d.ValidFrom = parseTime(validFromStr)
-		d.ValidTo = parseNullTime(validToStr)
-		d.TransactionTime = parseTime(txTimeStr)
-		d.CreatedAt = parseTime(createdStr)
-		d.SessionID = parseNullUUID(sessionStr)
-		d.APIKeyID = parseNullUUID(apiKeyStr)
-		d.Metadata = map[string]any{}
-		_ = scanJSON(metaJSON, &d.Metadata)
-		d.AgentContext = map[string]any{}
-		_ = scanJSON(ctxJSON, &d.AgentContext)
-		if tool.Valid {
-			d.Tool = &tool.String
-		}
-		if modelStr.Valid {
-			d.Model = &modelStr.String
-		}
-		if project.Valid {
-			d.Project = &project.String
-		}
-
 		results = append(results, model.SearchResult{
 			Decision:        d,
 			SimilarityScore: relevance,
@@ -1030,9 +1033,6 @@ func scanSearchResults(rows *sql.Rows, fullText bool) ([]model.SearchResult, err
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("sqlite: search rows: %w", err)
-	}
-	if len(results) == 0 {
-		return []model.SearchResult{}, nil
 	}
 	return results, nil
 }
@@ -1047,17 +1047,13 @@ func (l *LiteDB) searchDecisionsByLike(ctx context.Context, orgID uuid.UUID, que
 	filterWhere, filterArgs := buildDecisionFilterWhere("d", filters)
 
 	q := fmt.Sprintf( //nolint:gosec // G201
-		`SELECT d.id, d.run_id, d.agent_id, d.org_id, d.decision_type, d.outcome,
-		        d.confidence, d.reasoning, d.metadata, d.completeness_score,
-		        d.outcome_score, d.precedent_ref, d.precedent_reason, d.supersedes_id, d.content_hash,
-		        d.valid_from, d.valid_to, d.transaction_time, d.created_at,
-		        d.session_id, d.agent_context, d.api_key_id, d.tool, d.model, d.project,
+		`SELECT `+searchDecisionCols+`,
 		        1.0 AS relevance
 		 FROM decisions d
 		 WHERE d.org_id = ? AND d.valid_to IS NULL
 		   AND (d.outcome LIKE ? ESCAPE '!' OR COALESCE(d.reasoning, '') LIKE ? ESCAPE '!' OR d.decision_type LIKE ? ESCAPE '!')
 		   %s
-		 ORDER BY `+textFeedbackWeight+` DESC, d.valid_from DESC, d.id
+		 ORDER BY `+textFeedbackWeight+` DESC, `+storage.SQLiteDecisionOrder+`
 		 LIMIT ?`,
 		filterWhere,
 	)
@@ -1087,7 +1083,7 @@ func buildDecisionWhere(orgID uuid.UUID, f model.QueryFilters, traceID *string, 
 		conds = append(conds, "valid_to IS NULL")
 	}
 
-	filters, values := decisionFilters(f)
+	filters, values := decisionFilters("", f)
 	conds = append(conds, filters...)
 	args = append(args, values...)
 	if traceID != nil {
@@ -1098,57 +1094,73 @@ func buildDecisionWhere(orgID uuid.UUID, f model.QueryFilters, traceID *string, 
 	return "WHERE " + strings.Join(conds, " AND "), args
 }
 
+// confidenceLowerBound returns the smallest SQLite REAL that rounds to
+// the requested float32 or above. A decimal export can store 0.8 just
+// below float64(float32(0.8)). A fixed tolerance would also admit lower
+// scores. The exact midpoint belongs to the even float32.
+func confidenceLowerBound(minimum float32) float64 {
+	if minimum <= 0 {
+		return float64(minimum)
+	}
+	previous := math.Nextafter32(minimum, 0)
+	mid := (float64(previous) + float64(minimum)) / 2
+	if float32(mid) < minimum {
+		return math.Nextafter(mid, float64(minimum))
+	}
+	return mid
+}
+
 // decisionFilters is shared by structured lookups, FTS and literal search.
-// Each condition starts with its decision column so joins can qualify it.
-func decisionFilters(f model.QueryFilters) ([]string, []any) {
+// A constant prefix qualifies columns in searches joined to FTS.
+func decisionFilters(prefix string, f model.QueryFilters) ([]string, []any) {
 	var conds []string
 	var args []any
 
 	if len(f.AgentIDs) > 0 {
-		conds = append(conds, fmt.Sprintf("agent_id IN (%s)", placeholders(len(f.AgentIDs))))
+		conds = append(conds, prefix+"agent_id IN ("+placeholders(len(f.AgentIDs))+")")
 		for _, id := range f.AgentIDs {
 			args = append(args, id)
 		}
 	}
 	if f.RunID != nil {
-		conds = append(conds, "run_id = ?")
+		conds = append(conds, prefix+"run_id = ?")
 		args = append(args, uuidStr(*f.RunID))
 	}
 	if f.DecisionType != nil {
-		conds = append(conds, "decision_type = ?")
+		conds = append(conds, prefix+"decision_type = ?")
 		args = append(args, *f.DecisionType)
 	}
 	if f.ConfidenceMin != nil {
-		conds = append(conds, "confidence >= ?")
-		args = append(args, *f.ConfidenceMin)
+		conds = append(conds, prefix+"confidence >= ?")
+		args = append(args, confidenceLowerBound(*f.ConfidenceMin))
 	}
 	if f.Outcome != nil {
-		conds = append(conds, "outcome = ?")
+		conds = append(conds, prefix+"outcome = ?")
 		args = append(args, *f.Outcome)
 	}
 	if f.SessionID != nil {
-		conds = append(conds, "session_id = ?")
+		conds = append(conds, prefix+"session_id = ?")
 		args = append(args, uuidStr(*f.SessionID))
 	}
 	if f.Tool != nil {
-		conds = append(conds, "tool = ?")
+		conds = append(conds, prefix+"tool = ?")
 		args = append(args, *f.Tool)
 	}
 	if f.Model != nil {
-		conds = append(conds, "model = ?")
+		conds = append(conds, prefix+"model = ?")
 		args = append(args, *f.Model)
 	}
 	if f.Project != nil {
-		conds = append(conds, "project = ?")
+		conds = append(conds, prefix+"project = ?")
 		args = append(args, *f.Project)
 	}
 	if f.TimeRange != nil {
 		if f.TimeRange.From != nil {
-			conds = append(conds, "valid_from >= ?")
+			conds = append(conds, storage.SQLiteTime(prefix+"valid_from")+" >= rtrim(?,'Z')")
 			args = append(args, timeStr(*f.TimeRange.From))
 		}
 		if f.TimeRange.To != nil {
-			conds = append(conds, "valid_from <= ?")
+			conds = append(conds, storage.SQLiteTime(prefix+"valid_from")+" <= rtrim(?,'Z')")
 			args = append(args, timeStr(*f.TimeRange.To))
 		}
 	}
@@ -1157,19 +1169,17 @@ func decisionFilters(f model.QueryFilters) ([]string, []any) {
 
 // The base search query applies org_id and valid_to.
 func buildDecisionFilterWhere(alias string, f model.QueryFilters) (string, []any) {
-	conds, args := decisionFilters(f)
+	conds, args := decisionFilters(alias+".", f)
 	if len(conds) == 0 {
 		return "", nil
-	}
-	for i := range conds {
-		conds[i] = alias + "." + conds[i]
 	}
 	return "AND " + strings.Join(conds, " AND "), args
 }
 
 // sanitizeOrderCol restricts order columns to known-safe values.
 func sanitizeOrderCol(col string) string {
-	switch strings.ToLower(col) {
+	col = strings.ToLower(col)
+	switch col {
 	case "valid_from", "created_at", "confidence", "completeness_score", "outcome_score", "decision_type":
 		return col
 	default:
@@ -1183,8 +1193,8 @@ func sanitizeOrderCol(col string) string {
 func scanDecisionRows(rows *sql.Rows) ([]model.Decision, error) {
 	decisions := make([]model.Decision, 0)
 	for rows.Next() {
-		d, err := scanOneDecision(rows)
-		if err != nil {
+		var d model.Decision
+		if err := scanDecision(rows, &d); err != nil {
 			return nil, err
 		}
 		decisions = append(decisions, d)
@@ -1201,11 +1211,14 @@ func scanDecisionRowsWithTotal(rows *sql.Rows, withBinding bool) ([]model.Decisi
 	decisions := make([]model.Decision, 0)
 	var total int
 	for rows.Next() {
-		d, t, err := scanOneDecisionWithTotal(rows, withBinding)
-		if err != nil {
+		var d model.Decision
+		extra := []any{&total}
+		if withBinding {
+			extra = storage.AppendDeclaredBindingDest(extra, &d)
+		}
+		if err := scanDecision(rows, &d, extra...); err != nil {
 			return nil, 0, err
 		}
-		total = t
 		decisions = append(decisions, d)
 	}
 	if err := rows.Err(); err != nil {
@@ -1214,21 +1227,17 @@ func scanDecisionRowsWithTotal(rows *sql.Rows, withBinding bool) ([]model.Decisi
 	return decisions, total, nil
 }
 
-// rowScanner is satisfied by both *sql.Row and *sql.Rows.
-type rowScanner interface {
-	Scan(dest ...any) error
-}
-
-// scanOneDecision scans the 25-column decisionCols from a row.
-func scanOneDecision(row rowScanner) (model.Decision, error) {
+// scanDecision decodes the same 25 columns for search and structured reads.
+// The optional trailing columns contain a rank, total or declared binding.
+func scanDecision(row *sql.Rows, d *model.Decision, extra ...any) error {
 	var (
-		d            model.Decision
 		idStr        string
 		runIDStr     string
 		orgIDStr     string
 		metaJSON     sql.NullString
 		precedent    sql.NullString
 		supersedes   sql.NullString
+		hash         sql.NullString
 		validFromStr string
 		validToStr   sql.NullString
 		txTimeStr    string
@@ -1240,82 +1249,25 @@ func scanOneDecision(row rowScanner) (model.Decision, error) {
 		modelStr     sql.NullString
 		project      sql.NullString
 	)
-	err := row.Scan(&idStr, &runIDStr, &d.AgentID, &orgIDStr, &d.DecisionType,
-		&d.Outcome, &d.Confidence, &d.Reasoning, &metaJSON, &d.CompletenessScore,
-		&d.OutcomeScore, &precedent, &d.PrecedentReason, &supersedes, &d.ContentHash,
-		&validFromStr, &validToStr, &txTimeStr, &createdStr,
-		&sessionStr, &ctxJSON, &apiKeyStr, &tool, &modelStr, &project)
-	if err != nil {
-		return model.Decision{}, fmt.Errorf("sqlite: scan decision: %w", err)
-	}
-
-	d.ID = parseUUID(idStr)
-	d.RunID = parseUUID(runIDStr)
-	d.OrgID = parseUUID(orgIDStr)
-	d.PrecedentRef = parseNullUUID(precedent)
-	d.SupersedesID = parseNullUUID(supersedes)
-	d.ValidFrom = parseTime(validFromStr)
-	d.ValidTo = parseNullTime(validToStr)
-	d.TransactionTime = parseTime(txTimeStr)
-	d.CreatedAt = parseTime(createdStr)
-	d.SessionID = parseNullUUID(sessionStr)
-	d.APIKeyID = parseNullUUID(apiKeyStr)
-	d.Metadata = map[string]any{}
-	_ = scanJSON(metaJSON, &d.Metadata)
-	d.AgentContext = map[string]any{}
-	_ = scanJSON(ctxJSON, &d.AgentContext)
-	if tool.Valid {
-		d.Tool = &tool.String
-	}
-	if modelStr.Valid {
-		d.Model = &modelStr.String
-	}
-	if project.Valid {
-		d.Project = &project.String
-	}
-	return d, nil
-}
-
-// scanOneDecisionWithTotal reads a decision, count, and optional binding.
-func scanOneDecisionWithTotal(row rowScanner, withBinding bool) (model.Decision, int, error) {
-	var (
-		d            model.Decision
-		total        int
-		idStr        string
-		runIDStr     string
-		orgIDStr     string
-		metaJSON     sql.NullString
-		precedent    sql.NullString
-		supersedes   sql.NullString
-		validFromStr string
-		validToStr   sql.NullString
-		txTimeStr    string
-		createdStr   string
-		sessionStr   sql.NullString
-		ctxJSON      sql.NullString
-		apiKeyStr    sql.NullString
-		tool         sql.NullString
-		modelStr     sql.NullString
-		project      sql.NullString
-	)
+	// Scan as REAL first. database/sql converts directly to float32 via
+	// decimal text, which can round exact midpoints in the wrong direction.
+	var confidence float64
 	dest := []any{&idStr, &runIDStr, &d.AgentID, &orgIDStr, &d.DecisionType,
-		&d.Outcome, &d.Confidence, &d.Reasoning, &metaJSON, &d.CompletenessScore,
-		&d.OutcomeScore, &precedent, &d.PrecedentReason, &supersedes, &d.ContentHash,
+		&d.Outcome, &confidence, &d.Reasoning, &metaJSON, &d.CompletenessScore,
+		&d.OutcomeScore, &precedent, &d.PrecedentReason, &supersedes, &hash,
 		&validFromStr, &validToStr, &txTimeStr, &createdStr,
-		&sessionStr, &ctxJSON, &apiKeyStr, &tool, &modelStr, &project,
-		&total}
-	if withBinding {
-		dest = storage.AppendDeclaredBindingDest(dest, &d)
-	}
-	if err := row.Scan(dest...); err != nil {
-		return model.Decision{}, 0, fmt.Errorf("sqlite: scan decision with total: %w", err)
+		&sessionStr, &ctxJSON, &apiKeyStr, &tool, &modelStr, &project}
+	if err := row.Scan(append(dest, extra...)...); err != nil {
+		return fmt.Errorf("sqlite: scan decision: %w", err)
 	}
 
+	d.Confidence = float32(confidence)
 	d.ID = parseUUID(idStr)
 	d.RunID = parseUUID(runIDStr)
 	d.OrgID = parseUUID(orgIDStr)
 	d.PrecedentRef = parseNullUUID(precedent)
 	d.SupersedesID = parseNullUUID(supersedes)
+	d.ContentHash = hash.String
 	d.ValidFrom = parseTime(validFromStr)
 	d.ValidTo = parseNullTime(validToStr)
 	d.TransactionTime = parseTime(txTimeStr)
@@ -1335,22 +1287,25 @@ func scanOneDecisionWithTotal(row rowScanner, withBinding bool) (model.Decision,
 	if project.Valid {
 		d.Project = &project.String
 	}
-	return d, total, nil
+	return nil
 }
 
 // ---- Batch loaders for alternatives and evidence ----
 
-func (l *LiteDB) loadAlternatives(ctx context.Context, decisions []model.Decision) error {
-	ids := make([]any, len(decisions))
-	for i, d := range decisions {
-		ids[i] = uuidStr(d.ID)
+func (l *LiteDB) loadAlternatives(ctx context.Context, orgID uuid.UUID, decisions []model.Decision) error {
+	args := make([]any, 0, len(decisions)+1)
+	args = append(args, uuidStr(orgID))
+	for _, d := range decisions {
+		args = append(args, uuidStr(d.ID))
 	}
 	q := fmt.Sprintf( //nolint:gosec // G201
-		`SELECT id, decision_id, label, rejection_reason, metadata, created_at
-		 FROM alternatives WHERE decision_id IN (%s)`,
-		placeholders(len(ids)),
+		`SELECT a.id, a.decision_id, a.label, a.rejection_reason, a.metadata, a.created_at
+		 FROM alternatives a
+		 JOIN decisions d ON d.id = a.decision_id AND d.org_id = ?
+		 WHERE a.decision_id IN (%s)`,
+		placeholders(len(decisions)),
 	)
-	rows, err := l.db.QueryContext(ctx, q, ids...)
+	rows, err := l.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return fmt.Errorf("sqlite: load alternatives: %w", err)
 	}

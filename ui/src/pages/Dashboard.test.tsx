@@ -51,7 +51,7 @@ describe("Dashboard", () => {
     expect(screen.getByText("Decisions")).toBeInTheDocument();
     expect(screen.getByText("Active Agents")).toBeInTheDocument();
     expect(screen.getByText("Open Conflicts")).toBeInTheDocument();
-    expect(screen.getByText("Trace Health")).toBeInTheDocument();
+    expect(screen.getByText("Evidence coverage")).toBeInTheDocument();
   });
 
   it("shows one-day trends and sub-minute resolution times without requiring hover", async () => {
@@ -67,8 +67,8 @@ describe("Dashboard", () => {
       },
     });
     renderWithProviders(<Dashboard />);
-    expect(await screen.findByText("49% complete")).toBeVisible();
-    expect(screen.getByText("1 decision")).toBeVisible();
+    expect(await screen.findByText("1 decision")).toBeVisible();
+    expect(screen.queryByText("49% complete")).not.toBeInTheDocument();
     expect(screen.getByText("3 detected · 2 resolved")).toBeVisible();
     expect(screen.getByText("18s")).toBeVisible();
     expect(screen.getByRole("link", { name: "Open Conflicts" })).toHaveAttribute("href", "/conflicts");
@@ -500,9 +500,11 @@ describe("Dashboard", () => {
       expect(screen.getByText("12,450")).toBeInTheDocument();
       // Active agents count from confidence_distribution.by_agent (4, not 1 from sample)
       expect(screen.getByText("4")).toBeInTheDocument();
-      // Trace Quality Breakdown uses server totals, not sampled 1-item list
+      // Recorded context uses server totals, not the one-item sample.
       expect(screen.getByText("11,205/12,450 (90%)")).toBeInTheDocument();
       expect(screen.getByText("8,715/12,450 (70%)")).toBeInTheDocument();
+      expect(screen.getByText("6,225 of 12,450 decisions have evidence")).toBeVisible();
+      expect(screen.queryByText("Healthy")).not.toBeInTheDocument();
       expect(screen.getByText("6,225/12,450 (50%)")).toBeInTheDocument();
       // Decision Types from completeness_by_type
       expect(screen.getByText("7,200")).toBeInTheDocument();

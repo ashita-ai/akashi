@@ -11,6 +11,12 @@ import (
 // It omits the Embedding field (internal to the server) and uses
 // standard Go types instead of pgvector.
 type Decision struct {
+	// Concise checks may show an excerpt of a secondary lead.
+	OutcomeTruncated bool   `json:"outcome_truncated,omitempty"`
+	Task             string `json:"task,omitempty"`
+	ContextNote      string `json:"context_note,omitempty"`
+	Occurrences      int    `json:"occurrences,omitempty"`
+
 	ID                uuid.UUID      `json:"id"`
 	RunID             uuid.UUID      `json:"run_id"`
 	AgentID           string         `json:"agent_id"`
@@ -21,11 +27,12 @@ type Decision struct {
 	Reasoning         *string        `json:"reasoning,omitempty"`
 	Metadata          map[string]any `json:"metadata"`
 	CompletenessScore float32        `json:"completeness_score"`
-	OutcomeScore      *float32       `json:"outcome_score,omitempty"`
-	PrecedentRef      *uuid.UUID     `json:"precedent_ref,omitempty"`
-	PrecedentReason   *string        `json:"precedent_reason,omitempty"`
-	SupersedesID      *uuid.UUID     `json:"supersedes_id,omitempty"`
-	ContentHash       string         `json:"content_hash,omitempty"`
+	// Stored score includes historical automatic assessments.
+	OutcomeScore    *float32   `json:"outcome_score,omitempty"`
+	PrecedentRef    *uuid.UUID `json:"precedent_ref,omitempty"`
+	PrecedentReason *string    `json:"precedent_reason,omitempty"`
+	SupersedesID    *uuid.UUID `json:"supersedes_id,omitempty"`
+	ContentHash     string     `json:"content_hash,omitempty"`
 
 	// Composite agent identity: session and runtime context from the calling agent.
 	SessionID    *uuid.UUID     `json:"session_id,omitempty"`
@@ -129,6 +136,7 @@ const (
 
 // DecisionConflict represents a detected conflict between two decisions.
 type DecisionConflict struct {
+	ConsensusNote     string       `json:"consensus_note,omitempty"`
 	ID                uuid.UUID    `json:"id"`
 	ConflictKind      ConflictKind `json:"conflict_kind"`
 	DecisionAID       uuid.UUID    `json:"decision_a_id"`
@@ -286,17 +294,19 @@ type QueryOptions struct {
 // It tells an agent which approach prevailed so they can avoid resurrecting the
 // losing side of an already-resolved disagreement.
 type ConflictResolution struct {
-	ID                uuid.UUID `json:"id"`
-	DecisionType      string    `json:"decision_type"`
-	WinningDecisionID uuid.UUID `json:"winning_decision_id"`
-	WinningAgent      string    `json:"winning_agent"`
-	WinningOutcome    string    `json:"winning_outcome"`
-	WinnerWarning     string    `json:"winner_warning,omitempty"` // When set, verify the recorded winner before use.
-	LosingAgent       string    `json:"losing_agent"`
-	LosingOutcome     string    `json:"losing_outcome"`
-	Explanation       *string   `json:"explanation,omitempty"`
-	ResolutionNote    *string   `json:"resolution_note,omitempty"`
-	ResolvedAt        time.Time `json:"resolved_at"`
+	// Concise checks use conflict_id in place of the full record's id.
+	ConflictID        *uuid.UUID `json:"conflict_id,omitempty"`
+	ID                uuid.UUID  `json:"id"`
+	DecisionType      string     `json:"decision_type"`
+	WinningDecisionID uuid.UUID  `json:"winning_decision_id"`
+	WinningAgent      string     `json:"winning_agent"`
+	WinningOutcome    string     `json:"winning_outcome"`
+	WinnerWarning     string     `json:"winner_warning,omitempty"` // When set, verify the recorded winner before use.
+	LosingAgent       string     `json:"losing_agent"`
+	LosingOutcome     string     `json:"losing_outcome"`
+	Explanation       *string    `json:"explanation,omitempty"`
+	ResolutionNote    *string    `json:"resolution_note,omitempty"`
+	ResolvedAt        time.Time  `json:"resolved_at"`
 }
 
 // SupersedesSuggestion is a detector-inferred latent supersedes_id link the
@@ -317,8 +327,15 @@ type SupersedesSuggestion struct {
 
 // CheckResponse is the output of Client.Check.
 type CheckResponse struct {
+	// Only concise checks include this guidance. Nil means absent.
+	Summary          string     `json:"summary,omitempty"`
+	ActionNeeded     *bool      `json:"action_needed,omitempty"`
+	RelevantCount    *int       `json:"relevant_count,omitempty"`
+	PrecedentRefHint *uuid.UUID `json:"precedent_ref_hint,omitempty"`
+
 	HasPrecedent          bool                   `json:"has_precedent"`
 	Decisions             []Decision             `json:"decisions"`
+	RecentActivity        []Decision             `json:"recent_activity,omitempty"`
 	Conflicts             []DecisionConflict     `json:"conflicts,omitempty"`
 	PartialMatch          bool                   `json:"partial_match,omitempty"`
 	ConflictsUnavailable  bool                   `json:"conflicts_unavailable,omitempty"`
@@ -573,12 +590,18 @@ type ConflictsResponse struct {
 	Offset    int                `json:"offset"`
 }
 
-// VerifyResponse is the output of Client.VerifyDecision.
+// VerifyResponse is the output of Client.VerifyDecision (GET /v1/verify/{id}).
 type VerifyResponse struct {
-	DecisionID   uuid.UUID `json:"decision_id"`
-	Valid        bool      `json:"valid"`
-	StoredHash   string    `json:"stored_hash"`
-	ComputedHash string    `json:"computed_hash"`
+	DecisionID   uuid.UUID  `json:"decision_id"`
+	Status       string     `json:"status"`
+	Verified     *bool      `json:"verified,omitempty"`
+	Valid        *bool      `json:"valid,omitempty"`
+	ContentHash  string     `json:"content_hash,omitempty"`
+	Message      string     `json:"message,omitempty"`
+	RetractedAt  string     `json:"retracted_at,omitempty"`
+	OriginalHash string     `json:"original_hash,omitempty"`
+	ErasedAt     *time.Time `json:"erased_at,omitempty"`
+	ErasedBy     string     `json:"erased_by,omitempty"`
 }
 
 // RevisionsResponse is the output of Client.GetDecisionRevisions.
@@ -695,23 +718,34 @@ type ConflictRecommendation struct {
 	Confidence      float64   `json:"confidence"`
 }
 
+// AssessmentListResponse is the wire shape of GET /v1/decisions/{id}/assessments.
+type AssessmentListResponse struct {
+	DecisionID  uuid.UUID         `json:"decision_id"`
+	Summary     AssessmentSummary `json:"summary"`
+	Assessments []AssessResponse  `json:"assessments"`
+	Count       int               `json:"count"`
+}
+
 // LineageResponse is the output of Client.GetDecisionLineage.
 type LineageResponse struct {
-	DecisionID   uuid.UUID      `json:"decision_id"`
-	PrecedentRef *uuid.UUID     `json:"precedent_ref,omitempty"`
-	Precedent    *LineageEntry  `json:"precedent,omitempty"`
-	Cites        []LineageEntry `json:"cites"`
+	DecisionID     uuid.UUID      `json:"decision_id"`
+	PrecededBy     *LineageEntry  `json:"preceded_by"`
+	CitedBy        []LineageEntry `json:"cited_by"`
+	CitedByHasMore bool           `json:"cited_by_has_more"`
 }
 
 // LineageEntry is a minimal decision summary in a lineage chain.
 type LineageEntry struct {
-	ID              uuid.UUID `json:"id"`
-	DecisionType    string    `json:"decision_type"`
-	Outcome         string    `json:"outcome"`
-	Confidence      float32   `json:"confidence"`
-	AgentID         string    `json:"agent_id"`
-	ValidFrom       time.Time `json:"valid_from"`
-	PrecedentReason *string   `json:"precedent_reason,omitempty"`
+	ID           uuid.UUID  `json:"id"`
+	RunID        uuid.UUID  `json:"run_id"`
+	AgentID      string     `json:"agent_id"`
+	DecisionType string     `json:"decision_type"`
+	Outcome      string     `json:"outcome"`
+	Confidence   float32    `json:"confidence"`
+	Project      *string    `json:"project,omitempty"`
+	CreatedAt    time.Time  `json:"created_at"`
+	ValidFrom    time.Time  `json:"valid_from"`
+	ValidTo      *time.Time `json:"valid_to,omitempty"`
 }
 
 // TimelineResponse is the output of Client.GetDecisionTimeline.
@@ -1136,16 +1170,52 @@ type IntegrityViolationsResponse struct {
 	Count      int                  `json:"count"`
 }
 
-// TraceHealthResponse is the output of Client.GetTraceHealth.
-type TraceHealthResponse struct {
+// TraceHealthCompleteness tracks decision completeness and reasoning coverage.
+type TraceHealthCompleteness struct {
 	TotalDecisions   int     `json:"total_decisions"`
-	TotalAssessments int     `json:"total_assessments"`
-	TotalConflicts   int     `json:"total_conflicts"`
 	AvgCompleteness  float64 `json:"avg_completeness"`
-	AvgConfidence    float64 `json:"avg_confidence"`
-	AssessmentRate   float64 `json:"assessment_rate"`
-	ConflictRate     float64 `json:"conflict_rate"`
-	ComplianceScore  float64 `json:"compliance_score"`
+	BelowHalf        int     `json:"below_half"`
+	BelowThird       int     `json:"below_third"`
+	WithReasoning    int     `json:"with_reasoning"`
+	ReasoningPct     float64 `json:"reasoning_pct"`
+	WithAlternatives int     `json:"with_alternatives"`
+	AlternativesPct  float64 `json:"alternatives_pct"`
+}
+
+// TraceHealthEvidence tracks evidence coverage across decisions.
+type TraceHealthEvidence struct {
+	TotalDecisions  int     `json:"total_decisions"`
+	TotalRecords    int     `json:"total_records"`
+	AvgPerDecision  float64 `json:"avg_per_decision"`
+	WithEvidence    int     `json:"with_evidence"`
+	WithoutEvidence int     `json:"without_evidence"`
+	CoveragePct     float64 `json:"coverage_pct"`
+}
+
+// TraceHealthConflicts tracks conflict detection and resolution rates.
+type TraceHealthConflicts struct {
+	TotalGroups     int     `json:"total_groups"`
+	OpenGroups      int     `json:"open_groups"`
+	TotalIndividual int     `json:"total_individual"`
+	OpenIndividual  int     `json:"open_individual"`
+	Resolved        int     `json:"resolved"`
+	FalsePositive   int     `json:"false_positive"`
+	ResolvedPct     float64 `json:"resolved_pct"`
+}
+
+// TraceHealthResponse is the output of Client.GetTraceHealth (GET /v1/trace-health).
+type TraceHealthResponse struct {
+	Status                   string                   `json:"status"`
+	Completeness             *TraceHealthCompleteness `json:"completeness"`
+	Evidence                 *TraceHealthEvidence     `json:"evidence"`
+	Conflicts                *TraceHealthConflicts    `json:"conflicts,omitempty"`
+	OutcomeSignals           map[string]any           `json:"outcome_signals,omitempty"`
+	ConfidenceDistribution   map[string]any           `json:"confidence_distribution,omitempty"`
+	HighConfOutcomeSignals   map[string]any           `json:"high_conf_outcome_signals,omitempty"`
+	ConfidenceCalibration    map[string]any           `json:"confidence_calibration,omitempty"`
+	DecisionTypeDistribution []map[string]any         `json:"decision_type_distribution,omitempty"`
+	CompletenessByType       []map[string]any         `json:"completeness_by_type,omitempty"`
+	Gaps                     []string                 `json:"gaps"`
 }
 
 // TraceHealthOptions are optional time-range filters for Client.GetTraceHealth.

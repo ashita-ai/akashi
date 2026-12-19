@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"math"
 	"testing"
 	"time"
 
@@ -523,22 +524,6 @@ func TestTraceHealth(t *testing.T) {
 		assert.Equal(t, 1, summary.NeverSuperseded)
 	})
 
-	t.Run("confidence distribution", func(t *testing.T) {
-		dist, err := db.GetConfidenceDistribution(ctx, orgID, nil, nil)
-		require.NoError(t, err)
-		assert.Equal(t, 1, dist.TotalDecisions)
-		assert.InDelta(t, 0.8, dist.AvgConfidence, 0.01)
-		assert.InDelta(t, 0.8, dist.MedianConfidence, 0.01)
-		assert.Len(t, dist.Buckets, 10)
-		// Confidence 0.8 falls in the "0.8-0.9" bucket (index 8).
-		assert.Equal(t, 1, dist.Buckets[8].Count)
-		assert.Equal(t, "0.8-0.9", dist.Buckets[8].Bucket)
-		assert.InDelta(t, 0.0, dist.HighConfidencePct, 0.01) // 0.8 < 0.9
-		assert.Len(t, dist.ByAgent, 1)
-		assert.Equal(t, "health-agent", dist.ByAgent[0].AgentID)
-		assert.InDelta(t, 0.8, dist.ByAgent[0].AvgConfidence, 0.01)
-		assert.Equal(t, 1, dist.ByAgent[0].DecisionCount)
-	})
 }
 
 func TestAuthz(t *testing.T) {
@@ -588,7 +573,7 @@ func TestCreateAssessment(t *testing.T) {
 	assert.Equal(t, model.AssessmentCorrect, assessment.Outcome)
 
 	// Verify via summary batch.
-	summaries, err := db.GetAssessmentSummaryBatch(ctx, orgID, []uuid.UUID{d.ID})
+	summaries, err := db.GetDecisionFeedbackBatch(ctx, orgID, []uuid.UUID{d.ID})
 	require.NoError(t, err)
 	assert.Contains(t, summaries, d.ID)
 	assert.Equal(t, 1, summaries[d.ID].Total)
@@ -609,13 +594,9 @@ func TestConflictMethods_Empty(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, groups)
 
-	count, err := db.GetConflictCount(ctx, uuid.New(), orgID)
+	counts, err := db.GetConflictSignalsBatchScoped(ctx, []uuid.UUID{uuid.New()}, orgID, nil)
 	require.NoError(t, err)
-	assert.Equal(t, 0, count)
-
-	counts, err := db.GetConflictCountsBatch(ctx, []uuid.UUID{uuid.New()}, orgID)
-	require.NoError(t, err)
-	assert.Equal(t, 0, counts[uuid.Nil]) // key doesn't exist
+	assert.Empty(t, counts)
 
 	resolved, err := db.GetResolvedConflictsByType(ctx, orgID, "code_review", "", 10)
 	require.NoError(t, err)
@@ -929,6 +910,65 @@ func TestQueryDecisions_ConfidenceMinFilter(t *testing.T) {
 	}
 }
 
+func TestConfidenceMinOnImportedDecimals(t *testing.T) {
+	ctx := t.Context()
+	db := newTestDB(t)
+	require.NoError(t, db.EnsureDefaultOrg(ctx))
+	// Exported decimal 0.8 is below float64(float32(0.8)). The filter
+	// should compare at the same precision as the returned decision.
+	const minConf = float32(.8)
+	next := math.Nextafter32(minConf, 1)
+	prev := math.Nextafter32(minConf, 0)
+	values := []float64{
+		float64(prev),
+		(float64(prev) + float64(minConf)) / 2,
+		.8, float64(minConf),
+		(float64(minConf) + float64(next)) / 2,
+		float64(next),
+	}
+	var records []model.Decision
+	for _, v := range values {
+		_, d, err := db.CreateTraceTx(ctx, storage.CreateTraceParams{
+			OrgID: uuid.Nil, AgentID: "author",
+			Decision: model.Decision{DecisionType: "policy", Outcome: "Archive receipts.", Confidence: float32(v)},
+		})
+		require.NoError(t, err)
+		_, err = db.RawDB().ExecContext(ctx, "UPDATE decisions SET confidence = ? WHERE org_id = ? AND id = ?", v, uuid.Nil.String(), d.ID.String())
+		require.NoError(t, err)
+		records = append(records, d)
+	}
+	require.NoError(t, db.HistoryScores(ctx, uuid.Nil, func(s storage.HistoryScore) error {
+		assert.Equal(t, "verified", s.Integrity.Status)
+		return nil
+	}))
+	for _, minValue := range []float32{prev, minConf, next} {
+		filters := model.QueryFilters{ConfidenceMin: &minValue}
+		want := map[uuid.UUID]float32{}
+		for _, d := range records {
+			if d.Confidence >= minValue {
+				want[d.ID] = d.Confidence
+			}
+		}
+		page, total, err := db.QueryDecisions(ctx, uuid.Nil, model.QueryRequest{Filters: filters, Limit: 10})
+		require.NoError(t, err)
+		assert.Equal(t, len(want), total)
+		got := map[uuid.UUID]float32{}
+		for _, d := range page {
+			got[d.ID] = d.Confidence
+		}
+		assert.Equal(t, want, got)
+		for _, query := range []string{"receipts", "Archive receipts."} {
+			hits, err := db.SearchDecisionsByText(ctx, uuid.Nil, query, filters, 10)
+			require.NoError(t, err)
+			got = map[uuid.UUID]float32{}
+			for _, hit := range hits {
+				got[hit.Decision.ID] = hit.Decision.Confidence
+			}
+			assert.Equal(t, want, got)
+		}
+	}
+}
+
 func TestQueryDecisionsTemporal(t *testing.T) {
 	db := newTestDB(t)
 	ctx := context.Background()
@@ -971,7 +1011,7 @@ func TestQueryDecisionsTemporal(t *testing.T) {
 	})
 }
 
-func TestUpdateOutcomeScore(t *testing.T) {
+func TestAssessmentScoreRoundTrip(t *testing.T) {
 	db := newTestDB(t)
 	ctx := context.Background()
 	require.NoError(t, db.EnsureDefaultOrg(ctx))
@@ -993,16 +1033,14 @@ func TestUpdateOutcomeScore(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	score := float32(0.85)
-	err = db.UpdateOutcomeScore(ctx, orgID, d.ID, &score)
+	_, err = db.CreateAssessment(ctx, orgID, model.DecisionAssessment{DecisionID: d.ID, AssessorAgentID: "reviewer", Outcome: model.AssessmentPartiallyCorrect})
 	require.NoError(t, err)
-
 	// Verify via GetDecisionsByIDs.
 	result, err := db.GetDecisionsByIDs(ctx, orgID, []uuid.UUID{d.ID})
 	require.NoError(t, err)
 	require.Contains(t, result, d.ID)
 	require.NotNil(t, result[d.ID].OutcomeScore)
-	assert.InDelta(t, 0.85, *result[d.ID].OutcomeScore, 0.001)
+	assert.InDelta(t, 0.5, *result[d.ID].OutcomeScore, 0.001)
 }
 
 func TestFindUnembeddedDecisions(t *testing.T) {
@@ -1193,14 +1231,14 @@ func TestFindDecisionsMissingOutcomeEmbedding(t *testing.T) {
 	assert.Empty(t, results)
 }
 
-func TestGetAssessmentSummaryBatch_Empty(t *testing.T) {
+func TestGetDecisionFeedbackBatch_Empty(t *testing.T) {
 	db := newTestDB(t)
 	ctx := context.Background()
 	require.NoError(t, db.EnsureDefaultOrg(ctx))
 	orgID := uuid.Nil
 
 	// Empty decision IDs should return empty map.
-	result, err := db.GetAssessmentSummaryBatch(ctx, orgID, nil)
+	result, err := db.GetDecisionFeedbackBatch(ctx, orgID, nil)
 	require.NoError(t, err)
 	assert.Empty(t, result)
 }
@@ -1741,7 +1779,7 @@ func TestGetResolvedConflictsByType_WithData(t *testing.T) {
 	})
 }
 
-func TestGetConflictCount_WithData(t *testing.T) {
+func TestOpenConflictCount_WithData(t *testing.T) {
 	db := newTestDB(t)
 	ctx := context.Background()
 	require.NoError(t, db.EnsureDefaultOrg(ctx))
@@ -1774,18 +1812,10 @@ func TestGetConflictCount_WithData(t *testing.T) {
 
 	insertConflict(t, db, orgID, dA.ID, dB.ID, map[string]string{"status": "open"})
 
-	count, err := db.GetConflictCount(ctx, dA.ID, orgID)
+	counts, err := db.GetConflictSignalsBatchScoped(ctx, []uuid.UUID{dA.ID, dB.ID}, orgID, nil)
 	require.NoError(t, err)
-	assert.Equal(t, 1, count)
-
-	count, err = db.GetConflictCount(ctx, dB.ID, orgID)
-	require.NoError(t, err)
-	assert.Equal(t, 1, count)
-
-	counts, err := db.GetConflictCountsBatch(ctx, []uuid.UUID{dA.ID, dB.ID}, orgID)
-	require.NoError(t, err)
-	assert.Equal(t, 1, counts[dA.ID])
-	assert.Equal(t, 1, counts[dB.ID])
+	assert.Equal(t, 1, counts[dA.ID].Open)
+	assert.Equal(t, 1, counts[dB.ID].Open)
 }
 
 // ---------------------------------------------------------------------------
@@ -3078,10 +3108,10 @@ func TestInsertClaims_WithCategory(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// GetAssessmentSummaryBatch — with actual assessment data
+// GetDecisionFeedbackBatch — with actual assessment data
 // ---------------------------------------------------------------------------
 
-func TestGetAssessmentSummaryBatch_WithData(t *testing.T) {
+func TestGetDecisionFeedbackBatch_WithData(t *testing.T) {
 	db := newTestDB(t)
 	ctx := context.Background()
 	require.NoError(t, db.EnsureDefaultOrg(ctx))
@@ -3118,7 +3148,7 @@ func TestGetAssessmentSummaryBatch_WithData(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	summaries, err := db.GetAssessmentSummaryBatch(ctx, orgID, []uuid.UUID{dec.ID})
+	summaries, err := db.GetDecisionFeedbackBatch(ctx, orgID, []uuid.UUID{dec.ID})
 	require.NoError(t, err)
 	require.Contains(t, summaries, dec.ID)
 	s := summaries[dec.ID]
@@ -3871,42 +3901,6 @@ func TestQueryDecisionsTemporal_DefaultLimit(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// UpdateOutcomeScore — exercise the method
-// ---------------------------------------------------------------------------
-
-func TestUpdateOutcomeScore_SetAndClear(t *testing.T) {
-	db := newTestDB(t)
-	ctx := context.Background()
-	require.NoError(t, db.EnsureDefaultOrg(ctx))
-	orgID := uuid.Nil
-
-	_, err := db.CreateAgent(ctx, model.Agent{
-		AgentID: "outcome-score-agent", OrgID: orgID, Name: "OS", Role: model.RoleAgent,
-		Tags: []string{}, Metadata: map[string]any{},
-		CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
-	})
-	require.NoError(t, err)
-
-	_, dec, err := db.CreateTraceTx(ctx, storage.CreateTraceParams{
-		AgentID: "outcome-score-agent", OrgID: orgID, Metadata: map[string]any{},
-		Decision: model.Decision{
-			DecisionType: "test", Outcome: "outcome score test",
-			Confidence: 0.5, Metadata: map[string]any{},
-		},
-	})
-	require.NoError(t, err)
-
-	// Set score.
-	score := float32(0.85)
-	err = db.UpdateOutcomeScore(ctx, orgID, dec.ID, &score)
-	require.NoError(t, err)
-
-	// Clear score (nil).
-	err = db.UpdateOutcomeScore(ctx, orgID, dec.ID, nil)
-	require.NoError(t, err)
-}
-
-// ---------------------------------------------------------------------------
 // GetDecisionsByIDs — empty input
 // ---------------------------------------------------------------------------
 
@@ -3957,7 +3951,7 @@ func TestCreateAgent_WithAPIKeyHash(t *testing.T) {
 // Partial assessment outcomes (partially_correct)
 // ---------------------------------------------------------------------------
 
-func TestGetAssessmentSummaryBatch_PartiallyCorrect(t *testing.T) {
+func TestGetDecisionFeedbackBatch_PartiallyCorrect(t *testing.T) {
 	db := newTestDB(t)
 	ctx := context.Background()
 	require.NoError(t, db.EnsureDefaultOrg(ctx))
@@ -3986,7 +3980,7 @@ func TestGetAssessmentSummaryBatch_PartiallyCorrect(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	summaries, err := db.GetAssessmentSummaryBatch(ctx, orgID, []uuid.UUID{dec.ID})
+	summaries, err := db.GetDecisionFeedbackBatch(ctx, orgID, []uuid.UUID{dec.ID})
 	require.NoError(t, err)
 	require.Contains(t, summaries, dec.ID)
 	s := summaries[dec.ID]
@@ -5187,81 +5181,49 @@ func TestCreateAssessment_RoundTrip(t *testing.T) {
 	_, err = db.CreateAssessment(ctx, orgID, assessment)
 	require.NoError(t, err)
 
-	// Verify via GetAssessmentSummaryBatch.
-	summaries, err := db.GetAssessmentSummaryBatch(ctx, orgID, []uuid.UUID{dec.ID})
+	// Verify via GetDecisionFeedbackBatch.
+	summaries, err := db.GetDecisionFeedbackBatch(ctx, orgID, []uuid.UUID{dec.ID})
 	require.NoError(t, err)
 	assert.Contains(t, summaries, dec.ID)
 }
 
 // ---------------------------------------------------------------------------
-// UpdateOutcomeScore — clear score (set to nil)
+// OpenConflictCount — empty org
 // ---------------------------------------------------------------------------
 
-func TestUpdateOutcomeScore_ClearScore(t *testing.T) {
+func TestOpenConflictCount_EmptyOrg(t *testing.T) {
 	db := newTestDB(t)
 	ctx := context.Background()
 	require.NoError(t, db.EnsureDefaultOrg(ctx))
 	orgID := uuid.Nil
 
-	_, err := db.CreateAgent(ctx, model.Agent{
-		AgentID: "outcome-clear-agent", OrgID: orgID, Name: "OC", Role: model.RoleAgent,
-		Tags: []string{}, Metadata: map[string]any{},
-		CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
-	})
-	require.NoError(t, err)
-
-	_, dec, err := db.CreateTraceTx(ctx, storage.CreateTraceParams{
-		AgentID: "outcome-clear-agent", OrgID: orgID, Metadata: map[string]any{},
-		Decision: model.Decision{
-			DecisionType: "test", Outcome: "outcome clear",
-			Confidence: 0.5, Metadata: map[string]any{},
-		},
-	})
-	require.NoError(t, err)
-
-	// Set a score, then clear it.
-	score := float32(0.85)
-	require.NoError(t, db.UpdateOutcomeScore(ctx, dec.ID, orgID, &score))
-	require.NoError(t, db.UpdateOutcomeScore(ctx, dec.ID, orgID, nil))
-}
-
-// ---------------------------------------------------------------------------
-// GetConflictCount — empty org
-// ---------------------------------------------------------------------------
-
-func TestGetConflictCount_EmptyOrg(t *testing.T) {
-	db := newTestDB(t)
-	ctx := context.Background()
-	require.NoError(t, db.EnsureDefaultOrg(ctx))
-	orgID := uuid.Nil
-
-	count, err := db.GetConflictCount(ctx, uuid.New(), orgID)
-	require.NoError(t, err)
-	assert.Equal(t, 0, count)
-}
-
-// ---------------------------------------------------------------------------
-// GetConflictCountsBatch — no decisions
-// ---------------------------------------------------------------------------
-
-func TestGetConflictCountsBatch_NoDecisions(t *testing.T) {
-	db := newTestDB(t)
-	ctx := context.Background()
-	require.NoError(t, db.EnsureDefaultOrg(ctx))
-	orgID := uuid.Nil
-
-	counts, err := db.GetConflictCountsBatch(ctx, []uuid.UUID{}, orgID)
+	counts, err := db.GetConflictSignalsBatchScoped(ctx, []uuid.UUID{uuid.New()}, orgID, nil)
 	require.NoError(t, err)
 	assert.Empty(t, counts)
 }
 
-func TestGetConflictCountsBatch_NonexistentDecisions(t *testing.T) {
+// ---------------------------------------------------------------------------
+// GetConflictSignalsBatchScoped — no decisions
+// ---------------------------------------------------------------------------
+
+func TestGetConflictSignalsBatchScoped_NoDecisions(t *testing.T) {
 	db := newTestDB(t)
 	ctx := context.Background()
 	require.NoError(t, db.EnsureDefaultOrg(ctx))
 	orgID := uuid.Nil
 
-	counts, err := db.GetConflictCountsBatch(ctx, []uuid.UUID{uuid.New(), uuid.New()}, orgID)
+	counts, err := db.GetConflictSignalsBatchScoped(ctx, []uuid.UUID{}, orgID, nil)
+	require.NoError(t, err)
+	assert.Empty(t, counts)
+}
+
+func TestGetConflictSignalsBatchScoped_NonexistentDecisions(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	require.NoError(t, db.EnsureDefaultOrg(ctx))
+	orgID := uuid.Nil
+
+	counts, err := db.GetConflictSignalsBatchScoped(ctx, []uuid.UUID{uuid.New(), uuid.New()}, orgID, nil)
 	require.NoError(t, err)
 	assert.Empty(t, counts)
 }
@@ -6017,8 +5979,8 @@ func TestListConflictGroups_DefaultLimit(t *testing.T) {
 // The test seeds two groups with explicit last_detected_at values (one fresh,
 // one stale) bypassing the column DEFAULT, since `datetime('now')` cannot
 // produce a past timestamp. It also covers the cross-format comparison
-// concern: the filter wraps both sides in datetime() so the column's stored
-// format (RFC3339Nano vs SQLite default) doesn't break the comparison.
+// concern. The filter compares normalized UTC timestamps without
+// discarding fractional seconds.
 func TestListConflictGroups_DetectedSinceFilter(t *testing.T) {
 	db := newTestDB(t)
 	ctx := context.Background()
@@ -6611,16 +6573,16 @@ func TestClose_DoesNotPanicOnError(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// GetConflictCountsBatch — with data to trigger scan path
+// GetConflictSignalsBatchScoped — with data to trigger scan path
 // ---------------------------------------------------------------------------
 
-func TestGetConflictCountsBatch_EmptyIDs(t *testing.T) {
+func TestGetConflictSignalsBatchScoped_EmptyIDs(t *testing.T) {
 	db := newTestDB(t)
 	ctx := context.Background()
 	require.NoError(t, db.EnsureDefaultOrg(ctx))
 	orgID := uuid.Nil
 
-	result, err := db.GetConflictCountsBatch(ctx, []uuid.UUID{}, orgID)
+	result, err := db.GetConflictSignalsBatchScoped(ctx, []uuid.UUID{}, orgID, nil)
 	require.NoError(t, err)
 	assert.Empty(t, result)
 }
@@ -6952,4 +6914,38 @@ func TestIsDuplicateKey_NonUniqueError(t *testing.T) {
 	db := newTestDB(t)
 	assert.False(t, db.IsDuplicateKey(fmt.Errorf("some other error")))
 	assert.True(t, db.IsDuplicateKey(fmt.Errorf("UNIQUE constraint failed: agents.agent_id")))
+}
+
+func TestQueryDecisions_TaskReferenceMultilineHashParity(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	require.NoError(t, db.EnsureDefaultOrg(ctx))
+	orgID := uuid.Nil
+
+	_, err := db.CreateAgent(ctx, model.Agent{
+		AgentID: "multiline-agent", OrgID: orgID, Name: "ML", Role: model.RoleAgent,
+		Tags: []string{}, Metadata: map[string]any{},
+		CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+	})
+	require.NoError(t, err)
+
+	_, d, err := db.CreateTraceTx(ctx, storage.CreateTraceParams{
+		AgentID: "multiline-agent", OrgID: orgID, Metadata: map[string]any{},
+		Decision: model.Decision{
+			DecisionType: "architecture",
+			Outcome:      "Fix #42.\nFollow-up notes on pagination",
+			Confidence:   0.8,
+			Metadata:     map[string]any{},
+		},
+	})
+	require.NoError(t, err)
+
+	got, total, err := db.QueryDecisions(ctx, orgID, model.QueryRequest{
+		TaskReference: "#42",
+		Limit:         10,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 1, total)
+	require.Len(t, got, 1)
+	assert.Equal(t, d.ID, got[0].ID)
 }

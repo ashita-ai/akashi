@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/ashita-ai/akashi/internal/model"
@@ -195,4 +196,81 @@ func TestLiteBindingPriorityAcrossInterleavedTraces(t *testing.T) {
 	require.NoError(t, db.QueryRow("SELECT COUNT(*),SUM(scoring_method='binding_v1') FROM scored_conflicts").Scan(&n, &bound))
 	require.Equal(t, 2, n)
 	require.Equal(t, 2, bound, "a wording-only alert cannot take the place of a binding collision")
+}
+
+// The 100-decision cap applies to actual mismatches. Recent entries for
+// unrelated tickets can be different values without contradicting a rule.
+func TestLiteBindingCapAfterExclusions(t *testing.T) {
+	db := openTestDB(t)
+	org := uuid.New()
+	add := func(outcome, value string) uuid.UUID {
+		t.Helper()
+		id := uuid.New()
+		insertTestDecision(t, db, id, org, "author", "design", outcome)
+		bindLiteSetting(t, db, org, id, "manual.section", value)
+		return id
+	}
+	prior := add("CAT-123", "7")
+	for n := range 102 {
+		add(fmt.Sprintf("CAT-%d", 500+n), "8")
+	}
+	src := add("CAT-123", "9")
+	scorer := NewLiteScorer(db, slog.Default())
+	d, err := scorer.loadDecision(t.Context(), src, org)
+	require.NoError(t, err)
+	pairs, err := scorer.bindingMatches(t.Context(), org, d, nil)
+	require.NoError(t, err)
+	require.Len(t, pairs, 1)
+	require.Equal(t, prior, pairs[0].decision.id)
+	require.Len(t, pairs[0].collisions, 1)
+	require.Equal(t, "manual.section", pairs[0].collisions[0].ParameterKey)
+}
+
+func TestLiteCandidateTimeOrderAndErasure(t *testing.T) {
+	ctx := t.Context()
+	db := openTestDB(t)
+	scorer := NewLiteScorer(db, slog.Default())
+	org := uuid.New()
+	add := func(value, when string) uuid.UUID {
+		t.Helper()
+		id := uuid.New()
+		insertTestDecision(t, db, id, org, "author", "design", "Done")
+		bindLiteSetting(t, db, org, id, "export.limit", value)
+		_, err := db.Exec("UPDATE decisions SET valid_from=?,transaction_time=? WHERE org_id=? AND id=?", when, when, org.String(), id.String())
+		require.NoError(t, err)
+		return id
+	}
+	const start = "2025-01-01T00:00:00"
+	for range 100 {
+		add("4", start+"Z")
+	}
+	newer := add("6", start+".000000001Z")
+	erased := add("3", "2025-01-02 01:02:03")
+	src := add("1", "2025-01-03 01:02:03")
+	d, err := scorer.loadDecision(ctx, src, org)
+	require.NoError(t, err)
+	assert.Equal(t, 2025, d.transactionTime.Year())
+	gone, err := scorer.loadDecision(ctx, erased, org)
+	require.NoError(t, err)
+	_, err = db.Exec("UPDATE decisions SET outcome=? WHERE org_id=? AND id=?", model.ErasedSentinel, org.String(), erased.String())
+	require.NoError(t, err)
+	rows, err := scorer.loadCandidates(ctx, org, d, nil)
+	require.NoError(t, err)
+	require.Len(t, rows, liteRecentLimit)
+	assert.Equal(t, newer, rows[0].id)
+	pairs, err := scorer.bindingMatches(ctx, org, d, nil)
+	require.NoError(t, err)
+	require.Len(t, pairs, 100)
+	var found bool
+	for _, pair := range pairs {
+		assert.NotEqual(t, erased, pair.decision.id)
+		found = found || pair.decision.id == newer
+	}
+	assert.True(t, found, "newest visible disagreement omitted")
+	// An erasure between retrieval and insert must prevent a new alert.
+	require.NoError(t, scorer.persist(ctx, org, d, []liteMatch{{gone, liteEvidence{method: "binding_v1"}}}))
+	scorer.ScoreForDecision(ctx, erased, org)
+	var total int
+	require.NoError(t, db.QueryRow("SELECT COUNT(*) FROM scored_conflicts WHERE org_id=?", org.String()).Scan(&total))
+	assert.Zero(t, total)
 }

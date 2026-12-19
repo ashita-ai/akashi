@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { AkashiClient, _resetProjectCache } from "../src/client.js";
 import { withAkashi } from "../src/middleware.js";
@@ -288,6 +289,25 @@ describe("AkashiClient", () => {
   describe("check", () => {
     beforeEach(() => {
       mockFetch.mockResolvedValueOnce(mockResponse(200, TOKEN_RESPONSE));
+    });
+
+    it("preserves the concise handoff and exposes only the returned fields", async () => {
+      const path = new URL("../../../examples/python/handoff/cases.jsonl", import.meta.url);
+      const rows = readFileSync(path, "utf8").trim().split("\n");
+      expect(rows).toHaveLength(96);
+      for (const row of rows) {
+        const { check, state, id, setting } = JSON.parse(row);
+        mockFetch.mockResolvedValueOnce(mockResponse(200, { data: check }));
+        const response = await client.check("policy", setting, { format: "concise" });
+        const blocked = state === "open" || state === "incorrect";
+        expect(response.action_needed).toBe(blocked);
+        expect(response.precedent_ref_hint).toBe(blocked ? undefined : id);
+        expect(response.relevant_count).toBe(response.decisions.length);
+        expect(response.decisions[0]?.bindings?.[0]?.parameter).toBe(setting);
+        // @ts-expect-error Concise rows do not promise the full run metadata.
+        expect(response.decisions[0]?.run_id).toBeUndefined();
+      }
+      expect(JSON.parse(fetchCall()[1].body).format).toBe("concise");
     });
 
     it("returns precedent check result", async () => {
@@ -1129,7 +1149,7 @@ describe("AkashiClient", () => {
     it("queries decisions at a point in time", async () => {
       const decisions = [sampleDecision("test")];
       mockFetch.mockResolvedValueOnce(
-        mockResponse(200, { data: decisions }),
+        mockResponse(200, { data: { as_of: "2024-06-01T00:00:00Z", decisions } }),
       );
 
       const result = await client.temporalQuery("2024-06-01T00:00:00Z", {
@@ -1184,7 +1204,7 @@ describe("AkashiClient", () => {
     it("fetches agent history with limit", async () => {
       const decisions = [sampleDecision("coder")];
       mockFetch.mockResolvedValueOnce(
-        mockResponse(200, { data: decisions }),
+        mockResponse(200, { data: { agent_id: "coder", decisions, total: 1, limit: 25, offset: 0 } }),
       );
 
       const result = await client.agentHistory("coder", 25);
@@ -1383,9 +1403,9 @@ describe("AkashiClient", () => {
     it("verifies a decision and returns VerifyResponse", async () => {
       const verifyResp = {
         decision_id: "dec-1",
+        status: "verified",
         valid: true,
-        stored_hash: "sha256:abc123",
-        computed_hash: "sha256:abc123",
+        content_hash: "sha256:abc123",
       };
       mockFetch.mockResolvedValueOnce(
         mockResponse(200, { data: verifyResp }),
@@ -1393,8 +1413,9 @@ describe("AkashiClient", () => {
 
       const result = await client.verifyDecision("dec-1");
 
+      expect(result.status).toBe("verified");
       expect(result.valid).toBe(true);
-      expect(result.stored_hash).toBe("sha256:abc123");
+      expect(result.content_hash).toBe("sha256:abc123");
       const lastCall = fetchCall();
       expect(lastCall[0]).toBe("http://localhost:8080/v1/verify/dec-1");
       expect(lastCall[1].method).toBe("GET");
@@ -1760,11 +1781,12 @@ describe("AkashiClient", () => {
       ];
       mockFetch.mockResolvedValueOnce(
         mockResponse(200, {
-          data: assessments,
-          total: 2,
-          has_more: false,
-          limit: 50,
-          offset: 0,
+          data: {
+            decision_id: "dec-1",
+            summary: { total: 1, correct: 0, incorrect: 0, partially_correct: 1 },
+            assessments,
+            count: 2,
+          },
         }),
       );
 
@@ -1780,7 +1802,14 @@ describe("AkashiClient", () => {
 
     it("returns empty array when no assessments", async () => {
       mockFetch.mockResolvedValueOnce(
-        mockResponse(200, { data: [], total: 0, has_more: false }),
+        mockResponse(200, {
+          data: {
+            decision_id: "dec-99",
+            summary: { total: 0, correct: 0, incorrect: 0, partially_correct: 0 },
+            assessments: [],
+            count: 0,
+          },
+        }),
       );
 
       const result = await client.listAssessments("dec-99");
@@ -1931,5 +1960,58 @@ describe("error classes", () => {
     const err = new ServerError(502, "Bad gateway");
     expect(err.statusCode).toBe(502);
     expect(err.message).toBe("Bad gateway");
+  });
+});
+
+describe("lineage, trace health, and review endpoints", () => {
+  beforeEach(() => {
+    mockFetch.mockReset();
+    mockFetch.mockResolvedValueOnce(mockResponse(200, TOKEN_RESPONSE));
+  });
+
+  it("parses lineage, trace health, pending assessments, changes, preview, batches, undo, suggestions, and proof", async () => {
+    const c = new AkashiClient({
+      baseUrl: "http://localhost:8080",
+      agentId: "agent-1",
+      apiKey: "secret",
+      maxRetries: 0,
+    });
+    mockFetch
+      .mockResolvedValueOnce(mockResponse(200, {
+        data: {
+          decision_id: "dec-1",
+          preceded_by: { id: "dec-0", decision_type: "arch", outcome: "old", confidence: 0.8, agent_id: "a", valid_from: "2026-01-01T00:00:00Z" },
+          cited_by: [],
+          cited_by_has_more: true,
+        },
+      }))
+      .mockResolvedValueOnce(mockResponse(200, {
+        data: { status: "healthy", completeness: { total_decisions: 5, avg_completeness: 0.8, below_half: 0, below_third: 0, with_reasoning: 5, reasoning_pct: 100, with_alternatives: 5, alternatives_pct: 100 }, evidence: { total_decisions: 5, total_records: 5, avg_per_decision: 1, with_evidence: 5, without_evidence: 0, coverage_pct: 100 }, gaps: [] },
+      }))
+      .mockResolvedValueOnce(mockResponse(200, { data: { decisions: [], count: 0 } }))
+      .mockResolvedValueOnce(mockResponse(200, { data: { decisions: [] } }))
+      .mockResolvedValueOnce(mockResponse(200, { data: { token: "tok-p", related: [] } }))
+      .mockResolvedValueOnce(mockResponse(200, { data: [] }))
+      .mockResolvedValueOnce(mockResponse(200, { data: { reopened: 1, skipped: 0 } }))
+      .mockResolvedValueOnce(mockResponse(200, { data: [] }))
+      .mockResolvedValueOnce(mockResponse(200, {
+        data: { decision_id: "dec-1", content_hash: "h", proof_id: "p", root_hash: "r", batch_start: "2026-01-01T00:00:00Z", batch_end: "2026-01-01T00:00:00Z", proof_path: [], verified: true },
+      }));
+
+    const lineage = await c.getDecisionLineage("dec-1");
+    expect(lineage.preceded_by?.id).toBe("dec-0");
+    expect(lineage.cited_by_has_more).toBe(true);
+
+    const health = await c.getTraceHealth();
+    expect(health.status).toBe("healthy");
+    expect(health.completeness?.total_decisions).toBe(5);
+
+    expect((await c.listPendingAssessments({ project: "core" })).count).toBe(0);
+    expect(await c.getChanges("2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z")).toEqual({ decisions: [] });
+    expect((await c.previewConflictResolution("c-1", { winningDecisionId: "dec-1" })).token).toBe("tok-p");
+    expect(await c.listResolutionBatches()).toEqual([]);
+    expect((await c.undoResolutionBatch("b-1")).reopened).toBe(1);
+    expect(await c.listSupersedesSuggestions({ limit: 5 })).toEqual([]);
+    expect((await c.getIntegrityProof("dec-1")).verified).toBe(true);
   });
 });

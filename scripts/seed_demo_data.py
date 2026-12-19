@@ -526,8 +526,6 @@ def insert_data(conn, decisions: list[dict]):
                 "id": str(uuid.uuid4()),
                 "decision_id": dec["id"],
                 "label": label,
-                "score": round(random.uniform(0.2, 1.0), 2) if random.random() > 0.3 else None,
-                "selected": is_selected,
                 "rejection_reason": None if is_selected else random.choice([
                     "Too expensive", "Too complex", "Insufficient features",
                     "Team lacks expertise", "Timeline too long", "Vendor lock-in risk",
@@ -557,7 +555,7 @@ def insert_data(conn, decisions: list[dict]):
         print(f"  Inserting {len(decisions)} decisions...")
         with cur.copy(
             "COPY decisions (id, run_id, agent_id, org_id, decision_type, outcome,"
-            " confidence, reasoning, embedding, quality_score, metadata,"
+            " confidence, reasoning, embedding, completeness_score, metadata,"
             " valid_from, transaction_time, created_at)"
             " FROM STDIN"
         ) as copy:
@@ -574,13 +572,13 @@ def insert_data(conn, decisions: list[dict]):
         # Insert alternatives via COPY
         print(f"  Inserting {len(alternatives)} alternatives...")
         with cur.copy(
-            "COPY alternatives (id, decision_id, label, score, selected, rejection_reason)"
+            "COPY alternatives (id, decision_id, label, rejection_reason)"
             " FROM STDIN"
         ) as copy:
             for alt in alternatives:
                 copy.write_row((
                     alt["id"], alt["decision_id"], alt["label"],
-                    alt["score"], alt["selected"], alt["rejection_reason"],
+                    alt["rejection_reason"],
                 ))
 
     conn.commit()

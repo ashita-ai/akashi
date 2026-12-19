@@ -42,7 +42,7 @@ func (searchHandlerStore) GetDecisionOutcomeSignalsBatch(context.Context, []uuid
 	return nil, nil
 }
 
-func (searchHandlerStore) GetManualAssessmentSummaryBatch(context.Context, uuid.UUID, []uuid.UUID) (map[uuid.UUID]model.AssessmentSummary, error) {
+func (searchHandlerStore) GetDecisionFeedbackBatch(context.Context, uuid.UUID, []uuid.UUID) (map[uuid.UUID]storage.DecisionFeedback, error) {
 	return nil, nil
 }
 

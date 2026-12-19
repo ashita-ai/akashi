@@ -134,47 +134,26 @@ func (h *Handlers) HandleVerifyDecision(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	resp := model.VerifyDecisionResponse{DecisionID: id}
-
+	check := integrity.CheckDecision(d)
+	resp := model.VerifyDecisionResponse{DecisionID: id, Status: check.Status, ContentHash: check.ContentHash, Message: check.Message}
+	valid := check.Status == "verified"
 	switch {
 	case d.ValidTo != nil:
 		resp.Status = "retracted"
 		resp.RetractedAt = d.ValidTo.UTC().Format(time.RFC3339Nano)
-		if d.ContentHash == "" {
-			verified := false
-			resp.Verified = &verified
-			resp.Message = "this decision was created before content hashing was enabled"
-		} else {
-			valid := integrity.VerifyContentHash(d.ContentHash, d.ID, d.DecisionType, d.Outcome, d.Confidence, d.Reasoning, d.ValidFrom)
-			resp.Verified = &valid
-			resp.ContentHash = d.ContentHash
-		}
-	case d.ContentHash == "":
-		resp.Status = "no_hash"
-		resp.Message = "this decision was created before content hashing was enabled"
-	default:
+		resp.Verified = &valid
+	case d.ContentHash != "":
+		resp.Valid = &valid
 		erasure, erasureErr := h.db.GetDecisionErasure(r.Context(), orgID, id)
 		switch {
 		case erasureErr == nil:
-			valid := integrity.VerifyContentHash(d.ContentHash, d.ID, d.DecisionType, d.Outcome, d.Confidence, d.Reasoning, d.ValidFrom)
 			resp.Status = "erased"
-			resp.Valid = &valid
-			resp.ContentHash = d.ContentHash
 			resp.OriginalHash = erasure.OriginalHash
 			resp.ErasedAt = &erasure.ErasedAt
 			resp.ErasedBy = erasure.ErasedBy
 		case !isNotFoundError(erasureErr):
 			h.writeInternalError(w, r, "failed to check erasure status", erasureErr)
 			return
-		default:
-			valid := integrity.VerifyContentHash(d.ContentHash, d.ID, d.DecisionType, d.Outcome, d.Confidence, d.Reasoning, d.ValidFrom)
-			resp.Valid = &valid
-			if valid {
-				resp.Status = "verified"
-			} else {
-				resp.Status = "tampered"
-			}
-			resp.ContentHash = d.ContentHash
 		}
 	}
 

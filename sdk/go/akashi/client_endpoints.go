@@ -501,7 +501,7 @@ func (c *Client) ExportDecisions(ctx context.Context, opts *ExportOptions) (deci
 			ech <- fmt.Errorf("akashi: create request: %w", err)
 			return
 		}
-		resp, err := c.execRequest(ctx, req)
+		resp, err := c.execStreamRequest(ctx, req)
 		if err != nil {
 			ech <- err
 			return
@@ -515,6 +515,7 @@ func (c *Client) ExportDecisions(ctx context.Context, opts *ExportOptions) (deci
 		}
 
 		scanner := bufio.NewScanner(resp.Body)
+		scanner.Buffer(make([]byte, 64*1024), maxResponseBodySize)
 		for scanner.Scan() {
 			line := scanner.Bytes()
 			if len(line) == 0 {
@@ -576,9 +577,9 @@ func (c *Client) Subscribe(ctx context.Context) (events <-chan SubscriptionEvent
 		}
 		req.Header.Set("Accept", "text/event-stream")
 
-		// Use execRequest for auth headers, but override the response handling
-		// since SSE is a long-lived stream rather than a single response.
-		resp, err := c.execRequest(ctx, req)
+		// Use execStreamRequest (no client timeout, preserves transport) so
+		// long-lived idle SSE connections are not killed after 30s.
+		resp, err := c.execStreamRequest(ctx, req)
 		if err != nil {
 			errch <- err
 			return
@@ -592,6 +593,7 @@ func (c *Client) Subscribe(ctx context.Context) (events <-chan SubscriptionEvent
 		}
 
 		scanner := bufio.NewScanner(resp.Body)
+		scanner.Buffer(make([]byte, 64*1024), maxResponseBodySize)
 		var eventType string
 		var dataBuf bytes.Buffer
 
@@ -626,13 +628,13 @@ func (c *Client) Subscribe(ctx context.Context) (events <-chan SubscriptionEvent
 				continue
 			}
 
-			if strings.HasPrefix(line, "event: ") {
-				eventType = strings.TrimPrefix(line, "event: ")
-			} else if strings.HasPrefix(line, "data: ") {
+			if rest, ok := strings.CutPrefix(line, "event:"); ok {
+				eventType = strings.TrimPrefix(rest, " ")
+			} else if rest, ok := strings.CutPrefix(line, "data:"); ok {
 				if dataBuf.Len() > 0 {
 					dataBuf.WriteByte('\n')
 				}
-				dataBuf.WriteString(strings.TrimPrefix(line, "data: "))
+				dataBuf.WriteString(strings.TrimPrefix(rest, " "))
 			}
 		}
 		if scanErr := scanner.Err(); scanErr != nil {

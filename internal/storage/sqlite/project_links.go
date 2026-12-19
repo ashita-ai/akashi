@@ -13,16 +13,6 @@ func (l *LiteDB) ResolveProjectAlias(_ context.Context, _ uuid.UUID, _ string) (
 	return "", nil
 }
 
-// CreateProjectAlias is a no-op in lite mode.
-func (l *LiteDB) CreateProjectAlias(_ context.Context, _ uuid.UUID, _, _, _ string) error {
-	return nil
-}
-
-// IsAliasTarget always returns false in lite mode — aliases are not supported.
-func (l *LiteDB) IsAliasTarget(_ context.Context, _ uuid.UUID, _ string) (bool, error) {
-	return false, nil
-}
-
 // ProjectKnownOrFirst always returns true in lite mode — project validation is
 // a server-mode feature. Lite mode accepts any project name.
 func (l *LiteDB) ProjectKnownOrFirst(_ context.Context, _ uuid.UUID, _ string) (bool, error) {

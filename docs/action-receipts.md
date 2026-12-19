@@ -1,9 +1,12 @@
-# Check an action against an approval
+# Signed Action Receipts
+
+!!! warning "Experimental"
+    Action receipts are an optional, experimental Go package (`receipt/`) and `akashi-local receipt` CLI for multi-party cryptographic authorization checks. They are **not required** for normal Akashi decision tracing, MCP integration, or conflict resolution.
 
 An ordinary decision can say “approved” even when the approver never saw it.
 An **action receipt** links an Akashi decision to four statements signed
-with separate keys. This experimental Go package and local CLI leave
-ordinary traces, permissions and reviews unchanged.
+with separate Ed25519 keys (requester, approver, executor, and observer), leaving
+ordinary traces, permissions, and reviews unchanged.
 
 Start with the [one-process example](#try-it-offline) to see the checks.
 For the full handoff, try [four disposable signers](#use-separate-signing-tools).
@@ -36,7 +39,7 @@ go run ./examples/receipts "$work/demo"
 )
 ```
 
-The [sample executor](../examples/receipts/executor.go) refuses the substituted
+The [sample executor](https://github.com/ashita-ai/akashi/blob/main/examples/receipts/executor.go) refuses the substituted
 volumes. With the original shelf, it commits the change, request ID and
 signed report in one transaction in a **separate** SQLite file, `target.db`.
 The demo closes the target, reopens it, refuses a duplicate request and
@@ -84,7 +87,7 @@ snapshot. The decision hash alone omits those extra fields.
 
 ## Integrate with an executor
 
-Use [the Go package](../receipt/receipt.go) from the root module. Each role
+Use [the Go package](https://github.com/ashita-ai/akashi/blob/main/receipt/receipt.go) from the root module. Each role
 signs through a Go `crypto.Signer` using Ed25519. Keep signing keys outside
 agent control. The CLI takes no private keys.
 
@@ -123,9 +126,9 @@ agent control. The CLI takes no private keys.
 ## Use separate signing tools
 
 Run the following from the repository root with Go, Python 3 and Node.js
-installed. This [second example](../scripts/demo_receipts.py) starts a
+installed. This [second example](https://github.com/ashita-ai/akashi/blob/main/scripts/demo_receipts.py) starts a
 disposable Akashi instance over MCP. It records a deployment decision and
-creates four short-lived [Node signers](../examples/receipts/signer.mjs).
+creates four short-lived [Node signers](https://github.com/ashita-ai/akashi/blob/main/examples/receipts/signer.mjs).
 Each process generates its own key, returns one signature and exits.
 No private key is written to the demo files. The same operator controls
 all processes and they sign automatically. Never use these signers for
@@ -178,7 +181,7 @@ can be signed later if the reported execution time was within the interval.
 An executor still needs a fresh check before acting and must prevent replay.
 An observer should sign what it actually found, including disagreement.
 
-For Go integrations, use [SigningBytes](../receipt/signing.go) on an unsigned
+For Go integrations, use [SigningBytes](https://github.com/ashita-ai/akashi/blob/main/receipt/signing.go) on an unsigned
 outer statement. After adding the signature, call `VerifyRequest`, `Check`,
 `VerifyExecution` or `Audit` as appropriate.
 

@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/ashita-ai/akashi/internal/auth"
@@ -17,15 +18,6 @@ import (
 	"github.com/ashita-ai/akashi/internal/storage"
 	"github.com/ashita-ai/akashi/internal/storage/sqlite"
 )
-
-type citationRecorder struct {
-	decisions.AutoAssessor
-	ids []uuid.UUID
-}
-
-func (r *citationRecorder) OnCitationThreshold(_ context.Context, _, id uuid.UUID, _ int) {
-	r.ids = append(r.ids, id)
-}
 
 func TestTracePrecedentEligibility(t *testing.T) {
 	ctx := t.Context()
@@ -70,8 +62,6 @@ func TestTracePrecedentEligibility(t *testing.T) {
 		{"zero", uuid.Nil, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			recorder := &citationRecorder{}
-			svc.SetAutoAssessor(recorder)
 			reason := "Accounts for cache size"
 			result, err := svc.Trace(ctx, org, decisions.TraceInput{
 				AgentID: "reviewer", Decision: d, PrecedentRef: &tc.id, PrecedentReason: &reason,
@@ -83,12 +73,10 @@ func TestTracePrecedentEligibility(t *testing.T) {
 			saved := rows[result.DecisionID]
 			require.Equal(t, quality.Score(d, tc.valid), saved.CompletenessScore)
 			if tc.valid {
-				require.Equal(t, []uuid.UUID{tc.id}, recorder.ids)
 				require.Equal(t, &tc.id, saved.PrecedentRef)
 				require.Equal(t, &reason, saved.PrecedentReason)
 				require.Empty(t, result.Warnings)
 			} else {
-				require.Empty(t, recorder.ids, "a discarded reference must not count as independent evidence")
 				require.Nil(t, saved.PrecedentRef)
 				require.Nil(t, saved.PrecedentReason)
 				require.Len(t, result.Warnings, 1)
@@ -124,4 +112,55 @@ func TestTracePrecedentEligibility(t *testing.T) {
 	missing := uuid.New()
 	_, err = svc.Trace(ctx, org, decisions.TraceInput{AgentID: "reviewer", Decision: d, PrecedentRef: &missing})
 	require.ErrorIs(t, err, decisions.ErrCompletenessBelowThreshold)
+}
+
+func TestDecisionIDVisibility(t *testing.T) {
+	ctx := t.Context()
+	logger := slog.New(slog.DiscardHandler)
+	db, err := sqlite.New(ctx, ":memory:", logger)
+	require.NoError(t, err)
+	defer db.Close(ctx)
+	require.NoError(t, db.EnsureDefaultOrg(ctx))
+	svc := decisions.New(db, embedding.NewNoopProvider(3), nil, logger, nil)
+	org := uuid.Nil
+	project := "shelf"
+	add := func(outcome string, prev *uuid.UUID) uuid.UUID {
+		t.Helper()
+		_, d, err := db.CreateTraceTx(ctx, storage.CreateTraceParams{OrgID: org, AgentID: "owner",
+			Decision: model.Decision{DecisionType: "policy", Project: &project, Outcome: outcome, Confidence: .7, SupersedesID: prev}})
+		require.NoError(t, err)
+		return d.ID
+	}
+	old := add("Keep paper records", nil)
+	current := add("Use the online catalog", &old)
+	erased := add(model.ErasedSentinel, nil)
+	add("These IDs are only mentions: "+old.String()+" "+erased.String()+" "+current.String(), nil)
+	for _, tc := range []struct {
+		name    string
+		org, id uuid.UUID
+		grants  map[string]bool
+		want    bool
+	}{
+		{"owner", org, current, map[string]bool{"owner": true}, true},
+		{"foreign tenant", uuid.New(), current, nil, false},
+		{"no grants", org, current, map[string]bool{}, false},
+		{"other grants", org, current, map[string]bool{"other": true, "owner": false}, false},
+		{"superseded", org, old, nil, false},
+		{"erased", org, erased, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, scope := range []string{project, ""} {
+				got, err := svc.Check(ctx, tc.org, decisions.CheckInput{Project: scope, Query: tc.id.String(), Granted: tc.grants})
+				require.NoError(t, err)
+				assert.Equal(t, tc.want, got.HasPrecedent)
+				if tc.want {
+					require.Len(t, got.Decisions, 1)
+					assert.Equal(t, current, got.Decisions[0].ID)
+				} else {
+					assert.Empty(t, got.Decisions)
+					assert.Empty(t, got.Conflicts)
+				}
+			}
+		})
+	}
 }

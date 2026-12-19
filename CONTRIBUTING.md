@@ -250,10 +250,11 @@ For deeper context on the codebase, see:
 
 `internal/conflicts/` is held to a higher evidence bar than the rest of the repo, because it has
 been retuned on intuition before and the retunings did not survive measurement. Read
-[conflict-detection.md](docs/conflict-detection.md) and [ADR-017](adrs/) first.
+[conflict-detection.md](docs/conflict-detection.md) and [ADR-017](adrs/ADR-017-conflict-detection-operating-point.md) first.
 
 Two things to know before you start. The gold-label corpus behind the published precision numbers
-is **not distributed** — `--mode=gold` will find an empty table on your machine, and §3 of that
-document explains what evidence to bring instead. And the structural suppressors are individually
+is **not distributed** — `--mode=gold` will find an empty table on your machine, and the
+[evaluation section of conflict-detection.md](docs/conflict-detection.md#3-evaluating-changes)
+explains what evidence to bring instead. And the structural suppressors are individually
 unit-testable with no database and no API key, which makes them the best entry point:
 `go test ./internal/conflicts/...`.

@@ -4,7 +4,7 @@
 # Configure everything via environment variables or a .env file.
 #
 # Usage:
-#   cp docker/env.example .env
+#   cp .env.example .env
 #   # Edit .env with your DATABASE_URL, QDRANT_URL, and API keys
 #   docker compose up -d --build
 #

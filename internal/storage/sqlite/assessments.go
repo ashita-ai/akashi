@@ -90,73 +90,76 @@ func (l *LiteDB) CreateAssessment(ctx context.Context, orgID uuid.UUID, a model.
 const updateOutcomeScoreSQL = `UPDATE decisions SET outcome_score = ?
 	WHERE id = ? AND org_id = ? AND valid_to IS NULL AND outcome <> ?`
 
-// UpdateOutcomeScore sets the cached score directly. CreateAssessment maintains it automatically.
-func (l *LiteDB) UpdateOutcomeScore(ctx context.Context, orgID, decisionID uuid.UUID, score *float32) error {
-	_, err := l.db.ExecContext(ctx, updateOutcomeScoreSQL, score, uuidStr(decisionID), uuidStr(orgID), storage.ErasedSentinel)
-	if err != nil {
-		return fmt.Errorf("sqlite: update outcome score: %w", err)
-	}
-	return nil
-}
-
-// GetAssessmentSummaryBatch returns assessment counts per decision.
-func (l *LiteDB) GetAssessmentSummaryBatch(ctx context.Context, orgID uuid.UUID, decisionIDs []uuid.UUID) (map[uuid.UUID]model.AssessmentSummary, error) {
-	return l.assessmentSummaryBatch(ctx, orgID, decisionIDs, "")
-}
-
-// GetManualAssessmentSummaryBatch returns direct feedback for ranking and
+// GetDecisionFeedbackBatch returns direct feedback for ranking and
 // citation advice. Counting a citation or conflict as a second, independent
 // assessment would amplify the same signal twice.
-func (l *LiteDB) GetManualAssessmentSummaryBatch(ctx context.Context, orgID uuid.UUID, decisionIDs []uuid.UUID) (map[uuid.UUID]model.AssessmentSummary, error) {
-	return l.assessmentSummaryBatch(ctx, orgID, decisionIDs, model.AssessmentSourceManual)
+func (l *LiteDB) GetDecisionFeedbackBatch(ctx context.Context, orgID uuid.UUID, decisionIDs []uuid.UUID) (map[uuid.UUID]storage.DecisionFeedback, error) {
+	return assessmentSummaries(ctx, l.db.QueryContext, orgID, decisionIDs, model.AssessmentSourceManual)
 }
 
-func (l *LiteDB) assessmentSummaryBatch(ctx context.Context, orgID uuid.UUID, decisionIDs []uuid.UUID, source string) (map[uuid.UUID]model.AssessmentSummary, error) {
+// GetAssessmentSummary includes historical automatic assessments.
+func (l *LiteDB) GetAssessmentSummary(ctx context.Context, orgID, decisionID uuid.UUID) (model.AssessmentSummary, error) {
+	return assessmentSummary(ctx, l.db.QueryContext, orgID, decisionID)
+}
+
+// CreateAssessment passes its transaction here so the score includes the new row.
+func assessmentSummary(
+	ctx context.Context,
+	query func(context.Context, string, ...any) (*sql.Rows, error),
+	orgID, decisionID uuid.UUID,
+) (model.AssessmentSummary, error) {
+	summaries, err := assessmentSummaries(ctx, query, orgID, []uuid.UUID{decisionID}, "")
+	return summaries[decisionID].AssessmentSummary, err
+}
+
+func assessmentSummaries(
+	ctx context.Context,
+	query func(context.Context, string, ...any) (*sql.Rows, error),
+	orgID uuid.UUID, decisionIDs []uuid.UUID, source string,
+) (map[uuid.UUID]storage.DecisionFeedback, error) {
 	if len(decisionIDs) == 0 {
-		return map[uuid.UUID]model.AssessmentSummary{}, nil
+		return map[uuid.UUID]storage.DecisionFeedback{}, nil
 	}
 	idsJSON := uuidSliceToJSON(decisionIDs)
 
 	// Use ROW_NUMBER to emulate DISTINCT ON (latest assessment per decision+assessor).
-	const stmt = `SELECT decision_id, outcome, COUNT(*) FROM (
-		     SELECT decision_id, outcome,
-		            ROW_NUMBER() OVER (PARTITION BY decision_id, assessor_agent_id ORDER BY ` + storage.SQLiteAssessmentOrder + `) AS rn
-		     FROM decision_assessments a
-		     WHERE decision_id IN (SELECT value FROM json_each(?)) AND org_id = ? AND (? = '' OR source = ?)
-		 ) WHERE rn = 1
-		 GROUP BY decision_id, outcome`
-	rows, err := l.db.QueryContext(ctx, stmt,
-		idsJSON, uuidStr(orgID), source, source,
+	const stmt = `
+		SELECT decision_id, COUNT(*),
+			COUNT(*) FILTER (WHERE outcome = 'correct'),
+			COUNT(*) FILTER (WHERE outcome = 'incorrect'),
+			COUNT(*) FILTER (WHERE outcome = 'partially_correct'),
+			(SELECT d.outcome_score FROM decisions d
+			 WHERE d.id = latest.decision_id AND d.org_id = ? AND d.valid_to IS NULL)
+		FROM (
+			SELECT decision_id, outcome,
+				ROW_NUMBER() OVER (PARTITION BY decision_id, assessor_agent_id ORDER BY ` + storage.SQLiteAssessmentOrder + `) AS rn
+			FROM decision_assessments a
+			WHERE decision_id IN (SELECT value FROM json_each(?)) AND org_id = ? AND (? = '' OR source = ?)
+		) latest WHERE rn = 1
+		GROUP BY decision_id`
+	rows, err := query(ctx, stmt,
+		uuidStr(orgID), idsJSON, uuidStr(orgID), source, source,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: get assessment summary batch: %w", err)
 	}
 	defer rows.Close() //nolint:errcheck
 
-	result := make(map[uuid.UUID]model.AssessmentSummary, len(decisionIDs))
+	out := make(map[uuid.UUID]storage.DecisionFeedback, len(decisionIDs))
 	for rows.Next() {
-		var (
-			decIDStr string
-			outcome  string
-			count    int
-		)
-		if err := rows.Scan(&decIDStr, &outcome, &count); err != nil {
-			return nil, fmt.Errorf("sqlite: scan assessment summary: %w", err)
+		var id uuid.UUID
+		var summary storage.DecisionFeedback
+		var storedScore sql.NullFloat64
+		if err := rows.Scan(&id, &summary.Total, &summary.Correct, &summary.Incorrect, &summary.PartiallyCorrect, &storedScore); err != nil {
+			return nil, fmt.Errorf("assessment summary: scan: %w", err)
 		}
-		decID := parseUUID(decIDStr)
-		s := result[decID]
-		s.Total += count
-		switch model.AssessmentOutcome(outcome) {
-		case model.AssessmentCorrect:
-			s.Correct += count
-		case model.AssessmentIncorrect:
-			s.Incorrect += count
-		case model.AssessmentPartiallyCorrect:
-			s.PartiallyCorrect += count
+		if storedScore.Valid {
+			v := float32(storedScore.Float64)
+			summary.StoredScore = &v
 		}
-		result[decID] = s
+		out[id] = summary
 	}
-	return result, rows.Err()
+	return out, rows.Err()
 }
 
 // GetDecisionOutcomeSignalsBatch counts references visible to the caller.
@@ -182,60 +185,32 @@ func (l *LiteDB) GetDecisionOutcomeSignalsBatch(ctx context.Context, ids []uuid.
 		owners = string(encoded)
 	}
 
-	// 1. Supersession velocity: hours between decision and its supersession.
-	const revisionHours = `SELECT d.id,
-		        (MIN(julianday(s.valid_from)) - julianday(d.valid_from)) * 24.0 AS hours` + storage.ConfirmedSuccessors + `
-		 JOIN decisions d ON d.org_id = ds.org_id AND d.id = ds.superseded_id
-		 WHERE d.id IN (SELECT value FROM json_each(?)) AND d.org_id = ?
-		   AND (?3 IS NULL OR s.agent_id IN (SELECT key FROM json_each(?3) WHERE value = 1))
-		 GROUP BY d.id, d.valid_from`
-	sRows, err := l.db.QueryContext(ctx, revisionHours, idsJSON, uuidStr(orgID), owners)
+	// Look up only the requested IDs. Independent aggregates avoid
+	// multiplying citations when the same decision has several successors.
+	const signals = `SELECT d.id,
+ (SELECT (min(julianday(s.valid_from)) - julianday(d.valid_from)) * 24.0
+` + storage.ConfirmedSuccessors + `
+  WHERE ds.org_id=d.org_id AND ds.superseded_id=d.id
+    AND (?3 IS NULL OR s.agent_id IN (SELECT key FROM json_each(?3) WHERE value=1))),
+ (SELECT count(*) FROM decisions c
+  WHERE c.org_id=d.org_id AND c.precedent_ref=d.id AND c.valid_to IS NULL AND c.outcome<>?4
+    AND (?3 IS NULL OR c.agent_id IN (SELECT key FROM json_each(?3) WHERE value=1)))
+ FROM decisions d WHERE d.org_id=?2 AND d.id IN (SELECT value FROM json_each(?1))`
+	rows, err := l.db.QueryContext(ctx, signals, idsJSON, uuidStr(orgID), owners, model.ErasedSentinel)
 	if err != nil {
-		return nil, fmt.Errorf("sqlite: supersession velocity: %w", err)
+		return nil, fmt.Errorf("sqlite: decision signals: %w", err)
 	}
-	defer sRows.Close() //nolint:errcheck
-	for sRows.Next() {
-		var idStr string
-		var hours float64
-		if err := sRows.Scan(&idStr, &hours); err != nil {
-			return nil, fmt.Errorf("sqlite: scan supersession: %w", err)
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var id uuid.UUID
+		var sig model.OutcomeSignals
+		if err := rows.Scan(&id, &sig.SupersessionVelocityHours, &sig.PrecedentCitationCount); err != nil {
+			return nil, fmt.Errorf("sqlite: scan decision signals: %w", err)
 		}
-		id := parseUUID(idStr)
-		sig := result[id]
-		sig.SupersessionVelocityHours = &hours
 		result[id] = sig
 	}
-	if err := sRows.Err(); err != nil {
-		return nil, fmt.Errorf("sqlite: supersession rows: %w", err)
-	}
-
-	// 2. Precedent citations.
-	pRows, err := l.db.QueryContext(ctx,
-		`SELECT precedent_ref, COUNT(*) FROM decisions
-		 WHERE precedent_ref IN (SELECT value FROM json_each(?))
-		   AND org_id = ? AND valid_to IS NULL
-		   AND (?3 IS NULL OR agent_id IN (SELECT key FROM json_each(?3) WHERE value = 1))
-		   AND outcome <> ?4
-		 GROUP BY precedent_ref`,
-		idsJSON, uuidStr(orgID), owners, model.ErasedSentinel,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("sqlite: precedent citations: %w", err)
-	}
-	defer pRows.Close() //nolint:errcheck
-	for pRows.Next() {
-		var refStr string
-		var count int
-		if err := pRows.Scan(&refStr, &count); err != nil {
-			return nil, fmt.Errorf("sqlite: scan citation: %w", err)
-		}
-		id := parseUUID(refStr)
-		sig := result[id]
-		sig.PrecedentCitationCount = count
-		result[id] = sig
-	}
-	if err := pRows.Err(); err != nil {
-		return nil, fmt.Errorf("sqlite: citation rows: %w", err)
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("sqlite: decision signals: %w", err)
 	}
 
 	if granted != nil {
@@ -254,67 +229,6 @@ func (l *LiteDB) GetDecisionOutcomeSignalsBatch(ctx context.Context, ids []uuid.
 		result[id] = sig
 	}
 	return result, nil
-}
-
-// GetAssessmentSummary returns aggregated outcome counts for a decision,
-// counting only the latest assessment from each assessor.
-func (l *LiteDB) GetAssessmentSummary(ctx context.Context, orgID, decisionID uuid.UUID) (model.AssessmentSummary, error) {
-	return assessmentSummary(ctx, l.db.QueryContext, orgID, decisionID)
-}
-
-func assessmentSummary(
-	ctx context.Context,
-	query func(context.Context, string, ...any) (*sql.Rows, error),
-	orgID, decisionID uuid.UUID,
-) (model.AssessmentSummary, error) {
-	const stmt = `SELECT outcome, COUNT(*) FROM (
-		     SELECT outcome,
-		            ROW_NUMBER() OVER (PARTITION BY assessor_agent_id ORDER BY ` + storage.SQLiteAssessmentOrder + `) AS rn
-		     FROM decision_assessments a
-		     WHERE decision_id = ? AND org_id = ?
-		 ) WHERE rn = 1
-		 GROUP BY outcome`
-	rows, err := query(ctx, stmt,
-		uuidStr(decisionID), uuidStr(orgID),
-	)
-	if err != nil {
-		return model.AssessmentSummary{}, fmt.Errorf("sqlite: get assessment summary: %w", err)
-	}
-	defer rows.Close() //nolint:errcheck
-
-	var s model.AssessmentSummary
-	for rows.Next() {
-		var outcome string
-		var count int
-		if err := rows.Scan(&outcome, &count); err != nil {
-			return model.AssessmentSummary{}, fmt.Errorf("sqlite: scan assessment summary: %w", err)
-		}
-		s.Total += count
-		switch model.AssessmentOutcome(outcome) {
-		case model.AssessmentCorrect:
-			s.Correct += count
-		case model.AssessmentIncorrect:
-			s.Incorrect += count
-		case model.AssessmentPartiallyCorrect:
-			s.PartiallyCorrect += count
-		}
-	}
-	return s, rows.Err()
-}
-
-// GetPrecedentCitationCount returns the number of active decisions that cite
-// the given decision as a precedent.
-func (l *LiteDB) GetPrecedentCitationCount(ctx context.Context, orgID uuid.UUID, decisionID uuid.UUID) (int, error) {
-	var count int
-	err := l.db.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM decisions
-		 WHERE precedent_ref = ? AND org_id = ? AND valid_to IS NULL AND outcome <> ?`,
-		uuidStr(decisionID), uuidStr(orgID), model.ErasedSentinel,
-	).Scan(&count)
-	if err != nil {
-		return 0, fmt.Errorf("sqlite: precedent citation count: %w", err)
-	}
-	return count, nil
 }
 
 // ListPendingAssessments returns active, unerased decisions whose valid_from is older
@@ -351,7 +265,7 @@ func (l *LiteDB) ListPendingAssessments(ctx context.Context, orgID uuid.UUID, op
 		       d.project, d.valid_from
 		FROM decisions d
 		JOIN windows w ON w.decision_type = d.decision_type
-		             AND datetime(d.valid_from) < datetime(w.cutoff)
+		             AND ` + storage.SQLiteTime("d.valid_from") + ` < rtrim(w.cutoff,'Z')
 		LEFT JOIN decision_assessments a
 		    ON a.decision_id = d.id AND a.org_id = d.org_id
 		WHERE d.org_id = ?
@@ -363,9 +277,6 @@ func (l *LiteDB) ListPendingAssessments(ctx context.Context, orgID uuid.UUID, op
 		args = append(args, *opts.Project)
 	}
 	if opts.AgentIDs != nil {
-		// json_each is the standard SQLite pattern for IN (?,?,...) with a
-		// variable-length set — also used by GetAssessmentSummaryBatch and
-		// GetDecisionsByIDs in this package.
 		idsJSON, err := json.Marshal(opts.AgentIDs)
 		if err != nil {
 			return nil, fmt.Errorf("sqlite: list pending assessments: marshal agent_ids: %w", err)
@@ -373,7 +284,7 @@ func (l *LiteDB) ListPendingAssessments(ctx context.Context, orgID uuid.UUID, op
 		q += " AND d.agent_id IN (SELECT value FROM json_each(?))"
 		args = append(args, string(idsJSON))
 	}
-	q += " ORDER BY datetime(d.valid_from) ASC LIMIT ?"
+	q += " ORDER BY " + storage.SQLiteTime("d.valid_from") + ", d.id LIMIT ?"
 	args = append(args, opts.Limit)
 
 	rows, err := l.db.QueryContext(ctx, q, args...)
@@ -416,21 +327,4 @@ func (l *LiteDB) ListPendingAssessments(ctx context.Context, orgID uuid.UUID, op
 		return nil, fmt.Errorf("sqlite: list pending assessments: rows: %w", err)
 	}
 	return out, nil
-}
-
-// HasAssessmentFromSource returns true if an assessment from the given source
-// already exists for this decision.
-func (l *LiteDB) HasAssessmentFromSource(ctx context.Context, orgID, decisionID uuid.UUID, source string) (bool, error) {
-	var exists bool
-	err := l.db.QueryRowContext(ctx,
-		`SELECT EXISTS(
-			SELECT 1 FROM decision_assessments
-			WHERE decision_id = ? AND org_id = ? AND source = ?
-		)`,
-		uuidStr(decisionID), uuidStr(orgID), source,
-	).Scan(&exists)
-	if err != nil {
-		return false, fmt.Errorf("sqlite: has assessment from source: %w", err)
-	}
-	return exists, nil
 }

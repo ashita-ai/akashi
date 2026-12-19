@@ -8,15 +8,16 @@ import { Badge, decisionTypeBadgeVariant } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { formatRelativeTime } from "@/lib/utils";
-import { Search, Gauge, Brain, Wrench, FolderOpen, Cpu } from "lucide-react";
+import { Search, Gauge, Wrench, FolderOpen, Cpu } from "lucide-react";
 
 export default function SearchPage() {
   const [query, setQuery] = useState("");
   const [submittedQuery, setSubmittedQuery] = useState("");
+  const [semantic, setSemantic] = useState(true);
 
   const { data, isPending, isFetching, isError, isSuccess, refetch } = useQuery({
-    queryKey: ["search", submittedQuery],
-    queryFn: () => searchDecisions(submittedQuery, true),
+    queryKey: ["search", submittedQuery, semantic],
+    queryFn: () => searchDecisions(submittedQuery, semantic),
     enabled: submittedQuery.length > 0,
   });
 
@@ -38,8 +39,8 @@ export default function SearchPage() {
         <p className="mt-1 text-sm text-muted-foreground">Semantic and keyword search across all decisions</p>
       </div>
 
-      <form onSubmit={handleSubmit} className="flex gap-3">
-        <div className="relative flex-1">
+      <form onSubmit={handleSubmit} className="flex flex-wrap gap-3">
+        <div className="relative flex-1 min-w-[220px]">
           <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
           <Input
             value={query}
@@ -49,6 +50,26 @@ export default function SearchPage() {
             className="pl-10 dark:focus-visible:shadow-glow-sm"
             autoFocus
           />
+        </div>
+        <div role="group" aria-label="Search mode" className="inline-flex rounded-md border p-0.5 bg-muted/40">
+          <Button
+            type="button"
+            size="sm"
+            variant={semantic ? "secondary" : "ghost"}
+            aria-pressed={semantic}
+            onClick={() => setSemantic(true)}
+          >
+            Semantic
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant={!semantic ? "secondary" : "ghost"}
+            aria-pressed={!semantic}
+            onClick={() => setSemantic(false)}
+          >
+            Keyword
+          </Button>
         </div>
         <Button type="submit" disabled={!query.trim()}>
           Search
@@ -131,12 +152,6 @@ export default function SearchPage() {
                           <Gauge className="h-3 w-3" />
                           {Math.round(d.confidence * 100)}%
                         </span>
-                        {d.completeness_score > 0 && (
-                          <span className="flex items-center gap-1" title={`Completeness: ${Math.round(d.completeness_score * 100)}%`}>
-                            <Brain className="h-3 w-3" />
-                            {Math.round(d.completeness_score * 100)}%
-                          </span>
-                        )}
                         {d.tool && (
                           <span className="flex items-center gap-1">
                             <Wrench className="h-3 w-3" />

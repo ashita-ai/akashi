@@ -70,13 +70,12 @@ def main() -> None:
             "Benchmarked against Claude and Gemini on 200 sample documents."
         ),
         alternatives=[
-            TraceAlternative(label="GPT-4o", score=0.85, selected=True),
             TraceAlternative(
-                label="Claude 3.5 Sonnet", score=0.80, selected=False,
+                label="Claude 3.5 Sonnet",
                 rejection_reason="Slightly higher latency on long documents",
             ),
             TraceAlternative(
-                label="Gemini 1.5 Pro", score=0.70, selected=False,
+                label="Gemini 1.5 Pro",
                 rejection_reason="Inconsistent formatting in structured output",
             ),
         ],

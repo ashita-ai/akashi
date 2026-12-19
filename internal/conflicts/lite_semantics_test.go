@@ -120,9 +120,10 @@ func TestLiteRechecksMovedProjectBeforeWriting(t *testing.T) {
 	require.NoError(t, err)
 	_, err = db.Exec("UPDATE decisions SET project=? WHERE org_id=? AND id=?", "analytics", org.String(), two.String())
 	require.NoError(t, err)
-	saved, err := scorer.insertConflict(t.Context(), org, a, b, liteEvidence{method: "text_claims", topic: 1, divergence: 1, explanation: "test"})
-	require.NoError(t, err)
-	require.False(t, saved)
+	require.NoError(t, scorer.persist(t.Context(), org, a, []liteMatch{{b, liteEvidence{method: "text_claims", topic: 1, divergence: 1, explanation: "test"}}}))
+	var pairs int
+	require.NoError(t, db.QueryRow("SELECT COUNT(*) FROM scored_conflicts WHERE org_id=?", org.String()).Scan(&pairs))
+	require.Zero(t, pairs)
 	var groups int
 	require.NoError(t, db.QueryRow("SELECT COUNT(*) FROM conflict_groups WHERE org_id=?", org.String()).Scan(&groups))
 	require.Zero(t, groups)

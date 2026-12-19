@@ -27,7 +27,7 @@ import (
 // Embeddings and quality scores are computed first, then all database writes
 // happen atomically within a single transaction. Notification is sent after commit.
 func (s *Service) Trace(ctx context.Context, orgID uuid.UUID, input TraceInput) (TraceResult, error) {
-	params, warnings, aliasCandidate, err := s.prepareTrace(ctx, orgID, input)
+	params, warnings, err := s.prepareTrace(ctx, orgID, input)
 	if err != nil {
 		return TraceResult{}, err
 	}
@@ -43,20 +43,11 @@ func (s *Service) Trace(ctx context.Context, orgID uuid.UUID, input TraceInput) 
 		return TraceResult{}, fmt.Errorf("trace: %w", err)
 	}
 
-	s.createDecisionTypeAliasAfterCommit(ctx, orgID, aliasCandidate)
 	if decision.PrecedentRef != nil {
 		s.suggestCitedReplacement(ctx, orgID, decision.ID, input)
 	}
 	warnings = append(warnings, s.detectTraceSupersessionWarnings(ctx, orgID, input, decision, params.Bindings)...)
-	s.postTraceAsync(ctx, orgID, input, decision)
-	return TraceResult{
-		RunID:            run.ID,
-		DecisionID:       decision.ID,
-		EventCount:       len(params.Alternatives) + len(params.Evidence) + 1,
-		Decision:         decision,
-		EmbeddingSkipped: decision.Embedding == nil,
-		Warnings:         warnings,
-	}, nil
+	return s.finishTrace(ctx, params, run.ID, decision, warnings), nil
 }
 
 // AdjudicateConflictWithTrace creates an adjudication decision trace AND resolves a
@@ -64,7 +55,7 @@ func (s *Service) Trace(ctx context.Context, orgID uuid.UUID, input TraceInput) 
 // an adjudication decision is created but the conflict remains unresolved due to
 // a crash between two separate transactions.
 func (s *Service) AdjudicateConflictWithTrace(ctx context.Context, orgID uuid.UUID, input TraceInput, conflictParams storage.AdjudicateConflictInTraceParams) (TraceResult, error) {
-	params, warnings, aliasCandidate, err := s.prepareTrace(ctx, orgID, input)
+	params, warnings, err := s.prepareTrace(ctx, orgID, input)
 	if err != nil {
 		return TraceResult{}, err
 	}
@@ -80,16 +71,7 @@ func (s *Service) AdjudicateConflictWithTrace(ctx context.Context, orgID uuid.UU
 		return TraceResult{}, fmt.Errorf("trace+adjudicate: %w", err)
 	}
 
-	s.createDecisionTypeAliasAfterCommit(ctx, orgID, aliasCandidate)
-	s.postTraceAsync(ctx, orgID, input, decision)
-	return TraceResult{
-		RunID:            run.ID,
-		DecisionID:       decision.ID,
-		EventCount:       len(params.Alternatives) + len(params.Evidence) + 1,
-		Decision:         decision,
-		EmbeddingSkipped: decision.Embedding == nil,
-		Warnings:         warnings,
-	}, nil
+	return s.finishTrace(ctx, params, run.ID, decision, warnings), nil
 }
 
 // canCitePrecedent uses the same grants as check. Internal service calls
@@ -118,9 +100,8 @@ func (s *Service) canCitePrecedent(ctx context.Context, orgID, id uuid.UUID) (bo
 // preparation (unavailable citations or completeness gate warnings), and an
 // error if the trace must be refused (currently CompletenessRejection when
 // the gate is in reject mode and the score is below the threshold).
-func (s *Service) prepareTrace(ctx context.Context, orgID uuid.UUID, input TraceInput) (storage.CreateTraceParams, []string, *decisionTypeAliasCandidate, error) {
+func (s *Service) prepareTrace(ctx context.Context, orgID uuid.UUID, input TraceInput) (storage.CreateTraceParams, []string, error) {
 	var warnings []string
-	var aliasCandidate *decisionTypeAliasCandidate
 	if input.SupersedesID == nil && len(input.SupersedesIDs) > 0 {
 		primary := input.SupersedesIDs[0]
 		input.SupersedesID = &primary
@@ -130,28 +111,13 @@ func (s *Service) prepareTrace(ctx context.Context, orgID uuid.UUID, input Trace
 	// normalization point — all paths (HTTP, MCP, SDK) converge here.
 	input.Decision.DecisionType = strings.ToLower(strings.TrimSpace(input.Decision.DecisionType))
 
-	// 0b. Resolve decision type aliases (e.g., "refactoring" → "refactor").
-	// Check the alias table first, then fall back to Levenshtein matching
-	// against standard types. Auto-create alias on Levenshtein match.
+	// Only stored aliases can change the type used for gates and search.
 	if canonical, err := s.db.ResolveDecisionTypeAlias(ctx, orgID, input.Decision.DecisionType); err == nil && canonical != "" {
 		if input.Metadata == nil {
 			input.Metadata = make(map[string]any)
 		}
 		input.Metadata["original_decision_type"] = input.Decision.DecisionType
 		input.Decision.DecisionType = canonical
-	} else if suggested := quality.SuggestStandardType(input.Decision.DecisionType, s.effectiveStandardTypes(), 2); suggested != "" {
-		// Close Levenshtein match found. Canonicalize this trace immediately,
-		// but defer durable alias creation until after the trace commits so a
-		// rejected/failed trace cannot leave alias side effects behind.
-		aliasCandidate = &decisionTypeAliasCandidate{
-			Alias:     input.Decision.DecisionType,
-			Canonical: suggested,
-		}
-		if input.Metadata == nil {
-			input.Metadata = make(map[string]any)
-		}
-		input.Metadata["original_decision_type"] = input.Decision.DecisionType
-		input.Decision.DecisionType = suggested
 	}
 
 	// 0a. Set OTEL span attributes for trace correlation.
@@ -169,7 +135,7 @@ func (s *Service) prepareTrace(ctx context.Context, orgID uuid.UUID, input Trace
 	if input.PrecedentRef != nil {
 		ok, err := s.canCitePrecedent(ctx, orgID, *input.PrecedentRef)
 		if err != nil {
-			return storage.CreateTraceParams{}, nil, nil, fmt.Errorf("trace: check precedent: %w", err)
+			return storage.CreateTraceParams{}, nil, fmt.Errorf("trace: check precedent: %w", err)
 		}
 		if !ok {
 			input.PrecedentRef, input.PrecedentReason = nil, nil
@@ -180,11 +146,7 @@ func (s *Service) prepareTrace(ctx context.Context, orgID uuid.UUID, input Trace
 	// 1. Compute quality score.
 	qualityScore := quality.Score(input.Decision, input.PrecedentRef != nil)
 
-	// 1a. Completeness ingest gate (#715). Runs against the freshly-computed
-	// score before any embedding work or AdjustConfidence so reject mode can
-	// refuse low-completeness traces without spending embedding latency/quota,
-	// and so the gate sees what the agent submitted, not what we deflated it to.
-	// Warn mode lets the trace through and surfaces a warning via TraceResult.
+	// Reject before spending embedding quota. Warn mode returns the warning in TraceResult.
 	if !input.BypassCompletenessGate {
 		if gateResult := s.completenessGate.Evaluate(qualityScore, input.Decision.DecisionType); gateResult.Below {
 			switch gateResult.Mode {
@@ -204,9 +166,9 @@ func (s *Service) prepareTrace(ctx context.Context, orgID uuid.UUID, input Trace
 					Threshold:    gateResult.Threshold,
 				}
 				if err := s.recordCompletenessRejectionAudit(ctx, orgID, input, rej); err != nil {
-					return storage.CreateTraceParams{}, nil, nil, fmt.Errorf("trace: audit completeness rejection: %w", err)
+					return storage.CreateTraceParams{}, nil, fmt.Errorf("trace: audit completeness rejection: %w", err)
 				}
-				return storage.CreateTraceParams{}, nil, nil, rej
+				return storage.CreateTraceParams{}, nil, rej
 			case quality.GateModeWarn:
 				s.completenessGateWarns.Add(ctx, 1,
 					metric.WithAttributes(attribute.String("decision_type", input.Decision.DecisionType)),
@@ -218,71 +180,41 @@ func (s *Service) prepareTrace(ctx context.Context, orgID uuid.UUID, input Trace
 		}
 	}
 
-	// 2. Generate decision embedding (full) and outcome embedding concurrently.
-	embText := input.Decision.DecisionType + ": " + input.Decision.Outcome
-	if input.Decision.Reasoning != nil {
-		embText += " " + *input.Decision.Reasoning
-	}
+	// 2. Local text-only mode needs neither provider calls nor warnings.
 	var decisionEmb, outcomeEmb *pgvector.Vector
-	var decEmbErr error
-	var embWg sync.WaitGroup
-	embWg.Add(2)
-	go func() {
-		defer embWg.Done()
-		embStart := time.Now()
-		emb, err := s.embedder.Embed(ctx, embText)
-		if err != nil {
-			s.logger.Warn("trace: decision embedding failed, continuing without", "error", err)
-			return
+	if !s.isNoopEmbedder() {
+		d := input.Decision
+		text := embeddingText(storage.UnembeddedDecision{DecisionType: d.DecisionType, Outcome: d.Outcome, Reasoning: d.Reasoning})
+		var dimErr error
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			start := time.Now()
+			v, err := s.embedder.Embed(ctx, text)
+			if err != nil {
+				s.embeddingSkips.Add(ctx, 1)
+				s.logger.Warn("trace: decision embedding failed, continuing without", "agent_id", input.AgentID, "decision_type", d.DecisionType, "error", err)
+				return
+			}
+			if err := s.validateEmbeddingDims(v); err != nil {
+				dimErr = fmt.Errorf("trace: %w (check AKASHI_EMBEDDING_DIMENSIONS config)", err)
+				return
+			}
+			s.embeddingDuration.Record(ctx, float64(time.Since(start).Milliseconds()))
+			decisionEmb = &v
+		})
+		wg.Go(func() {
+			if v, err := s.embedder.Embed(ctx, d.Outcome); err == nil && s.validateEmbeddingDims(v) == nil {
+				outcomeEmb = &v
+			}
+		})
+		wg.Wait()
+		if dimErr != nil {
+			return storage.CreateTraceParams{}, nil, dimErr
 		}
-		if err := s.validateEmbeddingDims(emb); err != nil {
-			decEmbErr = fmt.Errorf("trace: %w (check AKASHI_EMBEDDING_DIMENSIONS config)", err)
-			return
-		}
-		s.embeddingDuration.Record(ctx, float64(time.Since(embStart).Milliseconds()))
-		decisionEmb = &emb
-	}()
-	go func() {
-		defer embWg.Done()
-		// Outcome-only embedding for precise conflict outcome comparison.
-		if outcomeVec, err := s.embedder.Embed(ctx, input.Decision.Outcome); err == nil && s.validateEmbeddingDims(outcomeVec) == nil {
-			outcomeEmb = &outcomeVec
-		}
-	}()
-	embWg.Wait()
-	if decEmbErr != nil {
-		return storage.CreateTraceParams{}, nil, nil, decEmbErr
-	}
-	if decisionEmb == nil {
-		s.embeddingSkips.Add(ctx, 1)
-		s.logger.Warn("trace: decision stored without embedding — semantic search and conflict detection degraded",
-			"agent_id", input.AgentID,
-			"decision_type", input.Decision.DecisionType,
-		)
 	}
 
-	// 3. Adjust confidence based on evidence, alternatives, and reasoning.
-	// This deflates self-reported confidence that isn't supported by substance.
-	reasoningLen := 0
-	if input.Decision.Reasoning != nil {
-		reasoningLen = len(strings.TrimSpace(*input.Decision.Reasoning))
-	}
-	confAdj := quality.AdjustConfidence(
-		input.Decision.Confidence,
-		len(input.Decision.Evidence),
-		len(input.Decision.Alternatives),
-		reasoningLen,
-	)
-	if confAdj.WasAdjusted {
-		input.Decision.Confidence = confAdj.Adjusted
-		if input.Metadata == nil {
-			input.Metadata = make(map[string]any)
-		}
-		input.Metadata["original_confidence"] = confAdj.Original
-		input.Metadata["confidence_adjustment_reasons"] = confAdj.Reasons
-	}
-
-	// 3a. Bootstrap metadata from agent_context when agent-supplied metadata
+	// 3. Keep the caller’s reported confidence independent of trace length.
+	// Bootstrap metadata from agent_context when agent-supplied metadata
 	// is empty. This makes tool/model/session queryable via the metadata JSONB
 	// column without requiring agents to populate it explicitly.
 	bootstrapMetadata(&input)
@@ -330,7 +262,7 @@ func (s *Service) prepareTrace(ctx context.Context, orgID uuid.UUID, input Trace
 	mergedBinds := model.MergeAndDeduplicateBindings(declaredBinds, extractedBinds)
 	binds, err := model.CanonicalizeBindings(mergedBinds)
 	if err != nil {
-		return storage.CreateTraceParams{}, nil, nil, fmt.Errorf("trace: %w", err)
+		return storage.CreateTraceParams{}, nil, fmt.Errorf("trace: %w", err)
 	}
 
 	// 5. Build evidence with embeddings (outside tx — may call external API).
@@ -365,7 +297,7 @@ func (s *Service) prepareTrace(ctx context.Context, orgID uuid.UUID, input Trace
 				limit := min(len(vecs), len(chunk))
 				for j := range limit {
 					if err := s.validateEmbeddingDims(vecs[j]); err != nil {
-						return storage.CreateTraceParams{}, nil, nil, fmt.Errorf("trace: evidence %w (check AKASHI_EMBEDDING_DIMENSIONS config)", err)
+						return storage.CreateTraceParams{}, nil, fmt.Errorf("trace: evidence %w (check AKASHI_EMBEDDING_DIMENSIONS config)", err)
 					}
 					vec := vecs[j]
 					embs[evIndices[start+j]] = &vec
@@ -428,17 +360,7 @@ func (s *Service) prepareTrace(ctx context.Context, orgID uuid.UUID, input Trace
 		SessionID:    input.SessionID,
 		AgentContext: input.AgentContext,
 		AuditEntry:   auditEntry,
-	}, warnings, aliasCandidate, nil
-}
-
-func (s *Service) createDecisionTypeAliasAfterCommit(ctx context.Context, orgID uuid.UUID, alias *decisionTypeAliasCandidate) {
-	if alias == nil {
-		return
-	}
-	if err := s.db.CreateDecisionTypeAlias(ctx, orgID, alias.Alias, alias.Canonical, "system:levenshtein-auto"); err != nil {
-		s.logger.Warn("trace: failed to auto-create decision type alias",
-			"alias", alias.Alias, "canonical", alias.Canonical, "error", err)
-	}
+	}, warnings, nil
 }
 
 func (s *Service) recordCompletenessRejectionAudit(ctx context.Context, orgID uuid.UUID, input TraceInput, rej *CompletenessRejection) error {
@@ -498,117 +420,90 @@ func (s *Service) recordCompletenessRejectionAudit(ctx context.Context, orgID uu
 	return auditor.InsertMutationAudit(ctx, audit)
 }
 
-// postTraceAsync handles post-commit work: subscriber notification and
-// asynchronous claim generation + conflict scoring. All operations are
-// non-fatal — the trace is already committed.
-func (s *Service) postTraceAsync(ctx context.Context, orgID uuid.UUID, input TraceInput, decision model.Decision) {
-	// Notify subscribers (after commit, non-fatal).
-	notifyPayload, err := json.Marshal(map[string]any{
-		"decision_id": decision.ID,
-		"agent_id":    input.AgentID,
-		"org_id":      orgID,
-		"outcome":     input.Decision.Outcome,
+// Local comparisons have no remote calls and can report partial failures
+// on the receipt. Service-backed scorers use the background worker.
+type localScorer interface {
+	ScoreLocal(ctx context.Context, decisionID, orgID uuid.UUID) error
+}
+
+// finishTrace runs after commit. A local client can inspect the conflict
+// queue as soon as it receives the receipt. Remote model work stays async.
+func (s *Service) finishTrace(ctx context.Context, params storage.CreateTraceParams, runID uuid.UUID,
+	d model.Decision, warnings []string,
+) (result TraceResult) {
+	orgID := params.OrgID
+	result = TraceResult{
+		RunID: runID, DecisionID: d.ID, Decision: d,
+		EventCount:       len(params.Alternatives) + len(params.Evidence) + 1,
+		EmbeddingSkipped: d.Embedding == nil, Warnings: warnings,
+	}
+	if local, ok := s.conflictScorer.(localScorer); ok && d.Embedding == nil {
+		const warning = "Decision recorded, but local conflict comparison was incomplete. Check the relevant decisions before relying on the conflict list."
+		defer func() {
+			if rec := recover(); rec != nil {
+				s.logger.Error("local conflict scorer panicked", "panic", rec, "decision_id", d.ID)
+				result.Warnings = append(result.Warnings, warning)
+			}
+		}()
+		scoreCtx, cancel := context.WithTimeout(ctx, s.effectiveScoreTimeout())
+		stopShutdown := context.AfterFunc(s.shutdownCtx, cancel)
+		defer func() {
+			stopShutdown()
+			cancel()
+		}()
+		if err := local.ScoreLocal(scoreCtx, d.ID, orgID); err != nil {
+			s.logger.Warn("local conflict comparison was incomplete", "decision_id", d.ID, "error", err)
+			result.Warnings = append(result.Warnings, warning)
+		}
+		return result
+	}
+	payload, err := json.Marshal(map[string]any{
+		"decision_id": d.ID, "agent_id": params.AgentID,
+		"org_id": orgID, "outcome": params.Decision.Outcome,
 	})
 	if err != nil {
 		s.logger.Error("trace: marshal notify payload", "error", err)
-	} else if err := s.db.Notify(ctx, storage.ChannelDecisions, string(notifyPayload)); err != nil {
+	} else if err := s.db.Notify(ctx, storage.ChannelDecisions, string(payload)); err != nil {
 		s.logger.Error("trace: notify subscribers", "error", err)
 	}
-
-	// Generate claim-level embeddings for fine-grained conflict detection.
-	// Must complete BEFORE conflict scoring so the scorer can use claims.
-	scoreTimeout := s.effectiveScoreTimeout()
-	if decision.Embedding != nil {
-		s.asyncWg.Add(1)
-		go func() {
-			defer s.asyncWg.Done()
-			defer func() {
-				if rec := recover(); rec != nil {
-					s.logger.Error("trace: claim generation panicked", "panic", rec, "decision_id", decision.ID)
-				}
-			}()
-			if s.asyncSem != nil {
-				select {
-				case s.asyncSem <- struct{}{}:
-					defer func() { <-s.asyncSem }()
-				case <-s.shutdownCtx.Done():
-					return
-				}
-			}
-			claimCtx, cancelClaims := context.WithTimeout(s.shutdownCtx, 60*time.Second)
-			defer cancelClaims()
-			if _, err := s.generateClaims(claimCtx, decision.ID, orgID, input.Decision.Outcome); err != nil {
-				if errors.Is(err, storage.ErrNotFound) {
-					return
-				}
-				markCtx, markCancel := context.WithTimeout(s.shutdownCtx, 5*time.Second)
-				s.recordClaimFailure(markCtx, decision.ID, orgID, 1, err)
-				markCancel()
-			}
-			if s.conflictScorer != nil {
-				// Scoring can include local LLM validation (Ollama), which may take
-				// longer than claim generation on CPU-only machines.
-				scoreCtx, cancelScore := context.WithTimeout(s.shutdownCtx, scoreTimeout)
-				defer cancelScore()
-				s.conflictScorer.ScoreForDecision(scoreCtx, decision.ID, orgID)
-			}
-		}()
-	} else if s.conflictScorer != nil {
-		// No embeddings available — still try conflict scoring (it will use full-outcome only).
-		s.asyncWg.Add(1)
-		go func() {
-			defer s.asyncWg.Done()
-			defer func() {
-				if rec := recover(); rec != nil {
-					s.logger.Error("trace: conflict scorer panicked", "panic", rec, "decision_id", decision.ID, "org_id", orgID)
-				}
-			}()
-			if s.asyncSem != nil {
-				select {
-				case s.asyncSem <- struct{}{}:
-					defer func() { <-s.asyncSem }()
-				case <-s.shutdownCtx.Done():
-					return
-				}
-			}
-			scoreCtx, cancel := context.WithTimeout(s.shutdownCtx, scoreTimeout)
-			defer cancel()
-			s.conflictScorer.ScoreForDecision(scoreCtx, decision.ID, orgID)
-		}()
+	if d.Embedding != nil || s.conflictScorer != nil {
+		s.asyncWg.Go(func() { s.compareAsync(orgID, d) })
 	}
+	return result
+}
 
-	// Auto-assess based on observable signals. Runs in a goroutine so it
-	// doesn't block the trace response (DB queries + assessment writes).
-	if s.autoAssessor != nil && (input.SupersedesID != nil || len(input.SupersedesIDs) > 0 || decision.PrecedentRef != nil) {
-		s.asyncWg.Add(1)
-		go func() {
-			defer s.asyncWg.Done()
-			defer func() {
-				if rec := recover(); rec != nil {
-					s.logger.Error("trace: auto-assessor panicked", "panic", rec, "decision_id", decision.ID)
-				}
-			}()
-			assessCtx, assessCancel := context.WithTimeout(s.shutdownCtx, 10*time.Second)
-			defer assessCancel()
-
-			if input.SupersedesID != nil {
-				s.autoAssessor.OnSuperseded(assessCtx, orgID, *input.SupersedesID, decision.ID)
-			}
-			for _, supersededID := range input.SupersedesIDs {
-				if input.SupersedesID != nil && supersededID == *input.SupersedesID {
-					continue
-				}
-				s.autoAssessor.OnSuperseded(assessCtx, orgID, supersededID, decision.ID)
-			}
-			if decision.PrecedentRef != nil {
-				citCount, err := s.db.GetPrecedentCitationCount(assessCtx, orgID, *decision.PrecedentRef)
-				if err != nil {
-					s.logger.Warn("trace: failed to get citation count for auto-assessment",
-						"decision_id", *decision.PrecedentRef, "error", err)
-				} else {
-					s.autoAssessor.OnCitationThreshold(assessCtx, orgID, *decision.PrecedentRef, citCount)
-				}
-			}
-		}()
+// Generate claims before scoring so the scorer sees the completed set.
+// Both operations share the same concurrency bound and shutdown signal.
+func (s *Service) compareAsync(orgID uuid.UUID, d model.Decision) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			s.logger.Error("trace: post-commit comparison panicked", "panic", rec, "decision_id", d.ID, "org_id", orgID)
+		}
+	}()
+	if s.asyncSem != nil {
+		select {
+		case s.asyncSem <- struct{}{}:
+			defer func() { <-s.asyncSem }()
+		case <-s.shutdownCtx.Done():
+			return
+		}
+	}
+	if d.Embedding != nil {
+		ctx, cancel := context.WithTimeout(s.shutdownCtx, 60*time.Second)
+		_, err := s.generateClaims(ctx, d.ID, orgID, d.Outcome)
+		cancel()
+		if errors.Is(err, storage.ErrNotFound) {
+			return
+		}
+		if err != nil {
+			markCtx, stop := context.WithTimeout(s.shutdownCtx, 5*time.Second)
+			s.recordClaimFailure(markCtx, d.ID, orgID, 1, err)
+			stop()
+		}
+	}
+	if s.conflictScorer != nil {
+		ctx, cancel := context.WithTimeout(s.shutdownCtx, s.effectiveScoreTimeout())
+		defer cancel()
+		s.conflictScorer.ScoreForDecision(ctx, d.ID, orgID)
 	}
 }

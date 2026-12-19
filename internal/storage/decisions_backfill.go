@@ -350,57 +350,6 @@ func (db *DB) GetConsensusNeighbors(ctx context.Context, ids []uuid.UUID, orgID 
 	return result, rows.Err()
 }
 
-// GetConflictCount returns the number of open conflicts involving a decision.
-func (db *DB) GetConflictCount(ctx context.Context, decisionID, orgID uuid.UUID) (int, error) {
-	var count int
-	err := db.pool.QueryRow(ctx,
-		`SELECT COUNT(*)
-		 FROM scored_conflicts
-		 WHERE org_id = $2
-		   AND status = 'open'
-		   AND (decision_a_id = $1 OR decision_b_id = $1)`,
-		decisionID, orgID,
-	).Scan(&count)
-	if err != nil {
-		return 0, fmt.Errorf("storage: conflict count: %w", err)
-	}
-	return count, nil
-}
-
-// GetConflictCountsBatch returns conflict counts for a batch of decisions.
-// A conflict is counted if there is an open entry in scored_conflicts.
-// Decisions with no conflicts are absent from the returned map.
-func (db *DB) GetConflictCountsBatch(ctx context.Context, ids []uuid.UUID, orgID uuid.UUID) (map[uuid.UUID]int, error) {
-	if len(ids) == 0 {
-		return map[uuid.UUID]int{}, nil
-	}
-
-	rows, err := db.pool.Query(ctx, `
-		WITH batch AS (SELECT unnest($1::uuid[]) AS id)
-		SELECT b.id, COUNT(*) AS conflict_count
-		FROM batch b
-		JOIN scored_conflicts sc
-		     ON (sc.decision_a_id = b.id OR sc.decision_b_id = b.id)
-		     AND sc.org_id = $2
-		     AND sc.status = 'open'
-		GROUP BY b.id`, ids, orgID)
-	if err != nil {
-		return nil, fmt.Errorf("storage: conflict counts batch: %w", err)
-	}
-	defer rows.Close()
-
-	result := make(map[uuid.UUID]int, len(ids))
-	for rows.Next() {
-		var id uuid.UUID
-		var count int
-		if err := rows.Scan(&id, &count); err != nil {
-			return nil, fmt.Errorf("storage: scan conflict count: %w", err)
-		}
-		result[id] = count
-	}
-	return result, rows.Err()
-}
-
 // FindEmbeddedDecisionIDs returns IDs of current decisions that have both
 // embedding and outcome_embedding populated but have NOT yet been scored for
 // conflicts (conflict_scored_at IS NULL). Used by conflict scoring backfill

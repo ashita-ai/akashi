@@ -23,7 +23,7 @@ export default defineConfig({
       use: { ...devices["Desktop Chrome"] },
     },
   ],
-  webServer: process.env.PLAYWRIGHT_BASE_URL ? undefined : {
+  webServer: (process.env.PLAYWRIGHT_BASE_URL || process.env.PLAYWRIGHT_NO_WEBSERVER) ? undefined : {
     command: "npm run preview -- --mode playwright --host 127.0.0.1 --port 42179 --strictPort",
     url: previewURL,
   },

@@ -51,8 +51,9 @@ class DatabaseChoice:
             confidence=self.confidence,
             reasoning=self.reasoning,
             alternatives=[
-                TraceAlternative(label=db, selected=(db == self.database))
+                TraceAlternative(label=db)
                 for db in DATABASES
+                if db != self.database
             ],
         )
 

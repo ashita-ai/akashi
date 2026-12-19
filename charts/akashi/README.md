@@ -56,8 +56,8 @@ exist, changing this value does not rotate the admin key.
   remove both the `ollama` and `embedding` overrides and follow the model pull
   command printed by Helm. The default model volume needs a storage class.
 
-The API Service now selects only pods labeled
-`app.kubernetes.io/component=server`. The first upgrade may briefly have no endpoints until a new server
+The API Service selects only pods labeled
+`app.kubernetes.io/component=server`. On an upgrade from an older chart version, the Service may briefly have no endpoints until a new server
 passes readiness. The chart reserves the component, name and instance labels.
 
 ## Verify locally

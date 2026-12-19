@@ -1,12 +1,15 @@
 # Conflict Detection and Resolution
 
 Akashi flags decisions that may contradict each other. This guide explains how
-Akashi finds and scores potential conflicts and how reviewers can resolve them.
+Akashi finds and scores potential conflicts—both locally in SQLite and on the
+server—and how reviewers resolve or undo them.
 
-> This page describes the mechanism. For the detector's **measured** behaviour — its operating
-> point, base rate, judge-model comparison, how to evaluate a change, and the alternatives
-> already tried and rejected — see [conflict-detection.md](conflict-detection.md) and ADR-017.
-> Read those before changing detection logic.
+!!! info "Looking for benchmarks or tuning guidance?"
+    This page explains how conflict detection works and how to resolve conflicts.
+    For measured precision/recall, judge-model comparisons, and evaluation scripts,
+    see [Detector Internals](conflict-detection.md) and
+    [ADR-017](https://github.com/ashita-ai/akashi/blob/main/adrs/ADR-017-conflict-detection-operating-point.md).
+    For reversible review batches and cascade previews, see [Reviewing and Undoing Resolutions](reviewed-resolutions.md).
 
 ## Overview
 
@@ -28,8 +31,14 @@ With Qdrant and embeddings, the server also runs these steps asynchronously.
 
 ### Self-contained checks
 
-The self-contained binary (`akashi-local`) uses
-[`LiteScorer`](../internal/conflicts/lite_scorer.go). It checks declared settings
+The self-contained binary (`akashi-local`) saves the decision first and
+finishes local comparisons before returning the trace receipt. If the
+comparison fails, the receipt includes a warning. Keep the decision ID
+and inspect the relevant decisions. Repeating the trace creates another
+record.
+
+The local detector uses
+[`LiteScorer`](https://github.com/ashita-ai/akashi/blob/main/internal/conflicts/lite_scorer.go). It checks declared settings
 across decision types and compares outcome text within the same organization,
 project and type. It recognizes some explicit negations
 such as “do not” and “must not”, ignores reordered copies of the same claims and
@@ -80,11 +89,15 @@ inference as a rule.
   carry no type information. For example, `60s` and `1m` differ as declared
   values even though the text heuristic recognizes equivalent durations.
 - Multiple settings in dispute on the same pair share one alert.
-  Check `open_count` before treating a representative as the entire group.
+  Each new local conflict group covers one pair. This keeps a choice about
+  logging separate from a choice about TLS, even for the same two agents.
+  Older groups can include more than one pair. Check `open_count` before
+  acting on the whole group.
 - Upgrading preserves existing groups and review history. Earlier binaries
   did not store declarations, so past values cannot be recovered. Review
-  mixed-project groups one pair at a time. Bulk review checks both current
-  decisions of every open pair before it changes anything.
+  mixed-project groups one pair at a time. Lite checks that both current
+  decision owners and the recorded pair match the group participants.
+  One inconsistent pair stops the entire review. No label or winner changes.
 
 When reconciling settings, choose which declarations should remain active.
 The MCP tool `akashi_reconcile` retires both originals. In the dashboard,
@@ -164,14 +177,14 @@ significance threshold are classified into relationship types:
 | Relationship | Meaning | Creates conflict? |
 |-------------|---------|-------------------|
 | `contradiction` | Incompatible positions on the same question | Yes |
-| `supersession` | One decision explicitly replaces the other | No — routed to `supersedes_suggestions` |
+| `supersession` | One decision explicitly replaces the other | No — recorded as `relationship = 'suggested'` in `decision_supersedes` |
 | `complementary` | Different findings about different aspects | No |
 | `refinement` | One deepens the other without contradicting | No |
 | `unrelated` | Different topics despite surface similarity | No |
 
 `IsConflict()` still returns true for both `contradiction` and `supersession`, so evals are
 unaffected — but the scorer intercepts a `supersession` verdict before that check and records
-it as a row in `supersedes_suggestions` rather than opening a conflict. Supersession is a
+it as a `suggested` row in `decision_supersedes` rather than opening a conflict. Supersession is a
 lifecycle event, not a standing disagreement. The suggestion surfaces in `akashi_check`; you
 confirm it by re-tracing the newer decision with `supersedes_id` set, or ignore it and let
 retention prune it.
@@ -265,8 +278,12 @@ For example, an open critical conflict in one project and an open low-severity
 conflict in another cannot satisfy a request for critical conflicts in the latter.
 Access grants apply before pagination. The page total includes only visible groups.
 
-Status applies to the selected members. Open means at least one remains open.
-Resolved means all are closed. False positive also requires at least one dismissal.
+The same status filters apply to `akashi_conflicts`. Open means at least
+one selected member remains open. Resolved means all selected members are
+closed. False positive also requires at least one dismissal. For example,
+a group with a single dismissed pair appears under both `resolved` and
+`false_positive`. Check the pair status and winner before following it.
+
 The group dates cover the entire cluster. Use individual review for a filtered
 subset. The batch group endpoint affects the whole group.
 
@@ -326,7 +343,7 @@ Retiring decisions can close other open conflicts involving them, even with
 
 ### Batch group resolution
 
-Conflicts between the same agent pair, decision type, and conflict kind are grouped.
+With PostgreSQL, conflicts between the same agent pair, decision type, and conflict kind are grouped.
 Resolve all open conflicts in a group with one call:
 
 ```
@@ -449,28 +466,7 @@ and errors. Even when `akashi.conflicts.backfill_remaining` reaches zero,
 
 ## Configuration reference
 
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `AKASHI_CONFLICT_SIGNIFICANCE_THRESHOLD` | `0.30` | Minimum significance to persist a conflict |
-| `AKASHI_CONFLICT_CANDIDATE_LIMIT` | `20` | Max candidates retrieved from Qdrant per decision |
-| `AKASHI_CONFLICT_EARLY_EXIT_FLOOR` | `0.25` | Min pre-LLM significance for early exit (0 disables) |
-| `AKASHI_CONFLICT_DECAY_LAMBDA` | `0.01` | Temporal decay rate (0 disables; ~70 days to half significance) |
-| `AKASHI_CONFLICT_BACKFILL_WORKERS` | `4` | Parallel workers for batch scoring |
-| `AKASHI_CONFLICT_LLM_MODEL` | _(empty)_ | Ollama model for validation (e.g., `qwen3.5:9b`) |
-| `AKASHI_CONFLICT_OPENAI_MODEL` | `gpt-4o-mini` | OpenAI judge when `_LLM_MODEL` is unset. **The highest-leverage knob in the pipeline** — see [conflict-detection.md §2](conflict-detection.md) |
-| `AKASHI_CONFLICT_LLM_TIMEOUT` | `15s` | OpenAI validation deadline per call. For reasoning models start with 120s and measure timeouts. A timed-out pair enters the [retry queue](scoring-retries.md) with five total attempts per scorer version. |
-| `AKASHI_CONFLICT_LLM_THREADS` | `floor(NumCPU/3)` | CPU threads for Ollama |
-| `AKASHI_CONFLICT_OUTCOME_SIM_FLOOR` | `0.85` | Outcome-embedding similarity above which a pair is suppressed as complementary |
-| `AKASHI_CONFLICT_NLI_URL` | _(empty)_ | NLI sidecar for stance-aware pre-filtering |
-| `AKASHI_CONFLICT_SUPPRESSION_SAMPLE_RATE` | `0.0` | Fraction of structurally-suppressed pairs recorded for blind labelling |
-| `AKASHI_CONFLICT_BACKFILL_WINDOW` | `0` (unbounded) | How far back discovery reaches after a rescore. Existing pair retries run outside this window. |
-| `AKASHI_CONFLICT_CLAIM_TOPIC_SIM_FLOOR` | `0.60` | Min cosine similarity for claim pairs |
-| `AKASHI_CONFLICT_CLAIM_DIV_FLOOR` | `0.15` | Min outcome divergence for claim pairs |
-| `AKASHI_CONFLICT_DECISION_TOPIC_SIM_FLOOR` | `0.70` | Min decision similarity to activate claim scoring |
-| `AKASHI_CONFLICT_CROSS_ENCODER_URL` | _(empty)_ | Cross-encoder reranking endpoint |
-| `AKASHI_CONFLICT_CROSS_ENCODER_THRESHOLD` | `0.50` | Min cross-encoder score for LLM validation |
-| `AKASHI_CLAIM_EXTRACTION_LLM` | `false` | Use LLM for structured claim extraction |
-| `AKASHI_FORCE_CONFLICT_RESCORE` | `false` | On startup with an LLM validator, clear eligible open conflicts, reset discovery and clear the active version’s pair ledger across all organizations in one transaction. Reviewed resolutions, false positives and protected labels survive. Disable after one restart to avoid repeat charges. |
+All conflict detection environment variables (`AKASHI_CONFLICT_*`, `AKASHI_CLAIM_EXTRACTION_LLM`, `AKASHI_FORCE_CONFLICT_RESCORE`, etc.) are documented in [configuration.md](configuration.md) (validated automatically against `internal/config/config.go` in CI). For judge model selection and timeout guidance, see [conflict-detection.md](conflict-detection.md).
 
 ## Admin tools
 

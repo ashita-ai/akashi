@@ -67,17 +67,12 @@ async function main(): Promise<void> {
       "GPT-4o offers the best quality-to-cost ratio for summarization. " +
       "Benchmarked against Claude and Gemini on 200 sample documents.",
     alternatives: [
-      { label: "GPT-4o", score: 0.85, selected: true },
       {
         label: "Claude 3.5 Sonnet",
-        score: 0.8,
-        selected: false,
         rejection_reason: "Slightly higher latency on long documents",
       },
       {
         label: "Gemini 1.5 Pro",
-        score: 0.7,
-        selected: false,
         rejection_reason: "Inconsistent formatting in structured output",
       },
     ],

@@ -1,9 +1,11 @@
 package akashi
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
 
@@ -104,4 +106,59 @@ func TestResponseSignalsOmitted(t *testing.T) {
 	var trace TraceResponse
 	decodeSignalResponse(t, http.StatusCreated, `{"event_count":1}`, &trace)
 	assert.Equal(t, TraceResponse{EventCount: 1}, trace)
+}
+
+// Exercise the same handoffs in every SDK, including false and missing
+// fields that a full-format struct can silently conflate.
+func TestConciseHandoffs(t *testing.T) {
+	data, err := os.ReadFile("../../../examples/python/handoff/cases.jsonl")
+	require.NoError(t, err)
+	rows := bytes.Split(bytes.TrimSpace(data), []byte("\n"))
+	require.Len(t, rows, 96)
+	for _, raw := range rows {
+		var row struct {
+			ID      uuid.UUID       `json:"id"`
+			State   string          `json:"state"`
+			Setting string          `json:"setting"`
+			Check   json.RawMessage `json:"check"`
+		}
+		require.NoError(t, json.Unmarshal(raw, &row))
+		var result CheckResponse
+		decodeSignalResponse(t, http.StatusOK, string(row.Check), &result)
+		require.NotNil(t, result.ActionNeeded)
+		require.NotNil(t, result.RelevantCount)
+		assert.NotEmpty(t, result.Summary)
+		assert.Equal(t, len(result.Decisions), *result.RelevantCount)
+		blocked := row.State == "open" || row.State == "incorrect"
+		assert.Equal(t, blocked, *result.ActionNeeded)
+		if blocked {
+			assert.Nil(t, result.PrecedentRefHint)
+		} else {
+			assert.Equal(t, &row.ID, result.PrecedentRefHint)
+		}
+		for _, d := range result.Decisions {
+			require.Len(t, d.Bindings, 1)
+			assert.Equal(t, row.Setting, d.Bindings[0].Parameter)
+		}
+	}
+}
+
+func TestConciseCheckWarnings(t *testing.T) {
+	var result CheckResponse
+	decodeSignalResponse(t, http.StatusOK, `{
+        "has_precedent":true,"partial_match":true,"action_needed":false,
+        "decisions":[{"outcome_truncated":true,"task":"Archive limits","occurrences":2,"context_note":"Verify."}],
+        "conflicts":[{"consensus_note":"Check both rules."}],
+        "prior_resolutions":[{"conflict_id":"11111111-2222-4333-8444-555555555555","winner_warning":"Verify."}]
+    }`, &result)
+	require.Len(t, result.Decisions, 1)
+	assert.True(t, result.Decisions[0].OutcomeTruncated)
+	assert.Equal(t, "Archive limits", result.Decisions[0].Task)
+	assert.Equal(t, 2, result.Decisions[0].Occurrences)
+	assert.Equal(t, "Verify.", result.Decisions[0].ContextNote)
+	require.Len(t, result.Conflicts, 1)
+	assert.Equal(t, "Check both rules.", result.Conflicts[0].ConsensusNote)
+	require.Len(t, result.PriorResolutions, 1)
+	require.NotNil(t, result.PriorResolutions[0].ConflictID)
+	assert.Equal(t, "11111111-2222-4333-8444-555555555555", result.PriorResolutions[0].ConflictID.String())
 }

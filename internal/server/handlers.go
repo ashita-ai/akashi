@@ -52,7 +52,7 @@ type Handlers struct {
 	// hookWg tracks in-flight background auto-trace goroutines drained by Shutdown.
 	hookWg sync.WaitGroup
 	// autoTraceFn overrides autoTraceCommit in tests when non-nil.
-	autoTraceFn func(input hookPostToolUseInput, localCWD, commitMsg string)
+	autoTraceFn func(input hookPostToolUseInput, localCWD string, commit hookCommit)
 	// autoTrace enables automatic decision tracing on git commits via IDE hooks.
 	autoTrace bool
 	// signupLimiter enforces a tight per-IP rate limit on POST /auth/signup.

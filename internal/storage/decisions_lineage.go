@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sort"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -14,136 +13,60 @@ import (
 	"github.com/ashita-ai/akashi/internal/model"
 )
 
-// GetDecisionRevisions returns the full revision chain for a decision, walking
-// both backwards (via supersedes_id) and forwards (via decisions that reference
-// this one's id as their supersedes_id). Results are ordered by valid_from ASC.
-//
-// The CTE is split into two separate recursive queries (forward_chain and
-// backward_chain) then UNIONed, because PostgreSQL only treats the last
-// branch of a UNION as the recursive term. A single CTE with three branches
-// would only recurse on the last (forward) branch, truncating deep backward chains.
-// Each recursive branch has a LIMIT 100 safety cap to prevent infinite loops from
-// circular supersedes_id references.
+// Revision history follows the primary pointer. Scoring must also exclude
+// confirmed branches that were reconciled by a later decision. Never follow
+// a suggestion, or turn around at a common ancestor to include siblings.
+const primaryRevisions = `
+ WITH RECURSIVE origin(id) AS (SELECT id FROM decisions WHERE id=$1 AND org_id=$2),
+ edges(newer, older) AS NOT MATERIALIZED (
+   SELECT id, supersedes_id FROM decisions
+   WHERE org_id=$2 AND supersedes_id IS NOT NULL`
+
+const confirmedBranches = `
+   UNION ALL
+   SELECT superseding_id, superseded_id FROM decision_supersedes
+   WHERE org_id=$2 AND relationship <> 'suggested'`
+
+// UNION visits a merged decision once per depth instead of copying the
+// whole path for every approach. The hop limit also bounds legacy cycles.
+const revisionWalk = `
+ ),
+ later(id, depth) AS (
+   SELECT id, 0 FROM origin
+   UNION
+   SELECT d.id, c.depth + 1 FROM later c
+   JOIN edges e ON e.older = c.id
+   JOIN decisions d ON d.id = e.newer AND d.org_id=$2
+   WHERE c.depth < 100
+ ),
+ earlier(id, depth) AS (
+   SELECT id, 0 FROM origin
+   UNION
+   SELECT d.id, c.depth + 1 FROM earlier c
+   JOIN edges e ON e.newer = c.id
+   JOIN decisions d ON d.id = e.older AND d.org_id=$2
+   WHERE c.depth < 100
+ ),
+ revisions AS (SELECT id FROM later UNION SELECT id FROM earlier)
+`
+
+// GetDecisionRevisions returns the primary revision chain including the given decision.
 func (db *DB) GetDecisionRevisions(ctx context.Context, orgID, id uuid.UUID) ([]model.Decision, error) {
-	query := `
-	WITH RECURSIVE
-	forward_chain AS (
-		-- Anchor: the target decision.
-		SELECT id, run_id, agent_id, org_id, decision_type, outcome, confidence, reasoning,
-		       metadata, completeness_score, outcome_score, precedent_ref, precedent_reason, supersedes_id, content_hash,
-		       valid_from, valid_to, transaction_time, created_at, session_id, agent_context, api_key_id, tool, model, project, 0 AS depth
-		FROM decisions
-		WHERE id = $1 AND org_id = $2
-
-		UNION ALL
-
-		-- Walk forward: find decisions that supersede the current one.
-		SELECT d.id, d.run_id, d.agent_id, d.org_id, d.decision_type, d.outcome, d.confidence, d.reasoning,
-		       d.metadata, d.completeness_score, d.outcome_score, d.precedent_ref, d.precedent_reason, d.supersedes_id, d.content_hash,
-		       d.valid_from, d.valid_to, d.transaction_time, d.created_at, d.session_id, d.agent_context, d.api_key_id, d.tool, d.model, d.project, fc.depth + 1
-		FROM decisions d
-		INNER JOIN forward_chain fc ON d.supersedes_id = fc.id
-		WHERE d.org_id = $2 AND fc.depth < 100
-	),
-	backward_chain AS (
-		-- Anchor: the target decision.
-		SELECT id, run_id, agent_id, org_id, decision_type, outcome, confidence, reasoning,
-		       metadata, completeness_score, outcome_score, precedent_ref, precedent_reason, supersedes_id, content_hash,
-		       valid_from, valid_to, transaction_time, created_at, session_id, agent_context, api_key_id, tool, model, project, 0 AS depth
-		FROM decisions
-		WHERE id = $1 AND org_id = $2
-
-		UNION ALL
-
-		-- Walk backward: follow supersedes_id links.
-		SELECT d.id, d.run_id, d.agent_id, d.org_id, d.decision_type, d.outcome, d.confidence, d.reasoning,
-		       d.metadata, d.completeness_score, d.outcome_score, d.precedent_ref, d.precedent_reason, d.supersedes_id, d.content_hash,
-		       d.valid_from, d.valid_to, d.transaction_time, d.created_at, d.session_id, d.agent_context, d.api_key_id, d.tool, d.model, d.project, bc.depth + 1
-		FROM decisions d
-		INNER JOIN backward_chain bc ON bc.supersedes_id = d.id
-		WHERE d.org_id = $2 AND bc.depth < 100
-	),
-	all_revisions AS (
-		SELECT id, run_id, agent_id, org_id, decision_type, outcome, confidence, reasoning,
-		       metadata, completeness_score, outcome_score, precedent_ref, precedent_reason, supersedes_id, content_hash,
-		       valid_from, valid_to, transaction_time, created_at, session_id, agent_context, api_key_id, tool, model, project
-		FROM forward_chain
-		UNION
-		SELECT id, run_id, agent_id, org_id, decision_type, outcome, confidence, reasoning,
-		       metadata, completeness_score, outcome_score, precedent_ref, precedent_reason, supersedes_id, content_hash,
-		       valid_from, valid_to, transaction_time, created_at, session_id, agent_context, api_key_id, tool, model, project
-		FROM backward_chain
-	)
-	SELECT DISTINCT ON (id) id, run_id, agent_id, org_id, decision_type, outcome, confidence, reasoning,
-	       metadata, completeness_score, outcome_score, precedent_ref, precedent_reason, supersedes_id, content_hash,
-	       valid_from, valid_to, transaction_time, created_at, session_id, agent_context, api_key_id, tool, model, project
-	FROM all_revisions
-	ORDER BY id, valid_from ASC`
-
+	const query = primaryRevisions + revisionWalk + `
+ SELECT ` + decisionCols + ` FROM decisions
+ WHERE org_id=$2 AND id IN (SELECT id FROM revisions)
+ ORDER BY valid_from, id`
 	rows, err := db.pool.Query(ctx, query, id, orgID)
 	if err != nil {
 		return nil, fmt.Errorf("storage: get decision revisions: %w", err)
 	}
 	defer rows.Close()
-
-	decisions, err := scanDecisions(rows)
-	if err != nil {
-		return nil, err
-	}
-
-	// Re-sort by valid_from ASC for chronological ordering.
-	// DISTINCT ON (id) sorts by (id, valid_from) which doesn't give us valid_from ASC across IDs.
-	sortDecisionsByValidFrom(decisions)
-	return decisions, nil
+	return scanDecisions(rows)
 }
 
-// GetRevisionChainIDs returns the IDs of all decisions in the same revision
-// chain as the given decision. Walks both forward (decisions that supersede
-// this one) and backward (decisions this one supersedes), capped at 100 hops
-// in each direction. The result excludes the input ID itself.
-//
-// This is a lightweight alternative to GetDecisionRevisions for cases where
-// only membership testing is needed (e.g., conflict scorer exclusion).
+// GetRevisionChainIDs returns related IDs in both directions, excluding the source.
 func (db *DB) GetRevisionChainIDs(ctx context.Context, id, orgID uuid.UUID) ([]uuid.UUID, error) {
-	query := `
-	WITH RECURSIVE
-	edges AS (
-		SELECT id AS superseding_id, supersedes_id AS superseded_id, org_id
-		FROM decisions
-		WHERE supersedes_id IS NOT NULL AND org_id = $2
-		UNION
-		SELECT superseding_id, superseded_id, org_id
-		FROM decision_supersedes
-		WHERE org_id = $2 AND relationship <> 'suggested'
-	),
-	forward_chain AS (
-		SELECT id, 0 AS depth, ARRAY[id] AS visited
-		FROM decisions
-		WHERE id = $1 AND org_id = $2
-		UNION ALL
-		SELECT d.id, fc.depth + 1, fc.visited || d.id
-		FROM edges e
-		INNER JOIN decisions d ON d.id = e.superseding_id AND d.org_id = e.org_id
-		INNER JOIN forward_chain fc ON e.superseded_id = fc.id
-		WHERE e.org_id = $2 AND fc.depth < 100 AND NOT (d.id = ANY(fc.visited))
-	),
-	backward_chain AS (
-		SELECT id, 0 AS depth, ARRAY[id] AS visited
-		FROM decisions
-		WHERE id = $1 AND org_id = $2
-		UNION ALL
-		SELECT d.id, bc.depth + 1, bc.visited || d.id
-		FROM edges e
-		INNER JOIN decisions d ON d.id = e.superseded_id AND d.org_id = e.org_id
-		INNER JOIN backward_chain bc ON e.superseding_id = bc.id
-		WHERE e.org_id = $2 AND bc.depth < 100 AND NOT (d.id = ANY(bc.visited))
-	)
-	SELECT DISTINCT id FROM (
-		SELECT id FROM forward_chain WHERE id != $1
-		UNION
-		SELECT id FROM backward_chain WHERE id != $1
-	) chain_ids`
-
+	const query = primaryRevisions + confirmedBranches + revisionWalk + `SELECT id FROM revisions WHERE id<>$1`
 	rows, err := db.pool.Query(ctx, query, id, orgID)
 	if err != nil {
 		return nil, fmt.Errorf("storage: get revision chain IDs: %w", err)
@@ -186,13 +109,6 @@ func (db *DB) GetRevisionDepth(ctx context.Context, id, orgID uuid.UUID) (int, e
 	return depth, nil
 }
 
-// sortDecisionsByValidFrom sorts a slice of decisions by valid_from ascending.
-func sortDecisionsByValidFrom(decisions []model.Decision) {
-	sort.Slice(decisions, func(i, j int) bool {
-		return decisions[i].ValidFrom.Before(decisions[j].ValidFrom)
-	})
-}
-
 // Undo preserves the synthesis and its edges for audit.
 const effectiveSuccessors = ConfirmedSuccessors + `
     AND NOT EXISTS (
@@ -201,40 +117,10 @@ const effectiveSuccessors = ConfirmedSuccessors + `
           AND rb.undone_at IS NOT NULL
     )`
 
-// Use the earliest effective successor when old data has multiple links.
-const revisionHours = `EXTRACT(EPOCH FROM (MIN(s.valid_from) - d.valid_from)) / 3600` + effectiveSuccessors + `
-    JOIN decisions d ON d.org_id = ds.org_id AND d.id = ds.superseded_id`
-
-// GetDecisionOutcomeSignals returns temporal, graph, and fate outcome signals for a single decision.
-// All signals are computed at query time from existing schema columns; none are stored.
+// GetDecisionOutcomeSignals uses the same visibility and revision rules as a page.
 func (db *DB) GetDecisionOutcomeSignals(ctx context.Context, id, orgID uuid.UUID) (model.OutcomeSignals, error) {
-	var signals model.OutcomeSignals
-
-	// Supersession velocity: hours from this decision's valid_from to the superseding decision's valid_from.
-	if err := db.pool.QueryRow(ctx, `
-		SELECT `+revisionHours+`
-		WHERE d.id = $1 AND d.org_id = $2
-		GROUP BY d.id, d.valid_from`, id, orgID).Scan(&signals.SupersessionVelocityHours); err != nil {
-		if !errors.Is(err, pgx.ErrNoRows) {
-			return signals, fmt.Errorf("storage: supersession velocity: %w", err)
-		}
-		// ErrNoRows → never superseded, SupersessionVelocityHours remains nil.
-	}
-
-	// Precedent citation count: how many live decisions cite this one as a precedent.
-	count, err := db.GetPrecedentCitationCount(ctx, orgID, id)
-	if err != nil {
-		return signals, err
-	}
-	signals.PrecedentCitationCount = count
-
-	conflicts, err := db.GetConflictSignalsBatchScoped(ctx, []uuid.UUID{id}, orgID, nil)
-	if err != nil {
-		return signals, fmt.Errorf("storage: conflict fate: %w", err)
-	}
-	signals.ConflictFate = conflicts[id].Fate
-
-	return signals, nil
+	result, err := db.GetDecisionOutcomeSignalsBatch(ctx, []uuid.UUID{id}, orgID, nil)
+	return result[id], err
 }
 
 // GetDecisionOutcomeSignalsBatch counts references visible to the caller.
@@ -249,54 +135,32 @@ func (db *DB) GetDecisionOutcomeSignalsBatch(ctx context.Context, ids []uuid.UUI
 		result[id] = model.OutcomeSignals{}
 	}
 
-	// Batched supersession velocity.
-	velRows, err := db.pool.Query(ctx, `
-		SELECT d.id, `+revisionHours+`
-		WHERE d.id = ANY($1) AND d.org_id = $2
-		  AND ($3::text[] IS NULL OR s.agent_id = ANY($3))
-		GROUP BY d.id, d.valid_from`, ids, orgID, grantedAgentIDs(granted))
+	// Read both counts at the same snapshot. Keep the aggregates separate
+	// so multiple successors cannot multiply the citation count.
+	rows, err := db.pool.Query(ctx, `
+ SELECT d.id,
+   (SELECT EXTRACT(EPOCH FROM (MIN(s.valid_from) - d.valid_from)) / 3600`+effectiveSuccessors+`
+    WHERE ds.org_id=d.org_id AND ds.superseded_id=d.id
+      AND ($3::text[] IS NULL OR s.agent_id=ANY($3))),
+   (SELECT count(*)::int FROM decisions c
+    WHERE c.org_id=d.org_id AND c.precedent_ref=d.id AND c.valid_to IS NULL
+      AND ($3::text[] IS NULL OR c.agent_id=ANY($3))
+      AND NOT EXISTS (SELECT 1 FROM decision_erasures e WHERE e.org_id=c.org_id AND e.decision_id=c.id))
+ FROM decisions d WHERE d.org_id=$2 AND d.id=ANY($1)`, ids, orgID, grantedAgentIDs(granted))
 	if err != nil {
-		return nil, fmt.Errorf("storage: batch supersession velocity: %w", err)
+		return nil, fmt.Errorf("storage: decision signals: %w", err)
 	}
-	defer velRows.Close()
-	for velRows.Next() {
+	defer rows.Close()
+	for rows.Next() {
 		var id uuid.UUID
-		var v float64
-		if err := velRows.Scan(&id, &v); err != nil {
-			return nil, fmt.Errorf("storage: scan batch supersession velocity: %w", err)
+		var sig model.OutcomeSignals
+		if err := rows.Scan(&id, &sig.SupersessionVelocityHours, &sig.PrecedentCitationCount); err != nil {
+			return nil, fmt.Errorf("storage: scan decision signals: %w", err)
 		}
-		s := result[id]
-		s.SupersessionVelocityHours = &v
-		result[id] = s
+		result[id] = sig
 	}
-	if err := velRows.Err(); err != nil {
-		return nil, fmt.Errorf("storage: batch supersession velocity rows: %w", err)
-	}
-
-	// Batched precedent citation counts.
-	citeRows, err := db.pool.Query(ctx, `
-		SELECT precedent_ref, COUNT(*)::int
-		FROM decisions d
-		WHERE precedent_ref = ANY($1) AND org_id = $2 AND valid_to IS NULL
-		  AND ($3::text[] IS NULL OR agent_id = ANY($3))
-		  AND NOT EXISTS (SELECT 1 FROM decision_erasures e WHERE e.org_id = d.org_id AND e.decision_id = d.id)
-		GROUP BY precedent_ref`, ids, orgID, grantedAgentIDs(granted))
-	if err != nil {
-		return nil, fmt.Errorf("storage: batch precedent citations: %w", err)
-	}
-	defer citeRows.Close()
-	for citeRows.Next() {
-		var id uuid.UUID
-		var count int
-		if err := citeRows.Scan(&id, &count); err != nil {
-			return nil, fmt.Errorf("storage: scan batch precedent citations: %w", err)
-		}
-		s := result[id]
-		s.PrecedentCitationCount = count
-		result[id] = s
-	}
-	if err := citeRows.Err(); err != nil {
-		return nil, fmt.Errorf("storage: batch precedent citations rows: %w", err)
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("storage: decision signals: %w", err)
 	}
 
 	if granted != nil {

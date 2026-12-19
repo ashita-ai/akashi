@@ -2,6 +2,7 @@ package decisions
 
 import (
 	"io/fs"
+	"math"
 	"regexp"
 	"slices"
 	"strings"
@@ -12,19 +13,79 @@ import (
 
 // Limit this lookup to an explicit identifier. Ordinary hyphenated prose
 // and version numbers should retain their normal search behavior.
-var taskReference = regexp.MustCompile(`^[A-Z][A-Z0-9]{1,11}-[0-9]{1,10}$`)
+const taskKey = `[A-Z][A-Z0-9]{1,11}-[0-9]{1,10}`
 
-// repositoryPath recognizes a literal relative reference, never a filesystem
-// lookup. Require a directory to avoid treating dotted settings as files.
-func repositoryPath(query string) string {
-	name := strings.TrimSpace(query)
-	// Treat a sentence containing e.g. "read/write" as prose.
-	first, _, found := strings.Cut(name, "/")
-	if !found || len(name) > 1024 || strings.IndexFunc(first, unicode.IsSpace) >= 0 || !fs.ValidPath(name) ||
-		strings.ContainsAny(name, `:\*?`) || strings.IndexFunc(name, unicode.IsControl) >= 0 {
+var taskReference = regexp.MustCompile("^" + taskKey + "$")
+
+// Match one work item in a project. Never discard a second number,
+// an exclusion, a repository prefix (other/repo#42) or a version suffix.
+var workItem = regexp.MustCompile(`(?:^|[\s(])(` + taskKey + `|(?:#|(?i:issue-))[1-9][0-9]{0,9})(?:$|[\s),:?!]|\.$)`)
+
+func workReference(query string) string {
+	if len(query) > 512 {
 		return ""
 	}
-	return name
+	match := workItem.FindStringSubmatchIndex(query)
+	if match == nil {
+		return ""
+	}
+	rest := query[:match[2]] + query[match[3]:]
+	if strings.Contains(rest, "#") || constrainedTask.MatchString(rest) {
+		return ""
+	}
+	return strings.ToUpper(query[match[2]:match[3]])
+}
+
+// A line link narrows where to read. Evidence is recorded for the file.
+var fileLocation = regexp.MustCompile(`(:[1-9][0-9]{0,8}(:[1-9][0-9]{0,8})?|#L[1-9][0-9]{0,8}(-L[1-9][0-9]{0,8})?)$`)
+
+// repositoryPath recognizes a repository-relative reference without touching
+// the filesystem. Bare dotted names can also be settings. In that case only
+// an actual document match should change ordinary search behavior.
+func repositoryPath(query string) (name string, explicit bool) {
+	raw := strings.TrimSpace(query)
+	if len(raw) > 1024 {
+		return "", false
+	}
+	name = strings.TrimPrefix(fileLocation.ReplaceAllString(raw, ""), "./")
+	first, _, dir := strings.Cut(name, "/")
+	if name == "." || !fs.ValidPath(name) || strings.IndexFunc(first, unicode.IsSpace) >= 0 ||
+		strings.ContainsAny(name, `:\*?`) || strings.IndexFunc(name, unicode.IsControl) >= 0 {
+		return "", false
+	}
+	if !dir && !strings.Contains(name, ".") && !strings.HasPrefix(raw, "./") {
+		return "", false
+	}
+	return name, dir || name != raw
+}
+
+// A single file in a question can identify evidence even when the
+// decision text never mentions it. Require a directory to distinguish
+// settings. Only an exact document hit takes priority over topic search.
+func fileInQuestion(query string) string {
+	if len(query) > 1024 || !strings.Contains(query, "/") {
+		return ""
+	}
+	for _, field := range strings.Fields(query) {
+		if !strings.Contains(field, "/") {
+			continue
+		}
+		before, after, _ := strings.Cut(query, field)
+		rest := before + after
+		if constrainedTask.MatchString(rest) || strings.Contains(rest, "#") {
+			return ""
+		}
+		raw := strings.TrimRight(field, "?,.")
+		if len(raw) > 2 && raw[0] == '`' && raw[len(raw)-1] == '`' {
+			raw = raw[1 : len(raw)-1]
+		}
+		name, _ := repositoryPath(raw)
+		if strings.Contains(name, "/") && !strings.ContainsAny(name, "#`") {
+			return name
+		}
+		break
+	}
+	return ""
 }
 
 // referenceFallback rejects a substring of a different file or work ID.
@@ -33,7 +94,7 @@ func repositoryPath(query string) string {
 func referenceFallback(query string, rows []model.Decision) []model.Decision {
 	ref := strings.TrimSpace(query)
 	boundary := `[^a-zA-Z0-9]`
-	if repositoryPath(ref) != "" {
+	if _, explicit := repositoryPath(ref); explicit {
 		boundary = `[^\pL\pN_./-]`
 	}
 	// A final period can end a sentence as well as begin a file suffix.
@@ -53,7 +114,7 @@ func referenceFallback(query string, rows []model.Decision) []model.Decision {
 var constrainedTask = regexp.MustCompile("[0-9`\"_+*/=<>]|[.][[:alnum:]]|(?:^|\\s)-|\\b(?:AND|OR|NOT|NEAR)\\b|(?i:\\b(?:never|not|without|except|exclude|no)\\b|n['’]t\\b)")
 
 func taskTerms(query string) []string {
-	if len(query) > 2048 || len(strings.Fields(query)) < 7 || constrainedTask.MatchString(query) {
+	if len(query) > 2048 || len(strings.Fields(query)) < 2 || constrainedTask.MatchString(query) {
 		return nil
 	}
 	var terms []string
@@ -70,7 +131,7 @@ func taskTerms(query string) []string {
 			break
 		}
 	}
-	if len(terms) < 3 {
+	if len(terms) < 2 {
 		return nil
 	}
 	return terms
@@ -80,16 +141,51 @@ func words(text string) []string {
 	return strings.FieldsFunc(strings.ToLower(text), func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) })
 }
 
-// Require three distinct terms from the outcome or rationale. In a larger
+// Prefer a decision about the subject to a passing reference in its
+// rationale. Keep the database's feedback-aware order for direct matches.
+// When all hits are indirect, use the first mention in the outcome as a
+// tie-breaker. A lead is still a lead regardless of its position.
+func promoteTopic(rows []model.Decision, terms []string) (partial bool) {
+	if len(rows) == 0 || len(terms) == 0 {
+		return false
+	}
+	best, most, earliest := 0, 0, math.MaxInt
+	for i := range rows {
+		tokens := words(rows[i].Outcome)
+		count, first := 0, math.MaxInt
+		for _, term := range terms {
+			if pos := slices.Index(tokens, term); pos >= 0 {
+				count++
+				first = min(first, pos)
+			}
+		}
+		if count > most || (count == most && first < earliest) {
+			best, most, earliest = i, count, first
+			if most == len(terms) {
+				break
+			}
+		}
+	}
+	// Move only the leading hit, preserving the order of all other rows.
+	if best > 0 {
+		top := rows[best]
+		copy(rows[1:], rows[:best])
+		rows[0] = top
+	}
+	return most < len(terms)
+}
+
+// Require two distinct terms for short topics, three otherwise. In a larger
 // candidate set, discount repeated boilerplate. A single common term
 // may name the topic itself, so it still counts. An incidental
 // match must not outweigh the actual subject of the request.
 func taskMatches(results []model.SearchResult, terms []string, limit int) []model.Decision {
 	type hit struct {
-		decision model.Decision
-		overlap  int
+		decision       model.Decision
+		overlap, title int
 	}
 	var hits []hit
+	best := 0
 	frequencies := make([]int, len(terms))
 	for _, r := range results {
 		if !r.FullTextMatch || r.Decision.Outcome == model.ErasedSentinel {
@@ -100,14 +196,25 @@ func taskMatches(results []model.SearchResult, terms []string, limit int) []mode
 			text += " " + *r.Decision.Reasoning
 		}
 		tokens := words(text)
-		overlap := 0
+		client, _ := r.Decision.AgentContext["client"].(map[string]any)
+		task, _ := client["task"].(string)
+		if task == "" {
+			task, _ = r.Decision.AgentContext["task"].(string)
+		}
+		title := words(task)
+		overlap, inTitle := 0, 0
 		for i, term := range terms {
-			if slices.Contains(tokens, term) {
+			inTask := slices.Contains(title, term)
+			if inTask {
+				inTitle++
+			}
+			if inTask || slices.Contains(tokens, term) {
 				overlap++
 				frequencies[i]++
 			}
 		}
-		hits = append(hits, hit{r.Decision, overlap})
+		best = max(best, overlap)
+		hits = append(hits, hit{r.Decision, overlap, inTitle})
 	}
 	common := 0
 	if len(hits) >= 5 {
@@ -118,23 +225,26 @@ func taskMatches(results []model.SearchResult, terms []string, limit int) []mode
 		}
 	}
 	minimum := 3
+	if len(terms) <= 3 {
+		minimum = 2
+	}
 	if common >= 2 {
 		minimum += common
 	}
-	// Preserve full-text rank on ties. A second weaker decision adds
-	// context and can misdirect an agent that needs a single clear lead.
-	var out []model.Decision
+	// Keep backend order within each tier. When the task title confirms
+	// the subject, keep additional leads even if the wording differs.
+	var out, related []model.Decision
 	for _, h := range hits {
 		if h.overlap < minimum {
 			continue
 		}
-		if h.overlap > minimum {
-			out = out[:0]
-			minimum = h.overlap
-		}
-		if len(out) < min(2, limit) {
+		if h.overlap == best {
 			out = append(out, h.decision)
+		} else if common < 2 && h.title >= 2 {
+			related = append(related, h.decision)
 		}
 	}
-	return out
+	promoteTopic(out, terms)
+	out = append(out, related...)
+	return out[:min(5, limit, len(out))]
 }

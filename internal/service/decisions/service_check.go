@@ -2,6 +2,7 @@ package decisions
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -22,6 +23,7 @@ import (
 type CheckInput struct {
 	// Granted limits the search before ranking. Nil is unrestricted.
 	Granted      map[string]bool
+	Resume       bool
 	DecisionType string
 	Query        string
 	AgentID      string
@@ -36,31 +38,64 @@ func (input CheckInput) exactLookups(filters model.QueryFilters) []model.QueryRe
 	if input.Project == "" || input.Project == "*" {
 		return nil
 	}
+	ref := strings.TrimSpace(input.Query)
 	var requests []model.QueryRequest
-	if key := model.BindingSearchKey(input.Query); key != "" {
+	if key := model.BindingSearchKey(ref); key != "" {
 		requests = append(requests, model.QueryRequest{Filters: filters, Limit: input.Limit, DeclaredBindingKey: key})
+	} else if key := model.LiteralBindingKey(ref); key != "" {
+		requests = append(requests, model.QueryRequest{Filters: filters, Limit: input.Limit, DeclaredBindingKey: key, DeclaredParameter: ref})
 	}
-	if name := repositoryPath(input.Query); name != "" {
+	if name, _ := repositoryPath(ref); name != "" {
+		// Prefer an exact source URI when the recorded reference includes
+		// a line number or a leading ./ of its own.
+		if ref != name {
+			requests = append(requests, model.QueryRequest{Filters: filters, Limit: input.Limit, EvidencePath: ref})
+		}
 		requests = append(requests, model.QueryRequest{Filters: filters, Limit: input.Limit, EvidencePath: name})
+		return requests
 	}
-	if ref := strings.TrimSpace(input.Query); taskReference.MatchString(ref) {
-		requests = append(requests, model.QueryRequest{Filters: filters, Limit: input.Limit, TaskReference: ref})
+	if len(ref) <= 512 && len(strings.Fields(ref)) >= 2 {
+		// A repeated task can have completely different outcomes. Match its
+		// entire title within this project and treat the results as leads.
+		requests = append(requests, model.QueryRequest{Filters: filters, Limit: input.Limit, TaskTitle: ref})
+	}
+	if name := fileInQuestion(ref); name != "" {
+		requests = append(requests, model.QueryRequest{Filters: filters, Limit: input.Limit, EvidencePath: name})
+	} else if key := workReference(ref); key != "" {
+		requests = append(requests, model.QueryRequest{Filters: filters, Limit: input.Limit, TaskReference: key})
 	}
 	return requests
 }
 
-// Check performs a precedent lookup by semantic search or structured query.
+var errHandoffChanged = errors.New("project history changed during resume, retry the check")
+
+// Check retries a handoff once if a decision changed between the reads.
 func (s *Service) Check(ctx context.Context, orgID uuid.UUID, input CheckInput) (model.CheckResponse, error) {
+	page, err := s.check(ctx, orgID, input)
+	if errors.Is(err, errHandoffChanged) {
+		return s.check(ctx, orgID, input)
+	}
+	return page, err
+}
+
+// check looks up precedents first for a search. Browsing can load all
+// three pages independently because its scope does not depend on matches.
+func (s *Service) check(ctx context.Context, orgID uuid.UUID, input CheckInput) (model.CheckResponse, error) {
 	if input.Limit <= 0 {
 		input.Limit = 5
 	}
-
-	// Build the shared filter set (applied on both search and structured query paths).
-	// DecisionType is optional — omitting it broadens the search across all types.
+	input.Query = strings.TrimSpace(input.Query)
+	if input.Resume {
+		if p := strings.TrimSpace(input.Project); p == "" || p == "*" || input.Query == "" {
+			return model.CheckResponse{}, fmt.Errorf("resume requires a query and one project")
+		}
+		if input.Limit > 100 {
+			return model.CheckResponse{}, fmt.Errorf("resume limit must be at most 100")
+		}
+	}
 	filters := model.QueryFilters{}
 	if input.DecisionType != "" {
-		dt := input.DecisionType
-		filters.DecisionType = &dt
+		filters.DecisionType = &input.DecisionType
 	}
 	if input.AgentID != "" {
 		filters.AgentIDs = []string{input.AgentID}
@@ -69,211 +104,251 @@ func (s *Service) Check(ctx context.Context, orgID uuid.UUID, input CheckInput) 
 		filters.Project = &input.Project
 	}
 
+	resp := model.CheckResponse{Decisions: []model.Decision{}, BrowseOnly: input.Query == ""}
 	if !authz.ScopeAgents(&filters, input.Granted) {
-		return model.CheckResponse{Decisions: []model.Decision{}}, nil
+		return resp, nil
 	}
 
-	// Run the three independent lookups concurrently.
-	var (
-		decisions         []model.Decision
-		searchErr         error
-		partial           bool
-		fileMatch         bool
-		taskMatch         bool
-		bindingKey        string
-		bindingIncomplete bool
-		conflicts         []model.DecisionConflict
-		conflictErr       error
-		resolutions       []model.ConflictResolution
-	)
 	var wg sync.WaitGroup
-
-	// 1. Search or structured query.
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		if input.Query != "" {
-			for _, req := range input.exactLookups(filters) {
-				rows, total, err := s.db.QueryDecisions(ctx, orgID, req)
-				if err != nil {
-					searchErr = fmt.Errorf("check: exact reference: %w", err)
-					return
-				}
-				if len(rows) > 0 {
-					decisions = rows
-					bindingKey = req.DeclaredBindingKey
-					bindingIncomplete = bindingKey != "" && total > len(rows)
-					fileMatch = req.EvidencePath != ""
-					taskMatch = req.TaskReference != ""
-					partial = fileMatch || taskMatch
-					return
-				}
-			}
-			// A newer .bak mention can crowd the actual file out of a
-			// short page. Filter a bounded candidate set before trimming.
-			limit := input.Limit
-			isReference := repositoryPath(input.Query) != "" || taskReference.MatchString(strings.TrimSpace(input.Query))
-			if isReference {
-				limit = max(limit, 20)
-			}
-			decisions, partial, searchErr = s.checkQueryMatches(ctx, orgID, input.Query, filters, limit, input.Granted)
-			if isReference && len(decisions) > 0 {
-				decisions = referenceFallback(input.Query, decisions)
-				decisions = decisions[:min(input.Limit, len(decisions))]
-				partial = len(decisions) > 0
-			}
-		} else {
-			queried, _, err := s.db.QueryDecisions(ctx, orgID, model.QueryRequest{
-				Filters:  filters,
-				Include:  []string{"alternatives"},
-				OrderBy:  "valid_from",
-				OrderDir: "desc",
-				Limit:    input.Limit,
+	var queryErr, conflictErr, resolutionErr error
+	var ids []uuid.UUID
+	if resp.BrowseOnly {
+		wg.Go(func() {
+			resp.Decisions, _, queryErr = s.db.QueryDecisions(ctx, orgID, model.QueryRequest{
+				Filters: filters, Include: []string{"alternatives"}, OrderBy: "valid_from", OrderDir: "desc", SkipTotal: true, Limit: input.Limit,
 			})
-			if err != nil {
-				searchErr = fmt.Errorf("check: query: %w", err)
-				return
-			}
-			decisions = queried
+		})
+	} else {
+		if err := s.lookupCheck(ctx, orgID, input, filters, &resp); err != nil {
+			return model.CheckResponse{}, err
 		}
-	}()
-
-	// 2. List open conflicts. When input.Query == "", we fetch project/type-scoped
-	// open conflicts concurrently. When input.Query != "", we scope conflicts to
-	// the returned decisions after lookup #1 finishes so unrelated project conflicts
-	// do not pollute query-scoped checks and trigger false action_needed flags.
-	if input.Query == "" {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			listed, err := s.listCheckConflicts(ctx, orgID, nil, input)
-			if err != nil {
-				conflictErr = err
-				s.logger.Warn("check: list conflicts", "error", err)
-				return
+		for _, d := range resp.Decisions {
+			if d.ID != uuid.Nil {
+				ids = append(ids, d.ID)
 			}
-			conflicts = listed
-		}()
+		}
 	}
 
-	// A typed browse can load history concurrently. For a text search,
-	// scope both sides of each resolution to the caller and require a
-	// matched decision before applying the limit.
-	var resolutionsUnavailable bool
-	loadResolutions := func(ids []uuid.UUID) {
-		res, err := s.db.ListCheckResolutions(ctx, orgID, storage.ResolutionScope{
-			DecisionType: input.DecisionType, Project: input.Project, AgentID: input.AgentID,
-			Granted: input.Granted, DecisionIDs: ids,
-		}, input.Limit)
-		if err != nil {
-			resolutionsUnavailable = true
-			s.logger.Warn("check: get prior resolutions", "error", err)
-			return
-		}
-		resolutions = res
+	if input.Resume && len(resp.Decisions) < input.Limit {
+		wg.Go(func() {
+			resp.RecentActivity, queryErr = s.recentActivity(ctx, orgID, input, filters, ids)
+		})
 	}
-	if input.DecisionType != "" && input.Query == "" {
-		wg.Go(func() { loadResolutions(nil) })
+	// An empty ID filter means an unrestricted page. Never use it for
+	// an empty search or a match with no usable ID.
+	if resp.BrowseOnly || len(ids) > 0 {
+		wg.Go(func() {
+			resp.Conflicts, conflictErr = s.listCheckConflicts(ctx, orgID, ids, input)
+		})
+		if input.DecisionType != "" && !resp.PartialMatch {
+			wg.Go(func() {
+				resp.PriorResolutions, resolutionErr = s.db.ListCheckResolutions(ctx, orgID, storage.ResolutionScope{
+					DecisionType: input.DecisionType, Project: input.Project, AgentID: input.AgentID,
+					Granted: input.Granted, DecisionIDs: ids,
+				}, input.Limit)
+			})
+		}
 	}
 	wg.Wait()
-
-	if searchErr != nil {
-		return model.CheckResponse{}, searchErr
+	if queryErr != nil {
+		return model.CheckResponse{}, fmt.Errorf("check: query: %w", queryErr)
 	}
-
-	// 2b. For query-scoped checks, fetch only open conflicts involving the
-	// decisions matched by the query.
-	if input.Query != "" && len(decisions) > 0 {
-		listed, err := s.listCheckConflicts(ctx, orgID, decisions, input)
+	if conflictErr != nil {
+		s.logger.Warn("check: list conflicts", "error", conflictErr)
+		resp.Conflicts = nil
+		resp.ConflictsUnavailable = true
+	}
+	if resolutionErr != nil {
+		s.logger.Warn("check: get prior resolutions", "error", resolutionErr)
+		resp.PriorResolutions = nil
+		resp.ConflictsUnavailable = true
+	}
+	if resp.Decisions == nil {
+		resp.Decisions = []model.Decision{}
+	}
+	resp.HasPrecedent = len(resp.Decisions) > 0
+	if resp.HasPrecedent {
+		suggestions, err := s.currentSupersedesSuggestions(ctx, orgID, resp.Decisions)
 		if err != nil {
-			conflictErr = err
-			s.logger.Warn("check: list query-scoped conflicts", "error", err)
-		} else {
-			conflicts = listed
-		}
-	}
-
-	if input.Query != "" && input.DecisionType != "" && len(decisions) > 0 && !partial {
-		ids := make([]uuid.UUID, len(decisions))
-		for i := range decisions {
-			ids[i] = decisions[i].ID
-		}
-		loadResolutions(ids)
-	}
-
-	// 4. Fetch detector-inferred supersedes suggestions for the returned
-	// decisions. Sequential after wg.Wait because the input set is the IDs
-	// from lookup #1. A failure leaves search intact but disables citation hints.
-	var suggestionsUnavailable bool
-	var suggestions []model.SupersedesSuggestion
-	if len(decisions) > 0 {
-		got, err := s.currentSupersedesSuggestions(ctx, orgID, decisions)
-		if err != nil {
-			suggestionsUnavailable = true
+			resp.PrecedentSignalsUnavailable = true
 			s.logger.Warn("check: list supersedes suggestions", "error", err)
 		} else {
-			suggestions = got
+			resp.SupersedesSuggestions = suggestions
 		}
 	}
-
-	// Full responses promise an array, including for a search with no hits.
-	if decisions == nil {
-		decisions = []model.Decision{}
-	}
-	resp := model.CheckResponse{
-		HasPrecedent:                len(decisions) > 0,
-		PartialMatch:                partial,
-		EvidencePathMatch:           fileMatch,
-		TaskReferenceMatch:          taskMatch,
-		DeclaredBindingKey:          bindingKey,
-		BindingMatchesIncomplete:    bindingIncomplete,
-		BrowseOnly:                  strings.TrimSpace(input.Query) == "",
-		Decisions:                   decisions,
-		Conflicts:                   conflicts,
-		ConflictsUnavailable:        conflictErr != nil || resolutionsUnavailable,
-		PriorResolutions:            resolutions,
-		SupersedesSuggestions:       suggestions,
-		PrecedentSignalsUnavailable: suggestionsUnavailable,
-	}
-
 	return resp, nil
+}
+
+// recentActivity uses the same authorized scope as search. Keep matches
+// separate so recency cannot change citation advice, conflicts or counts.
+func (s *Service) recentActivity(ctx context.Context, orgID uuid.UUID, input CheckInput, filters model.QueryFilters, matches []uuid.UUID) ([]model.Decision, error) {
+	// Look back one extra page so a run of automatically recorded
+	// commits doesn't push every deliberate choice out of the handoff.
+	rows, _, err := s.db.QueryDecisions(ctx, orgID, model.QueryRequest{
+		Filters: filters, OrderBy: "valid_from", OrderDir: "desc", SkipTotal: true, Limit: 2 * input.Limit,
+	})
+	if err != nil {
+		return nil, err
+	}
+	slots := input.Limit - len(matches)
+	page := rows[:0]
+	var commits []model.Decision
+	for _, d := range rows {
+		if d.Outcome == model.ErasedSentinel || (input.Granted != nil && !input.Granted[d.AgentID]) || slices.Contains(matches, d.ID) {
+			continue
+		}
+		if model.IsAutoHook(d.AgentContext) {
+			if len(commits) < slots && model.WithoutGitTrailers(d.Outcome) != "" {
+				commits = append(commits, d)
+			}
+			continue
+		}
+		page = append(page, d)
+		if len(page) == slots {
+			break
+		}
+	}
+	page = append(page, commits[:min(len(commits), slots-len(page))]...)
+	// A concurrent edit could otherwise put a rule in the matches and
+	// its replacement in recent activity. Verify both lists in one read.
+	if len(matches) > 0 {
+		ids := slices.Clone(matches)
+		for _, d := range page {
+			ids = append(ids, d.ID)
+		}
+		active, err := s.db.GetDecisionsByIDs(ctx, orgID, ids)
+		if err != nil {
+			return nil, err
+		}
+		for _, id := range ids {
+			if d, ok := active[id]; !ok || d.Outcome == model.ErasedSentinel || !matchesSearchFilters(d, filters) {
+				return nil, errHandoffChanged
+			}
+		}
+	}
+	if err := s.EnrichHistory(ctx, orgID, page, input.Granted); err != nil {
+		return nil, err
+	}
+	return page, nil
+}
+
+func (s *Service) lookupCheck(ctx context.Context, orgID uuid.UUID, input CheckInput, filters model.QueryFilters, resp *model.CheckResponse) error {
+	// A pasted decision ID identifies one record. Falling through on a
+	// miss could show an unrelated decision that happened to quote it.
+	if len(input.Query) == 36 {
+		if id, err := uuid.Parse(input.Query); err == nil {
+			resp.DecisionIDLookup = true
+			rows, err := s.db.GetDecisionsByIDs(ctx, orgID, []uuid.UUID{id})
+			if err != nil {
+				return fmt.Errorf("check: decision ID: %w", err)
+			}
+			if d, ok := rows[id]; ok && d.Outcome != model.ErasedSentinel && matchesSearchFilters(d, filters) {
+				resp.Decisions = []model.Decision{d}
+			}
+			return nil
+		}
+	}
+	for _, req := range input.exactLookups(filters) {
+		// Only declaration checks need the total to detect unseen values.
+		req.SkipTotal = req.DeclaredBindingKey == ""
+		rows, total, err := s.db.QueryDecisions(ctx, orgID, req)
+		if err != nil {
+			return fmt.Errorf("check: exact reference: %w", err)
+		}
+		if len(rows) == 0 {
+			// Do not substitute #420 for #42 or an unrelated vector
+			// match for a ticket. A bare key can also name a technical
+			// subject such as SHA-256, so retain topic search there.
+			if req.TaskReference != "" && (!taskReference.MatchString(input.Query) || strings.HasPrefix(input.Query, "ISSUE-")) {
+				return nil
+			}
+			continue
+		}
+		resp.Decisions = rows
+		resp.DeclaredBindingKey = req.DeclaredBindingKey
+		resp.BindingMatchesIncomplete = req.DeclaredBindingKey != "" && total > len(rows)
+		resp.EvidencePathMatch = req.EvidencePath != ""
+		resp.TaskReferenceMatch = req.TaskReference != "" || req.TaskTitle != ""
+		resp.PartialMatch = resp.EvidencePathMatch || resp.TaskReferenceMatch || req.DeclaredParameter != ""
+		return nil
+	}
+
+	// Filter lookalikes before trimming the page, so a newer .bak
+	// mention cannot crowd out the actual file at limit one.
+	limit := input.Limit
+	_, explicitPath := repositoryPath(input.Query)
+	reference := explicitPath || taskReference.MatchString(input.Query)
+	if reference {
+		limit = max(limit, 20)
+	}
+	matches, partial, err := s.checkQueryMatches(ctx, orgID, input.Query, filters, limit, input.Granted)
+	if err != nil {
+		return err
+	}
+	if reference {
+		matches = referenceFallback(input.Query, matches)
+		matches = matches[:min(input.Limit, len(matches))]
+		partial = len(matches) > 0
+	}
+	resp.Decisions, resp.PartialMatch = matches, partial
+	return nil
 }
 
 func (s *Service) checkQueryMatches(ctx context.Context, orgID uuid.UUID, query string, filters model.QueryFilters, limit int, granted map[string]bool) ([]model.Decision, bool, error) {
 	terms := taskTerms(query)
-	filters.FullTextOnly = len(terms) > 0
-	results, err := s.SearchScoped(ctx, orgID, query, true, filters, limit, granted)
+	wordCount := len(strings.Fields(query))
+	// Semantic similarity and tokenization can both lose an exclusion,
+	// a number or an identifier. Don't certify a compound constraint.
+	constrained := wordCount > 1 && constrainedTask.MatchString(query) || workReference(query) != ""
+	// Keep vector ranking and the caller's limit intact. Weak vector hits
+	// are only a reason to retry exact text, never to lower its threshold.
+	vectors, err := s.searchVectors(ctx, orgID, query, filters, limit, granted)
 	if err != nil {
 		return nil, false, fmt.Errorf("check: search: %w", err)
 	}
 	var matches []model.Decision
-	var loose bool
-	for _, sr := range results {
-		// Full-text ranks can be near zero even for literal matches.
-		if sr.FullTextMatch || (sr.SimilarityScore >= 0.3 && (sr.QdrantRank > 0 || !filters.FullTextOnly)) {
-			// SQLite LIKE matches a complete literal, including dotted keys.
-			// PostgreSQL's multi-word ILIKE fallback can match just one term.
-			loose = loose || (!sr.FullTextMatch && sr.QdrantRank == 0 && len(strings.Fields(query)) > 1)
+	for _, sr := range vectors {
+		if sr.SimilarityScore >= 0.3 {
 			matches = append(matches, sr.Decision)
 		}
 	}
-
-	// Search returns either vector or text results. Even a perfect vector
-	// match can fall below the cutoff after recency weighting. Retry once
-	// only for rejected vector results, keeping loose substring hits out.
-	if len(matches) == 0 && len(results) > 0 && results[0].QdrantRank > 0 {
-		text, err := s.db.SearchDecisionsByText(ctx, orgID, query, filters, limit)
-		if err != nil {
-			return nil, false, fmt.Errorf("check: search: full-text retry: %w", err)
+	if len(matches) > 0 {
+		// A vector score alone cannot verify a topic. With no usable
+		// prose terms, require a literal single-word subject for a hint.
+		if len(terms) == 0 {
+			covered := wordCount == 1 && slices.Contains(words(matches[0].Outcome), strings.ToLower(query))
+			return matches, constrained || !covered, nil
 		}
-		for _, sr := range text {
-			if sr.FullTextMatch {
-				matches = append(matches, sr.Decision)
-			}
+		return matches, constrained || promoteTopic(matches[:1], terms), nil
+	}
+
+	// Compare a small lexical page before truncating, even at limit one.
+	filters.FullTextOnly = len(terms) > 0 && wordCount >= 3
+	fetch := limit
+	if len(terms) > 0 {
+		fetch = max(limit, 20)
+	}
+	results, err := s.db.SearchDecisionsByText(ctx, orgID, query, filters, fetch)
+	if err != nil {
+		return nil, false, fmt.Errorf("check: search: %w", err)
+	}
+	loose := false
+	for _, sr := range results {
+		// Full-text ranks can be near zero even for literal matches. The
+		// PostgreSQL substring fallback may match only one of several words.
+		if sr.FullTextMatch {
+			matches = append(matches, sr.Decision)
+		} else if len(vectors) == 0 && !filters.FullTextOnly && sr.SimilarityScore >= 0.3 {
+			loose = wordCount > 1
+			matches = append(matches, sr.Decision)
 		}
 	}
-	if len(matches) > 0 || len(terms) == 0 {
-		return matches, loose, nil
+	if len(matches) > 0 {
+		partial := promoteTopic(matches, terms)
+		return matches[:min(limit, len(matches))], constrained || loose || partial, nil
+	}
+	if !filters.FullTextOnly {
+		return nil, false, nil
 	}
 	// One bounded lexical lookup, never another embedding or agent call.
 	candidates, err := s.db.SearchDecisionsByText(ctx, orgID, strings.Join(terms, " OR "), filters, 20)
@@ -345,7 +420,7 @@ func (s *Service) currentSupersedesSuggestions(ctx context.Context, orgID uuid.U
 
 // listCheckConflicts submits the full scope in one read. Limiting a broader
 // result first could lose the only visible pair on either side of a match.
-func (s *Service) listCheckConflicts(ctx context.Context, orgID uuid.UUID, matches []model.Decision, input CheckInput) ([]model.DecisionConflict, error) {
+func (s *Service) listCheckConflicts(ctx context.Context, orgID uuid.UUID, ids []uuid.UUID, input CheckInput) ([]model.DecisionConflict, error) {
 	f := storage.ConflictFilters{Granted: input.Granted, StatusIn: []string{"open"}}
 	if input.AgentID != "" {
 		f.AgentID = &input.AgentID
@@ -356,16 +431,7 @@ func (s *Service) listCheckConflicts(ctx context.Context, orgID uuid.UUID, match
 	if input.Project != "" {
 		f.Project = &input.Project
 	}
-	if input.Query != "" {
-		for _, d := range matches {
-			if d.ID != uuid.Nil {
-				f.DecisionIDs = append(f.DecisionIDs, d.ID)
-			}
-		}
-		if len(f.DecisionIDs) == 0 {
-			return nil, nil
-		}
-	}
+	f.DecisionIDs = ids
 	return s.db.ListConflicts(ctx, orgID, f, input.Limit, 0)
 }
 
@@ -384,37 +450,43 @@ func (s *Service) SearchScoped(ctx context.Context, orgID uuid.UUID, query strin
 	if !authz.ScopeAgents(&filters, granted) {
 		return []model.SearchResult{}, nil
 	}
-	if semantic && s.searcher != nil && !s.isNoopEmbedder() {
-		if err := s.searcher.Healthy(ctx); err == nil {
-			embStart := time.Now()
-			queryEmb, err := s.embedder.Embed(ctx, query)
-			if err != nil {
-				s.logger.Warn("search: embedding failed, falling back to text", "error", err)
-			} else if !isZeroVector(queryEmb) {
-				s.embeddingDuration.Record(ctx, float64(time.Since(embStart).Milliseconds()))
-				searchStart := time.Now()
-				results, err := s.searcher.Search(ctx, orgID, queryEmb.Slice(), filters, limit)
-				s.searchDuration.Record(ctx, float64(time.Since(searchStart).Milliseconds()))
-				switch {
-				case err != nil:
-					s.logger.Warn("search: qdrant query failed, falling back to text", "error", err)
-				case len(results) > 0:
-					hydrated, err := s.hydrateAndReScore(ctx, orgID, results, filters, limit, granted)
-					if err != nil || len(hydrated) > 0 {
-						return hydrated, err
-					}
-					// An asynchronous index can return only superseded decisions.
-					s.logger.Debug("search: no active vector matches, falling back to text")
-				default:
-					s.logger.Debug("search: qdrant returned no results, falling back to text")
-				}
-			}
-		} else {
-			s.logger.Debug("search: qdrant unhealthy, using text search", "error", err)
+	if semantic {
+		hits, err := s.searchVectors(ctx, orgID, query, filters, limit, granted)
+		if err != nil || len(hits) > 0 {
+			return hits, err
 		}
 	}
-
 	return s.db.SearchDecisionsByText(ctx, orgID, query, filters, limit)
+}
+
+// Both callers scope filters to grants before searching. Empty or stale
+// index results allow text fallback. Authoritative read errors propagate.
+func (s *Service) searchVectors(ctx context.Context, orgID uuid.UUID, query string, filters model.QueryFilters, limit int, granted map[string]bool) ([]model.SearchResult, error) {
+	if s.searcher == nil || s.isNoopEmbedder() {
+		return nil, nil
+	}
+	if err := s.searcher.Healthy(ctx); err != nil {
+		s.logger.Debug("search: qdrant unhealthy, using text search", "error", err)
+		return nil, nil
+	}
+	start := time.Now()
+	emb, err := s.embedder.Embed(ctx, query)
+	if err != nil {
+		s.logger.Warn("search: embedding failed, falling back to text", "error", err)
+		return nil, nil
+	}
+	if isZeroVector(emb) {
+		return nil, nil
+	}
+	s.embeddingDuration.Record(ctx, float64(time.Since(start).Milliseconds()))
+	start = time.Now()
+	results, err := s.searcher.Search(ctx, orgID, emb.Slice(), filters, limit)
+	s.searchDuration.Record(ctx, float64(time.Since(start).Milliseconds()))
+	if err != nil {
+		s.logger.Warn("search: qdrant query failed, falling back to text", "error", err)
+		return nil, nil
+	}
+	return s.hydrateAndReScore(ctx, orgID, results, filters, limit, granted)
 }
 
 // matchesSearchFilters mirrors structured search on the authoritative row.
@@ -437,7 +509,7 @@ func matchesSearchFilters(d model.Decision, f model.QueryFilters) bool {
 }
 
 // hydrateAndReScore fetches full decisions from Postgres, enriches them with outcome signals,
-// and applies completeness+outcome+recency re-scoring (spec 36).
+// and ranks them by relevance, feedback and recency.
 func (s *Service) hydrateAndReScore(ctx context.Context, orgID uuid.UUID, results []search.Result, filters model.QueryFilters, limit int, granted map[string]bool) ([]model.SearchResult, error) {
 	if len(results) == 0 {
 		return []model.SearchResult{}, nil
@@ -499,7 +571,7 @@ func (s *Service) hydrateAndReScore(ctx context.Context, orgID uuid.UUID, result
 
 	// Keep search available on failure, but distinguish unchecked hits
 	// from decisions that have no direct feedback.
-	assessments, aErr := s.db.GetManualAssessmentSummaryBatch(ctx, orgID, ids)
+	assessments, aErr := s.db.GetDecisionFeedbackBatch(ctx, orgID, ids)
 	if aErr != nil {
 		s.logger.Warn("search: assessment summaries batch", "error", aErr)
 	}
@@ -507,7 +579,7 @@ func (s *Service) hydrateAndReScore(ctx context.Context, orgID uuid.UUID, result
 		d.AssessmentSummary = nil
 		d.AssessmentUnavailable = aErr != nil
 		if sum, ok := assessments[id]; ok && aErr == nil {
-			d.AssessmentSummary = &sum
+			sum.ApplyTo(&d)
 		}
 		decisions[id] = d
 	}

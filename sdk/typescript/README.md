@@ -7,10 +7,14 @@ TypeScript client for the [Akashi](../../README.md) decision audit API -- versio
 ## Install
 
 ```bash
-npm install github:ashita-ai/akashi#path:sdk/typescript
-# or from a local checkout:
-cd sdk/typescript && npm install && npx tsc
+# Clone the repository and build locally
+git clone https://github.com/ashita-ai/akashi.git
+cd akashi/sdk/typescript && npm install && npm run build
 ```
+
+Then reference the built package from your project (for example `"akashi": "file:../akashi/sdk/typescript"` in `package.json`).
+
+> **API surface:** The quick start below covers the core workflow (`check`, `trace`, `query`, `search`, `recent`). `AkashiClient` exposes 70+ methods across assessments, conflicts, agents, grants, runs, integrity verification, retention, and SSE subscriptions — see [`src/client.ts`](src/client.ts) for the full list.
 
 ## Quick start
 
@@ -57,7 +61,7 @@ on a past ruling means the winner needs verification. A binding's
 `provenance` distinguishes a declaration from an inference.
 
 A successful trace can still return `warnings`. For example, a referenced
-decision may have been unavailable. If `confidence_adjusted` is true,
+decision may have been unavailable. On older servers, if `confidence_adjusted` is true,
 read `stored_confidence` and `confidence_reasons` before using the score.
 
 ## API
@@ -99,11 +103,23 @@ Set `maxRetries: 0` to disable retries entirely.
 
 | Method | Returns | Description |
 |--------|---------|-------------|
-| `check(decisionType, query?, options?)` | `CheckResponse` | Precedent lookup |
+| `check(decisionType, query?, options?)` | `CheckResponse` or `ConciseCheckResponse` | Precedent lookup |
 | `trace(request)` | `TraceResponse` | Record a decision |
 | `query(filters?, options?)` | `QueryResponse` | Structured query |
 | `search(query, limit?)` | `SearchResponse` | Semantic search |
 | `recent(options?)` | `Decision[]` | Recent decisions |
+
+Use `format: "concise"` to receive a summary and optional citation
+guidance. Read full outcomes before relying on a truncated excerpt.
+Only cite a hint when it directly influenced your choice.
+
+```typescript
+const page = await client.check("policy", "archive.workers", {
+  project: "library",
+  format: "concise",
+});
+console.log(page.summary, page.action_needed, page.precedent_ref_hint);
+```
 
 ## Middleware
 

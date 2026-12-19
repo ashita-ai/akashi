@@ -338,11 +338,10 @@ export default function Conflicts() {
     onPickSide: (sideIndex) => {
       const target = activeOpenConflict();
       if (!target) return;
-      const sides = displaySides(target);
-      const side = sides[sideIndex];
+      const winningDecisionId = sideIndex === 0 ? target.decision_a_id : target.decision_b_id;
       openAdjudicateDialog(target, {
         status: "resolved",
-        winner: { winning_decision_id: target[`decision_${side}_id`], cascade: false },
+        winner: { winning_decision_id: winningDecisionId, cascade: false },
       });
     },
     onFalsePositive: () => {

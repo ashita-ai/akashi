@@ -1313,7 +1313,9 @@ paths:
       summary: List assessments for a decision
       description: |
         Returns all outcome assessments for a decision, newest first,
-        along with an aggregated summary of counts by outcome.
+        including historical automatic assessments. The summary counts only
+        each assessor's latest verdict in this list. Notes are omitted after
+        the decision is erased.
         Requires `reader` role or higher.
       parameters:
         - name: id
@@ -3570,7 +3572,7 @@ components:
         url:
           type: string
           description: MCP endpoint URL.
-          example: https://app.akashi.ai/mcp
+          example: https://akashi.example.com/mcp
         header:
           type: string
           description: Ready-to-paste Authorization header value.
@@ -4025,12 +4027,18 @@ components:
           format: float
           nullable: true
           description: >
-            Outcome score (0.0–1.0) reflecting ground-truth assessment feedback.
-            Computed as (correct + 0.5 * partially_correct) / total from the
-            decision_assessments table. Null when no assessments exist. Updated
-            on each new assessment via POST /v1/decisions/{id}/assess.
+            Stored score (0.0–1.0) across all assessment sources, including
+            historical automatic assessments. Uses the latest assessment per
+            assessor and computes (correct + 0.5 * partially_correct) / total.
+            Null or absent when no assessments exist. Use assessment_summary
+            for direct feedback.
         assessment_summary:
-          $ref: "#/components/schemas/AssessmentSummary"
+          description: >
+            Latest direct assessment per assessor. Decision detail and enriched
+            run responses return zero counts when no one has assessed the decision.
+            Other responses may omit the summary.
+          allOf:
+            - $ref: "#/components/schemas/AssessmentSummary"
         assessment_unavailable:
           type: boolean
           description: Direct feedback could not be retrieved. Verify the decision before relying on it.
@@ -4251,7 +4259,10 @@ components:
 
     AssessmentSummary:
       type: object
-      description: Aggregated counts of outcome assessments for a decision.
+      description: >
+        Counts by outcome, using each assessor's latest assessment. The
+        assessment history endpoint includes legacy automatic assessments.
+        Decision summaries include only explicit feedback.
       properties:
         total:
           type: integer
@@ -4318,7 +4329,7 @@ components:
 
     DecisionAssessment:
       type: object
-      description: Explicit outcome feedback for a decision from an agent.
+      description: A direct assessment or a historical automatic assessment.
       required:
         - id
         - decision_id
@@ -4341,6 +4352,9 @@ components:
         outcome:
           type: string
           enum: [correct, incorrect, partially_correct]
+        source:
+          type: string
+          description: Direct assessments use the source `manual`. Older records can contain automatic assessments.
         notes:
           type: string
           nullable: true
@@ -5101,6 +5115,11 @@ components:
       type: object
       required: [decision_type]
       properties:
+        format:
+          type: string
+          enum: [full, concise]
+          default: full
+          description: Concise checks add citation guidance and omit full record metadata.
         project:
           type: string
           description: Limit the check to this project.
@@ -5115,6 +5134,127 @@ components:
           minimum: 1
           maximum: 1000
 
+    ConciseCheckResponse:
+      type: object
+      description: >
+        A page of decision excerpts with guidance for the caller.
+        Check review warnings even when action_needed is false.
+      required: [has_precedent, decisions, summary, action_needed, relevant_count, conflicts, prior_resolutions, supersedes_suggestions]
+      properties:
+        has_precedent: { type: boolean }
+        summary: { type: string }
+        action_needed: { type: boolean }
+        relevant_count: { type: integer, minimum: 0 }
+        partial_match: { type: boolean }
+        conflicts_unavailable: { type: boolean }
+        scoring_warning: { type: string }
+        precedent_ref_hint:
+          type: string
+          format: uuid
+          description: Only cite this visible decision if it influenced the choice.
+        decisions:
+          type: array
+          items:
+            $ref: "#/components/schemas/ConciseDecision"
+        recent_activity:
+          type: array
+          items:
+            $ref: "#/components/schemas/ConciseDecision"
+        conflicts:
+          type: array
+          items:
+            $ref: "#/components/schemas/ConciseConflict"
+        prior_resolutions:
+          type: array
+          items:
+            $ref: "#/components/schemas/ConciseResolution"
+        supersedes_suggestions:
+          type: array
+          items:
+            $ref: "#/components/schemas/SupersedesSuggestion"
+
+    ConciseDecision:
+      type: object
+      required: [id, agent_id, decision_type, outcome, confidence, created_at, agreement_count, conflict_count]
+      properties:
+        id: { type: string, format: uuid }
+        agent_id: { type: string }
+        decision_type: { type: string }
+        outcome: { type: string }
+        outcome_truncated:
+          type: boolean
+          description: Read the complete outcome in full format before relying on it.
+        confidence: { type: number }
+        created_at: { type: string, format: date-time }
+        agreement_count: { type: integer }
+        conflict_count: { type: integer }
+        consensus_weight: { type: number }
+        context_note: { type: string }
+        reasoning: { type: string }
+        occurrences: { type: integer, minimum: 2 }
+        precedent_ref: { type: string, format: uuid }
+        precedent_reason: { type: string }
+        session_id: { type: string, format: uuid }
+        project: { type: string }
+        task: { type: string }
+        tool: { type: string }
+        model: { type: string }
+        assessment_unavailable: { type: boolean }
+        assessment_summary:
+          description: >
+            Latest direct assessment per assessor. Decision detail and enriched
+            run responses return zero counts when no one has assessed the decision.
+            Other responses may omit the summary.
+          allOf:
+            - $ref: "#/components/schemas/AssessmentSummary"
+        bindings:
+          type: array
+          items:
+            type: object
+            required: [parameter, value, provenance]
+            properties:
+              parameter: { type: string }
+              value: { type: string }
+              provenance: { type: string, enum: [declared] }
+
+    ConciseConflict:
+      type: object
+      required: [id, agent_a, agent_b, status, detected_at, outcome_a, outcome_b]
+      properties:
+        id: { type: string, format: uuid }
+        decision_a_id: { type: string, format: uuid }
+        decision_b_id: { type: string, format: uuid }
+        agent_a: { type: string }
+        agent_b: { type: string }
+        status: { type: string }
+        detected_at: { type: string, format: date-time }
+        outcome_a: { type: string }
+        outcome_b: { type: string }
+        severity: { type: string }
+        category: { type: string }
+        explanation: { type: string }
+        disputed_question: { type: string }
+        consensus_note: { type: string }
+        scoring_method: { type: string }
+        winning_decision_id: { type: string, format: uuid }
+        reopens_resolution_id: { type: string, format: uuid }
+
+    ConciseResolution:
+      type: object
+      required: [decision_type, winning_decision_id, winning_agent, winning_outcome, losing_agent, losing_outcome, resolved_at]
+      properties:
+        conflict_id: { type: string, format: uuid }
+        decision_type: { type: string }
+        winning_decision_id: { type: string, format: uuid }
+        winning_agent: { type: string }
+        winning_outcome: { type: string }
+        winner_warning: { type: string }
+        losing_agent: { type: string }
+        losing_outcome: { type: string }
+        explanation: { type: string }
+        resolution_note: { type: string }
+        resolved_at: { type: string, format: date-time }
+
     CheckResponse:
       type: object
       required: [has_precedent, decisions]
@@ -5122,6 +5262,10 @@ components:
         has_precedent:
           type: boolean
         decisions:
+          type: array
+          items:
+            $ref: "#/components/schemas/Decision"
+        recent_activity:
           type: array
           items:
             $ref: "#/components/schemas/Decision"
@@ -5297,17 +5441,21 @@ components:
           type: boolean
           description: True when semantic embedding was skipped (e.g. no Qdrant connection).
         confidence_adjusted:
+          deprecated: true
           type: boolean
-          description: True when the stored confidence differs from the submitted value.
+          description: Older servers set this flag when they changed the submitted confidence. New traces preserve the reported value.
         original_confidence:
+          deprecated: true
           type: number
           format: float
           description: Submitted confidence before quality adjustment.
         stored_confidence:
+          deprecated: true
           type: number
           format: float
           description: Confidence value actually persisted after adjustment.
         confidence_reasons:
+          deprecated: true
           type: array
           items:
             type: string
@@ -5376,6 +5524,11 @@ components:
           $ref: "#/components/schemas/EnrichmentConflicts"
         integrity:
           $ref: "#/components/schemas/IntegrityStatus"
+        legacy_reported_confidence:
+          type: number
+          minimum: 0
+          maximum: 1
+          description: Earlier confidence from run metadata when the saved adjustment reconciles with the stored value. This is unverified context.
         degraded:
           type: boolean
           description: True when one or more enrichment sub-queries failed. Individual sub-fields may also carry their own degraded flag.
@@ -5426,6 +5579,9 @@ components:
         status:
           type: string
           enum: [verified, tampered, no_hash]
+        message:
+          type: string
+          description: Additional context when a hash is missing or only matches the previous decision type.
         content_hash:
           type: string
 
@@ -5968,7 +6124,9 @@ components:
       required: [data, meta]
       properties:
         data:
-          $ref: "#/components/schemas/CheckResponse"
+          anyOf:
+            - $ref: "#/components/schemas/CheckResponse"
+            - $ref: "#/components/schemas/ConciseCheckResponse"
         meta:
           $ref: "#/components/schemas/ResponseMeta"
 
@@ -6256,7 +6414,7 @@ components:
           format: uuid
         status:
           type: string
-          enum: [verified, tampered, no_hash, erased]
+          enum: [verified, tampered, no_hash, erased, retracted]
           description: |
             Integrity status. "erased" means GDPR tombstone erasure
             was applied; the hash covers the scrubbed content.
@@ -6278,7 +6436,13 @@ components:
           description: Agent that performed the erasure (only present when status is "erased").
         message:
           type: string
-          description: Explanation (only present when status is "no_hash").
+          description: Explanation of a missing hash or a mismatch after a decision type change.
+        verified:
+          type: boolean
+          description: Hash check for a retracted decision.
+        retracted_at:
+          type: string
+          format: date-time
 
     ErasureResponse:
       type: object

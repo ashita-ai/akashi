@@ -4,8 +4,10 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Akashi — Version Control for AI Decisions</title>
+  <link rel="canonical" href="https://ashita.ai/akashi/demos/" />
   <meta name="description" content="Version control for AI decisions. Give coding agents and multi-agent systems a shared record of what was decided, why, and what changed — check for conflicts and cite earlier decisions through MCP." />
   <meta property="og:title" content="Akashi — Version Control for AI Decisions" />
+  <meta property="og:url" content="https://ashita.ai/akashi/demos/" />
   <meta property="og:description" content="Version control for AI decisions. Give coding agents and multi-agent systems a shared record of what was decided, why, and what changed — check for conflicts and cite earlier decisions through MCP." />
   <meta property="og:type" content="website" />
   <meta name="twitter:card" content="summary_large_image" />
@@ -740,7 +742,7 @@
       box-shadow: inset 0 0 0 1px rgba(59,130,246,0.12);
     }
     .mcp-cell:nth-child(3n) { border-right: none; }
-    .mcp-cell:nth-child(n+4) { border-bottom: none; }
+    .mcp-cell:nth-child(n+7) { border-bottom: none; }
 
     .mcp-name {
       overflow-wrap: anywhere;
@@ -1038,7 +1040,7 @@
     <li><a href="#quick-start">Quick start</a></li>
     <li><a href="#mcp">MCP</a></li>
     <li><a href="#sdks">SDKs</a></li>
-    <li><a href="https://github.com/ashita-ai/akashi/tree/main/docs" target="_blank" rel="noopener">Docs</a></li>
+    <li><a href="../">Docs</a></li>
   </ul>
   <a href="https://github.com/ashita-ai/akashi" class="nav-cta" target="_blank" rel="noopener">
     <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor">
@@ -1063,6 +1065,7 @@
         </p>
         <div class="hero-actions">
           <a href="#quick-start" class="btn btn-primary">Get started</a>
+          <a href="../" class="btn btn-ghost">Documentation</a>
           <a href="https://github.com/ashita-ai/akashi" class="btn btn-ghost" target="_blank" rel="noopener">
             <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
             ashita-ai/akashi
@@ -1345,10 +1348,12 @@
     <div id="qs-local" class="qs-pane">
       <h3>Self-contained</h3>
       <p class="intro-para">Choose this setup for agents on one machine. An MCP client launches the executable and communicates over standard input and output.</p>
-      <pre><span class="c"># Build with Go and Make</span>
+      <pre><span class="c"># Build with Go and Make, then initialize MCP + local SQLite DB</span>
 <span class="hl">make build-local</span>
+<span class="hl">./bin/akashi-local init</span>
+./bin/akashi-local doctor
 
-<span class="c"># Connect Claude Code over stdio</span>
+<span class="c"># Or register manually with Claude Code</span>
 claude mcp add akashi -- "$PWD/bin/akashi-local"</pre>
       <p class="tab-note">Other MCP clients can launch <code>bin/akashi-local</code> directly. Decisions stay in SQLite at <code>~/.akashi/local.db</code>. Text and setting checks run locally without Qdrant or a model. Run Akashi with services for the dashboard and <a href="#search-example">semantic search</a>.</p>
     </div>
@@ -1356,7 +1361,7 @@ claude mcp add akashi -- "$PWD/bin/akashi-local"</pre>
     <div id="qs-complete" class="qs-pane">
       <h3>With services</h3>
       <p class="intro-para">Choose this setup for agents that share a server. Start the services below or connect an existing PostgreSQL database.</p>
-      <pre><span class="c"># Start PostgreSQL, Qdrant, Ollama and Akashi in Docker</span>
+      <pre><span class="c"># Start PostgreSQL, Qdrant, Ollama, NLI sidecar, and Akashi in Docker</span>
 <span class="hl">docker compose -f docker-compose.complete.yml up -d</span>
 
 <span class="c"># Check readiness once the server has started</span>
@@ -1506,19 +1511,19 @@ curl -fsS --retry 10 --retry-connrefused --retry-delay 3 http://localhost:8080/r
       <div class="sdk-card" data-reveal data-reveal-delay="2">
         <div class="sdk-header"><span class="lang-badge lb-go">Go</span> Go SDK</div>
         <div class="sdk-install">go get github.com/ashita-ai/akashi/sdk/go/akashi</div>
-        <p>Idiomatic Go client with token management, all six operations, and testable interfaces. Used in the Akashi server itself.</p>
+        <p>Idiomatic Go client with automatic token refresh, retries, SSE streaming, and 70+ methods across decisions, conflicts, assessments, and admin APIs.</p>
         <a href="https://github.com/ashita-ai/akashi/tree/main/sdk/go">View source →</a>
       </div>
       <div class="sdk-card" data-reveal data-reveal-delay="3">
         <div class="sdk-header"><span class="lang-badge lb-py">Py</span> Python SDK</div>
         <div class="sdk-install">pip install git+https://github.com/ashita-ai/akashi.git#subdirectory=sdk/python</div>
-        <p>Sync and async clients. Includes <code style="font-family:var(--font-mono);font-size:0.85em;">AkashiCallbackHandler</code> for LangChain and a CrewAI hooks adapter.</p>
+        <p>Sync and async clients with Pydantic v2 types. Companion packages in <code style="font-family:var(--font-mono);font-size:0.85em;">sdk/integrations/</code> add LangChain and CrewAI adapters.</p>
         <a href="https://github.com/ashita-ai/akashi/tree/main/sdk/python">View source →</a>
       </div>
       <div class="sdk-card" data-reveal data-reveal-delay="4">
         <div class="sdk-header"><span class="lang-badge lb-ts">TS</span> TypeScript SDK</div>
-        <div class="sdk-install">npm install github:ashita-ai/akashi#path:sdk/typescript</div>
-        <p>Full TypeScript types. Includes <code style="font-family:var(--font-mono);font-size:0.85em;">createAkashiMiddleware</code> for the Vercel AI SDK.</p>
+        <div class="sdk-install">cd sdk/typescript &amp;&amp; npm install &amp;&amp; npm run build</div>
+        <p>Zero-dependency client using native <code style="font-family:var(--font-mono);font-size:0.85em;">fetch</code>. Companion package in <code style="font-family:var(--font-mono);font-size:0.85em;">sdk/integrations/vercel-ai</code> adds Vercel AI SDK middleware.</p>
         <a href="https://github.com/ashita-ai/akashi/tree/main/sdk/typescript">View source →</a>
       </div>
     </div>
@@ -1541,11 +1546,11 @@ curl -fsS --retry 10 --retry-connrefused --retry-delay 3 http://localhost:8080/r
           </svg>
           Akashi
         </div>
-        <div class="footer-copy">Apache 2.0 · Built by <a href="https://github.com/ashita-ai" style="color:var(--text-muted)">Ashita AI</a></div>
+        <div class="footer-copy">Apache 2.0 · Built by <a href="https://ashita.ai/projects/akashi/" style="color:var(--text-muted)">Ashita AI</a></div>
       </div>
       <ul class="footer-links">
         <li><a href="https://github.com/ashita-ai/akashi">GitHub</a></li>
-        <li><a href="https://github.com/ashita-ai/akashi/tree/main/docs">Docs</a></li>
+        <li><a href="../">Docs</a></li>
         <li><a href="https://github.com/ashita-ai/akashi/blob/main/api/openapi.yaml">OpenAPI</a></li>
         <li><a href="https://github.com/ashita-ai/akashi/blob/main/CONTRIBUTING.md">Contributing</a></li>
         <li><a href="https://github.com/ashita-ai/akashi/blob/main/SECURITY.md">Security</a></li>

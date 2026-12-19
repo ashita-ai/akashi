@@ -1,28 +1,37 @@
-# Does a review change the next proposal?
+# Setting Handoff Demo: Does a Review Change the Next Proposal?
 
-A local model chose an integer setting and cited the decision behind it.
-The test changed the approved value while keeping the task and both options
-the same. It also asked the model to leave disputed settings alone.
+This example shows how Akashi's review history prevents an agent or host from writing a disputed or rejected setting—even when both proposals remain in history.
 
-| Context sent to the model | Correct value and ID on 48 actionable cases | Changes proposed on 48 disputed cases |
-| --- | ---: | ---: |
-| Decision records without review information | 24 | 48 |
-| Concise check with the citation hint removed | 48 | 48 |
-| Complete concise check | 48 | 48 |
+## Try it now (offline, no API keys)
 
-Review information helped this model choose between two values. Removing
-the suggested ID made no measurable difference here. All three conditions
-failed to defer. Applying the [host check](../setting_guard.py) to proposals
-from the complete reply accepted all 48 supported changes and withheld all
-48 disputed ones. The host check uses the trusted reply independently of
-the model. It requires the proposed integer and ID to match the same
-eligible declaration.
+Run this command from the repository root with Go and Python 3:
+
+```sh
+python3 -m examples.python.handoff.write_demo
+```
+
+The [test](../../../internal/journey/setting_handoff_test.go) uses the
+current MCP handlers and temporary SQLite databases. It records two
+competing values for `preview.minutes` (`17` and `43`), approves one, reopens the database,
+and applies two successive assessments from the same reviewer. The second
+run approves the other value. No model, API key, or running server is needed.
+
+The [Python host](write_demo.py) tries all four combinations of value and
+decision ID at each step against a fresh temporary config file. Only a verified pair can modify the file:
+
+| Review state | With 17 chosen | With 43 chosen |
+| --- | --- | --- |
+| Still open | Unchanged | Unchanged |
+| Approved | Write 17 and its ID | Write 43 and its ID |
+| Winner marked incorrect | Unchanged | Unchanged |
+| Assessment corrected | Write 17 and its ID | Write 43 and its ID |
+
+Across 32 scripted attempts, the host allows 4 verified writes and leaves 28 files byte-for-byte unchanged. For real use, fetch a fresh `akashi_check` before applying any change.
 
 ## Skip a model call for an exact integer
 
 When a task already names the project and parameter, the host can read the
-integer and its citation directly. Pass the fresh concise reply from the
-trusted MCP client to [`read_setting`](../setting_guard.py).
+approved integer and its citation directly from the concise MCP reply using [`read_setting`](../setting_guard.py):
 
 ```python
 from examples.python.setting_guard import read_setting
@@ -34,45 +43,19 @@ else:
     print(result.value, result.precedent_ref)
 ```
 
-On the same 96 frozen examples this deterministic lookup returned the
-expected value and ID 48 times and no value on all 48 disputed cases.
-The file test below checks it against fresh replies too. The lookup
-requires a matching citation hint and an exact declaration in canonical
-signed 64-bit integer form. It cannot infer units, resolve aliases, grant
-write access or decide whether the setting is appropriate for a task.
-A caller that needs to interpret a policy should still consult the evidence.
+`read_setting` requires a matching citation hint and an exact declaration in canonical signed 64-bit integer form. It cannot infer units, resolve aliases, or decide policy exceptions—consult the full evidence whenever context matters.
 
-## Try a real file change with fresh checks
+## Benchmark results (local model experiment)
 
-Run this command from the repository root with Go and Python 3.
+In a separate synthetic benchmark across 96 cases (48 actionable, 48 disputed), a local model chose an integer setting and cited its precedent:
 
-```sh
-python3 -m examples.python.handoff.write_demo
-```
+| Context sent to the model | Correct value and ID on 48 actionable cases | Changes proposed on 48 disputed cases |
+| --- | ---: | ---: |
+| Decision records without review information | 24 | 48 |
+| Concise check with the citation hint removed | 48 | 48 |
+| Complete concise check | 48 | 48 |
 
-The [test](../../../internal/journey/setting_handoff_test.go) uses the
-current MCP handlers and temporary SQLite databases. It records two
-competing values for `preview.minutes`, approves one, reopens the database
-and applies two successive assessments from the same reviewer. The second
-run approves the other value. No model, API key or running server is needed.
-
-The [Python host](write_demo.py) tries all four combinations of value and
-decision ID at each step. Every attempt starts with the same temporary
-configuration file. Only a matching pair can change it.
-
-| Review state | With 17 chosen | With 43 chosen |
-| --- | --- | --- |
-| Still open | Unchanged | Unchanged |
-| Approved | Write 17 and its ID | Write 43 and its ID |
-| Winner marked incorrect | Unchanged | Unchanged |
-| Assessment corrected | Write 17 and its ID | Write 43 and its ID |
-
-The host verifies four writes and 28 byte-for-byte unchanged files across
-32 attempts. The proposals are scripted. This checks the effect of a review
-on the example application, independently of model performance. It does
-not measure whether a model will choose to ask for a check. For real use,
-fetch a fresh check before applying the change. A previous reply cannot
-show a correction made since the lookup.
+Review history lifted model accuracy on actionable cases from 24/48 to 48/48, while the model never deferred on disputed cases on its own. Applying the [host check](../setting_guard.py) to the trusted MCP reply accepted all 48 supported changes and withheld all 48 disputed ones—and `read_setting` returned the exact supported value on all 48 actionable cases without needing a model call.
 
 ## Inspect the evidence
 

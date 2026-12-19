@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -264,12 +265,7 @@ func TestInitAndDoctorEdgeCases(t *testing.T) {
 	assert.Contains(t, out.String(), "not in PATH")
 }
 
-func TestHelpersCoverage(t *testing.T) {
-	assert.Equal(t, "akashi", parseRepoBasename("https://github.com/ashita-ai/akashi.git"))
-	assert.Equal(t, "akashi", parseRepoBasename("git@github.com:ashita-ai/akashi.git"))
-	assert.Equal(t, "", parseRepoBasename(""))
-	assert.Equal(t, "", parseRepoBasename(".."))
-
+func TestParseLogLevelNames(t *testing.T) {
 	assert.Equal(t, "DEBUG", parseLogLevel("debug").String())
 	assert.Equal(t, "WARN", parseLogLevel("warning").String())
 	assert.Equal(t, "ERROR", parseLogLevel("ERROR").String())
@@ -353,4 +349,56 @@ func TestDoctorAcceptsHTTPMCPRegistrations(t *testing.T) {
 	assert.Contains(t, out.String(), "http://localhost:8080/mcp (http)")
 	assert.Contains(t, out.String(), "https://akashi.example.com/mcp (http)")
 	assert.NotContains(t, out.String(), "secret-value")
+}
+
+// A diagnostic on an old file must never perform an upgrade or register a client.
+func TestDoctorLeavesExistingDatabaseAlone(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "legacy.db")
+	raw, err := sql.Open("sqlite", path)
+	require.NoError(t, err)
+	_, err = raw.Exec("CREATE TABLE previous(id TEXT)")
+	require.NoError(t, err)
+	require.NoError(t, raw.Close())
+	read := func() []byte {
+		b, err := os.ReadFile(path) // #nosec G304 -- file in t.TempDir
+		require.NoError(t, err)
+		return b
+	}
+	before := read()
+	var out, stderr bytes.Buffer
+	code := dispatch([]string{"doctor", "--cwd", dir, "--home", dir, "--db", path}, &out, &stderr)
+	assert.Equal(t, 1, code)
+	assert.Contains(t, out.String(), "schema version 0")
+	assert.True(t, bytes.Equal(before, read()), "doctor modified the file")
+	assert.NoFileExists(t, filepath.Join(dir, ".mcp.json"))
+}
+
+func TestInitKeepsRelativeDBPathAcrossClientWorkingDirectories(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	repo := t.TempDir()
+	home := t.TempDir()
+	var out, stderr bytes.Buffer
+	code := dispatch([]string{"init", "--cwd", repo, "--home", home, "--db", "local.db", "--binary", createFakeBinary(t)}, &out, &stderr)
+	require.Equal(t, 0, code, stderr.String())
+	b, err := os.ReadFile(filepath.Join(repo, ".mcp.json")) // #nosec G304 -- file in t.TempDir
+	require.NoError(t, err)
+	wd, err := os.Getwd()
+	require.NoError(t, err)
+	var config struct {
+		Servers map[string]struct{ Env map[string]string } `json:"mcpServers"`
+	}
+	require.NoError(t, json.Unmarshal(b, &config))
+	assert.Equal(t, filepath.Join(wd, "local.db"), config.Servers["akashi"].Env["AKASHI_DB_PATH"])
+}
+
+func TestInitDoesNotRegisterUnusableDatabase(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "not-a-db")
+	require.NoError(t, os.WriteFile(path, []byte("unrecognized data"), 0600))
+	var out, stderr bytes.Buffer
+	code := dispatch([]string{"init", "--cwd", dir, "--home", dir, "--db", path, "--binary", createFakeBinary(t)}, &out, &stderr)
+	assert.Equal(t, 1, code)
+	assert.NoFileExists(t, filepath.Join(dir, ".mcp.json"))
 }

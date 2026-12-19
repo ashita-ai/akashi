@@ -1,6 +1,6 @@
 # Akashi Operator's Runbook
 
-This guide covers running Akashi [with services](../README.md#with-services).
+This guide covers running Akashi [with services](https://github.com/ashita-ai/akashi/blob/main/README.md#with-services).
 
 For lifecycle-specific retention, archival, and reconciliation procedures, see:
 `docs/operations/data-lifecycle.md`.
@@ -102,6 +102,8 @@ Trace spans include `http.method`, `http.url`, `http.request_id`, `http.status_c
 
 ### What to Alert On
 
+*(PromQL examples below assume OTel metrics exported to a Prometheus-compatible backend.)*
+
 | Condition                             | Query / Check                                                              | Suggested Threshold         | Severity |
 |---------------------------------------|----------------------------------------------------------------------------|-----------------------------|----------|
 | Request latency p99                   | `histogram_quantile(0.99, http.server.duration)`                           | > 2000 ms for 5 min        | Warning  |
@@ -128,7 +130,6 @@ Akashi logs JSON to stdout. Key log messages to monitor:
 | `"search outbox: dead-letter entry"`            | Outbox entry exceeded 10 retry attempts               |
 | `"search outbox: qdrant upsert"` + `error`      | Qdrant write failure (entries will retry)             |
 | `"storage: notify reconnect attempt failed"`    | LISTEN/NOTIFY connection dropped, attempting recovery |
-| `"conflict refresh failed"`                     | (Obsolete: conflicts are event-driven; RefreshConflicts is now a no-op) |
 | `"rate limiter error, permitting request"`      | Limiter malfunction; request allowed (fail-open)      |
 | `"rate limit exceeded"`                         | Agent hit rate limit; request rejected with 429       |
 
@@ -546,7 +547,7 @@ When `QDRANT_URL` is set, the verifier also checks Postgres/Qdrant drift by runn
 
 ### Branch protection
 
-Use the job names from [CI](../.github/workflows/ci.yml) as required checks.
+Use the job names from [CI](https://github.com/ashita-ai/akashi/blob/main/.github/workflows/ci.yml) as required checks.
 Include the build, integration, UI, SDK, workflow and chart checks, both
 architecture packaging jobs and `Verify Exit Criteria`. Exclude
 `Publish tagged release` because pull requests skip it. See the
@@ -693,8 +694,8 @@ There is no single shared shutdown timeout. Each phase has its own timeout, and 
 ### Warnings
 
 - **DO NOT** send `kill -9` during shutdown. If the event buffer is mid-flush, events in memory will be lost.
-- Buffer drain is durability-critical and runs without a timeout. Do not force-stop the process while draining.
-- The outbox worker drain timeout (log: `"search outbox: drain timed out"`) means some outbox entries were not synced to Qdrant. They remain in PostgreSQL and will sync on next startup.
+- Event buffer drain is durability-critical (`AKASHI_SHUTDOWN_BUFFER_DRAIN_TIMEOUT`, default `30s`; set to `0` to wait indefinitely). Do not force-stop the process while draining.
+- The outbox worker drain timeout (`AKASHI_SHUTDOWN_OUTBOX_DRAIN_TIMEOUT`, default `0` = wait indefinitely; log: `"search outbox: drain timed out"`) means some outbox entries were not synced to Qdrant. They remain in PostgreSQL and will sync on next startup.
 
 ### Pre-Deployment Checklist
 
@@ -756,7 +757,7 @@ psql "$DATABASE_URL" -c "
 
 Akashi detects conflicts between agent decisions using an embedding-based scorer followed by an optional LLM validator.
 
-> **Read [conflict-detection.md](conflict-detection.md) and [ADR-017](../adrs/ADR-017-conflict-detection-operating-point.md) before acting on anything in this section.** They carry the measured behaviour, and two of the instincts this section supports have been measured and rejected on the production corpus:
+> **Read [conflict-detection.md](conflict-detection.md) and [ADR-017](https://github.com/ashita-ai/akashi/blob/main/adrs/ADR-017-conflict-detection-operating-point.md) before acting on anything in this section.** They carry the measured behaviour, and two of the instincts this section supports have been measured and rejected on the production corpus:
 >
 > - **Tuning scorer thresholds does not buy precision.** Contradictions are 3.35% of scored pairs, and no scorer feature separates them (best AUC 0.601, CI 0.54–0.66). Thresholds change throughput and cost, not the precision of what survives. The judge model is the discriminating component: `gpt-4o-mini` runs at ~8% queue precision, `gpt-5` at ~41.5%.
 > - **The hand-written validator dataset cannot falsify the detector.** `DefaultEvalDataset` scored 1.000 precision / 1.000 recall while the shipped detector was running at 3.4% precision in production. An eval set written from the same intuitions as the prompt will always pass.
@@ -791,35 +792,36 @@ All label endpoints require admin authentication.
 
 ```sh
 # Authenticate
-TOKEN=$(curl -s http://localhost:8081/auth/token \
-  -d '{"agent_id":"admin","api_key":"ak_..."}' | jq -r .token)
+TOKEN=$(curl -s http://localhost:8080/auth/token \
+  -H "Content-Type: application/json" \
+  -d '{"agent_id":"admin","api_key":"ak_..."}' | jq -r .data.token)
 
 # List detected conflicts to find IDs to label
-curl -s http://localhost:8081/v1/conflicts \
-  -H "Authorization: Bearer $TOKEN" | jq '.conflicts[:5]'
+curl -s http://localhost:8080/v1/conflicts \
+  -H "Authorization: Bearer $TOKEN" | jq '.data[:5]'
 
 # Label a conflict as genuine
-curl -X PUT http://localhost:8081/v1/admin/conflicts/{id}/label \
+curl -X PUT http://localhost:8080/v1/admin/conflicts/{id}/label \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"label": "genuine", "notes": "clearly opposite caching strategies"}'
 
 # Label a conflict as false positive
-curl -X PUT http://localhost:8081/v1/admin/conflicts/{id}/label \
+curl -X PUT http://localhost:8080/v1/admin/conflicts/{id}/label \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"label": "related_not_contradicting", "notes": "same decision, different wording"}'
 
 # View a label
-curl -s http://localhost:8081/v1/admin/conflicts/{id}/label \
+curl -s http://localhost:8080/v1/admin/conflicts/{id}/label \
   -H "Authorization: Bearer $TOKEN" | jq .
 
 # List all labels with counts
-curl -s http://localhost:8081/v1/admin/conflict-labels \
+curl -s http://localhost:8080/v1/admin/conflict-labels \
   -H "Authorization: Bearer $TOKEN" | jq .
 
 # Delete a label (to re-label)
-curl -X DELETE http://localhost:8081/v1/admin/conflicts/{id}/label \
+curl -X DELETE http://localhost:8080/v1/admin/conflicts/{id}/label \
   -H "Authorization: Bearer $TOKEN"
 ```
 
@@ -829,7 +831,7 @@ If a terminal conflict has a mis-keyed resolution note, amend the note through
 the admin route instead of reopening the conflict:
 
 ```sh
-curl -X PATCH http://localhost:8081/v1/admin/conflicts/{id}/resolution-note \
+curl -X PATCH http://localhost:8080/v1/admin/conflicts/{id}/resolution-note \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"resolution_note": "corrected rationale for this conflict"}'
@@ -896,7 +898,7 @@ Note: recall cannot be computed from labels alone because labels only cover *det
 
 ```sh
 # Via CLI (recommended)
-export AKASHI_URL=http://localhost:8081
+export AKASHI_URL=http://localhost:8080
 export AKASHI_AGENT_ID=admin
 export AKASHI_API_KEY=ak_...
 
@@ -906,7 +908,7 @@ go run ./cmd/eval-conflicts --mode=scorer
 go run ./cmd/eval-conflicts --mode=scorer --save
 
 # Via API directly
-curl -X POST http://localhost:8081/v1/admin/scorer-eval \
+curl -X POST http://localhost:8080/v1/admin/scorer-eval \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{}' | jq .
@@ -929,7 +931,7 @@ The validator eval runs a hardcoded dataset of decision pairs through the LLM va
 > ([conflict-detection.md §3](conflict-detection.md)).
 
 ```sh
-export AKASHI_URL=http://localhost:8081
+export AKASHI_URL=http://localhost:8080
 export AKASHI_AGENT_ID=admin
 export AKASHI_API_KEY=ak_...
 
@@ -968,13 +970,13 @@ This is useful for verifying that threshold changes don't break the scorer's abi
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `AKASHI_URL` | `http://localhost:8081` | Base URL of the akashi instance to evaluate |
+| `AKASHI_URL` | `http://localhost:8080` | Base URL of the akashi instance to evaluate |
 | `AKASHI_AGENT_ID` | (required) | Agent ID for authentication |
 | `AKASHI_API_KEY` | (required) | API key for admin authentication |
 
 ### Recommended Workflow
 
-1. Run your akashi instance locally on port 8081.
+1. Run your akashi instance locally on port 8080 (default `AKASHI_PORT`).
 2. Exercise the system — trace decisions, let the scorer detect conflicts.
 3. Review detected conflicts via the UI or `GET /v1/conflicts`.
 4. Label 20+ conflicts across all three categories.

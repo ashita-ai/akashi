@@ -12,7 +12,7 @@
   "devDependencies": {
     "@ai-sdk/openai": "^1.0.0",
     "@types/node": "^25.3.5",
-    "ai": "^4.0.0",
+    "ai": "^7.1.5",
     "tsx": "^4",
     "typescript": "^5.9.3"
   }

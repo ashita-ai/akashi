@@ -13,9 +13,7 @@ import (
 	"context"
 	"log/slog"
 	"os"
-	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
@@ -28,7 +26,6 @@ import (
 	"github.com/ashita-ai/akashi/internal/mcp"
 	"github.com/ashita-ai/akashi/internal/model"
 	"github.com/ashita-ai/akashi/internal/search"
-	"github.com/ashita-ai/akashi/internal/service/autoassess"
 	"github.com/ashita-ai/akashi/internal/service/decisions"
 	"github.com/ashita-ai/akashi/internal/service/embedding"
 	"github.com/ashita-ai/akashi/internal/service/pendingassess"
@@ -55,6 +52,11 @@ func parseLogLevel(raw string) slog.Level {
 	}
 }
 
+func localService(db *sqlite.LiteDB, logger *slog.Logger) *decisions.Service {
+	// Existing vectors can support consensus, even without a local embedder.
+	return decisions.New(db, embedding.NewNoopProvider(1536), search.NewLocalSearcher(db.RawDB()), logger, conflicts.NewLiteScorer(db.RawDB(), logger))
+}
+
 func runServer() int {
 	// Logs go to stderr — stdout is reserved for MCP JSON-RPC.
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{
@@ -64,15 +66,10 @@ func runServer() int {
 
 	ctx := context.Background()
 
-	// Determine database path.
-	dbPath := os.Getenv("AKASHI_DB_PATH")
-	if dbPath == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			logger.Error("cannot determine home directory", "error", err)
-			return 1
-		}
-		dbPath = filepath.Join(home, ".akashi", "local.db")
+	dbPath, err := resolveDBPath("", "")
+	if err != nil {
+		logger.Error("database path", "error", err)
+		return 1
 	}
 
 	// Open SQLite database.
@@ -88,41 +85,14 @@ func runServer() int {
 		return 1
 	}
 
-	// Noop embedder — semantic embedding generation requires an external provider.
-	// Text search via FTS5 always works. When decisions have embeddings (e.g. stored
-	// via SDK with pre-computed vectors), the LocalSearcher provides cosine similarity.
-	embedder := embedding.NewNoopProvider(1536)
-
-	// LocalSearcher: brute-force cosine similarity over SQLite-stored embeddings.
-	// Always healthy (no external deps). Falls back to text search when no embeddings exist.
-	searcher := search.NewLocalSearcher(db.RawDB())
-
-	// LiteScorer: text-based conflict detection using claim extraction + word overlap.
-	// No embeddings or LLM required — catches obvious contradictions between decisions.
-	conflictScorer := conflicts.NewLiteScorer(db.RawDB(), logger)
-
-	decisionSvc := decisions.New(db, embedder, searcher, logger, conflictScorer)
-	// Drain in-flight LiteScorer / autoAssessor goroutines before deferred db.Close
-	// runs (defers execute LIFO) so background writes never race with SQLite close.
-	defer func() {
-		drainCtx, drainCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer drainCancel()
-		if err := decisionSvc.DrainAsync(drainCtx); err != nil {
-			logger.Warn("async post-trace drain incomplete", "error", err)
-		}
-	}()
-
-	// Auto-assessor for generating assessments from observable signals.
-	assessor := autoassess.New(db, logger)
-	decisionSvc.SetAutoAssessor(assessor)
-
+	decisionSvc := localService(db, logger)
 	// Outcome-assessment prompt service (issue #716).
 	pendingAssess := pendingassess.New(db, config.DefaultAssessmentWindows(), 10)
 
 	// nil grantCache: no caching needed for single-user local mode.
 	mcpSrv := mcp.New(db, decisionSvc, nil, logger, version, 0.85, nil)
 	mcpSrv.SetAllowLocalGit(true)
-	mcpSrv.SetAutoAssessor(assessor)
+
 	mcpSrv.SetPendingAssessor(pendingAssess)
 
 	// Fixed local identity: platform_admin on the default org.

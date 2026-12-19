@@ -54,11 +54,14 @@ var (
 // values on the same canonical parameter key are a known string-equality false
 // positive that should not be forced into a deterministic binding_v1 conflict:
 //
-//  1. Prose elaboration: both values are multi-word prose, every token of the
+//  1. Typed unit equivalence: both values parse unambiguously to the same
+//     physical quantity via exact rational arithmetic (e.g. "15s" vs "15000ms",
+//     "5m" vs "300s", "1024 MiB" vs "1 GiB", "50%" vs "50.0%").
+//  2. Prose elaboration: both values are multi-word prose, every token of the
 //     shorter value appears in the longer value, and the extra tokens carry no
 //     negation/reversal qualifiers and no numeric tokens (e.g. "lane F PLAN" vs
 //     "PLAN with matviews declaration (lane F)").
-//  2. Append-only counter across disjoint tickets: the parameter key ends in a
+//  3. Append-only counter across disjoint tickets: the parameter key ends in a
 //     document-slot suffix (e.g. ".section", ".entry"), both values are plain
 //     unsigned integers, and the two outcomes reference disjoint work tickets
 //     (e.g. ARD-2471 adding REQUIREMENTS 22 vs ARD-2467 adding REQUIREMENTS 23).
@@ -66,6 +69,9 @@ var (
 // In Cloud mode, pairs skipped here are not added to bindingCollided, so they
 // remain eligible for the LLM judge if semantically close.
 func IsNonContradictoryBindingMismatch(paramKey, valA, valB, outcomeA, outcomeB string) bool {
+	if TypedBindingValuesEquivalent(paramKey, valA, valB) {
+		return true
+	}
 	if isProseElaborationMatch(valA, valB) {
 		return true
 	}

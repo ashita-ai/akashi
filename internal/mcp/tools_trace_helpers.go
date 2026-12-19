@@ -7,8 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
-	"strconv"
 	"strings"
 	"time"
 
@@ -20,6 +18,7 @@ import (
 	"github.com/ashita-ai/akashi/internal/service/decisions"
 	"github.com/ashita-ai/akashi/internal/service/quality"
 	"github.com/ashita-ai/akashi/internal/storage"
+	"github.com/ashita-ai/akashi/internal/suggest"
 )
 
 const traceIdempotencyEndpoint = "MCP:akashi_trace"
@@ -80,31 +79,18 @@ func extractAgentContextString(agentContext map[string]any, key string) string {
 }
 
 // formatTraceResponse constructs the JSON response payload for a recorded trace.
-func (s *Server) formatTraceResponse(ctx context.Context, args parsedTraceArgs, agentContext map[string]any, result decisions.TraceResult) []byte {
+func (s *Server) formatTraceResponse(args parsedTraceArgs, result decisions.TraceResult) []byte {
 	effectiveType := result.Decision.DecisionType
 	if effectiveType == "" {
 		effectiveType = args.decisionType
 	}
 
-	// Consume the hint even on a replacement. A trace cannot cite the same
-	// decision it supersedes, and a later trace must not inherit the reminder.
-	missedHint := false
-	if session := mcpserver.ClientSessionFromContext(ctx); session != nil && session.SessionID() != "" {
-		missedHint = s.checkCache.TakeHint(session.SessionID()) && args.precedentRef == nil && args.supersedesID == nil
-	}
-
-	hasModel := extractAgentContextString(agentContext, "model") != ""
-	missing := computeMissingFields(
-		effectiveType, args.outcome, args.confidence, args.reasoningPtr,
-		args.alternatives, args.evidence, !missedHint,
-		hasModel, args.task != "", s.standardTypes, s.completenessProfiles,
-	)
+	missing := s.traceReminders(effectiveType, args)
 
 	responseMap := map[string]any{
-		"run_id":             result.RunID,
-		"decision_id":        result.DecisionID,
-		"status":             "recorded",
-		"completeness_score": fmt.Sprintf("%.0f%%", result.Decision.CompletenessScore*100),
+		"run_id":      result.RunID,
+		"decision_id": result.DecisionID,
+		"status":      "recorded",
 	}
 	if effectiveType != args.decisionType {
 		responseMap["decision_type_normalized"] = effectiveType
@@ -115,40 +101,13 @@ func (s *Server) formatTraceResponse(ctx context.Context, args parsedTraceArgs, 
 	}
 
 	warnings := model.HighConfidenceWarnings(args.confidence, len(args.evidence), s.highConfidenceWarnThreshold)
-	if len(result.Warnings) > 0 {
-		warnings = append(warnings, result.Warnings...)
-	}
-	if len(args.parseWarnings) > 0 {
-		warnings = append(warnings, args.parseWarnings...)
-	}
+	warnings = append(warnings, result.Warnings...)
+	warnings = append(warnings, args.parseWarnings...)
 	if len(warnings) > 0 {
 		responseMap["warnings"] = warnings
 	}
-	if missedHint {
-		responseMap["precedent_ref_missed"] = true
-	}
-
-	reasoningLen := len(strings.TrimSpace(args.reasoning))
-	confAdj := quality.AdjustConfidence(args.confidence, len(args.evidence), len(args.alternatives), reasoningLen)
-	if confAdj.WasAdjusted {
-		responseMap["confidence_adjusted"] = true
-		responseMap["original_confidence"] = formatTraceConfidence(confAdj.Original)
-		responseMap["stored_confidence"] = formatTraceConfidence(confAdj.Adjusted)
-		responseMap["confidence_reasons"] = confAdj.Reasons
-	}
-
 	resultData, _ := json.Marshal(responseMap)
 	return resultData
-}
-
-// Keep the conventional two decimals on receipts without rounding a
-// finer score up to a threshold the decision would fail to meet.
-func formatTraceConfidence(score float32) string {
-	s := strconv.FormatFloat(float64(score), 'f', -1, 32)
-	if _, fraction, _ := strings.Cut(s, "."); len(fraction) < 2 {
-		return fmt.Sprintf("%.2f", score)
-	}
-	return s
 }
 
 // Once the transaction commits, a disconnect must not discard its replay
@@ -190,99 +149,26 @@ func (s *Server) clearTraceIdempotency(ctx context.Context, orgID uuid.UUID, age
 	}
 }
 
-func pctGain(gain float32) int {
-	return int(math.Round(float64(gain) * 100))
-}
-
-// computeMissingFields returns actionable tips for improving trace completeness.
-// Each tip tells the agent exactly what to add next time, with exact percentage
-// gains derived from package quality so tips can never drift from Score().
-// Tips are profile-aware: decision types that don't expect alternatives or
-// evidence won't get tips for those factors.
-// hasModel is true when the model field is either explicitly provided or
-// successfully inferred from session metadata / HTTP headers; tips are only
-// surfaced when neither source produced a value.
-func computeMissingFields(decisionType, outcome string, confidence float32, reasoning *string, alternatives []model.TraceAlternative, evidence []model.TraceEvidence, skipPrecedentTip, hasModel, hasTask bool, standardTypes map[string]bool, completenessProfiles map[string]quality.CompletenessProfile) []string {
-	profile := quality.ProfileFor(decisionType, completenessProfiles)
+// Suggest verifiable sources, never a target length, score or citation quota.
+// An explicit operator profile can request additional context.
+func (s *Server) traceReminders(kind string, args parsedTraceArgs) []string {
 	var tips []string
-
-	// Reasoning: uniform across all decision types (up to 0.30).
-	reasoningText := ""
-	if reasoning != nil {
-		reasoningText = *reasoning
-	}
-	if gain := quality.ReasoningGain(reasoningText); gain > 0 {
-		if len(strings.TrimSpace(reasoningText)) <= 20 {
-			tips = append(tips, fmt.Sprintf("Add reasoning (>100 chars) explaining why you chose this over alternatives (+%d%%)", pctGain(quality.ReasoningMaxGain())))
-		} else {
-			tips = append(tips, fmt.Sprintf("Expand reasoning to >100 chars for full credit (+%d%%)", pctGain(gain)))
+	profile := quality.ProfileFor(kind, s.completenessProfiles)
+	_, configured := s.completenessProfiles[kind]
+	if len(args.evidence) == 0 {
+		// HighConfidenceWarnings already explains missing evidence above this threshold.
+		if args.confidence <= s.highConfidenceWarnThreshold && (profile.MinEvidence > 0 || args.confidence > profile.MaxConfidenceNoEvidence) {
+			tips = append(tips, "If available, link the source with evidence_files or evidence_urls.")
 		}
+	} else if configured && len(args.evidence) < profile.MinEvidence {
+		tips = append(tips, "Include other sources you used, if available.")
 	}
-
-	// Alternatives with substantive rejection reasons (up to 0.20).
-	// Only suggest when the profile expects alternatives.
-	if profile.AlternativesExpected {
-		substantive := quality.CountSubstantiveRejections(alternatives)
-		if gain := quality.AlternativesGain(substantive, 3); gain > 0 {
-			tips = append(tips, fmt.Sprintf("Add %d more rejected alternatives with rejection_reason >20 chars (+%d%%)", 3-substantive, pctGain(gain)))
-		}
+	if configured && profile.AlternativesExpected && len(args.alternatives) == 0 {
+		tips = append(tips, "If you rejected an alternative, record why.")
 	}
-
-	// Evidence (up to 0.15). Only suggest when the profile expects evidence.
-	if profile.MinEvidence > 0 {
-		if gain := quality.EvidenceGain(len(evidence), 2); gain > 0 {
-			if len(evidence) == 0 {
-				tips = append(tips, fmt.Sprintf("Add evidence for +%d%%: use evidence_snippets=\"fact one|||fact two\" or evidence_files=\"path/to/file\" — much easier than constructing JSON", pctGain(gain)))
-			} else {
-				tips = append(tips, fmt.Sprintf("Add 1 more evidence item for +%d%%: use evidence_snippets or evidence_files to attach a second item", pctGain(gain)))
-			}
-		}
+	if suggestion := suggest.DecisionType(kind, s.standardTypes, 3); suggestion != "" {
+		tips = append(tips, fmt.Sprintf("Did you mean %q instead of %q?", suggestion, kind))
 	}
-
-	// Confidence calibration nudge (up to 0.15).
-	if gain := quality.ConfidenceGain(confidence); gain > 0 {
-		tips = append(tips, fmt.Sprintf("Confidence is at an extreme — values between 0.4 and 0.8 are more informative (+%d%%)", pctGain(gain)))
-	}
-
-	// Profile-specific confidence penalty warning.
-	if len(evidence) == 0 && confidence > profile.MaxConfidenceNoEvidence {
-		tips = append(tips, fmt.Sprintf("Confidence %.2f exceeds max %.2f for %s without evidence — add evidence or lower confidence to avoid penalty",
-			confidence, profile.MaxConfidenceNoEvidence, decisionType))
-	}
-
-	// Suggest standard type when the input is close to one (typo, delimiter variant).
-	// No scoring penalty for custom types — this is purely informational.
-	if !standardTypes[decisionType] {
-		if suggestion := quality.SuggestStandardType(decisionType, standardTypes, 3); suggestion != "" {
-			tips = append(tips, fmt.Sprintf("Did you mean %q? Your type %q is close to a standard type", suggestion, decisionType))
-		}
-	}
-
-	// Precedent reference (0.10).
-	if !skipPrecedentTip {
-		gain := quality.PrecedentGain(false)
-		tips = append(tips, fmt.Sprintf("Set precedent_ref to the akashi_check hint only if this decision built on it (+%d%%)", pctGain(gain)))
-	}
-
-	// Model attribution (not scored, but critical for analysis).
-	if !hasModel {
-		tips = append(tips, `Pass "model" (e.g. "claude-opus-4-6") so decisions can be correlated by model capability tier`)
-	}
-
-	// Substantive and concise outcome (0.10).
-	if gain := quality.OutcomeGain(outcome); gain > 0 {
-		if len(strings.TrimSpace(outcome)) <= 20 {
-			tips = append(tips, fmt.Sprintf("Make outcome more specific (>20 chars) for +%d%%", pctGain(gain)))
-		} else {
-			tips = append(tips, fmt.Sprintf("Make outcome more concise (21-300 chars) for +%d%%", pctGain(gain)))
-		}
-	}
-
-	// Task label: not a scoring factor, but useful for grouping related decisions.
-	if !hasTask {
-		tips = append(tips, "Add task (e.g. \"codebase review\", \"CI pipeline fix\") to group related decisions from this work session")
-	}
-
 	return tips
 }
 

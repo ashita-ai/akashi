@@ -1,28 +1,17 @@
-# Catch up on a project
+# Catch Up on Daily Changes
 
-Open **Changes** in the dashboard. Choose your project and a date. The link
-keeps that selection. The date uses the browser's local calendar, including
-days when the clocks change. Refresh for a new snapshot.
+Open **Changes** in the dashboard and select a project and date (using your browser's local calendar, including DST transition days). The URL preserves your selection so you can share or bookmark it.
 
-Suppose you were away when the team changed invoice retention. Start with
-**Needs review**. Two live decisions specifying different retention periods
-for the same invoices may conflict. A proposed replacement means someone
-or a detector found evidence that one rule could take the other's place.
-Both are still active. Review the entire text, especially exceptions about
-which customers, environments or dates the rule covers.
+## Reading the four sections
 
-In **Decision changes**, follow the original and replacement to their
-source decisions. Short edits inside similar wording are highlighted.
-An ellipsis marks omitted context. A retired replacement can itself have a
-successor. Check the revision history before relying on it. **Retracted**
-marks a decision withdrawn that day, even if it was recorded earlier.
-Stop applying that decision. A retraction alone does not name a replacement.
+Suppose you were away when the team updated invoice retention. Work through the page from top to bottom:
 
-**Closed conflicts** can include automatic closures when a source was
-retired. A winner appears only if one was recorded. **Recorded decisions**
-includes backdated entries on the day Akashi recorded them. One decision
-can appear in several sections. The counts describe entries in that
-section, so adding them together will double-count some decisions.
+| Section | What it shows | What to do |
+| --- | --- | --- |
+| **Needs review** | Active conflicts and proposed replacements where both decisions are still live. | Read the full outcomes (including scope/customer/environment exceptions), then resolve, confirm, or dismiss. |
+| **Decision changes** | Confirmed replacements (with inline diff highlights) and **Retracted** decisions withdrawn that day. | Follow links to check whether a replacement was itself superseded. Stop applying retracted decisions. |
+| **Closed conflicts** | Conflicts resolved, dismissed, or auto-closed when a source was retired. | Check the recorded winner (if any) and resolution note. |
+| **Recorded decisions** | New decisions recorded that day (including backdated entries on their recording date). | Scan for context; a decision can appear in more than one section, so do not sum section counts. |
 
 ## How a replacement becomes current
 
@@ -70,5 +59,5 @@ November 2, 2025 in Los Angeles spans 25 hours.
 GET /v1/changes?from=2025-11-02T07:00:00Z&to=2025-11-03T08:00:00Z&project=billing
 ```
 
-See the [OpenAPI contract](../api/openapi.yaml) for response fields and
+See the [OpenAPI contract](https://github.com/ashita-ai/akashi/blob/main/api/openapi.yaml) for response fields and
 [reviewed resolutions](reviewed-resolutions.md) for resolving disagreements.

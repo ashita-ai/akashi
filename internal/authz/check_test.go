@@ -38,6 +38,10 @@ func TestFilterCheckResponseByGrants(t *testing.T) {
 			{ID: dAllowed, AgentID: "alice"},
 			{ID: dDenied, AgentID: "bob"},
 		},
+		RecentActivity: []model.Decision{
+			{ID: dOldAllowed, AgentID: "carol"},
+			{ID: dOldDenied, AgentID: "bob"},
+		},
 		Conflicts: []model.DecisionConflict{
 			{ID: uuid.New(), AgentA: "alice", AgentB: "alice"},
 			{ID: uuid.New(), AgentA: "alice", AgentB: "bob"},
@@ -65,6 +69,9 @@ func TestFilterCheckResponseByGrants(t *testing.T) {
 	assert.True(t, resp.HasPrecedent)
 	require.Len(t, resp.Decisions, 1)
 	assert.Equal(t, dAllowed, resp.Decisions[0].ID)
+
+	require.Len(t, resp.RecentActivity, 1)
+	assert.Equal(t, dOldAllowed, resp.RecentActivity[0].ID)
 
 	require.Len(t, resp.Conflicts, 1)
 	assert.Equal(t, "alice", resp.Conflicts[0].AgentA)

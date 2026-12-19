@@ -319,7 +319,7 @@ func New(cfg ServerConfig) *Server {
 	// IDE hook endpoints (no auth, localhost-only).
 	if cfg.HooksEnabled {
 		hookGuard := func(next http.Handler) http.Handler {
-			return localhostOnly(cfg.HooksAPIKey, next)
+			return localhostOnly(cfg.HooksAPIKey, cfg.TrustProxy, next)
 		}
 		mux.Handle("POST /hooks/session-start", hookGuard(http.HandlerFunc(h.HandleHookSessionStart)))
 		mux.Handle("POST /hooks/pre-tool-use", hookGuard(http.HandlerFunc(h.HandleHookPreToolUse)))
@@ -355,7 +355,7 @@ func New(cfg ServerConfig) *Server {
 	}
 	handler = recoveryMiddleware(cfg.Logger, handler)
 	handler = gzipMiddleware(handler)
-	handler = authMiddlewareWithTouchPool(cfg.JWTMgr, cfg.DB, touchPool, handler)
+	handler = authMiddlewareWithOptions(cfg.JWTMgr, cfg.DB, touchPool, cfg.RateLimiter, cfg.Logger, cfg.TrustProxy, handler)
 	if cfg.RateLimiter != nil {
 		handler = preAuthRateLimitMiddleware(cfg.RateLimiter, cfg.Logger, cfg.TrustProxy, handler)
 	}

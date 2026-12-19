@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/ashita-ai/akashi/internal/compact"
+	"github.com/ashita-ai/akashi/internal/model"
 	"github.com/ashita-ai/akashi/internal/storage"
 )
 
@@ -27,38 +28,38 @@ func NewLiteScorer(db *sql.DB, logger *slog.Logger) *LiteScorer {
 	return &LiteScorer{db: db, logger: logger}
 }
 
-// ScoreForDecision finds and scores potential conflicts for a newly traced decision.
+// ScoreForDecision is the generic scorer entry point for background work.
 func (s *LiteScorer) ScoreForDecision(ctx context.Context, decisionID, orgID uuid.UUID) {
-	// 1. Load the source decision.
-	src, err := s.loadDecision(ctx, decisionID, orgID)
-	if err != nil {
-		s.logger.Debug("akashi-local skipped conflict scoring for decision", "decision_id", decisionID, "error", err)
-		return
+	if err := s.ScoreLocal(ctx, decisionID, orgID); err != nil {
+		s.logger.Warn("local conflict comparison was incomplete", "decision_id", decisionID, "error", err)
 	}
+}
 
-	// Build the revision chain set for the source. Any candidate in this chain
-	// is an intentional supersession (or a prior revision of the same line of
-	// thought), not a conflict — exclude it explicitly. Today the trace pipeline
-	// also sets valid_to on direct supersedes targets so loadCandidates would
-	// filter them out anyway, but explicit chain consultation makes the contract
-	// independent of that side effect (matches the full Scorer at scorer.go:414)
-	// and is forward-compatible with multi-target supersedes (decision_supersedes
-	// join table per ADR-016) and any future relationship that does not invalidate.
+// ScoreLocal runs both local comparisons before returning. A failure in
+// one path should not discard evidence from the other.
+func (s *LiteScorer) ScoreLocal(ctx context.Context, decisionID, orgID uuid.UUID) error {
+	src, err := s.loadDecision(ctx, decisionID, orgID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil // Already retired.
+	}
+	if err != nil {
+		return err
+	}
 	revisionChain, err := queryRevisionChainIDs(ctx, s.db, decisionID, orgID)
 	if err != nil {
-		s.logger.Warn("akashi-local failed to query the revision chain", "decision_id", decisionID, "error", err)
-		return
+		return err
 	}
 
+	var incomplete error
 	// Read text candidates first, but score bindings first. A trace that
 	// commits after the binding read must not enter this pass as a text
 	// candidate and claim the unique pair before its own binding check.
-	srcClaims := prepareLiteOutcome(liteClaims(src.outcome), src.outcome)
+	srcClaims := parseLiteOutcome(src.outcome)
 	var candidates []liteDecision
 	if len(srcClaims.claims) > 0 {
 		candidates, err = s.loadCandidates(ctx, orgID, src, revisionChain)
 		if err != nil {
-			s.logger.Warn("akashi-local failed to load conflict candidates", "decision_id", decisionID, "error", err)
+			incomplete = fmt.Errorf("load conflict candidates: %w", err)
 			candidates = nil
 		}
 	}
@@ -66,39 +67,42 @@ func (s *LiteScorer) ScoreForDecision(ctx context.Context, decisionID, orgID uui
 	// Binding evidence takes priority and can stand alone on short outcomes.
 	pairs, err := s.bindingMatches(ctx, orgID, src, revisionChain)
 	if err != nil {
-		s.logger.Warn("akashi-local failed to load bindings", "error", err)
+		incomplete = errors.Join(incomplete, fmt.Errorf("load bindings: %w", err))
 	}
+	var matches []liteMatch
 	bound := make(map[uuid.UUID]bool, len(pairs))
 	for _, pair := range pairs {
-		if ctx.Err() != nil {
-			return
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		cand := pair.decision
 		bound[cand.id] = true
 		question, reason := formatBindingCollisionText(src.agentID, cand.agentID, src.id, cand.id, pair.collisions)
-		s.persist(ctx, orgID, src, cand, liteEvidence{
+		matches = append(matches, liteMatch{cand, liteEvidence{
 			method: bindingConflictScoringMethod(pair.collisions), explanation: reason, topicLabel: question,
-		})
+		}})
 	}
 
 	// Score remaining text candidates only.
 	for _, cand := range candidates {
-		if ctx.Err() != nil {
-			return
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		if bound[cand.id] {
 			continue
 		}
-		candClaims := liteClaims(cand.outcome)
-		if len(candClaims) == 0 {
+		e := scoreLiteOutcomes(srcClaims, parseLiteOutcome(cand.outcome))
+		// Two automatic commit summaries often share branch names or
+		// ticket prefixes. Require an opposing pattern or binding for
+		// those pairs. A manual decision still gets the normal checks.
+		if src.autoHook && cand.autoHook && e.basis == LiteWordOverlap {
 			continue
 		}
-
-		e := scoreLiteOutcomes(srcClaims, prepareLiteOutcome(candClaims, cand.outcome))
 		if meetsLiteThreshold(e.topic, e.divergence) {
-			s.persist(ctx, orgID, src, cand, e)
+			matches = append(matches, liteMatch{cand, e})
 		}
 	}
+	return errors.Join(incomplete, s.persist(ctx, orgID, src, matches))
 }
 
 // These distinguish the reasons for text alerts without changing the
@@ -118,13 +122,43 @@ func litePatternMatch(reason string) liteEvidence {
 	return liteEvidence{method: "text_claims", topic: 1, divergence: 1, explanation: reason, basis: LitePattern}
 }
 
-func (s *LiteScorer) persist(ctx context.Context, orgID uuid.UUID, src, cand liteDecision, e liteEvidence) {
-	inserted, err := s.insertConflict(ctx, orgID, src, cand, e)
-	if err != nil {
-		s.logger.Warn("akashi-local failed to insert conflict", "error", err)
-	} else if inserted {
-		s.logger.Info("akashi-local scored conflict", "decision_a", src.id, "decision_b", cand.id, "method", e.method)
+type liteMatch struct {
+	decision liteDecision
+	evidence liteEvidence
+}
+
+// The common case writes all matches in one transaction. If one pair
+// fails, roll back and isolate that pair so the others can still be saved.
+func (s *LiteScorer) persist(ctx context.Context, orgID uuid.UUID, src liteDecision, matches []liteMatch) error {
+	if len(matches) == 0 {
+		return nil
 	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, m := range matches {
+		if err := insertLiteConflict(ctx, tx, orgID, src, m.decision, m.evidence); err != nil {
+			if len(matches) == 1 || ctx.Err() != nil {
+				return err
+			}
+			if rollbackErr := tx.Rollback(); rollbackErr != nil {
+				return errors.Join(err, rollbackErr)
+			}
+			var failed error
+			for i := range matches {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if pairErr := s.persist(ctx, orgID, src, matches[i:i+1]); pairErr != nil {
+					failed = pairErr
+				}
+			}
+			return failed
+		}
+	}
+	return tx.Commit()
 }
 
 type liteDecision struct {
@@ -134,27 +168,16 @@ type liteDecision struct {
 	outcome         string
 	project         *string
 	transactionTime time.Time
+	autoHook        bool
 }
 
 func (s *LiteScorer) loadDecision(ctx context.Context, id, orgID uuid.UUID) (liteDecision, error) {
 	var d liteDecision
-	var idStr string
-	var project sql.NullString
-	var txTime string
-
-	err := s.db.QueryRowContext(ctx,
-		`SELECT id, agent_id, decision_type, outcome, project, transaction_time
-		 FROM decisions WHERE id = ? AND org_id = ? AND valid_to IS NULL`,
-		id.String(), orgID.String(),
-	).Scan(&idStr, &d.agentID, &d.decisionType, &d.outcome, &project, &txTime)
-	if err != nil {
+	row := s.db.QueryRowContext(ctx, `SELECT `+liteCandidateColumns+` FROM decisions d
+ WHERE d.id=? AND d.org_id=? AND d.valid_to IS NULL AND d.outcome<>?`, id.String(), orgID.String(), model.ErasedSentinel)
+	if err := scanLiteCandidate(row, &d); err != nil {
 		return liteDecision{}, fmt.Errorf("load decision: %w", err)
 	}
-	d.id, _ = uuid.Parse(idStr)
-	if project.Valid {
-		d.project = &project.String
-	}
-	d.transactionTime, _ = time.Parse(time.RFC3339Nano, txTime)
 	return d, nil
 }
 
@@ -165,30 +188,18 @@ func nullableProject(project *string) sql.NullString {
 	return sql.NullString{String: *project, Valid: true}
 }
 
-func (s *LiteScorer) insertConflict(ctx context.Context, orgID uuid.UUID, a, b liteDecision, e liteEvidence) (bool, error) {
+func insertLiteConflict(ctx context.Context, tx *sql.Tx, orgID uuid.UUID, a, b liteDecision, e liteEvidence) error {
 	// The unique constraint is directional. Canonicalize both sides for new
 	// writes and check both orders for databases populated by older versions.
 	if a.id.String() > b.id.String() {
 		a, b = b, a
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return false, err
-	}
-	defer func() { _ = tx.Rollback() }()
-
 	conflictID := uuid.New()
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 
 	kind := "cross_agent"
 	if a.agentID == b.agentID {
 		kind = "self_contradiction"
-	}
-	// Never co-resolve unrelated projects or a different binding collision.
-	// Keep legacy unscoped groups separate from all new comparisons.
-	scope := "text:"
-	if a.project != nil {
-		scope += *a.project
 	}
 	var topic, divergence, significance *float32
 	var category, relationship string
@@ -197,18 +208,27 @@ func (s *LiteScorer) insertConflict(ctx context.Context, orgID uuid.UUID, a, b l
 		topic, divergence, significance = &e.topic, &e.divergence, &product
 		e.topicLabel = a.outcome
 	} else {
-		scope = "binding:" + a.id.String() + ":" + b.id.String()
 		category, relationship = "factual", "contradiction"
 	}
 	severity := ComputeSeverity(SeverityInput{DecisionTypeA: a.decisionType, DecisionTypeB: b.decisionType, Category: category})
 	if severity == "" {
 		severity = "low"
 	}
-	groupID, err := findOrCreateLiteGroup(ctx, tx, orgID, a, b, kind, scope, e.topicLabel)
-	if err != nil {
-		return false, fmt.Errorf("find/create group: %w", err)
+	// Sharing agents and a decision type does not establish a shared
+	// question. Only create the group for a newly inserted pair.
+	groupID := uuid.New()
+	agentA, agentB := a.agentID, b.agentID
+	if agentA > agentB {
+		agentA, agentB = agentB, agentA
 	}
-
+	firstDetected := now
+	if !a.transactionTime.IsZero() && !b.transactionTime.IsZero() {
+		later := a.transactionTime
+		if b.transactionTime.After(later) {
+			later = b.transactionTime
+		}
+		firstDetected = later.UTC().Format(time.RFC3339Nano)
+	}
 	result, err := tx.ExecContext(ctx,
 		`INSERT INTO scored_conflicts (
 			id, conflict_kind, decision_a_id, decision_b_id, org_id,
@@ -220,7 +240,7 @@ func (s *LiteScorer) insertConflict(ctx context.Context, orgID uuid.UUID, a, b l
 		)
 		SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULLIF(?, ''), NULLIF(?, '')
 		WHERE (SELECT COUNT(*) FROM decisions WHERE org_id = ? AND id IN (?, ?) AND valid_to IS NULL
-		           AND COALESCE(project, '') = COALESCE(?, '')) = 2
+		           AND outcome <> ? AND project IS ?) = 2
 		  AND NOT EXISTS (
 		      SELECT 1 FROM scored_conflicts WHERE org_id = ? AND decision_a_id = ? AND decision_b_id = ?
 		  )
@@ -233,75 +253,39 @@ func (s *LiteScorer) insertConflict(ctx context.Context, orgID uuid.UUID, a, b l
 		topic, divergence, significance,
 		e.method, e.explanation, now, severity, "open",
 		groupID.String(), nullableProject(a.project), nullableProject(b.project), category, relationship,
-		orgID.String(), a.id.String(), b.id.String(), nullableProject(a.project),
+		orgID.String(), a.id.String(), b.id.String(), model.ErasedSentinel, a.project,
 		orgID.String(), b.id.String(), a.id.String(),
 	)
 	if err != nil {
-		return false, err
+		return err
 	}
 	rows, err := result.RowsAffected()
 	if err != nil || rows == 0 {
-		// Roll back group creation or timestamp changes on a skipped pair.
-		return false, err
+		return err
 	}
-	if err := tx.Commit(); err != nil {
-		return false, err
+	result, err = tx.ExecContext(ctx, `
+        INSERT INTO conflict_groups (id, org_id, agent_a, agent_b, conflict_kind, decision_type,
+                                     scope_key, group_topic, first_detected_at, last_detected_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		groupID.String(), orgID.String(), agentA, agentB, kind, a.decisionType,
+		"pair:"+conflictID.String(), storage.TruncateOutcome(e.topicLabel, 120), firstDetected, now)
+	if err != nil {
+		return fmt.Errorf("create conflict group: %w", err)
 	}
-	return true, nil
+	rows, err = result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if rows != 1 {
+		return errors.New("conflict group was not created")
+	}
+
+	return nil
 }
 
-func findOrCreateLiteGroup(ctx context.Context, tx *sql.Tx, orgID uuid.UUID, a, b liteDecision, conflictKind, scope, label string) (uuid.UUID, error) {
-	// Normalize agent ordering for deterministic group lookup.
-	agentA, agentB := a.agentID, b.agentID
-	if agentA > agentB {
-		agentA, agentB = agentB, agentA
-	}
-
-	var groupIDStr string
-	err := tx.QueryRowContext(ctx,
-		`SELECT id FROM conflict_groups
-		 WHERE org_id = ? AND agent_a = ? AND agent_b = ? AND conflict_kind = ? AND decision_type = ? AND scope_key=?`,
-		orgID.String(), agentA, agentB, conflictKind, a.decisionType, scope,
-	).Scan(&groupIDStr)
-
-	if err == nil {
-		// Update last_detected_at.
-		now := time.Now().UTC().Format(time.RFC3339Nano)
-		if _, err := tx.ExecContext(ctx,
-			`UPDATE conflict_groups SET last_detected_at = ? WHERE id = ? AND org_id = ?`,
-			now, groupIDStr, orgID.String(),
-		); err != nil {
-			return uuid.Nil, err
-		}
-		return uuid.Parse(groupIDStr)
-	}
-
-	if !errors.Is(err, sql.ErrNoRows) {
-		return uuid.Nil, err
-	}
-
-	// Create new group. Use the later decision's transaction_time as
-	// first_detected_at — a conflict can't exist before both decisions exist.
-	groupID := uuid.New()
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	firstDetected := now
-	if !a.transactionTime.IsZero() && !b.transactionTime.IsZero() {
-		earliest := a.transactionTime
-		if b.transactionTime.After(earliest) {
-			earliest = b.transactionTime
-		}
-		firstDetected = earliest.Format(time.RFC3339Nano)
-	}
-	topicLabel := storage.TruncateOutcome(label, 120)
-	_, err = tx.ExecContext(ctx,
-		`INSERT INTO conflict_groups (id, org_id, agent_a, agent_b, conflict_kind, decision_type, scope_key, group_topic, first_detected_at, last_detected_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		groupID.String(), orgID.String(), agentA, agentB, conflictKind, a.decisionType, scope, topicLabel, firstDetected, now,
-	)
-	if err != nil {
-		return uuid.Nil, err
-	}
-	return groupID, nil
+func parseLiteOutcome(raw string) liteOutcome {
+	text := model.WithoutGitTrailers(raw)
+	return prepareLiteOutcome(liteClaims(text), text)
 }
 
 // Short directives like "Enable TLS" are useful for exact comparison but
@@ -608,59 +592,42 @@ func (idx liteOverlapIndex) intersections(words map[string]bool) []int {
 	return idx.counts
 }
 
-// queryRevisionChainIDs returns all decision IDs in the same supersedes chain
-// as the given decision, walking forward (decisions that supersede this one)
-// and backward (decisions this one supersedes), capped at 100 hops in each
-// direction. The result excludes the input ID itself. Mirrors the PostgreSQL
-// helper at internal/storage/decisions.go:GetRevisionChainIDs so that lite mode
-// has the same explicit chain-exclusion contract as full mode. UNION avoids
-// revisiting each path to the same decision at a given depth in a merged DAG.
+// Walk predecessors and successors independently, including retired links.
+// Following an edge in the opposite direction would also exclude siblings.
+// Probe both the legacy pointer and the multi-target indexes for each step.
+// UNION collapses merged paths at the same depth. The 100-hop cap matches PostgreSQL.
 func queryRevisionChainIDs(ctx context.Context, db *sql.DB, id, orgID uuid.UUID) (map[uuid.UUID]struct{}, error) {
-	const q = `
-	WITH RECURSIVE
-	edges AS (
-		SELECT id AS superseding_id, supersedes_id AS superseded_id, org_id
-		FROM decisions
-		WHERE supersedes_id IS NOT NULL AND org_id = ?
-		UNION
-		SELECT superseding_id, superseded_id, org_id
-		FROM decision_supersedes
-		WHERE org_id = ?
-		  AND relationship <> 'suggested'
-	),
-	forward_chain(id, supersedes_id, depth) AS (
-		SELECT id, supersedes_id, 0 FROM decisions WHERE id = ? AND org_id = ?
-		UNION
-		SELECT d.id, d.supersedes_id, fc.depth + 1
-		FROM edges e
-		INNER JOIN decisions d ON d.id = e.superseding_id AND d.org_id = e.org_id
-		INNER JOIN forward_chain fc ON e.superseded_id = fc.id
-		WHERE e.org_id = ? AND fc.depth < 100
-	),
-	backward_chain(id, supersedes_id, depth) AS (
-		SELECT id, supersedes_id, 0 FROM decisions WHERE id = ? AND org_id = ?
-		UNION
-		SELECT d.id, d.supersedes_id, bc.depth + 1
-		FROM edges e
-		INNER JOIN decisions d ON d.id = e.superseded_id AND d.org_id = e.org_id
-		INNER JOIN backward_chain bc ON e.superseding_id = bc.id
-		WHERE e.org_id = ? AND bc.depth < 100
-	)
-	SELECT DISTINCT chain_id FROM (
-		SELECT id AS chain_id FROM forward_chain WHERE id != ?
-		UNION
-		SELECT id AS chain_id FROM backward_chain WHERE id != ?
-	)`
-
-	rows, err := db.QueryContext(ctx, q,
-		orgID.String(),
-		orgID.String(),
-		id.String(), orgID.String(),
-		orgID.String(),
-		id.String(), orgID.String(),
-		orgID.String(),
-		id.String(), id.String(),
-	)
+	const q = `WITH RECURSIVE
+origin(id) AS (SELECT id FROM decisions WHERE id = ?1 AND org_id = ?2),
+later(id,depth) AS (
+    SELECT id, 0 FROM origin
+    UNION
+    SELECT d.id, c.depth + 1 FROM later c
+    CROSS JOIN decisions d ON d.supersedes_id=c.id AND likely(d.org_id=?2)
+    WHERE c.depth < 100
+    UNION
+    SELECT d.id, c.depth + 1 FROM later c
+    CROSS JOIN decision_supersedes e ON e.superseded_id=c.id AND e.org_id=?2
+    CROSS JOIN decisions d ON d.id=e.superseding_id AND d.org_id=e.org_id
+    WHERE e.relationship<>'suggested' AND c.depth < 100
+),
+earlier(id,depth) AS (
+    SELECT id, 0 FROM origin
+    UNION
+    SELECT d.id, c.depth + 1 FROM earlier c
+    CROSS JOIN decisions src ON src.id=c.id AND src.org_id=?2
+    CROSS JOIN decisions d ON d.id=src.supersedes_id AND d.org_id=src.org_id
+    WHERE c.depth < 100
+    UNION
+    SELECT d.id, c.depth + 1 FROM earlier c
+    CROSS JOIN decision_supersedes e ON e.superseding_id=c.id AND e.org_id=?2
+    CROSS JOIN decisions d ON d.id=e.superseded_id AND d.org_id=e.org_id
+    WHERE e.relationship<>'suggested' AND c.depth < 100
+)
+SELECT id FROM later WHERE id <> ?1
+UNION
+SELECT id FROM earlier WHERE id <> ?1`
+	rows, err := db.QueryContext(ctx, q, id.String(), orgID.String())
 	if err != nil {
 		return nil, fmt.Errorf("query revision chain: %w", err)
 	}

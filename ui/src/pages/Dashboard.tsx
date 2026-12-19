@@ -14,15 +14,10 @@ import { cn } from "@/lib/utils";
 import {
   AlertTriangle,
   CalendarDays,
-  ChevronDown,
   Clock,
   FileText,
-  HeartPulse,
-  Info,
-  Lightbulb,
+  FileCheck,
   Quote,
-  TrendingDown,
-  TrendingUp,
   Users,
   Zap,
 } from "lucide-react";
@@ -31,11 +26,9 @@ import {
   ConflictTrend,
   DecisionTypeChart,
   PeriodSelector,
-  ProgressRing,
   StackedBar,
   TrendChart,
   buildDailyStats,
-  healthStatusConfig,
   pct,
   periodToTimeRange,
   resolutionTime,
@@ -49,7 +42,6 @@ import { DashboardActivityCards } from "@/components/DashboardActivityCards";
 
 export default function Dashboard() {
   const [period, setPeriod] = useState<Period>("30d");
-  const [tipsOpen, setTipsOpen] = useState(false);
   const [retrying, setRetrying] = useState(false);
   const heading = useRef<HTMLHeadingElement>(null);
   useEffect(() => {
@@ -90,12 +82,7 @@ export default function Dashboard() {
 
   const restricted = traceHealth.error instanceof ApiError && traceHealth.error.status === 403;
   const health = restricted ? undefined : traceHealth.data;
-  const healthConfig = healthStatusConfig[health?.status ?? ""] ?? {
-    label: "Unknown",
-    color: "text-muted-foreground",
-    ring: "stroke-muted-foreground",
-  };
-  const completeness = health?.completeness?.avg_completeness ?? 0;
+  const evidence = health?.evidence;
 
   const analytics = conflictAnalytics.data;
   const decisionList = decisionsTrend.data?.decisions ?? [];
@@ -249,7 +236,7 @@ export default function Dashboard() {
         <div>
           <h1 ref={heading} tabIndex={-1} className="text-2xl font-semibold">Dashboard</h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            Decision audit trail and agent coordination health
+            Decisions, evidence and reviews
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-3">
@@ -257,12 +244,6 @@ export default function Dashboard() {
             <CalendarDays className="size-4" /> Daily changes
           </Link>
           <PeriodSelector value={period} onChange={setPeriod} />
-          {health && (
-            <div className="flex items-center gap-2 rounded-full border px-3 py-1.5 text-[11px] font-medium text-muted-foreground bg-muted/30 uppercase tracking-wider">
-              <span className={`h-1.5 w-1.5 rounded-full ${healthConfig.color.replace("text-", "bg-")}`} />
-              {healthConfig.label}
-            </div>
-          )}
         </div>
       </div>
 
@@ -349,75 +330,29 @@ export default function Dashboard() {
 
         <Card className="gradient-border min-w-0">
           <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2 max-sm:px-3 max-sm:pt-3">
-            <CardTitle className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground sm:text-xs">Trace Health</CardTitle>
-            <HeartPulse className="hidden h-4 w-4 sm:block text-emerald-500/60" />
+            <CardTitle className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground sm:text-xs">Evidence coverage</CardTitle>
+            <FileCheck className="hidden h-4 w-4 sm:block text-emerald-500/60" />
           </CardHeader>
           <CardContent className="max-sm:px-3 max-sm:pb-3">
             {traceHealth.isPending ? (
               <Skeleton className="h-8 w-20" />
             ) : traceHealth.error ? (
               <p className="text-sm text-muted-foreground">{restricted ? "Admin only" : "Unavailable"}</p>
-            ) : (
-              <div className="flex items-center gap-3">
-                <ProgressRing
-                  value={completeness}
-                  className={`hidden h-10 w-10 sm:block ${healthConfig.ring}`}
-                />
-                <div>
-                  <div className={`text-base sm:text-lg font-semibold leading-tight ${healthConfig.color}`}>
-                    {healthConfig.label}
-                  </div>
-                  <p className="text-[11px] text-muted-foreground">
-                    {(completeness * 100).toFixed(0)}% complete
-                  </p>
+            ) : evidence && evidence.total_decisions > 0 ? (
+              <>
+                <div className="text-3xl font-semibold tabular-nums tracking-tight">
+                  {pct(evidence.with_evidence, evidence.total_decisions)}
                 </div>
-              </div>
+                <p className="mt-1 text-[11px] text-muted-foreground">
+                  {evidence.with_evidence.toLocaleString()} of {evidence.total_decisions.toLocaleString()} decisions have evidence
+                </p>
+              </>
+            ) : (
+              <p className="text-sm text-muted-foreground">{evidence ? "No decisions" : "Unavailable"}</p>
             )}
           </CardContent>
         </Card>
       </div>
-
-      {/* ── Coverage tips (collapsible) ── */}
-      {health?.gaps && health.gaps.length > 0 && (
-        <div className="rounded-lg border border-amber-500/20 bg-amber-500/[0.03]">
-          <button
-            type="button"
-            aria-expanded={tipsOpen}
-            aria-controls={tipsOpen ? "coverage-tips" : undefined}
-            onClick={() => setTipsOpen((o) => !o)}
-            className="flex w-full items-center gap-2 px-4 py-3 text-left"
-          >
-            <Lightbulb className="h-3.5 w-3.5 text-amber-500/80 shrink-0" />
-            <span className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground sm:text-xs">
-              Coverage Tips
-            </span>
-            <span className="text-[11px] font-normal normal-case tracking-normal text-muted-foreground/60">
-              {health.gaps.length} suggestion{health.gaps.length !== 1 ? "s" : ""}
-            </span>
-            <ChevronDown
-              className={cn(
-                "ml-auto h-4 w-4 text-muted-foreground/60 transition-transform duration-200",
-                tipsOpen && "rotate-180",
-              )}
-            />
-          </button>
-          {tipsOpen && (
-            <div className="px-4 pb-4" id="coverage-tips">
-              <ul className="space-y-1.5">
-                {health.gaps.map((gap, i) => (
-                  <li
-                    key={i}
-                    className="flex items-start gap-2.5 rounded-md px-3 py-2 text-sm bg-muted/40 border border-border/50"
-                  >
-                    <Info className="h-3.5 w-3.5 shrink-0 text-amber-500/70 mt-0.5" />
-                    <span className="text-muted-foreground leading-snug">{gap}</span>
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
-        </div>
-      )}
 
       {/* ── Outcome Signals ── */}
       <div className="grid grid-cols-3 gap-2 sm:gap-4 [overflow-wrap:anywhere]">
@@ -505,13 +440,13 @@ export default function Dashboard() {
 
         <Card>
           <CardHeader>
-            <CardTitle className="text-sm font-medium">Trace Quality Breakdown</CardTitle>
+            <CardTitle className="text-sm font-medium">Recorded context</CardTitle>
           </CardHeader>
           <CardContent>
             {health?.completeness == null && decisionsTrend.isPending ? (
               <Skeleton className="h-32 w-full" />
             ) : !health?.completeness && decisionsTrend.isError ? (
-              <p className="py-4 text-sm text-muted-foreground">Trace quality unavailable</p>
+              <p className="py-4 text-sm text-muted-foreground">Context unavailable</p>
             ) : periodTraceQuality.total === 0 ? (
               <p className="text-sm text-muted-foreground py-4 text-center">No data yet.</p>
             ) : (
@@ -566,84 +501,31 @@ export default function Dashboard() {
         </Card>
       </div>
 
-      {/* ── Completeness Trend + Decision Volume ── */}
+      {/* ── Decision Volume ── */}
       {decisionsTrend.data?.has_more && (
         <p className="text-xs text-muted-foreground">
-          Completeness and volume trends cover the latest {decisionList.length} decisions in this period.
+          Volume covers the latest {decisionList.length} decisions in this period.
         </p>
       )}
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        <Card>
-          <CardHeader>
-            <CardTitle className="text-sm font-medium">Completeness Trend</CardTitle>
-          </CardHeader>
-          <CardContent>
-            {decisionsTrend.isPending ? (
-              <Skeleton className="h-32 w-full" />
-            ) : decisionsTrend.isError ? (
-              <p className="py-4 text-sm text-muted-foreground">Trend unavailable</p>
-            ) : dailyStats.length === 0 ? (
-              <p className="text-sm text-muted-foreground py-4 text-center">No data yet.</p>
-            ) : (
-              <div className="space-y-4">
-                <TrendChart
-                  data={dailyStats.map((d) => ({
-                    date: d.date,
-                    value: Math.round(d.avgCompleteness * 100),
-                  }))}
-                  label="Avg completeness % by day"
-                  suffix="%"
-                />
-                {dailyStats.length >= 2 && (
-                  <div className="flex flex-wrap items-center gap-2 text-xs">
-                    {dailyStats[dailyStats.length - 1]!.avgCompleteness === dailyStats[0]!.avgCompleteness
-                      ? <span className="text-muted-foreground">Unchanged</span>
-                      : dailyStats[dailyStats.length - 1]!.avgCompleteness >
-                    dailyStats[0]!.avgCompleteness ? (
-                      <>
-                        <TrendingUp className="h-3 w-3 text-emerald-500" />
-                        <span className="text-emerald-500">Improving</span>
-                      </>
-                    ) : (
-                      <>
-                        <TrendingDown className="h-3 w-3 text-amber-500" />
-                        <span className="text-amber-500">Declining</span>
-                      </>
-                    )}
-                    <span className="text-muted-foreground">
-                      {dailyStats[0]!.date.slice(5)} to{" "}
-                      {dailyStats[dailyStats.length - 1]!.date.slice(5)}
-                    </span>
-                  </div>
-                )}
-              </div>
-            )}
-          </CardContent>
-        </Card>
-
-        <Card>
-          <CardHeader>
-            <CardTitle className="text-sm font-medium">Decision Volume</CardTitle>
-          </CardHeader>
-          <CardContent>
-            {decisionsTrend.isPending ? (
-              <Skeleton className="h-32 w-full" />
-            ) : decisionsTrend.isError ? (
-              <p className="py-4 text-sm text-muted-foreground">Trend unavailable</p>
-            ) : dailyStats.length === 0 ? (
-              <p className="text-sm text-muted-foreground py-4 text-center">No data yet.</p>
-            ) : (
-              <TrendChart
-                data={dailyStats.map((d) => ({
-                  date: d.date,
-                  value: d.count,
-                }))}
-                label="Decisions per day"
-              />
-            )}
-          </CardContent>
-        </Card>
-      </div>
+      <Card>
+        <CardHeader>
+          <CardTitle className="text-sm font-medium">Decision Volume</CardTitle>
+        </CardHeader>
+        <CardContent>
+          {decisionsTrend.isPending ? (
+            <Skeleton className="h-32 w-full" />
+          ) : decisionsTrend.isError ? (
+            <p className="py-4 text-sm text-muted-foreground">Trend unavailable</p>
+          ) : dailyStats.length === 0 ? (
+            <p className="text-sm text-muted-foreground py-4 text-center">No data yet.</p>
+          ) : (
+            <TrendChart
+              data={dailyStats}
+              label="Decisions per day"
+            />
+          )}
+        </CardContent>
+      </Card>
 
       {/* ── Conflict Trend + Severity ── */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">

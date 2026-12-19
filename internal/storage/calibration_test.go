@@ -1,7 +1,8 @@
+//go:build integration && !lite
+
 package storage_test
 
 import (
-	"log/slog"
 	"testing"
 	"time"
 
@@ -11,26 +12,9 @@ import (
 
 	"github.com/ashita-ai/akashi/internal/model"
 	"github.com/ashita-ai/akashi/internal/storage"
-	"github.com/ashita-ai/akashi/internal/storage/sqlite"
 )
 
-func TestSQLiteDirectCalibration(t *testing.T) {
-	ctx := t.Context()
-	db, err := sqlite.New(ctx, ":memory:", slog.Default())
-	require.NoError(t, err)
-	defer db.Close(ctx)
-	require.NoError(t, db.EnsureDefaultOrg(ctx))
-	other := uuid.New()
-	_, err = db.RawDB().ExecContext(ctx, "INSERT INTO organizations(id,name,slug) VALUES(?, 'other', 'other')", other.String())
-	require.NoError(t, err)
-	checkDirectCalibration(t, db, uuid.Nil, other, func(d model.Decision) {
-		_, err := db.RawDB().ExecContext(ctx, "UPDATE decisions SET outcome = ? WHERE id = ? AND org_id = ?",
-			model.ErasedSentinel, d.ID.String(), d.OrgID.String())
-		require.NoError(t, err)
-	})
-}
-
-func checkDirectCalibration(t *testing.T, db storage.Store, org, other uuid.UUID, erase func(model.Decision)) {
+func checkDirectCalibration(t *testing.T, db *storage.DB, org, other uuid.UUID, erase func(model.Decision)) {
 	t.Helper()
 	ctx := t.Context()
 	from := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -57,8 +41,6 @@ func checkDirectCalibration(t *testing.T, db storage.Store, org, other uuid.UUID
 	for _, source := range []string{model.AssessmentSourceCitation, model.AssessmentSourceSupersession, model.AssessmentSourceConflict} {
 		assess(proxy, "system:"+source, source, model.AssessmentCorrect)
 	}
-	score := float32(1)
-	require.NoError(t, db.UpdateOutcomeScore(ctx, org, proxy.ID, &score))
 	cal, err := db.GetConfidenceCalibration(ctx, org, nil, nil)
 	require.NoError(t, err)
 	assert.False(t, cal.HasOutcomeData)

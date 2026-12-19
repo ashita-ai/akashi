@@ -85,9 +85,6 @@ func checkPairWinner(t *testing.T, db storage.Store, org, id, a, b, c uuid.UUID,
 			assert.Equal(t, won, summary.ConflictsWon)
 			assert.Equal(t, won, summary.ConflictsLost)
 			assert.Equal(t, tc.fate.ResolvedNoWinner, summary.ConflictsNoWinner)
-			high, err := db.GetHighConfOutcomeSignals(ctx, org, nil, nil)
-			require.NoError(t, err)
-			assert.Equal(t, won, high.ConflictsLost)
 			for _, window := range [][2]*time.Time{{&after, nil}, {nil, &before}} {
 				outside, err := db.GetOutcomeSignalsSummary(ctx, org, window[0], window[1])
 				require.NoError(t, err)

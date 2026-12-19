@@ -1,4 +1,4 @@
-import { createBrowserRouter, Navigate } from "react-router";
+import { createBrowserRouter, Link, Navigate } from "react-router";
 import { useAuth } from "@/lib/auth";
 import Layout from "@/components/Layout";
 import Login from "@/pages/Login";
@@ -46,6 +46,18 @@ function GuestOnly({ children }: { children: ReactNode }) {
   return <>{children}</>;
 }
 
+function NotFound() {
+  return (
+    <div className="py-16 text-center space-y-3">
+      <h1 className="text-2xl font-semibold">Page not found</h1>
+      <p className="text-sm text-muted-foreground">The page you requested does not exist.</p>
+      <Link to="/" className="text-sm text-primary underline underline-offset-4">
+        Back to dashboard
+      </Link>
+    </div>
+  );
+}
+
 export const router = createBrowserRouter([
   {
     path: "/login",
@@ -74,6 +86,7 @@ export const router = createBrowserRouter([
       { path: "export", element: <Lazy><ExportPage /></Lazy> },
       { path: "grants", element: <Lazy><GrantsPage /></Lazy> },
       { path: "sessions/:sessionId", element: <Lazy><SessionTimeline /></Lazy> },
+      { path: "*", element: <NotFound /> },
     ],
   },
 ]);

@@ -13,6 +13,10 @@ import (
 	"github.com/ashita-ai/akashi/internal/storage"
 )
 
+// Compare legacy timestamps and UTC exports at full precision. Use
+// the same expression when selecting and expiring suggestions.
+const suggestionTime = `replace(substr(ds.recorded_at,1,19),' ','T') || rtrim(rtrim(substr(ds.recorded_at,20),'Z0'),'.')`
+
 // InsertSupersedesSuggestion writes a detector-inferred supersedes link as a
 // 'suggested' row in decision_supersedes. Mirrors the Postgres behavior:
 // idempotent, no-op when a row already exists for (superseding_id,
@@ -97,7 +101,7 @@ func (l *LiteDB) listSupersedesSuggestions(ctx context.Context, orgID uuid.UUID,
 	          SELECT rowid FROM decision_supersedes WHERE ?3 AND org_id = ?1 AND superseded_id IN matched
 	      )
 	      AND ` + storage.SuggestionScopeSQL + `
-	      ORDER BY superseding_id, recorded_at DESC`
+	      ORDER BY superseding_id, ` + suggestionTime + ` DESC, superseded_id`
 	rows, err := l.db.QueryContext(ctx, q, uuidStr(orgID), uuidSliceToJSON(ids), includeIncoming)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: list supersedes suggestions: %w", err)
@@ -160,7 +164,7 @@ func (l *LiteDB) ListPendingSupersedesSuggestions(ctx context.Context, orgID uui
 		   AND ` + storage.SuggestionScopeSQL + `
 		   AND d_new.valid_to IS NULL
 		   AND d_old.valid_to IS NULL
-		 ORDER BY ds.recorded_at DESC
+		 ORDER BY ` + suggestionTime + ` DESC, ds.superseding_id, ds.superseded_id
 		 LIMIT ?`
 	rows, err := l.db.QueryContext(ctx, query,
 		uuidStr(orgID), limit,
@@ -290,8 +294,8 @@ func (l *LiteDB) DismissSupersedesSuggestion(ctx context.Context, orgID, superse
 // Mirrors the Postgres semantics: confirmed rows are untouched.
 func (l *LiteDB) DeleteOldSupersedesSuggestions(ctx context.Context, before time.Time) (int64, error) {
 	res, err := l.db.ExecContext(ctx,
-		`DELETE FROM decision_supersedes
-		 WHERE relationship = 'suggested' AND recorded_at < ?`,
+		`DELETE FROM decision_supersedes AS ds
+		 WHERE relationship = 'suggested' AND `+suggestionTime+` < rtrim(?,'Z')`,
 		timeStr(before))
 	if err != nil {
 		return 0, fmt.Errorf("sqlite: delete old supersedes suggestions: %w", err)

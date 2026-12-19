@@ -1,8 +1,8 @@
 # Configuration Reference
 
-These environment variables configure Akashi [with services](../README.md#with-services).
-See [`.env.example`](../.env.example) for an example. For SQLite, see the
-[self-contained setup](../README.md#self-contained).
+These environment variables configure Akashi [with services](https://github.com/ashita-ai/akashi/blob/main/README.md#with-services).
+See [`.env.example`](https://github.com/ashita-ai/akashi/blob/main/.env.example) for an example. For SQLite, see the
+[self-contained setup](https://github.com/ashita-ai/akashi/blob/main/README.md#self-contained).
 
 ## Required
 
@@ -32,7 +32,7 @@ See [`.env.example`](../.env.example) for an example. For SQLite, see the
 | `AKASHI_DB_MIN_CONNS` | `0` (pgxpool default: `0`) | Minimum idle connections kept open. Setting this avoids cold-start latency when traffic arrives after an idle period |
 | `AKASHI_SKIP_EMBEDDED_MIGRATIONS` | `false` | Skip startup migrations when Atlas or another external runner owns them. Embedded migrations require a direct or session-pooled `DATABASE_URL` to hold a PostgreSQL advisory lock. For transaction-mode PgBouncer, run migrations separately and set this to `true`. |
 
-See [ADR-007](../adrs/ADR-007-dual-postgres-connections.md) for why two connections are needed.
+See [ADR-007](https://github.com/ashita-ai/akashi/blob/main/adrs/ADR-007-dual-postgres-connections.md) for why two connections are needed.
 
 ## Authentication
 
@@ -55,7 +55,7 @@ go run scripts/genkey/main.go
 
 The `docker-compose.yml` mounts `./data` as `/data` in the container and sets the key paths to `/data/jwt_private.pem` and `/data/jwt_public.pem` by default, so the keys survive container rebuilds automatically.
 
-See [ADR-005](../adrs/ADR-005-auth-rbac.md) for the full auth architecture.
+See [ADR-005](https://github.com/ashita-ai/akashi/blob/main/adrs/ADR-005-auth-rbac.md) for the full auth architecture.
 
 For `Authorization: ApiKey <agent_id>:<api_key>`, send `X-Akashi-Org-ID` when the same `agent_id` exists in multiple organizations. Ambiguous API key auth requests are rejected.
 
@@ -72,7 +72,7 @@ For `Authorization: ApiKey <agent_id>:<api_key>`, send `X-Akashi-Org-ID` when th
 
 In `auto` mode, the server checks Ollama at startup, then OpenAI if
 `OPENAI_API_KEY` is set. If neither is available, `noop` skips embedding
-generation. See [ADR-006](../adrs/ADR-006-embedding-provider-chain.md).
+generation. See [ADR-006](https://github.com/ashita-ai/akashi/blob/main/adrs/ADR-006-embedding-provider-chain.md).
 
 ## Vector Search (Qdrant)
 
@@ -156,15 +156,15 @@ Unknown models fall back to `mxbai-embed-large` defaults. Run `go run ./cmd/eval
 | `AKASHI_CONFLICT_SIGNIFICANCE_THRESHOLD` | `0.30` | Min significance (topic_sim × outcome_div) to store a conflict |
 | `AKASHI_CONFLICT_EARLY_EXIT_FLOOR` | `0.25` | Min pre-LLM significance for early exit pruning. Candidates are sorted by significance descending; once significance drops below this floor (and the candidate doesn't qualify for the bi-encoder bypass), remaining candidates are skipped. Set to `0` to disable early exit |
 | `AKASHI_CONFLICT_OUTCOME_SIM_FLOOR` | `0.85` | Min outcome embedding cosine similarity to suppress a candidate pair as complementary (outcomes effectively agree). Pairs at or above this threshold are skipped without an LLM call, unless claim-level scoring found genuine disagreement or the pair qualifies for the bi-encoder bypass. Set to `0` to disable |
-| `AKASHI_CONFLICT_SUPPRESSION_SAMPLE_RATE` | `0.0` | Fraction of pairs dropped by the twelve pre-LLM structural filters that are recorded to `suppressed_pair_samples` for blind labelling. This is the only way to measure the suppressors' false-negative rate — the per-rule counters show how often each fired, never whether it was right. Sampling is deterministic in the decision pair, so a rescore re-samples the same pairs instead of growing the corpus. `0` disables (default); it is off in OSS because it writes rows for a research purpose an operator did not ask for. `0.05` is the intended dogfood setting |
+| `AKASHI_CONFLICT_SUPPRESSION_SAMPLE_RATE` | `0.0` | Fraction of structurally suppressed pairs sampled deterministically into `suppressed_pair_samples` for blind evaluation (`0.0` disables; e.g. `0.05` for evaluation deployments). See [conflict-study.md](conflict-study.md) |
 | `AKASHI_CONFLICT_CLAIM_TOPIC_SIM_FLOOR` | `0.60` | Min cosine similarity for two claims to be considered "about the same thing." Below this, claims are too unrelated to constitute a conflict |
 | `AKASHI_CONFLICT_CLAIM_DIV_FLOOR` | `0.15` | Min outcome divergence between two claims to count as a genuine disagreement. Below this, claims effectively agree |
 | `AKASHI_CONFLICT_DECISION_TOPIC_SIM_FLOOR` | `0.70` | Min decision-level topic similarity to activate claim-level scoring. Below this, decisions are about different enough topics that claim analysis adds noise |
 | `AKASHI_CONFLICT_REFRESH_INTERVAL` | `30s` | Poll interval for conflict hooks, notification retention and agent state refresh. [Conflict SSE](runbook.md#conflict-replay-and-deduplication) wakes at commit and catches up on each 15-second heartbeat. |
 | `AKASHI_CONFLICT_LLM_MODEL` | _(empty)_ | LLM model for conflict validation. Set to an Ollama model name (e.g. `qwen3.5:9b`) to use local validation, or leave empty to auto-detect (OpenAI if `OPENAI_API_KEY` is set, otherwise noop). |
-| `AKASHI_CONFLICT_OPENAI_MODEL` | `gpt-4o-mini` | OpenAI model used for conflict validation when falling back to OpenAI (i.e. `AKASHI_CONFLICT_LLM_MODEL` is unset and `OPENAI_API_KEY` is set). Judge capability dominates detector precision: on the blind gold set, `gpt-4.1` projects to ~29% queue precision against ~8% for `gpt-4o-mini`. Reasoning models need `AKASHI_CONFLICT_LLM_TIMEOUT` raised. |
+| `AKASHI_CONFLICT_OPENAI_MODEL` | `gpt-4o-mini` | OpenAI judge model used when `AKASHI_CONFLICT_LLM_MODEL` is unset and `OPENAI_API_KEY` is set. Stronger judges materially improve queue precision (see [conflict-detection.md](conflict-detection.md)); raise `AKASHI_CONFLICT_LLM_TIMEOUT` for reasoning models |
 | `AKASHI_CONFLICT_SCREEN_MODEL` | _(empty)_ | Optional stage-1 screening model for ADR-017's two-stage cascade (empty = disabled). Select a model available to the configured account. Candidates flagged as contradictions, replacements or refinements go to `AKASHI_CONFLICT_OPENAI_MODEL` for confirmation. After changing either model, [check failed pairs](scoring-retries.md). |
-| `AKASHI_CONFLICT_BINDING_EXTRACTION` | `false` | Extract structured parameter bindings from decision prose via LLM alongside agent-declared bindings (issue #772). Declared bindings always take precedence; conflicts involving extracted bindings are recorded with `scoring_method = 'binding_extracted_v1'`. |
+| `AKASHI_CONFLICT_BINDING_EXTRACTION` | `false` | Extract structured parameter bindings from decision prose via LLM alongside agent-declared bindings. Declared bindings always take precedence; conflicts involving extracted bindings use `scoring_method = 'binding_extracted_v1'` |
 | `AKASHI_CONFLICT_BINDING_MODEL` | _(empty)_ | OpenAI model used for LLM binding extraction when `AKASHI_CONFLICT_BINDING_EXTRACTION=true`. When empty, falls back to `AKASHI_CONFLICT_SCREEN_MODEL` or `gpt-4o-mini`. |
 | `AKASHI_CONFLICT_LLM_TIMEOUT` | `15s` | OpenAI validation deadline per call. For reasoning models start with 120s and measure timeouts. A timed-out pair enters the [retry queue](scoring-retries.md) with five total attempts per scorer version. |
 | `AKASHI_CONFLICT_OLLAMA_TIMEOUT` | `90s` | Per-call deadline for Ollama conflict validation and warmup. Use a positive duration. Caller deadlines still apply. A timeout leaves a durable pair eligible for retry. |
@@ -267,24 +267,31 @@ Operational idempotency settings:
 | `AKASHI_HOOKS_API_KEY` | _(empty)_ | Optional API key for non-localhost hook access. When set, remote clients can authenticate with `X-Akashi-Hook-Key` header. Empty = localhost-only (recommended for local dev) |
 | `AKASHI_AUTO_TRACE` | `true` | Automatically trace git commits detected in `PostToolUse` hooks as decisions with `confidence: 0.5`. Set to `false` to disable auto-tracing |
 
-### Completeness profiles
+Hook endpoints (`/hooks/session-start`, `/hooks/pre-tool-use`, `/hooks/post-tool-use`) are unauthenticated but restricted to localhost by default (or via `X-Akashi-Hook-Key` when `AKASHI_HOOKS_API_KEY` is configured). They enable IDE agents to receive context injection, edit gating, and automatic decision tracing without shell-script marker files.
+
+A commit hook queues work in the background, so a successful hook response
+doesn't guarantee the decision was saved. For local checkouts the hook reads
+the subject, body, and changed files from the same commit (excluding uncommitted
+edits). Without access to that checkout it falls back to the quoted title supplied
+by the client; when unavailable, the hook skips automatic recording and suggests
+tracing manually.
+
+## Completeness Profiles
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `AKASHI_COMPLETENESS_PROFILES` | _(empty)_ | JSON map of `decision_type` → profile overrides (`min_evidence`, `alternatives_expected`, `max_confidence_no_evidence`) for completeness tips. Parsed and validated at startup via `quality.ParseCompletenessProfiles` (non-empty lowercase keys, `min_evidence >= 0`, `max_confidence_no_evidence` in `[0.0, 1.0]`; omitted fields inherit built-in defaults). Malformed JSON or out-of-range values fail startup. See [#765](https://github.com/ashita-ai/akashi/issues/765) and [quality-scoring.md](quality-scoring.md) |
+| `AKASHI_COMPLETENESS_PROFILES` | _(empty)_ | JSON map of `decision_type` → profile overrides (`min_evidence`, `alternatives_expected`, `max_confidence_no_evidence`) for completeness tips. Validated at startup (`min_evidence >= 0`, `max_confidence_no_evidence` in `[0.0, 1.0]`; omitted fields inherit built-in defaults). See [quality-scoring.md](quality-scoring.md) |
 | `AKASHI_STANDARD_DECISION_TYPES` | _(built-in 12)_ | Comma-separated list of decision types considered "standard" for suggestion tips. Replaces the built-in defaults when set. Example: `architecture,security,data_pipeline,access_control` |
 
-Hook endpoints (`/hooks/session-start`, `/hooks/pre-tool-use`, `/hooks/post-tool-use`) are unauthenticated but restricted to localhost by default. They enable IDE agents to receive context injection, edit gating, and automatic decision tracing without shell-script marker files.
-
-## Trace quality warnings
+## Trace Quality Warnings
 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `AKASHI_HIGH_CONFIDENCE_WARN_THRESHOLD` | `0.85` | Confidence above this with zero evidence items triggers a `warnings` array in the trace response. Set to `1.0` to disable |
 
-## Completeness ingest gate
+## Completeness Ingest Gate
 
-The completeness ingest gate (issue [#715](https://github.com/ashita-ai/akashi/issues/715)) lets operators refuse or warn on low-completeness traces at ingest time. The gate consumes the same structural completeness score that's already computed for every trace (see [quality-scoring.md](quality-scoring.md)) — no new scoring logic. Disabled by default.
+The optional completeness ingest gate lets operators warn on or refuse low-completeness traces at ingest time using the same structural completeness score computed for every trace (see [quality-scoring.md](quality-scoring.md)). Disabled by default.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
@@ -340,3 +347,14 @@ When claim embedding generation fails during tracing (network issues, provider d
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `AKASHI_CLAIM_RETRY_INTERVAL` | `2m` | How often the background claim embedding retry loop runs. Set to `0` to disable. |
+
+## Self-contained CLI (`akashi-local`)
+
+The standalone SQLite MCP server (`cmd/akashi-local`) reads a smaller set of environment variables:
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `AKASHI_DB_PATH` | `~/.akashi/local.db` | Path to the SQLite database file |
+| `AKASHI_LOG_LEVEL` | `info` | Structured log verbosity (`debug`, `info`, `warn`, `error`) |
+| `AKASHI_HOOK_SCOPE` | _(repo default)_ | Default scope used by `akashi-local` hook helpers (see [hooks.md](hooks.md)) |
+| `AKASHI_URL` | `http://localhost:8080` | Server URL probed by `akashi-local doctor` when an HTTP MCP entry is configured |

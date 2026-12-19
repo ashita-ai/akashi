@@ -150,7 +150,7 @@ func TestRecentResourceFeedback(t *testing.T) {
 	}
 }
 
-func (*mcpMockStore) GetManualAssessmentSummaryBatch(context.Context, uuid.UUID, []uuid.UUID) (map[uuid.UUID]model.AssessmentSummary, error) {
+func (*mcpMockStore) GetDecisionFeedbackBatch(context.Context, uuid.UUID, []uuid.UUID) (map[uuid.UUID]storage.DecisionFeedback, error) {
 	return nil, nil
 }
 func (*mcpMockStore) GetConflictSignalsBatchScoped(context.Context, []uuid.UUID, uuid.UUID, map[string]bool) (map[uuid.UUID]storage.ConflictSignals, error) {
@@ -163,7 +163,7 @@ type unavailableHistory struct {
 	failFeedback bool
 }
 
-func (db *unavailableHistory) GetManualAssessmentSummaryBatch(context.Context, uuid.UUID, []uuid.UUID) (map[uuid.UUID]model.AssessmentSummary, error) {
+func (db *unavailableHistory) GetDecisionFeedbackBatch(context.Context, uuid.UUID, []uuid.UUID) (map[uuid.UUID]storage.DecisionFeedback, error) {
 	if db.failFeedback {
 		return nil, context.DeadlineExceeded
 	}

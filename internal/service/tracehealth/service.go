@@ -66,22 +66,38 @@ type ConflictMetrics struct {
 	ResolvedPct     float64 `json:"resolved_pct"`
 }
 
-// Service computes trace health metrics.
-type Service struct {
-	db storage.Store
+// Only the HTTP admin report needs breakdowns by agent, tier and type.
+type reportStore interface {
+	storage.Store
+	GetConfidenceDistribution(ctx context.Context, orgID uuid.UUID, from, to *time.Time) (storage.ConfidenceDistribution, error)
+	GetHighConfOutcomeSignals(ctx context.Context, orgID uuid.UUID, from, to *time.Time) (storage.HighConfOutcomeSignals, error)
+	GetConfidenceCalibration(ctx context.Context, orgID uuid.UUID, from, to *time.Time) (storage.ConfidenceCalibration, error)
+	GetDecisionTypeDistribution(ctx context.Context, orgID uuid.UUID, from, to *time.Time) ([]storage.DecisionTypeCount, error)
+	GetCompletenessByDecisionType(ctx context.Context, orgID uuid.UUID, from, to *time.Time) ([]storage.DecisionTypeCompleteness, error)
 }
 
-// New creates a trace health service.
-func New(db storage.Store) *Service {
-	return &Service{db: db}
+func Compute(ctx context.Context, db reportStore, orgID uuid.UUID, from, to *time.Time) (*Metrics, error) {
+	return compute(ctx, db, orgID, from, to, db)
 }
 
-// Compute calculates all trace health metrics for an organization.
-// When from/to are non-nil they scope the decision and conflict windows.
-// Pass nil, nil to get all-time metrics (equivalent to the legacy behavior).
-func (s *Service) Compute(ctx context.Context, orgID uuid.UUID, from, to *time.Time) (*Metrics, error) {
+func Summary(ctx context.Context, db storage.Store, orgID uuid.UUID) (*Metrics, error) {
+	return compute(ctx, db, orgID, nil, nil, nil)
+}
+
+func query[T any](name string, dest *T, fetch func(context.Context, uuid.UUID, *time.Time, *time.Time) (T, error), ctx context.Context, orgID uuid.UUID, from, to *time.Time) func() error {
+	return func() error {
+		var err error
+		*dest, err = fetch(ctx, orgID, from, to)
+		if err != nil {
+			return fmt.Errorf("tracehealth: %s: %w", name, err)
+		}
+		return nil
+	}
+}
+
+func compute(ctx context.Context, db storage.Store, orgID uuid.UUID, from, to *time.Time, report reportStore) (*Metrics, error) {
 	// Quality stats must run first: a zero total triggers an early return.
-	qs, err := s.db.GetDecisionQualityStats(ctx, orgID, from, to)
+	qs, err := db.GetDecisionQualityStats(ctx, orgID, from, to)
 	if err != nil {
 		return nil, fmt.Errorf("tracehealth: quality stats: %w", err)
 	}
@@ -95,7 +111,7 @@ func (s *Service) Compute(ctx context.Context, orgID uuid.UUID, from, to *time.T
 		}, nil
 	}
 
-	// The remaining 8 queries are independent — run them concurrently.
+	// The remaining queries are independent — run them concurrently.
 	var (
 		es   storage.EvidenceCoverageStats
 		cc   storage.ConflictStatusCounts
@@ -109,78 +125,16 @@ func (s *Service) Compute(ctx context.Context, orgID uuid.UUID, from, to *time.T
 
 	g, gctx := errgroup.WithContext(ctx)
 
-	g.Go(func() error {
-		var err error
-		es, err = s.db.GetEvidenceCoverageStats(gctx, orgID, from, to)
-		if err != nil {
-			return fmt.Errorf("tracehealth: evidence stats: %w", err)
-		}
-		return nil
-	})
-
-	g.Go(func() error {
-		var err error
-		cc, err = s.db.GetConflictStatusCounts(gctx, orgID, from, to)
-		if err != nil {
-			return fmt.Errorf("tracehealth: conflict status counts: %w", err)
-		}
-		return nil
-	})
-
-	g.Go(func() error {
-		var err error
-		os, err = s.db.GetOutcomeSignalsSummary(gctx, orgID, from, to)
-		if err != nil {
-			return fmt.Errorf("tracehealth: outcome signals: %w", err)
-		}
-		return nil
-	})
-
-	g.Go(func() error {
-		var err error
-		cd, err = s.db.GetConfidenceDistribution(gctx, orgID, from, to)
-		if err != nil {
-			return fmt.Errorf("tracehealth: confidence distribution: %w", err)
-		}
-		return nil
-	})
-
-	g.Go(func() error {
-		var err error
-		hcos, err = s.db.GetHighConfOutcomeSignals(gctx, orgID, from, to)
-		if err != nil {
-			return fmt.Errorf("tracehealth: high-conf outcome signals: %w", err)
-		}
-		return nil
-	})
-
-	g.Go(func() error {
-		var err error
-		cal, err = s.db.GetConfidenceCalibration(gctx, orgID, from, to)
-		if err != nil {
-			return fmt.Errorf("tracehealth: confidence calibration: %w", err)
-		}
-		return nil
-	})
-
-	g.Go(func() error {
-		var err error
-		dtd, err = s.db.GetDecisionTypeDistribution(gctx, orgID, from, to)
-		if err != nil {
-			return fmt.Errorf("tracehealth: decision type distribution: %w", err)
-		}
-		return nil
-	})
-
-	g.Go(func() error {
-		var err error
-		cbt, err = s.db.GetCompletenessByDecisionType(gctx, orgID, from, to)
-		if err != nil {
-			return fmt.Errorf("tracehealth: completeness by type: %w", err)
-		}
-		return nil
-	})
-
+	g.Go(query("evidence stats", &es, db.GetEvidenceCoverageStats, gctx, orgID, from, to))
+	g.Go(query("conflict status counts", &cc, db.GetConflictStatusCounts, gctx, orgID, from, to))
+	g.Go(query("outcome signals", &os, db.GetOutcomeSignalsSummary, gctx, orgID, from, to))
+	if report != nil {
+		g.Go(query("confidence distribution", &cd, report.GetConfidenceDistribution, gctx, orgID, from, to))
+		g.Go(query("high-conf outcome signals", &hcos, report.GetHighConfOutcomeSignals, gctx, orgID, from, to))
+		g.Go(query("confidence calibration", &cal, report.GetConfidenceCalibration, gctx, orgID, from, to))
+		g.Go(query("decision type distribution", &dtd, report.GetDecisionTypeDistribution, gctx, orgID, from, to))
+		g.Go(query("completeness by type", &cbt, report.GetCompletenessByDecisionType, gctx, orgID, from, to))
+	}
 	if err := g.Wait(); err != nil {
 		return nil, err
 	}
@@ -228,33 +182,21 @@ func (s *Service) Compute(ctx context.Context, orgID uuid.UUID, from, to *time.T
 		}
 	}
 
-	if qs.Total > 0 {
-		m.OutcomeSignals = &os
+	m.OutcomeSignals = &os
+	m.Status = computeStatus(qs, cc.OpenGroups)
+	if report == nil {
+		return m, nil
 	}
-
-	if qs.Total > 0 {
-		m.ConfidenceDistribution = &cd
-	}
-
+	m.ConfidenceDistribution = &cd
+	m.ConfidenceCalibration = &cal
 	if hcos.Total > 0 {
 		m.HighConfOutcomeSignals = &hcos
 	}
 
-	if qs.Total > 0 {
-		m.ConfidenceCalibration = &cal
-	}
-
-	if len(dtd) > 0 {
-		m.DecisionTypeDistribution = dtd
-	}
-
-	if len(cbt) > 0 {
-		enrichCompletenessWithExpectations(cbt)
-		m.CompletenessByType = cbt
-	}
-
+	m.DecisionTypeDistribution = dtd
+	enrichCompletenessWithExpectations(cbt)
+	m.CompletenessByType = cbt
 	m.Gaps = computeGaps(qs, cc.TotalGroups, cc.OpenGroups, os, cd, cal)
-	m.Status = computeStatus(qs, cc.OpenGroups)
 
 	return m, nil
 }
@@ -283,7 +225,7 @@ func computeGaps(qs storage.DecisionQualityStats, totalConflicts, openConflicts 
 	// Most severe first.
 	if qs.AvgCompleteness < 0.3 {
 		gaps = append(gaps, fmt.Sprintf(
-			"Average completeness score is %.2f. Most decisions lack substantive reasoning.", qs.AvgCompleteness))
+			"Average completeness score is %.2f.", qs.AvgCompleteness))
 	}
 
 	if openConflicts > 0 && totalConflicts > 0 {
@@ -318,7 +260,7 @@ func computeGaps(qs storage.DecisionQualityStats, totalConflicts, openConflicts 
 		neverCitedPct := float64(os.NeverCited) / float64(os.DecisionsTotal) * 100
 		if neverCitedPct > 70 {
 			gaps = append(gaps, fmt.Sprintf(
-				"%d decisions (%.0f%%) have never been cited as a precedent. Set precedent_ref when tracing to build the attribution graph.",
+				"%d decisions (%.0f%%) have never been cited as a precedent.",
 				os.NeverCited, neverCitedPct))
 		}
 	}
@@ -388,20 +330,10 @@ func confidenceCalibrationGap(cal storage.ConfidenceCalibration, cd storage.Conf
 		return "" // calibrated by revision rate
 	}
 
-	// Tier 3: Distribution shape fallback (static, least signal).
-	if cd.TotalDecisions > 0 {
-		if cd.AvgConfidence > 0.82 {
-			return fmt.Sprintf(
-				"Avg confidence is %.2f (%.0f%% of decisions >= 0.85) — above the recommended 0.4–0.8 range. Over-confident scoring reduces signal quality.",
-				cd.AvgConfidence, cd.OverconfidentPct)
-		}
-		if cd.OverconfidentPct > 60 {
-			return fmt.Sprintf(
-				"%.0f%% of decisions have confidence >= 0.85 (avg %.2f). A heavy tail of over-confident scores reduces signal quality.",
-				cd.OverconfidentPct, cd.AvgConfidence)
-		}
+	// High self-reports alone tell us nothing about correctness.
+	if cd.TotalDecisions > 0 && (cd.AvgConfidence > 0.82 || cd.OverconfidentPct > 60) {
+		return fmt.Sprintf("Avg confidence is %.2f. %.0f%% of decisions have confidence >= 0.85. Calibration is unverified.", cd.AvgConfidence, cd.OverconfidentPct)
 	}
-
 	return ""
 }
 
@@ -410,15 +342,7 @@ func confidenceCalibrationGap(cal storage.ConfidenceCalibration, cd storage.Conf
 // records and that's expected. Missing evidence is surfaced as a coverage tip,
 // not a health failure.
 func computeStatus(qs storage.DecisionQualityStats, openConflicts int) string {
-	problems := 0
-	if qs.AvgCompleteness < 0.3 {
-		problems++
-	}
-	if openConflicts > 3 {
-		problems++
-	}
-
-	if problems >= 1 {
+	if qs.AvgCompleteness < 0.3 || openConflicts > 3 {
 		return "needs_attention"
 	}
 	return "healthy"

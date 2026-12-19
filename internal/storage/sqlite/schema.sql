@@ -83,14 +83,30 @@ CREATE INDEX IF NOT EXISTS idx_decisions_agent
 CREATE INDEX IF NOT EXISTS idx_decisions_type
     ON decisions(org_id, decision_type);
 -- Return same-scope live candidates in recency order without sorting the project.
-CREATE INDEX IF NOT EXISTS idx_decisions_lite_candidates
-    ON decisions(org_id, decision_type, project, valid_from DESC, id) WHERE valid_to IS NULL;
+CREATE INDEX IF NOT EXISTS idx_decisions_lite_time
+    ON decisions(org_id, decision_type, project,
+        replace(substr(valid_from,1,19),' ','T') || rtrim(rtrim(substr(valid_from,20),'Z0'),'.') DESC, id)
+    WHERE valid_to IS NULL;
+DROP INDEX IF EXISTS idx_decisions_lite_candidates;
 CREATE INDEX IF NOT EXISTS idx_decisions_supersedes
     ON decisions(supersedes_id) WHERE supersedes_id IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_decisions_precedent_ref
-    ON decisions(precedent_ref) WHERE precedent_ref IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_decisions_project
-    ON decisions(org_id, project) WHERE project IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_decisions_citations
+    ON decisions(org_id, precedent_ref) WHERE precedent_ref IS NOT NULL;
+DROP INDEX IF EXISTS idx_decisions_precedent_ref;
+-- Match storage.SQLiteTime and the deterministic order used by project handoffs.
+-- The leading pair also covers historical project lookups.
+CREATE INDEX IF NOT EXISTS idx_decisions_project_time
+    ON decisions(org_id, project,
+        replace(substr(valid_from,1,19),' ','T') || rtrim(rtrim(substr(valid_from,20),'Z0'),'.') DESC, id)
+    WHERE project IS NOT NULL;
+DROP INDEX IF EXISTS idx_decisions_project;
+-- Task names live in client attribution or the legacy top-level field.
+CREATE INDEX IF NOT EXISTS idx_decisions_client_task
+    ON decisions(org_id, json_extract(agent_context,'$.client.task'))
+    WHERE valid_to IS NULL AND CASE WHEN json_valid(agent_context) THEN json_type(agent_context,'$.client.task')='text' END;
+CREATE INDEX IF NOT EXISTS idx_decisions_flat_task
+    ON decisions(org_id, json_extract(agent_context,'$.task'))
+    WHERE valid_to IS NULL AND CASE WHEN json_valid(agent_context) THEN json_type(agent_context,'$.task')='text' END;
 
 -- SQLite needs an exact unique parent key for the composite foreign key.
 -- Two independent references would allow a binding to name another org's decision.
@@ -265,6 +281,8 @@ CREATE TABLE IF NOT EXISTS evidence (
     created_at      TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_evidence_decision ON evidence(decision_id);
+CREATE INDEX IF NOT EXISTS idx_evidence_document
+    ON evidence(org_id, source_uri, decision_id) WHERE source_type = 'document';
 
 CREATE TABLE IF NOT EXISTS scored_conflicts (
     id                     TEXT PRIMARY KEY,
@@ -301,6 +319,11 @@ CREATE TABLE IF NOT EXISTS scored_conflicts (
     UNIQUE(decision_a_id, decision_b_id)
 );
 CREATE INDEX IF NOT EXISTS idx_conflicts_org ON scored_conflicts(org_id, status);
+-- Group pages join by tenant and group. Decision checks probe each
+-- side separately, including decisions that only ever appear on side B.
+CREATE INDEX IF NOT EXISTS idx_conflicts_group ON scored_conflicts(group_id, org_id);
+CREATE INDEX IF NOT EXISTS idx_conflicts_a ON scored_conflicts(decision_a_id, org_id, status);
+CREATE INDEX IF NOT EXISTS idx_conflicts_b ON scored_conflicts(decision_b_id, org_id, status);
 
 CREATE TABLE IF NOT EXISTS conflict_groups (
     id                TEXT PRIMARY KEY,

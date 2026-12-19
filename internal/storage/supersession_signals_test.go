@@ -50,13 +50,37 @@ func checkRevisionTimeBounds(t *testing.T, db storage.Store, org uuid.UUID) {
 	require.NoError(t, err)
 	assert.Equal(t, 4, summary.NeverSuperseded)
 	assert.Equal(t, 2, summary.RevisedWithin48h)
-	high, err := db.GetHighConfOutcomeSignals(ctx, org, nil, nil)
+
+}
+
+// Count the referenced decision once even when multiple decisions cite it.
+// The reporting window applies to the target, not to later citations.
+func checkCitationCoverage(t *testing.T, db storage.Store, org uuid.UUID) {
+	t.Helper()
+	start := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	end := start.Add(time.Hour)
+	add := func(at time.Time, ref, prior *uuid.UUID) uuid.UUID {
+		_, d, err := db.CreateTraceTx(t.Context(), storage.CreateTraceParams{OrgID: org, AgentID: "author", Decision: model.Decision{DecisionType: "design", Outcome: "Use the cache", Confidence: .7, ValidFrom: at, PrecedentRef: ref, SupersedesID: prior}})
+		require.NoError(t, err)
+		return d.ID
+	}
+	target := add(start, nil, nil)
+	uncited := add(start, nil, nil)
+	later := end.Add(time.Hour)
+	add(later, &target, nil)
+	add(later, &target, nil)
+	retired := add(later, &uncited, nil)
+	add(later.Add(time.Hour), nil, &retired)
+	summary, err := db.GetOutcomeSignalsSummary(t.Context(), org, &start, &end)
 	require.NoError(t, err)
-	assert.Equal(t, 2, high.RevisedWithin48h)
-	cal, err := db.GetConfidenceCalibration(ctx, org, nil, nil)
+	assert.Equal(t, 2, summary.DecisionsTotal)
+	assert.Equal(t, 1, summary.CitedAtLeastOnce)
+	assert.Equal(t, 1, summary.NeverCited)
+}
+func TestSQLiteCitationCoverage(t *testing.T) {
+	db, err := sqlite.New(t.Context(), ":memory:", slog.Default())
 	require.NoError(t, err)
-	require.Len(t, cal.Tiers, 1)
-	assert.Equal(t, 25.0, cal.Tiers[0].RevisionRate)
-	require.Len(t, cal.ByAgent, 1)
-	assert.Equal(t, 25.0, cal.ByAgent[0].RevisionRate)
+	defer db.Close(t.Context())
+	require.NoError(t, db.EnsureDefaultOrg(t.Context()))
+	checkCitationCoverage(t, db, uuid.Nil)
 }

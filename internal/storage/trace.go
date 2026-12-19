@@ -257,13 +257,13 @@ func invalidateSupersededDecisionInTraceTx(ctx context.Context, tx pgx.Tx, runID
 		return fmt.Errorf("storage: reserve sequence num for supersession event: %w", err)
 	}
 	if _, err := tx.Exec(ctx,
-		`INSERT INTO agent_events (id, run_id, org_id, event_type, sequence_num, occurred_at, agent_id, payload, created_at)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+		`INSERT INTO agent_events (id, run_id, org_id, event_type, sequence_num, occurred_at, agent_id, payload)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
 		uuid.New(), runID, orgID, string(model.EventDecisionSuperseded), seqNum,
 		validTo, agentID, map[string]any{
 			"superseded_decision_id": supersededID.String(),
 			"new_decision_id":        newDecisionID.String(),
-		}, validTo,
+		},
 	); err != nil {
 		return fmt.Errorf("storage: insert supersession event: %w", err)
 	}
@@ -458,7 +458,7 @@ func (db *DB) createTraceInTx(ctx context.Context, tx pgx.Tx, params CreateTrace
 		if err := insertDecisionSupersedesRowsTx(ctx, tx, params.OrgID, d.ID, []uuid.UUID{*d.SupersedesID}, d.SupersedesID, "supersedes"); err != nil {
 			return model.AgentRun{}, model.Decision{}, err
 		}
-		if err := invalidateSupersededDecisionInTraceTx(ctx, tx, run.ID, params.OrgID, params.AgentID, *d.SupersedesID, d.ID, now); err != nil {
+		if err := invalidateSupersededDecisionInTraceTx(ctx, tx, run.ID, params.OrgID, params.AgentID, *d.SupersedesID, d.ID, d.ValidFrom); err != nil {
 			return model.AgentRun{}, model.Decision{}, err
 		}
 	}

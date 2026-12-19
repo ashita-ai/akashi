@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -143,10 +144,10 @@ func GenerateContextNote(d model.Decision) string {
 		return fmt.Sprintf("Revised within %.0fh and never cited as precedent — treat with caution.", *vel)
 
 	case vel == nil && d.PrecedentCitationCount >= 2:
-		return fmt.Sprintf("Never superseded. Cited as precedent %d times.", d.PrecedentCitationCount)
+		return fmt.Sprintf("Cited as precedent %d times.", d.PrecedentCitationCount)
 
 	case vel == nil && d.ConflictFate.Won >= 1:
-		return fmt.Sprintf("Never superseded. Won %d conflict resolution(s).", d.ConflictFate.Won)
+		return fmt.Sprintf("Won %d conflict resolution(s).", d.ConflictFate.Won)
 
 	case vel != nil && *vel > 720: // > 30 days
 		days := int(math.Round(*vel / 24))
@@ -341,16 +342,7 @@ func describeTopMatch(resp model.CheckResponse, verdict CitationVerdict) string 
 		return "Feedback on the top match is unavailable. Verify the rule before acting."
 	case d.ConflictCitationBlocked:
 		return "Verify that the top match still applies before relying on it."
-	case verdict.Kind == CheckKindBrowse:
-		return "Ordered by recency. Cite only a decision that directly governs your task."
-	case verdict.Kind == CheckKindTaskReference:
-		return "These decisions mention the identifier in their text, task or branch. Verify which one applies before citing it."
-	case verdict.Kind == CheckKindEvidencePath:
-		return "These decisions reference this file. Verify which part of the code each decision covers before citing it."
-	case verdict.Kind == CheckKindPartial:
-		return "Partial text match only. Verify that the decision covers this task before relying on it."
 	}
-
 	if a := d.AssessmentSummary; a.NeedsReview() {
 		switch {
 		case a.Incorrect > a.Total/2:
@@ -361,17 +353,23 @@ func describeTopMatch(resp model.CheckResponse, verdict CitationVerdict) string 
 			return "Feedback on the top match is mixed. Verify the disputed details before acting."
 		}
 	}
-	signals := []string{fmt.Sprintf("%.0f%% reported confidence", d.Confidence*100)}
-	if d.SupersessionVelocityHours == nil {
-		signals = append(signals, "never superseded")
+	switch {
+	case verdict.Kind == CheckKindDecisionID:
+		return "Found by decision ID. Check that it applies to the current task."
+	case verdict.Kind == CheckKindTaskReference:
+		return "Matched by task name or identifier. Check which decision applies before citing."
+	case verdict.Kind == CheckKindEvidencePath:
+		return "Matched by file reference. Check which part of the file each decision covers."
+	case verdict.Kind == CheckKindPartial && resp.DeclaredBindingKey != "":
+		return "This label matches a declared setting. Check other spellings and scope before choosing a value."
+	case verdict.Kind == CheckKindPartial:
+		return "Partial text match. Verify scope before use."
 	}
-	if d.PrecedentCitationCount >= 2 {
-		signals = append(signals, fmt.Sprintf("cited %d times", d.PrecedentCitationCount))
-	}
+
 	if a := d.AssessmentSummary; a != nil && a.Total > 0 {
-		signals = append(signals, fmt.Sprintf("assessed correct %d/%d", a.Correct, a.Total))
+		return fmt.Sprintf("Top match assessed correct %d/%d.", a.Correct, a.Total)
 	}
-	return fmt.Sprintf("Top match: %q (%s).", Truncate(d.Outcome, 100), strings.Join(signals, ", "))
+	return ""
 }
 
 func checkSummary(resp model.CheckResponse, verdict CitationVerdict) string {
@@ -379,28 +377,44 @@ func checkSummary(resp model.CheckResponse, verdict CitationVerdict) string {
 	var parts []string
 
 	// Decision summary.
-	if len(decisions) == 0 {
-		parts = append(parts, "No prior decisions found for this search. Try fewer terms or check recent project decisions.")
-	} else {
+	switch {
+	case len(decisions) == 0 && resp.BrowseOnly:
+		parts = append(parts, "No visible decisions in this scope. Check the project and filters.")
+	case len(decisions) == 0 && resp.DecisionIDLookup:
+		parts = append(parts, "No current decision found for this ID in the selected scope.")
+	case len(decisions) == 0:
+		parts = append(parts, "No prior decisions found for this search. Check the project or try a file path or work ID.")
+	default:
 		types := map[string]int{}
 		for _, d := range decisions {
 			types[d.DecisionType]++
 		}
 
 		if len(types) == 1 {
-			parts = append(parts, fmt.Sprintf("%d prior decision(s) found.", len(decisions)))
+			if len(decisions) == 1 {
+				parts = append(parts, "One prior decision found.")
+			} else {
+				parts = append(parts, fmt.Sprintf("%d prior decisions found.", len(decisions)))
+			}
 		} else {
 			parts = append(parts, fmt.Sprintf("%d prior decisions across %d types.", len(decisions), len(types)))
 		}
 
-		parts = append(parts, describeTopMatch(resp, verdict))
+		if resp.BrowseOnly {
+			parts = append(parts, "Ordered by recency.")
+			if d := decisions[0]; !d.CreatedAt.IsZero() && d.Outcome != model.ErasedSentinel {
+				parts = append(parts, "First entry recorded on "+d.CreatedAt.UTC().Format(time.DateOnly)+" UTC.")
+			}
+		}
+		if note := describeTopMatch(resp, verdict); note != "" {
+			parts = append(parts, note)
+		}
 	}
 
 	// Conflict summary with review status.
 	if len(conflicts) > 0 {
 		open := 0
 		var maxSeverity string
-		severityRank := map[string]int{"critical": 4, "high": 3, "medium": 2, "low": 1}
 		maxRank := 0
 		resolved := 0
 		resolvedWithWinner := 0
@@ -410,7 +424,7 @@ func checkSummary(resp model.CheckResponse, verdict CitationVerdict) string {
 			case "open":
 				open++
 				if c.Severity != nil {
-					if r := severityRank[*c.Severity]; r > maxRank {
+					if r := model.SeverityRank(*c.Severity); r > maxRank {
 						maxRank = r
 						maxSeverity = *c.Severity
 					}
@@ -490,11 +504,13 @@ func Truncate(s string, maxLen int) string {
 	if maxLen < 0 {
 		maxLen = 0
 	}
-	runes := []rune(s)
-	if len(runes) <= maxLen {
-		return s
+	for i := range s {
+		if maxLen == 0 {
+			return s[:i] + "..."
+		}
+		maxLen--
 	}
-	return string(runes[:maxLen]) + "..."
+	return s
 }
 
 // CheckResult builds the concise check response map from full decision and conflict data.
@@ -509,9 +525,22 @@ func CheckResult(resp model.CheckResponse, canSuggestPrecedent bool) map[string]
 		agreementCounts[[16]byte(d.ID)] = d.AgreementCount
 	}
 
+	var excerpts bool
 	compactDecs := make([]map[string]any, len(resp.Decisions))
 	for i, d := range resp.Decisions {
 		compactDecs[i] = Decision(d)
+		// Keep the first result intact. Secondary leads can run to
+		// several pages. Show an explicit preview and retain all warnings.
+		if resp.PartialMatch && i > 0 {
+			if excerpt := Truncate(d.Outcome, MaxCompactReasoning); excerpt != d.Outcome {
+				compactDecs[i]["outcome"] = excerpt
+				compactDecs[i]["outcome_truncated"] = true
+				excerpts = true
+			}
+			if reason, ok := compactDecs[i]["precedent_reason"].(string); ok {
+				compactDecs[i]["precedent_reason"] = Truncate(reason, MaxCompactReasoning)
+			}
+		}
 		if n := repeats[d.ID]; n > 0 {
 			compactDecs[i]["occurrences"] = n + 1
 		}
@@ -554,6 +583,9 @@ func CheckResult(resp model.CheckResponse, canSuggestPrecedent bool) map[string]
 	verdict := EvaluateCitation(resp)
 	attachDeclaredBindings(resp, compactDecs)
 	summary := checkSummary(resp, verdict)
+	if excerpts {
+		summary += " Use full format to read truncated outcomes before relying on them."
+	}
 	if omitted := originalCount - len(rows); omitted > 0 {
 		word := "repeats"
 		if omitted == 1 {
@@ -601,6 +633,30 @@ func CheckResult(resp model.CheckResponse, canSuggestPrecedent bool) map[string]
 
 	if resp.PartialMatch {
 		result["partial_match"] = true
+	}
+	if len(resp.RecentActivity) > 0 {
+		recent := make([]map[string]any, 0, len(resp.RecentActivity))
+		for _, d := range resp.RecentActivity {
+			text := d.Outcome
+			row := map[string]any{"id": d.ID, "agent_id": d.AgentID, "created_at": d.CreatedAt}
+			if model.IsAutoHook(d.AgentContext) {
+				row["source"] = "auto-hook"
+				text = model.WithoutGitTrailers(text)
+			}
+			preview := Truncate(text, MaxCompactReasoning)
+			row["outcome"] = preview
+			if d.ConflictCount != 0 {
+				row["conflict_count"] = d.ConflictCount
+			}
+			if preview != d.Outcome {
+				row["outcome_truncated"] = true
+			}
+			if note := GenerateContextNote(d); note != "" {
+				row["context_note"] = note
+			}
+			recent = append(recent, row)
+		}
+		result["recent_activity"] = recent
 	}
 	if canSuggestPrecedent && verdict.Candidate != nil {
 		result["precedent_ref_hint"] = verdict.Candidate.ID.String()

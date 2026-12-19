@@ -1,12 +1,12 @@
 # IDE hooks for Claude Code and Cursor
 
-Run Akashi [with services](../README.md#with-services) to use HTTP hooks for
+Run Akashi [with services](https://github.com/ashita-ai/akashi/blob/main/README.md#with-services) to use HTTP hooks for
 recent decisions, precedent checks and commit records. The self-contained
 binary uses MCP over stdio and has no HTTP hook endpoints.
 
 ## Choose a setup
 
-The [hook script](../.claude/hooks/akashi-hook.sh) uses Bash, Python 3, Git
+The [hook script](https://github.com/ashita-ai/akashi/blob/main/.claude/hooks/akashi-hook.sh) uses Bash, Python 3, Git
 and curl. The default server is `http://localhost:8080`. If you set
 `AKASHI_URL` in the IDE environment, use a trusted server. Hooks send
 repository metadata and may record commit subjects there.
@@ -18,10 +18,10 @@ repository metadata and may record commit subjects there.
   into this checkout's `.env` if that file exists. Reinstall after updating
   the hook script.
 - **Claude Code, just this checkout** — merge the `hooks` section from
-  [the settings example](../.claude/settings.json.example) into project settings.
+  [the settings example](https://github.com/ashita-ai/akashi/blob/main/.claude/settings.json.example) into project settings.
   Choose one registration method to avoid duplicate events.
-- **Cursor** — this checkout includes [event registrations](../.cursor/hooks.json),
-  a link to the same script and [the workflow rule](../.cursor/rules/akashi.md).
+- **Cursor** — this checkout includes [event registrations](https://github.com/ashita-ai/akashi/blob/main/.cursor/hooks.json),
+  a link to the same script and [the workflow rule](https://github.com/ashita-ai/akashi/blob/main/.cursor/rules/akashi.md).
   Cursor setup does not require installing global Claude hooks.
 
 Open a new IDE session after changing registrations. Keep the hook key and

@@ -27,17 +27,22 @@ type pgxRowScanner interface {
 	Scan(dest ...any) error
 }
 
-// scanOneDecision scans the 25-column decisionCols from a single row.
-func scanOneDecision(row pgxRowScanner) (model.Decision, error) {
-	var d model.Decision
-	if err := row.Scan(
+// decisionDest matches decisionCols, before optional rank or count columns.
+func decisionDest(d *model.Decision) []any {
+	return []any{
 		&d.ID, &d.RunID, &d.AgentID, &d.OrgID, &d.DecisionType, &d.Outcome, &d.Confidence,
 		&d.Reasoning, &d.Metadata, &d.CompletenessScore, &d.OutcomeScore, &d.PrecedentRef,
 		&d.PrecedentReason, &d.SupersedesID, &d.ContentHash,
 		&d.ValidFrom, &d.ValidTo, &d.TransactionTime, &d.CreatedAt,
 		&d.SessionID, &d.AgentContext, &d.APIKeyID,
 		&d.Tool, &d.Model, &d.Project,
-	); err != nil {
+	}
+}
+
+// scanOneDecision scans the 25-column decisionCols from a single row.
+func scanOneDecision(row pgxRowScanner) (model.Decision, error) {
+	var d model.Decision
+	if err := row.Scan(decisionDest(&d)...); err != nil {
 		return model.Decision{}, fmt.Errorf("storage: scan decision: %w", err)
 	}
 	return d, nil

@@ -115,7 +115,7 @@ ollama:
   enabled: true
   image:
     repository: ollama/ollama
-    tag: latest
+    tag: "0.18.0"
     pullPolicy: IfNotPresent
   model: mxbai-embed-large
   resources:

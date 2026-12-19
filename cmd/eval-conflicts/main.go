@@ -59,16 +59,19 @@ func main() {
 }
 
 func run() int {
-	mode := flag.String("mode", "validator", "evaluation mode: validator, scorer, lite, ollama, benchmark, or gold")
+	mode := flag.String("mode", "validator", "evaluation mode: validator, scorer, lite, ollama, benchmark, gold, or audit")
 	checkOrder := flag.Bool("check-order", false, "repeat each pair in reverse order (--mode=lite or --mode=ollama)")
 	var pairsPath string
-	flag.Func("pairs", "read labeled pairs from a local JSONL file (requires --mode=lite)", func(path string) error {
+	flag.Func("pairs", "read labeled pairs from a local JSONL file (--mode=lite or --mode=audit)", func(path string) error {
 		if strings.TrimSpace(path) == "" {
 			return errors.New("expected a local JSONL file path")
 		}
 		pairsPath = path
 		return nil
 	})
+	splitFlag := flag.String("split", "all", "gold/audit mode: deterministic candidate-pair split (dev, validation, locked-blind, or all)")
+	releaseCandidate := flag.Bool("release-candidate", false, "gold/audit mode: unlock --split=locked-blind for release-candidate evaluation only")
+	suppressionRate := flag.Float64("suppression-rate", 0.05, "audit mode (DB): suppression sampling probability used for IPW weights w=1/p")
 	goldLimit := flag.Int("gold-limit", 200, "gold mode: max labeled pairs to evaluate (0 = all)")
 	goldConc := flag.Int("gold-conc", 8, "gold mode: concurrent validator calls")
 	goldModel := flag.String("gold-model", "gpt-4o-mini", "gold mode: OpenAI model to evaluate")
@@ -87,8 +90,18 @@ func run() int {
 		fmt.Fprintln(os.Stderr, "unexpected positional arguments (use --mode=lite --pairs PATH for local data)")
 		return 1
 	}
-	if pairsPath != "" && *mode != "lite" {
-		fmt.Fprintln(os.Stderr, "--pairs requires --mode=lite")
+	if pairsPath != "" && *mode != "lite" && *mode != "audit" {
+		fmt.Fprintln(os.Stderr, "--pairs requires --mode=lite or --mode=audit")
+		return 1
+	}
+
+	parsedSplit, err := conflicts.ParseGoldSplit(*splitFlag)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	if err := conflicts.ValidateSplitAccess(parsedSplit, *releaseCandidate); err != nil {
+		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
 
@@ -123,9 +136,14 @@ func run() int {
 		return runBenchmarkMode(ctx, *save)
 	}
 
+	// Candidate-level IPW audit mode (local JSONL via --pairs or direct Postgres via AKASHI_DB_DSN).
+	if *mode == "audit" {
+		return runCandidateAuditMode(ctx, pairsPath, parsedSplit, *releaseCandidate, *suppressionRate, *save)
+	}
+
 	// Gold mode talks to the database directly, not the server.
 	if *mode == "gold" {
-		return runGoldMode(ctx, *goldLimit, *goldConc, *goldModel, *goldTimeout, *goldClasses, *save, cal)
+		return runGoldMode(ctx, *goldLimit, *goldConc, *goldModel, *goldTimeout, *goldClasses, parsedSplit, *releaseCandidate, *save, cal)
 	}
 
 	baseURL := os.Getenv("AKASHI_URL")
@@ -157,7 +175,7 @@ func run() int {
 	case "scorer":
 		return runScorerEval(ctx, baseURL, token, *save)
 	default:
-		fmt.Fprintf(os.Stderr, "unknown mode: %s (use 'validator', 'scorer', 'lite', 'ollama', 'benchmark', or 'gold')\n", *mode)
+		fmt.Fprintf(os.Stderr, "unknown mode: %s (use 'validator', 'scorer', 'lite', 'ollama', 'benchmark', 'gold', or 'audit')\n", *mode)
 		return 1
 	}
 }
@@ -527,7 +545,11 @@ func callScorerEval(ctx context.Context, baseURL, token string) (scorerEvalResul
 // cannot falsify that prompt.
 //
 // Requires AKASHI_DB_DSN (direct database access) and OPENAI_API_KEY.
-func runGoldMode(ctx context.Context, limit, conc int, model string, timeout time.Duration, classes string, save bool, cal *conflicts.LabelCalibration) int {
+func runGoldMode(ctx context.Context, limit, conc int, model string, timeout time.Duration, classes string, split conflicts.GoldSplit, releaseCandidate bool, save bool, cal *conflicts.LabelCalibration) int {
+	if err := conflicts.ValidateSplitAccess(split, releaseCandidate); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
 	if limit < 0 {
 		fmt.Fprintf(os.Stderr, "--gold-limit must be non-negative (got %d)\n", limit)
 		return 1
@@ -566,6 +588,19 @@ func runGoldMode(ctx context.Context, limit, conc int, model string, timeout tim
 	if len(pairs) == 0 {
 		fmt.Fprintln(os.Stderr, "no gold labels found for org", orgID)
 		return 1
+	}
+	if split != conflicts.SplitAll {
+		inSplit := pairs[:0:0]
+		for _, p := range pairs {
+			if conflicts.AssignGoldSplit(p.DecisionAID, p.DecisionBID) == split {
+				inSplit = append(inSplit, p)
+			}
+		}
+		if len(inSplit) == 0 {
+			fmt.Fprintf(os.Stderr, "no gold pairs matched --split=%s\n", split)
+			return 1
+		}
+		pairs = inSplit
 	}
 	fmt.Println(conflicts.GoldSummary(pairs))
 

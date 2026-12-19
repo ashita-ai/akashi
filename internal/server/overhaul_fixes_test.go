@@ -379,6 +379,48 @@ func TestPreAuthRateLimitMiddleware_BearerJWTPassesToInnerRateLimiter(t *testing
 	}
 }
 
+func TestPreAuthRateLimitMiddleware_InvalidBearerIsRateLimited(t *testing.T) {
+	limiter := ratelimit.NewMemoryLimiter(1, 2) // burst 2
+	defer func() { _ = limiter.Close() }()
+
+	jwtMgr, err := auth.NewJWTManager("", "", time.Hour)
+	require.NoError(t, err)
+
+	inner := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	handler := preAuthRateLimitMiddleware(limiter, quietLogger(), false,
+		authMiddlewareWithOptions(jwtMgr, nil, nil, limiter, quietLogger(), false, inner))
+
+	// Malformed Bearer ("Bearer x") is caught in preAuthRateLimitMiddleware.
+	for i := range 3 {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/v1/agents", nil)
+		req.RemoteAddr = "198.51.100.40:5555"
+		req.Header.Set("Authorization", "Bearer x")
+		handler.ServeHTTP(rec, req)
+		if i < 2 {
+			assert.Equal(t, http.StatusUnauthorized, rec.Code)
+		} else {
+			assert.Equal(t, http.StatusTooManyRequests, rec.Code)
+		}
+	}
+
+	// Forged 3-part JWT ("Bearer a.b.c") fails verification and is charged in authMiddleware.
+	for i := range 3 {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/v1/agents", nil)
+		req.RemoteAddr = "198.51.100.41:5555"
+		req.Header.Set("Authorization", "Bearer aaa.bbb.ccc")
+		handler.ServeHTTP(rec, req)
+		if i < 2 {
+			assert.Equal(t, http.StatusUnauthorized, rec.Code)
+		} else {
+			assert.Equal(t, http.StatusTooManyRequests, rec.Code)
+		}
+	}
+}
+
 // --- clientIP multiple headers ---
 
 func TestClientIP_MultipleXFFHeaders(t *testing.T) {

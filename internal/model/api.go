@@ -390,7 +390,7 @@ func HighConfidenceWarnings(confidence float32, evidenceCount int, threshold flo
 	if confidence > threshold && evidenceCount == 0 {
 		return []string{
 			fmt.Sprintf(
-				"high confidence (%.2g) with no supporting evidence — consider adding evidence items or lowering confidence to 0.4–0.8",
+				"high confidence (%g) with no supporting evidence",
 				confidence,
 			),
 		}

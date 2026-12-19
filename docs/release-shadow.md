@@ -1,9 +1,9 @@
-# Did the approved release reach users?
+# Verifying Published Release Artifacts
 
-Akashi can compare a stable release with the files tested by CI. The
-[read-only script](../scripts/release_shadow.py) uses Python 3.9+ and the
-standard library. It hashes downloaded bytes without installing, extracting
-to disk or running the release.
+!!! info "Maintainer guide"
+    Read-only verification workflow (`scripts/release_shadow.py`) that compares published GitHub Release archives and GHCR container digests against the candidate built by CI. Advisory only—it never blocks, retries, or modifies a release.
+
+Akashi can compare a stable release with the files tested by CI using only Python 3.9+ and the standard library. The [script](https://github.com/ashita-ai/akashi/blob/main/scripts/release_shadow.py) hashes downloaded bytes without installing, extracting to disk, or executing the release.
 
 The CI comparison runs after an attempted publication of a stable Akashi
 tag, including a failed publisher job. It downloads the same candidate

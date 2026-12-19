@@ -28,9 +28,14 @@ const middleware = createAkashiMiddleware(client, {
 
 ## Install
 
+From a checkout of the repository:
+
 ```bash
-npm install akashi-vercel-ai ai akashi @ai-sdk/openai
+cd sdk/typescript && npm install && npm run build
+cd ../integrations/vercel-ai && npm install && npm run build
 ```
+
+Then add local `"akashi": "file:..."` and `"akashi-vercel-ai": "file:..."` entries alongside `ai` and your model provider (for example `@ai-sdk/openai`) in your project's `package.json`.
 
 The adapter accepts `ai>=4` and `akashi>=0.1.0`. Use a provider package
 compatible with the installed AI SDK. AI SDK 7 and the development tests

@@ -192,6 +192,97 @@ describe("linked decisions outside the current run list", () => {
 
   afterEach(() => vi.unstubAllGlobals());
 
+  it("shows the decision first and expands a partial event log on demand", async () => {
+    const user = userEvent.setup();
+    const event = { id: "event-1", event_type: "tool_call", sequence_num: 1,
+      occurred_at: run.started_at, payload: { file: "archive.txt" } };
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(Response.json({ data: {
+      run,
+      decisions: [makeDecision({ id, project: "library", reasoning: "The receipt needs a stable ID." })],
+      events: [event],
+      truncated_events: true,
+      decision_enrichments: {
+        [id]: {
+          integrity: { status: "verified", content_hash: "v2:abc" },
+          conflicts: { items: [], count: 0 },
+          revisions: { items: [], count: 0 },
+          lineage: { decision_id: id, preceded_by: null, cited_by: [] },
+        },
+      },
+    } })));
+    openDecision();
+    const rationale = await screen.findByText("The receipt needs a stable ID.");
+    const toggle = screen.getByText("Event timeline (1)");
+    expect(rationale.compareDocumentPosition(toggle) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(screen.getByText("Hash matches")).toBeVisible();
+    await user.click(screen.getByText("What does this hash cover?"));
+    expect(screen.getByText(/A match alone cannot establish authorization or execution/)).toBeVisible();
+    expect(screen.getAllByText("library")).toHaveLength(1);
+    expect(screen.getByText("The event list may be incomplete.")).toBeVisible();
+    expect(screen.queryByText(/archive.txt/)).toBeNull();
+    await user.click(toggle);
+    expect(await screen.findByText(/archive.txt/)).toBeVisible();
+    await user.click(toggle);
+    await waitFor(() => expect(screen.queryByText(/archive.txt/)).toBeNull());
+  });
+
+  it("shows direct feedback separately from review results and legacy scores", async () => {
+    const d = makeDecision({
+      id,
+      outcome_score: 0.75,
+      assessment_summary: { total: 1, correct: 0, incorrect: 1, partially_correct: 0 },
+      conflict_fate: { won: 1, lost: 0, resolved_no_winner: 1 },
+      supersession_velocity_hours: -0.03,
+    });
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(runResponse([d])));
+    openDecision();
+    expect(await screen.findByText("1 incorrect")).toBeVisible();
+    expect(screen.getByText("Selected in 1 review")).toBeVisible();
+    expect(screen.getByText("1 review with no winner")).toBeVisible();
+    expect(screen.queryByText("Outcome Score")).toBeNull();
+    expect(screen.queryByText(/Superseded after/)).toBeNull();
+    expect(screen.queryByText(/0 correct/)).toBeNull();
+  });
+
+  it.each([
+    [false, "No direct assessments"],
+    [true, "Direct feedback unavailable"],
+  ] as const)("distinguishes absent feedback from an unavailable lookup (%s)", async (failed, label) => {
+    const d = makeDecision({
+      id,
+      outcome_score: 1,
+      assessment_unavailable: failed,
+      assessment_summary: failed ? undefined : { total: 0, correct: 0, incorrect: 0, partially_correct: 0 },
+    });
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(runResponse([d])));
+    openDecision();
+    expect(await screen.findByText(label)).toBeVisible();
+    expect(screen.queryByText("100%")).toBeNull();
+  });
+
+  it("distinguishes stored confidence and an original type match", async () => {
+    const message = "The hash matches the original decision type in metadata. The current type differs.";
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(Response.json({ data: {
+      run,
+      decisions: [makeDecision({ id, confidence: 0.75 })],
+      decision_enrichments: {
+        [id]: {
+          integrity: { status: "tampered", message },
+          legacy_reported_confidence: 0.9,
+          conflicts: { items: [], count: 0 },
+          revisions: { items: [], count: 0 },
+          lineage: { decision_id: id, preceded_by: null, cited_by: [] },
+        },
+      },
+    } })));
+    openDecision();
+    expect(await screen.findByText("Hash mismatch")).toBeVisible();
+    expect(screen.getByText(message)).toBeVisible();
+    expect(screen.queryByText("Hash matches")).toBeNull();
+    expect(screen.getByText("75% confidence")).toBeVisible();
+    expect(screen.getByText(/Run metadata records 90% confidence/)).toBeVisible();
+  });
+
   it("recovers a retired decision from the URL on reload, even for a run with no current decisions", async () => {
     const request = vi.fn().mockResolvedValueOnce(runResponse())
       .mockResolvedValueOnce(Response.json({ data: retired }));

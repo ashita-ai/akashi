@@ -179,7 +179,7 @@ func scanAgent(row *sql.Row) (model.Agent, error) {
 
 // insertAuditTx inserts a mutation audit entry inside an existing transaction.
 func insertAuditTx(ctx context.Context, tx *sql.Tx, e storage.MutationAuditEntry) error {
-	_, err := tx.ExecContext(ctx,
+	err := execExact(ctx, tx, 1,
 		`INSERT INTO mutation_audit_log
 		 (request_id, org_id, actor_agent_id, actor_role, http_method, endpoint,
 		  operation, resource_type, resource_id, before_data, after_data, metadata)

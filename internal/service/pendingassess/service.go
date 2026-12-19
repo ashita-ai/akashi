@@ -5,20 +5,8 @@
 // MCP tool — both call ListPending to keep windowing and access-filter
 // behavior identical across surfaces.
 //
-// Design rationale (issue #716, May 2026 field assessment):
-//
-//   - Manual outcome-assessment coverage was 2.3% across 1,292 traced decisions.
-//     Without outcome labels, calibration metrics are meaningless. The fix is
-//     a prompt loop: surface decisions past a per-type window so agents can
-//     follow up via akashi_assess.
-//
-//   - "Any source counts as assessed" — supersession, conflict resolution, and
-//     citation-threshold auto-assessments already produce verdicts. Re-prompting
-//     would be redundant noise and risks the same dismissal pattern that hurt
-//     the conflict detector at 76% FP.
-//
-//   - Per-type windows are configured at boot (see config.AssessmentWindows).
-//     Types with window=0 are excluded from the surface entirely.
+// Historical automatic assessments continue to count for this queue.
+// A zero window disables prompts for that decision type.
 package pendingassess
 
 import (

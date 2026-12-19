@@ -24,8 +24,7 @@ func (h *Handlers) HandleTraceHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	svc := tracehealth.New(h.db)
-	metrics, err := svc.Compute(r.Context(), orgID, from, to)
+	metrics, err := tracehealth.Compute(r.Context(), h.db, orgID, from, to)
 	if err != nil {
 		h.writeInternalError(w, r, "failed to compute trace health", err)
 		return

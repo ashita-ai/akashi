@@ -90,6 +90,16 @@ func BindingSearchKey(query string) string {
 	return key
 }
 
+// LiteralBindingKey lets a free-form label such as "Cache lifetime" use the
+// same index as an identifier. Callers must also match the original spelling.
+// Version strings and task codes stay on their usual search path.
+func LiteralBindingKey(query string) string {
+	if len(query) > maxBindingParameterLen || settingName.MatchString(query) || !separatorRun.MatchString(query) {
+		return ""
+	}
+	return canonicalParameterKey(query)
+}
+
 // Canonicalize fills ParameterKey and ValueKey, and validates the binding.
 //
 // Canonicalization is deliberately shallow: case, surrounding whitespace, and

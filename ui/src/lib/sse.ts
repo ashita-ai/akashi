@@ -167,6 +167,8 @@ export function handleSSEEvent(
       case "decision_revised":
         queryClient.invalidateQueries({ queryKey: ["decisions"] });
         queryClient.invalidateQueries({ queryKey: ["decision-facets"] });
+        queryClient.invalidateQueries({ queryKey: ["changes"] });
+        queryClient.invalidateQueries({ queryKey: ["supersedes-suggestions"] });
         queryClient.invalidateQueries({ queryKey: ["dashboard"] });
         queryClient.invalidateQueries({ queryKey: ["analytics"] });
         break;
@@ -179,6 +181,8 @@ export function handleSSEEvent(
         }
         queryClient.invalidateQueries({ queryKey: ["dashboard"] });
         queryClient.invalidateQueries({ queryKey: ["analytics"] });
+        queryClient.invalidateQueries({ queryKey: ["changes"] });
+        queryClient.invalidateQueries({ queryKey: ["supersedes-suggestions"] });
         queryClient.invalidateQueries({ queryKey: ["resolution-batches"] });
         queryClient.invalidateQueries({ queryKey: ["conflict-groups"] });
         queryClient.invalidateQueries({ queryKey: ["conflicts"] });

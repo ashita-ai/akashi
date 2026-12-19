@@ -31,7 +31,6 @@ const columns = [
   ["decision_type", "Type", ""],
   ["outcome", "Outcome", ""],
   ["confidence", "Confidence", "text-right"],
-  ["completeness_score", "Completeness", "text-right"],
   ["project", "Project", ""],
 ] as const;
 type SortField = typeof columns[number][0];
@@ -270,32 +269,6 @@ export default function Decisions() {
                         </div>
                         <span className="font-mono text-xs tabular-nums w-8 text-right">
                           {(d.confidence * 100).toFixed(0)}%
-                        </span>
-                      </div>
-                    </TableCell>
-                    <TableCell className="text-right">
-                      <div className="flex flex-wrap items-center gap-2 lg:justify-end">
-                        <span className="text-xs text-muted-foreground lg:hidden">Completeness</span>
-                        <div className="hidden h-1.5 w-12 rounded-full bg-muted overflow-hidden lg:block">
-                          <div
-                            className={`h-full rounded-full progress-fill-animated ${
-                              d.completeness_score >= 0.7
-                                ? "bg-gradient-to-r from-emerald-600 to-emerald-400 shadow-[0_0_6px_-1px_hsl(var(--glow-emerald)/0.4)]"
-                                : d.completeness_score >= 0.5
-                                ? "bg-gradient-to-r from-amber-600 to-amber-400 shadow-[0_0_6px_-1px_hsl(var(--glow-amber)/0.4)]"
-                                : "bg-gradient-to-r from-red-600 to-red-400 shadow-[0_0_6px_-1px_hsl(var(--glow-red)/0.4)]"
-                            }`}
-                            style={{ width: `${(d.completeness_score * 100).toFixed(0)}%` }}
-                          />
-                        </div>
-                        <span className={`font-mono text-xs tabular-nums w-8 text-right ${
-                          d.completeness_score >= 0.7
-                            ? "text-emerald-600 dark:text-emerald-400"
-                            : d.completeness_score >= 0.5
-                            ? "text-amber-600 dark:text-amber-400"
-                            : "text-red-600 dark:text-red-400"
-                        }`}>
-                          {(d.completeness_score * 100).toFixed(0)}%
                         </span>
                       </div>
                     </TableCell>

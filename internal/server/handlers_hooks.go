@@ -392,13 +392,9 @@ func (h *Handlers) HandleHookPostToolUse(w http.ResponseWriter, r *http.Request)
 // "burned attempts then silently committed" failure mode where an agent
 // gives up on a trace and ships the commit anyway.
 func (h *Handlers) handlePostCommit(w http.ResponseWriter, input hookPostToolUseInput, localCWD string) {
-	commitMsg := gitCommitSubject(localCWD)
-	if commitMsg == "" {
-		// Fallback: try parsing from the command string.
-		commitMsg = extractCommitMessage(extractCommand(input.ToolInput))
-	}
-	if commitMsg == "" {
-		commitMsg = "commit (message not parsed)"
+	commit := readHookCommit(localCWD)
+	if commit.subject == "" {
+		commit.subject = extractCommitMessage(extractCommand(input.ToolInput))
 	}
 
 	traceWarning := ""
@@ -409,35 +405,24 @@ func (h *Handlers) handlePostCommit(w http.ResponseWriter, input hookPostToolUse
 		)
 	}
 
-	if h.autoTrace {
-		if h.spawnAutoTrace(input, localCWD, commitMsg) {
-			writeHookJSON(w, hookResponse{
-				Continue: true,
-				HookSpecificOutput: &hookSpecific{
-					HookEventName: "PostToolUse",
-					Message:       traceWarning + fmt.Sprintf("[akashi] auto-traced commit: %s", truncateHook(commitMsg, 80)),
-				},
-			})
-			return
+	message := "[akashi] Commit subject unavailable. Call akashi_trace if this commit records a decision."
+	if model.WithoutGitTrailers(commit.subject) != "" {
+		if h.autoTrace && h.spawnAutoTrace(input, localCWD, commit) {
+			message = fmt.Sprintf("[akashi] Queued commit for automatic tracing: %s", truncateHook(commit.subject, 80))
+		} else {
+			message = fmt.Sprintf("[akashi] Call akashi_trace with decision_type=\"implementation\", outcome=%q, confidence=0.6", truncateHook(commit.subject, 100))
 		}
 	}
-
 	writeHookJSON(w, hookResponse{
-		Continue: true,
-		HookSpecificOutput: &hookSpecific{
-			HookEventName: "PostToolUse",
-			Message: traceWarning + fmt.Sprintf(
-				"[akashi] Call akashi_trace with decision_type=\"implementation\", outcome=%q, confidence=0.6",
-				truncateHook(commitMsg, 100),
-			),
-		},
+		Continue:           true,
+		HookSpecificOutput: &hookSpecific{HookEventName: "PostToolUse", Message: traceWarning + message},
 	})
 }
 
 // spawnAutoTrace dispatches autoTraceCommit in a tracked, concurrency-bounded
 // goroutine. Returns false without spawning if maxHookAutoTraceConcurrency
 // background auto-traces are already running.
-func (h *Handlers) spawnAutoTrace(input hookPostToolUseInput, localCWD, commitMsg string) bool {
+func (h *Handlers) spawnAutoTrace(input hookPostToolUseInput, localCWD string, commit hookCommit) bool {
 	sem := h.hookSem
 	if sem != nil {
 		select {
@@ -446,7 +431,7 @@ func (h *Handlers) spawnAutoTrace(input hookPostToolUseInput, localCWD, commitMs
 			if h.logger != nil {
 				h.logger.Warn("auto-trace dropped: concurrency limit reached",
 					"max_concurrent", cap(sem),
-					"commit", truncateHook(commitMsg, 60))
+					"commit", truncateHook(commit.subject, 60))
 			}
 			return false
 		}
@@ -463,7 +448,7 @@ func (h *Handlers) spawnAutoTrace(input hookPostToolUseInput, localCWD, commitMs
 		if sem != nil {
 			defer func() { <-sem }()
 		}
-		run(input, localCWD, commitMsg)
+		run(input, localCWD, commit)
 	}()
 	return true
 }
@@ -489,11 +474,11 @@ func (h *Handlers) WaitHooks(ctx context.Context) error {
 // are unauthenticated.
 //
 // Enrichments over a bare trace:
-//   - Evidence: changed file paths from git diff HEAD~1
+//   - Evidence: file paths in the recorded commit
 //   - Task: branch name (common prefixes stripped)
 //   - Reasoning: commit message body (lines after the subject), if present
 //   - Confidence: 0.5 (mechanical auto-trace, not a judgment call)
-func (h *Handlers) autoTraceCommit(input hookPostToolUseInput, localCWD, commitMsg string) {
+func (h *Handlers) autoTraceCommit(input hookPostToolUseInput, localCWD string, commit hookCommit) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -506,13 +491,14 @@ func (h *Handlers) autoTraceCommit(input hookPostToolUseInput, localCWD, commitM
 
 	// Extract reasoning from the commit body. Fall back to generic label.
 	reasoning := "auto-traced from git commit via IDE hook"
-	if body := gitCommitBody(localCWD); body != "" {
+	body, diff := commit.details(ctx, localCWD)
+	if body != "" {
 		reasoning = body
 	}
 
 	// Build evidence from the changed file list.
 	var evidence []model.TraceEvidence
-	if diff := gitDiffNameOnly(localCWD); diff != "" {
+	if diff != "" {
 		sourceURI := "git:diff"
 		evidence = append(evidence, model.TraceEvidence{
 			SourceType: "tool_output",
@@ -538,7 +524,7 @@ func (h *Handlers) autoTraceCommit(input hookPostToolUseInput, localCWD, commitM
 		AgentID: agentID,
 		Decision: model.TraceDecision{
 			DecisionType: "implementation",
-			Outcome:      commitMsg,
+			Outcome:      commit.subject,
 			Confidence:   0.5,
 			Reasoning:    &reasoning,
 			Evidence:     evidence,
@@ -563,10 +549,10 @@ func (h *Handlers) autoTraceCommit(input hookPostToolUseInput, localCWD, commitM
 				"score", rej.Score,
 				"threshold", rej.Threshold,
 				"decision_type", rej.DecisionType,
-				"commit", truncateHook(commitMsg, 60),
+				"commit", truncateHook(commit.subject, 60),
 			)
 		} else {
-			h.logger.Warn("auto-trace failed", "error", err, "commit", truncateHook(commitMsg, 60))
+			h.logger.Warn("auto-trace failed", "error", err, "commit", truncateHook(commit.subject, 60))
 		}
 	} else {
 		h.hookChecks.ClearProjectEmpty(project)
@@ -638,53 +624,48 @@ func (h *Handlers) hookLocalCWD(r *http.Request, cwd string) string {
 	return clean
 }
 
-// gitDiffNameOnly returns the newline-separated list of files changed in
-// the most recent commit, or "" on any error.
-func gitDiffNameOnly(cwd string) string {
-	clean, ok := validateHookCWD(cwd)
-	if !ok {
-		return ""
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(ctx, "git", "-C", clean, "diff", "--name-only", "HEAD~1").Output()
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(out))
+// Only a local Git lookup supplies an ID. A command fallback can
+// supply a subject, but never a revision for the server to inspect.
+type hookCommit struct {
+	id, subject string
 }
 
-// gitCommitSubject returns the subject line of the most recent commit,
-// or "" on error. This is preferred over regex-parsing the command string
-// because it handles HEREDOC commits, --amend, and editor-based messages.
-func gitCommitSubject(cwd string) string {
+func readHookCommit(cwd string) hookCommit {
 	clean, ok := validateHookCWD(cwd)
 	if !ok {
-		return ""
+		return hookCommit{}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "git", "-C", clean, "log", "-1", "--format=%s").Output()
+	out, err := exec.CommandContext(ctx, "git", "-C", clean, "log", "-1", "--no-show-signature", "--no-notes", "--format=%H%x00%s").Output()
 	if err != nil {
-		return ""
+		return hookCommit{}
 	}
-	return strings.TrimSpace(string(out))
+	id, subject, ok := strings.Cut(string(out), "\x00")
+	if !ok || strings.TrimSpace(subject) == "" {
+		return hookCommit{}
+	}
+	return hookCommit{id: id, subject: strings.TrimSpace(subject)}
 }
 
-// gitCommitBody returns the body (lines after the subject) of the most
-// recent commit, or "" if there is no body or on error.
-func gitCommitBody(cwd string) string {
+// HEAD may have advanced by the time this background job runs. Read
+// the body and committed files together, excluding working tree edits.
+func (c hookCommit) details(parent context.Context, cwd string) (body, files string) {
+	if c.id == "" {
+		return "", ""
+	}
 	clean, ok := validateHookCWD(cwd)
 	if !ok {
-		return ""
+		return "", ""
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "git", "-C", clean, "log", "-1", "--format=%b").Output()
+	out, err := exec.CommandContext(ctx, "git", "-C", clean, "show", "--no-show-signature", "--no-notes", "--format=%b%x00", "--name-only", "--diff-merges=first-parent", c.id, "--").Output()
 	if err != nil {
-		return ""
+		return "", ""
 	}
-	return strings.TrimSpace(string(out))
+	body, files, _ = strings.Cut(string(out), "\x00")
+	return strings.TrimSpace(body), strings.Trim(files, "\r\n")
 }
 
 // gitBranchTask returns the current branch name with common prefixes
@@ -944,14 +925,17 @@ func extractCommand(toolInput map[string]any) string {
 	return ""
 }
 
-var commitMsgRe = regexp.MustCompile(`git\s+commit\s+(?:.*\s)?-m\s+["']([^"']+)["']`)
+// The IDE hook sends a quoted subject. For older clients, accept leading
+// flags but never skip over the first message to a body or trailer.
+var commitMsgRe = regexp.MustCompile(`\bgit[ \t]+commit(?:[ \t]+-[\w-]+)*?[ \t]+(?:-m|--message)[ \t]+(?:"([^"]*)"|'([^']*)')`)
 
 func extractCommitMessage(command string) string {
 	matches := commitMsgRe.FindStringSubmatch(command)
-	if len(matches) >= 2 {
-		return matches[1]
+	if matches == nil {
+		return ""
 	}
-	return ""
+	subject, _, _ := strings.Cut(matches[1]+matches[2], "\n")
+	return strings.TrimSpace(subject)
 }
 
 // inferProjectFromCWD extracts a project name from a directory path using the
@@ -982,7 +966,7 @@ func inferProjectFromHook(cwd, repoURL string) string {
 	if name := inferProjectFromCWD(cwd); name != "" {
 		return name
 	}
-	return repoNameFromURL(repoURL)
+	return model.ProjectFromOrigin(repoURL)
 }
 
 // gitRepoNameFromPath runs git to get the origin remote name for a path.
@@ -997,12 +981,7 @@ func gitRepoNameFromPath(path string) string {
 	if err != nil {
 		return ""
 	}
-	remote := strings.TrimSpace(string(out))
-	if remote == "" {
-		return ""
-	}
-	remote = strings.TrimSuffix(remote, ".git")
-	return filepath.Base(remote)
+	return model.ProjectFromOrigin(string(out))
 }
 
 func formatAge(d time.Duration) string {

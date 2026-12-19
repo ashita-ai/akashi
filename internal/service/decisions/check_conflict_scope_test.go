@@ -75,6 +75,55 @@ func checkConflictScope(t *testing.T, db storage.Store, insert func(model.Decisi
 
 	svc := decisions.New(db, embedding.NewNoopProvider(1024), nil, slog.Default(), nil)
 	grants := map[string]bool{author: true, reviewer: true, third: true, hidden: false}
+	t.Run("page without total", func(t *testing.T) {
+		req := model.QueryRequest{Filters: model.QueryFilters{Project: &project}, Limit: 1}
+		for _, offset := range []int{1, 100} {
+			req.Offset = offset
+			req.SkipTotal = false
+			want, n, err := db.QueryDecisions(ctx, org, req)
+			require.NoError(t, err)
+			require.Greater(t, n, 1)
+			req.SkipTotal = true
+			page, n, err := db.QueryDecisions(ctx, org, req)
+			require.NoError(t, err)
+			assert.Zero(t, n)
+			assert.Equal(t, want, page)
+		}
+	})
+	t.Run("resume", func(t *testing.T) {
+		in := decisions.CheckInput{Granted: grants, Project: project, DecisionType: "policy", Query: "unrelatedquasar", Limit: 1, Resume: true}
+		check := func(in decisions.CheckInput) model.CheckResponse {
+			t.Helper()
+			r, err := svc.Check(ctx, org, in)
+			require.NoError(t, err)
+			assert.Empty(t, r.Decisions)
+			assert.False(t, r.HasPrecedent)
+			assert.Empty(t, r.Conflicts)
+			return r
+		}
+		r := check(in)
+		require.Len(t, r.RecentActivity, 1)
+		assert.Equal(t, third, r.RecentActivity[0].AgentID)
+		in.AgentID = author
+		r = check(in)
+		require.Len(t, r.RecentActivity, 1)
+		assert.Equal(t, target.ID, r.RecentActivity[0].ID)
+		assert.EqualValues(t, 1, r.RecentActivity[0].ConflictCount, "hidden pair did not contribute")
+		in.AgentID = hidden
+		assert.Empty(t, check(in).RecentActivity)
+		in.AgentID = ""
+		in.Granted = map[string]bool{}
+		assert.Empty(t, check(in).RecentActivity)
+		for _, p := range []string{"", "*", "  "} {
+			in.Project = p
+			_, err := svc.Check(ctx, org, in)
+			require.ErrorContains(t, err, "one project")
+		}
+		in.Project = project
+		in.Query = " "
+		_, err := svc.Check(ctx, org, in)
+		require.ErrorContains(t, err, "query")
+	})
 	// The same pair can match both endpoints. Empty slices and grants
 	// are explicit restrictions, unlike an omitted filter.
 	kind := " POLICY "

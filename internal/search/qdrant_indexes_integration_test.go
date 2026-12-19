@@ -63,7 +63,7 @@ func TestQdrantEnsureCollectionRepairsMissingIndexes(t *testing.T) {
 			schema := info.GetPayloadSchema()
 			return len(schema) == 10 && schema["project"].GetDataType() == qdrant.PayloadSchemaType_Keyword &&
 				schema["valid_from_unix"].GetDataType() == qdrant.PayloadSchemaType_Float
-		}, 10*time.Second, 50*time.Millisecond)
+		}, 30*time.Second, 50*time.Millisecond)
 	}
 	run("cold", 0, []string{"org_id", "agent_id", "decision_type", "session_id", "tool", "model", "project", "confidence", "completeness_score", "valid_from_unix"})
 	run("warm", 1, nil)

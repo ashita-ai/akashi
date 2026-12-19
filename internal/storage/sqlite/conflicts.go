@@ -43,7 +43,7 @@ func (l *LiteDB) ListConflicts(ctx context.Context, orgID uuid.UUID, filters sto
 	}
 
 	where, args := filters.PairWhere(orgID, true)
-	q := conflictSelectBase + where + " ORDER BY sc.detected_at DESC, sc.id LIMIT ? OFFSET ?" //nolint:gosec // G202: only fixed predicates
+	q := conflictSelectBase + where + " ORDER BY " + storage.SQLiteTime("sc.detected_at") + " DESC, sc.id LIMIT ? OFFSET ?" //nolint:gosec // G202: only fixed predicates
 	args = append(args, limit, offset)
 
 	rows, err := l.db.QueryContext(ctx, q, args...)
@@ -128,55 +128,6 @@ func (l *LiteDB) CountConflictGroups(ctx context.Context, orgID uuid.UUID, filte
 	return n, nil
 }
 
-// GetConflictCount returns the number of open conflicts for a decision.
-func (l *LiteDB) GetConflictCount(ctx context.Context, decisionID, orgID uuid.UUID) (int, error) {
-	var count int
-	err := l.db.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM scored_conflicts
-		 WHERE org_id = ? AND status = 'open'
-		   AND (decision_a_id = ? OR decision_b_id = ?)`,
-		uuidStr(orgID), uuidStr(decisionID), uuidStr(decisionID),
-	).Scan(&count)
-	if err != nil {
-		return 0, fmt.Errorf("sqlite: get conflict count: %w", err)
-	}
-	return count, nil
-}
-
-// GetConflictCountsBatch returns conflict counts for multiple decisions.
-func (l *LiteDB) GetConflictCountsBatch(ctx context.Context, ids []uuid.UUID, orgID uuid.UUID) (map[uuid.UUID]int, error) {
-	if len(ids) == 0 {
-		return map[uuid.UUID]int{}, nil
-	}
-	idsJSON := uuidSliceToJSON(ids)
-	rows, err := l.db.QueryContext(ctx,
-		`WITH batch AS (SELECT DISTINCT value AS id FROM json_each(?))
-		 SELECT b.id, COUNT(*) AS conflict_count
-		 FROM batch b
-		 JOIN scored_conflicts sc
-		      ON (sc.decision_a_id = b.id OR sc.decision_b_id = b.id)
-		      AND sc.org_id = ?
-		      AND sc.status = 'open'
-		 GROUP BY b.id`,
-		idsJSON, uuidStr(orgID),
-	)
-	if err != nil {
-		return nil, fmt.Errorf("sqlite: get conflict counts batch: %w", err)
-	}
-	defer rows.Close() //nolint:errcheck
-
-	result := make(map[uuid.UUID]int, len(ids))
-	for rows.Next() {
-		var idStr string
-		var count int
-		if err := rows.Scan(&idStr, &count); err != nil {
-			return nil, fmt.Errorf("sqlite: scan conflict count: %w", err)
-		}
-		result[parseUUID(idStr)] = count
-	}
-	return result, rows.Err()
-}
-
 // GetResolvedConflictsByType returns resolutions with a current winner.
 // Either side may match the requested type and optional project.
 func (l *LiteDB) GetResolvedConflictsByType(ctx context.Context, orgID uuid.UUID, decisionType, project string, limit int) ([]model.ConflictResolution, error) {
@@ -197,8 +148,7 @@ func (l *LiteDB) ListCheckResolutions(ctx context.Context, orgID uuid.UUID, scop
 		data, _ := json.Marshal(scope.DecisionIDs)
 		ids = string(data)
 	}
-	rows, err := l.db.QueryContext(ctx,
-		`SELECT sc.id,
+	const query = `SELECT sc.id,
                 CASE WHEN LOWER(TRIM(sc.decision_type_a)) = LOWER(TRIM(?2)) THEN sc.decision_type_a ELSE sc.decision_type_b END,
 		        sc.winning_decision_id,
 		        winner.agent_id,
@@ -220,10 +170,9 @@ func (l *LiteDB) ListCheckResolutions(ctx context.Context, orgID uuid.UUID, scop
            AND (?6 IS NULL OR winner.id IN (SELECT value FROM json_each(?6))
                            OR loser.id IN (SELECT value FROM json_each(?6)))
            AND (?7 = '' OR ?7 IN (winner.agent_id,loser.agent_id))
-         ORDER BY sc.resolved_at DESC, sc.id
-         LIMIT ?4`,
-		uuidStr(orgID), scope.DecisionType, scope.Project, limit, agents, ids, scope.AgentID,
-	)
+         ORDER BY replace(substr(sc.resolved_at,1,19),' ','T') || rtrim(rtrim(substr(sc.resolved_at,20),'Z0'),'.') DESC, sc.id
+         LIMIT ?4`
+	rows, err := l.db.QueryContext(ctx, query, uuidStr(orgID), scope.DecisionType, scope.Project, limit, agents, ids, scope.AgentID)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: get resolved conflicts by type: %w", err)
 	}
@@ -312,7 +261,7 @@ func (l *LiteDB) UpdateConflictStatusWithAudit(ctx context.Context, id, orgID uu
 		if status == "resolved" && winningDecisionID != nil {
 			winIDVal = uuidStr(*winningDecisionID)
 		}
-		_, err = tx.ExecContext(ctx,
+		err = execExact(ctx, tx, 1,
 			`UPDATE scored_conflicts
 			 SET status = ?, resolved_by = ?, resolved_at = ?,
 			     resolution_note = ?, winning_decision_id = ?
@@ -321,7 +270,7 @@ func (l *LiteDB) UpdateConflictStatusWithAudit(ctx context.Context, id, orgID uu
 			uuidStr(id), uuidStr(orgID),
 		)
 	default:
-		_, err = tx.ExecContext(ctx,
+		err = execExact(ctx, tx, 1,
 			`UPDATE scored_conflicts SET status = ? WHERE id = ? AND org_id = ?`,
 			status, uuidStr(id), uuidStr(orgID),
 		)
@@ -332,7 +281,7 @@ func (l *LiteDB) UpdateConflictStatusWithAudit(ctx context.Context, id, orgID uu
 
 	// Atomically label the conflict for ground-truth training.
 	if resolutionLabel != nil && (status == "false_positive" || (status == "resolved" && winningDecisionID != nil)) {
-		_, err = tx.ExecContext(ctx,
+		err = execExact(ctx, tx, 1,
 			`INSERT INTO conflict_labels (scored_conflict_id, org_id, label, labeled_by, labeled_at)
 			 VALUES (?, ?, ?, ?, ?)
 			 ON CONFLICT (scored_conflict_id) DO UPDATE SET
@@ -461,113 +410,73 @@ func (l *LiteDB) ResolveConflictGroup(ctx context.Context, groupID, orgID uuid.U
 		return 0, storage.ErrAmbiguousWinningAgent
 	}
 
-	// A legacy group can include multiple projects. Check the current decisions
-	// inside this transaction, not the conflict's cached project hints. Once
-	// both sides of every pair match, counting just side A covers the group.
-	var openCount, missing, mismatched, projects int
+	// Legacy groups may span projects, and older rows sorted agent names
+	// independently of decision IDs. Check both unordered pairs against
+	// the group before applying one review to all its open conflicts.
+	var openCount, invalid, mismatched, projects int
 	if err := tx.QueryRowContext(ctx,
 		`SELECT count(*),
-		        count(*) FILTER (WHERE da.id IS NULL OR db.id IS NULL),
+		        count(*) FILTER (WHERE da.id IS NULL OR db.id IS NULL
+		          OR (da.agent_id, db.agent_id) NOT IN ((?1, ?2), (?2, ?1))
+		          OR (sc.agent_a, sc.agent_b) NOT IN ((?1, ?2), (?2, ?1))),
 		        count(*) FILTER (WHERE coalesce(da.project, '') <> coalesce(db.project, '')),
 		        count(DISTINCT coalesce(da.project, ''))
 		 FROM scored_conflicts sc
 		 LEFT JOIN decisions da ON da.id = sc.decision_a_id AND da.org_id = sc.org_id AND da.valid_to IS NULL
 		 LEFT JOIN decisions db ON db.id = sc.decision_b_id AND db.org_id = sc.org_id AND db.valid_to IS NULL
-		 WHERE sc.group_id = ? AND sc.org_id = ? AND sc.status = 'open'`,
-		uuidStr(groupID), uuidStr(orgID),
-	).Scan(&openCount, &missing, &mismatched, &projects); err != nil {
+		 WHERE sc.group_id = ?3 AND sc.org_id = ?4 AND sc.status = 'open'`,
+		agentA, agentB, uuidStr(groupID), uuidStr(orgID),
+	).Scan(&openCount, &invalid, &mismatched, &projects); err != nil {
 		return 0, fmt.Errorf("sqlite: check conflict group scope: %w", err)
 	}
-	if missing > 0 {
-		return 0, fmt.Errorf("sqlite: %d of %d open conflicts lack two current decisions: %w", missing, openCount, storage.ErrRevisedDecisions)
+	if invalid > 0 {
+		return 0, fmt.Errorf("sqlite: %d of %d open conflicts lack current decisions by both participants: %w", invalid, openCount, storage.ErrRevisedDecisions)
 	}
 	if mismatched > 0 || projects > 1 {
 		return 0, fmt.Errorf("%w. This group spans projects. Resolve each pair using its individual conflict ID", storage.ErrReviewScopeConflict)
 	}
 
-	// Bind a single UTC timestamp across the UPDATE, null-winner check, and
-	// label INSERT so a second boundary mid-transaction can never cause a mismatch.
+	// Label the open rows in this transaction before closing them. No
+	// previously reviewed pair can be selected by a coincident timestamp.
 	nowStr := timeStr(time.Now().UTC())
-
-	var result sql.Result
-	if winningAgent != nil && status == "resolved" {
-		// Use correlated subqueries to determine which decision belongs to
-		// the winning agent. We cannot rely on agent_a corresponding to
-		// decision_a_id because InsertScoredConflict canonicalizes decisions
-		// by UUID bytes and agents by string sort independently.
-		result, err = tx.ExecContext(ctx,
-			`UPDATE scored_conflicts
-			 SET status = ?, resolved_by = ?, resolved_at = ?,
-			     resolution_note = ?,
-			     winning_decision_id = CASE
-			         WHEN (SELECT agent_id FROM decisions WHERE id = scored_conflicts.decision_a_id AND valid_to IS NULL AND org_id = ?) = ?
-			             THEN decision_a_id
-			         WHEN (SELECT agent_id FROM decisions WHERE id = scored_conflicts.decision_b_id AND valid_to IS NULL AND org_id = ?) = ?
-			             THEN decision_b_id
-			         ELSE NULL
-			     END
-			 WHERE group_id = ? AND org_id = ? AND status = 'open'`,
-			status, resolvedBy, nowStr, resolutionNote,
-			uuidStr(orgID), *winningAgent, uuidStr(orgID), *winningAgent,
-			uuidStr(groupID), uuidStr(orgID),
-		)
-
-		// If neither decision belongs to the chosen agent, roll back the batch.
-		if err == nil && openCount > 0 {
-			var nullWinners int
-			if scanErr := tx.QueryRowContext(ctx,
-				`SELECT count(*) FROM scored_conflicts
-				 WHERE group_id = ? AND org_id = ? AND status = 'resolved'
-				   AND winning_decision_id IS NULL AND resolved_at = ?`,
-				uuidStr(groupID), uuidStr(orgID), nowStr,
-			).Scan(&nullWinners); scanErr != nil {
-				return 0, fmt.Errorf("sqlite: check for null winners: %w", scanErr)
-			}
-			if nullWinners > 0 {
-				return 0, fmt.Errorf("sqlite: %d of %d open conflicts have no decision by the winning agent: %w",
-					nullWinners, openCount, storage.ErrRevisedDecisions)
-			}
-		}
-	} else {
-		result, err = tx.ExecContext(ctx,
-			`UPDATE scored_conflicts
-			 SET status = ?, resolved_by = ?, resolved_at = ?,
-			     resolution_note = ?
-			 WHERE group_id = ? AND org_id = ? AND status = 'open'`,
-			status, resolvedBy, nowStr, resolutionNote,
-			uuidStr(groupID), uuidStr(orgID),
-		)
+	if status != "resolved" {
+		winningAgent = nil
 	}
-	if err != nil {
-		return 0, fmt.Errorf("sqlite: resolve conflict group: %w", err)
-	}
-
-	affected, _ := result.RowsAffected()
-
-	// Atomically label all just-resolved conflicts for ground truth training.
-	// Using the bound nowStr matches the exact rows updated in THIS transaction.
-	if resolutionLabel != nil && (status == "false_positive" || (status == "resolved" && winningAgent != nil)) && affected > 0 {
-		_, err = tx.ExecContext(ctx,
+	if resolutionLabel != nil && (status == "false_positive" || winningAgent != nil) && openCount > 0 {
+		err = execExact(ctx, tx, openCount,
 			`INSERT INTO conflict_labels (scored_conflict_id, org_id, label, labeled_by, labeled_at)
-			 SELECT sc.id, sc.org_id, ?, ?, ?
-			 FROM scored_conflicts sc
-			 WHERE sc.group_id = ? AND sc.org_id = ?
-			   AND sc.status = ?
-			   AND sc.resolved_at = ?
+			 SELECT id, org_id, ?, ?, ?
+			 FROM scored_conflicts WHERE group_id = ? AND org_id = ? AND status = 'open'
 			 ON CONFLICT (scored_conflict_id) DO UPDATE SET
 			   label = excluded.label,
 			   labeled_by = excluded.labeled_by,
 			   labeled_at = excluded.labeled_at
 			 WHERE conflict_labels.org_id = excluded.org_id`,
-			*resolutionLabel, resolvedBy, nowStr, uuidStr(groupID), uuidStr(orgID), status, nowStr,
+			*resolutionLabel, resolvedBy, nowStr, uuidStr(groupID), uuidStr(orgID),
 		)
 		if err != nil {
 			return 0, fmt.Errorf("sqlite: label conflicts in resolve group tx: %w", err)
 		}
 	}
 
-	audit.BeforeData = map[string]any{"group_id": groupID.String(), "open_count": int(affected)}
-	afterData := map[string]any{"status": status, "resolved_by": resolvedBy, "resolved_count": int(affected)}
+	// A non-nil winner now has exactly one current decision in every pair.
+	err = execExact(ctx, tx, openCount,
+		`UPDATE scored_conflicts AS sc
+		 SET status = ?, resolved_by = ?, resolved_at = ?, resolution_note = ?,
+		     winning_decision_id = (
+		       SELECT d.id FROM decisions d
+		       WHERE d.org_id = sc.org_id AND d.id IN (sc.decision_a_id, sc.decision_b_id)
+		         AND d.valid_to IS NULL AND d.agent_id = ?
+		     )
+		 WHERE sc.group_id = ? AND sc.org_id = ? AND sc.status = 'open'`,
+		status, resolvedBy, nowStr, resolutionNote, winningAgent, uuidStr(groupID), uuidStr(orgID),
+	)
+	if err != nil {
+		return 0, fmt.Errorf("sqlite: resolve conflict group: %w", err)
+	}
+
+	audit.BeforeData = map[string]any{"group_id": groupID.String(), "open_count": openCount}
+	afterData := map[string]any{"status": status, "resolved_by": resolvedBy, "resolved_count": openCount}
 	if winningAgent != nil {
 		afterData["winning_agent"] = *winningAgent
 	}
@@ -582,7 +491,7 @@ func (l *LiteDB) ResolveConflictGroup(ctx context.Context, groupID, orgID uuid.U
 	if err := tx.Commit(); err != nil {
 		return 0, fmt.Errorf("sqlite: commit resolve group: %w", err)
 	}
-	return int(affected), nil
+	return openCount, nil
 }
 
 // CascadeResolveByOutcome is a no-op in SQLite mode (no pgvector for embedding similarity).

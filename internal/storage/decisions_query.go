@@ -46,15 +46,24 @@ func (db *DB) QueryDecisions(ctx context.Context, orgID uuid.UUID, req model.Que
 		orderDir = "ASC"
 	}
 
-	order := orderBy + " " + orderDir
+	order := orderBy + " " + orderDir + ", id"
+	// Counting forces the window to process every matching row, even
+	// on a one-row lookup. Preserve the scan layout for page-only callers.
 	columns := decisionCols + ", COUNT(*) OVER()"
+	if req.SkipTotal {
+		columns = decisionCols + ", 0"
+	}
 	from := "decisions"
 	withBinding := req.DeclaredBindingKey != ""
 	if withBinding {
 		columns += DeclaredBindingColumns
-		from += DeclaredBindingJoin
+		from += " JOIN " + DeclaredBindings + BindingOwner
 		args = append(args, req.DeclaredBindingKey)
 		where += fmt.Sprintf(" AND b.parameter_key = $%d", len(args))
+		if req.DeclaredParameter != "" {
+			args = append(args, req.DeclaredParameter)
+			where += fmt.Sprintf(" AND b.parameter = $%d", len(args))
+		}
 	}
 	if req.EvidencePath != "" {
 		// A decision can cite the same document more than once.
@@ -66,7 +75,11 @@ func (db *DB) QueryDecisions(ctx context.Context, orgID uuid.UUID, req model.Que
 	if req.TaskReference != "" {
 		// Search only the public decision text and known attribution fields.
 		// A separator on both sides keeps ABC-12 distinct from ABC-123.
-		args = append(args, "(^|[^a-zA-Z0-9])"+regexp.QuoteMeta(req.TaskReference)+"([^a-zA-Z0-9]|$)")
+		pattern := "(^|[^a-zA-Z0-9])" + regexp.QuoteMeta(req.TaskReference) + "([^a-zA-Z0-9]|$)"
+		if strings.HasPrefix(req.TaskReference, "#") {
+			pattern = `(^|[\s(])` + regexp.QuoteMeta(req.TaskReference) + `($|[\s),:?!;]|\.(\s|$))`
+		}
+		args = append(args, pattern)
 		where += fmt.Sprintf(` AND concat_ws(' ', outcome, reasoning,
             CASE WHEN jsonb_typeof(agent_context #> '{client,task}') = 'string' THEN agent_context #>> '{client,task}' END,
             CASE WHEN jsonb_typeof(agent_context #> '{task}') = 'string' THEN agent_context #>> '{task}' END,
@@ -74,17 +87,19 @@ func (db *DB) QueryDecisions(ctx context.Context, orgID uuid.UUID, req model.Que
             CASE WHEN jsonb_typeof(agent_context #> '{server,git_branch}') = 'string' THEN agent_context #>> '{server,git_branch}' END,
             CASE WHEN jsonb_typeof(agent_context #> '{git_branch}') = 'string' THEN agent_context #>> '{git_branch}' END) ~* $%d`, len(args))
 	}
-	if withBinding || req.EvidencePath != "" || req.TaskReference != "" {
+	if req.TaskTitle != "" {
+		args = append(args, req.TaskTitle)
+		where += fmt.Sprintf(` AND (agent_context #> '{client,task}' = to_jsonb($%[1]d::text)
+   OR agent_context -> 'task' = to_jsonb($%[1]d::text))`, len(args))
+	}
+	if withBinding || req.EvidencePath != "" || req.TaskReference != "" || req.TaskTitle != "" {
 		args = append(args, model.ErasedSentinel)
 		where += fmt.Sprintf(` AND outcome <> $%d
 			AND NOT EXISTS (SELECT 1 FROM decision_erasures e
 				WHERE e.org_id = decisions.org_id AND e.decision_id = decisions.id)`, len(args))
-		order += ", id"
 	}
 	limit, offset := clampPagination(req.Limit, req.Offset, 50, 1000)
 
-	// Use COUNT(*) OVER() window function to get the total count alongside data
-	// rows in a single query, eliminating a separate COUNT(*) table scan.
 	limitIdx := len(args) + 1
 	offsetIdx := len(args) + 2
 	selectArgs := append(append([]any(nil), args...), limit, offset)
@@ -106,7 +121,7 @@ func (db *DB) QueryDecisions(ctx context.Context, orgID uuid.UUID, req model.Que
 
 	// COUNT(*) OVER() yields zero rows (so total == 0) when offset >= total.
 	// Run a lightweight fallback COUNT(*) only for empty non-zero-offset pages.
-	if len(decisions) == 0 && offset > 0 {
+	if !req.SkipTotal && len(decisions) == 0 && offset > 0 {
 		countQuery := "SELECT COUNT(*) FROM " + from + where
 		if err := db.pool.QueryRow(ctx, countQuery, args...).Scan(&total); err != nil {
 			return nil, 0, fmt.Errorf("storage: count decisions fallback: %w", err)
@@ -169,7 +184,7 @@ func (db *DB) QueryDecisionsTemporal(ctx context.Context, orgID uuid.UUID, req m
 	limitClause := fmt.Sprintf(" LIMIT $%d", argIdx)
 	args = append(args, limit)
 
-	query := `SELECT ` + decisionCols + ` FROM decisions` + where + ` ORDER BY valid_from DESC` + limitClause
+	query := `SELECT ` + decisionCols + ` FROM decisions` + where + ` ORDER BY valid_from DESC, id` + limitClause
 
 	rows, err := db.pool.Query(ctx, query, args...)
 	if err != nil {
@@ -271,10 +286,7 @@ func (db *DB) searchByFTS(ctx context.Context, orgID uuid.UUID, query string, fi
 	args = append(args, limit)
 	limitIdx := len(args)
 	sql := fmt.Sprintf(
-		`SELECT id, run_id, agent_id, org_id, decision_type, outcome, confidence, reasoning,
-		 metadata, completeness_score, outcome_score, precedent_ref, precedent_reason, supersedes_id, content_hash,
-		 valid_from, valid_to, transaction_time, created_at, session_id, agent_context,
-		 api_key_id, tool, model, project,
+		`SELECT `+decisionCols+`,
 		 ts_rank(search_vector, websearch_to_tsquery('english', $%d))
 		   * `+textRelevance+` AS relevance
 		 FROM decisions%s
@@ -314,10 +326,7 @@ func (db *DB) searchByILIKE(ctx context.Context, orgID uuid.UUID, query string, 
 	args = append(args, limit)
 	limitIdx := len(args)
 	sql := fmt.Sprintf(
-		`SELECT id, run_id, agent_id, org_id, decision_type, outcome, confidence, reasoning,
-		 metadata, completeness_score, outcome_score, precedent_ref, precedent_reason, supersedes_id, content_hash,
-		 valid_from, valid_to, transaction_time, created_at, session_id, agent_context,
-		 api_key_id, tool, model, project,
+		`SELECT `+decisionCols+`,
 		 `+textRelevance+` AS relevance
 		 FROM decisions%s
 		 ORDER BY relevance DESC, valid_from DESC, id
@@ -339,15 +348,7 @@ func (db *DB) execSearchQuery(ctx context.Context, sql string, args []any, fullT
 	for rows.Next() {
 		var d model.Decision
 		var relevance float32
-		if err := rows.Scan(
-			&d.ID, &d.RunID, &d.AgentID, &d.OrgID, &d.DecisionType, &d.Outcome, &d.Confidence,
-			&d.Reasoning, &d.Metadata, &d.CompletenessScore, &d.OutcomeScore, &d.PrecedentRef,
-			&d.PrecedentReason, &d.SupersedesID, &d.ContentHash,
-			&d.ValidFrom, &d.ValidTo, &d.TransactionTime, &d.CreatedAt,
-			&d.SessionID, &d.AgentContext, &d.APIKeyID,
-			&d.Tool, &d.Model, &d.Project,
-			&relevance,
-		); err != nil {
+		if err := rows.Scan(append(decisionDest(&d), &relevance)...); err != nil {
 			return nil, fmt.Errorf("storage: scan text search result: %w", err)
 		}
 		results = append(results, model.SearchResult{Decision: d, SimilarityScore: relevance, FullTextMatch: fullTextMatch})
@@ -375,7 +376,7 @@ func (db *DB) GetDecisionsByAgent(ctx context.Context, orgID uuid.UUID, agentID 
 	offsetIdx := len(args) + 2
 	selectArgs := append(append([]any(nil), args...), limit, offset)
 	query := fmt.Sprintf(
-		`SELECT %s, COUNT(*) OVER() FROM decisions%s ORDER BY valid_from DESC LIMIT $%d OFFSET $%d`,
+		`SELECT %s, COUNT(*) OVER() FROM decisions%s ORDER BY valid_from DESC, id LIMIT $%d OFFSET $%d`,
 		decisionCols, where, limitIdx, offsetIdx,
 	)
 
@@ -801,15 +802,7 @@ func scanDecisionsWithTotal(rows pgx.Rows, withBinding bool) ([]model.Decision, 
 	var total int
 	for rows.Next() {
 		var d model.Decision
-		dest := []any{
-			&d.ID, &d.RunID, &d.AgentID, &d.OrgID, &d.DecisionType, &d.Outcome, &d.Confidence,
-			&d.Reasoning, &d.Metadata, &d.CompletenessScore, &d.OutcomeScore, &d.PrecedentRef,
-			&d.PrecedentReason, &d.SupersedesID, &d.ContentHash,
-			&d.ValidFrom, &d.ValidTo, &d.TransactionTime, &d.CreatedAt,
-			&d.SessionID, &d.AgentContext, &d.APIKeyID,
-			&d.Tool, &d.Model, &d.Project,
-			&total,
-		}
+		dest := append(decisionDest(&d), &total)
 		if withBinding {
 			dest = AppendDeclaredBindingDest(dest, &d)
 		}

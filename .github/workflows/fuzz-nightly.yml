@@ -45,6 +45,9 @@ jobs:
           - target: FuzzLiteConflictOrder
             pkg: ./internal/conflicts/
             iterations: 250000
+          - target: FuzzLocalHistoryRoundTrip
+            pkg: ./internal/storage/sqlite/
+            iterations: 50000
           - target: FuzzDecodeJSON
             pkg: ./internal/server/
     env:

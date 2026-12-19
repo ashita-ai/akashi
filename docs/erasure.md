@@ -50,16 +50,19 @@ Claims (`decision_claims`) are sentence-level statements derived from the outcom
 reasoning, so they carry the same PII as the text they were extracted from and are scrubbed
 in the same transaction. The response reports how many rows of each kind were affected.
 
-PostgreSQL migration 116 also scrubs earlier erasures. It clears generated
-group topic labels because older labels have no link to the decision they
-came from. The API derives the topic from the visible representative when
-it reads a group. The other decision, resolution status, reviewer notes and
-audit history are preserved. Free text written independently by reviewers
-can still contain sensitive material.
+After erasure, `GET /v1/decisions/{id}/assessments` omits the assessment
+notes, which may quote the original decision, while keeping the verdicts
+and timestamps. The underlying assessment rows are immutable, so original
+notes remain in storage and historical database backups.
 
-For this upgrade, drain older scoring workers before applying migration 116
-and restart them on the matching server build. Plan for writes to pause while
-PostgreSQL builds the conflict index and updates previously stored copies.
+### Upgrading (Migration 116)
+
+PostgreSQL migration 116 backfills scrubbing for earlier erasures and clears
+legacy generated group topic labels (the API now derives group topics from
+the visible representative on read). Reviewer notes and audit history are
+preserved. Drain older scoring workers before applying migration 116 and
+restart them on the matching server build; expect brief write pauses while
+PostgreSQL builds the conflict index.
 
 ### Response
 

@@ -85,3 +85,36 @@ func TestLiteScorer_FailureHandling(t *testing.T) {
 		})
 	}
 }
+
+func TestLiteAlertBatchKeepsIndependentPairs(t *testing.T) {
+	db := openTestDB(t)
+	db.SetMaxOpenConns(1)
+	ctx := t.Context()
+	org := uuid.New()
+	scorer := NewLiteScorer(db, slog.New(slog.DiscardHandler))
+	add := func(agent string) liteDecision {
+		t.Helper()
+		id := uuid.New()
+		insertTestDecision(t, db, id, org, agent, "policy", "Review export policy")
+		d, err := scorer.loadDecision(ctx, id, org)
+		require.NoError(t, err)
+		return d
+	}
+	src := add("source")
+	good, bad, later := add("first"), add("ignored"), add("later")
+	// Failure after a pair has been inserted must not leave an orphan.
+	_, err := db.Exec(`CREATE TRIGGER skip_group BEFORE INSERT ON conflict_groups
+        WHEN 'ignored' IN (NEW.agent_a,NEW.agent_b)
+        BEGIN SELECT RAISE(IGNORE); END`)
+	require.NoError(t, err)
+	e := litePatternMatch("opposite instructions")
+	matches := []liteMatch{{good, e}, {bad, e}, {later, e}, {good, e}}
+	require.Error(t, scorer.persist(ctx, org, src, matches))
+	var pairs, groups, joined int
+	require.NoError(t, db.QueryRow(`SELECT
+        (SELECT count(*) FROM scored_conflicts WHERE org_id=?1),
+        (SELECT count(*) FROM conflict_groups WHERE org_id=?1),
+        (SELECT count(*) FROM scored_conflicts sc JOIN conflict_groups cg ON cg.id=sc.group_id AND cg.org_id=sc.org_id WHERE sc.org_id=?1)`,
+		org.String()).Scan(&pairs, &groups, &joined))
+	require.Equal(t, []int{2, 2, 2}, []int{pairs, groups, joined})
+}

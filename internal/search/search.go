@@ -107,7 +107,7 @@ type ReScoreOpts struct {
 // Cold-start (new decision, stable, no other signals): outcome_weight = 0.15, multiplier = 0.575.
 // Maximum (all signals perfect): outcome_weight = 1.0, multiplier = 1.0 (capped to 1.0 by caller).
 // The caller is responsible for populating outcome signal fields on model.Decision before calling
-// (see hydrateAndReScore which calls GetDecisionOutcomeSignalsBatch and GetManualAssessmentSummaryBatch).
+// (see hydrateAndReScore which calls GetDecisionOutcomeSignalsBatch and GetDecisionFeedbackBatch).
 func ReScore(results []Result, decisions map[uuid.UUID]model.Decision, limit int, opts *ReScoreOpts) []model.SearchResult {
 	now := time.Now()
 	scored := make([]model.SearchResult, 0, len(results))

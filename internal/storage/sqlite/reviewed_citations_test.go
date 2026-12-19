@@ -78,7 +78,7 @@ func TestCitationsAfterReview(t *testing.T) {
 	summary, err := db.GetAssessmentSummary(ctx, org, ok)
 	require.NoError(t, err)
 	require.Equal(t, 1, summary.Incorrect)
-	direct, err := db.GetManualAssessmentSummaryBatch(ctx, org, []uuid.UUID{ok})
+	direct, err := db.GetDecisionFeedbackBatch(ctx, org, []uuid.UUID{ok})
 	require.NoError(t, err)
 	require.Equal(t, 1, direct[ok].Incorrect)
 	_, err = db.RawDB().ExecContext(ctx, `UPDATE decisions SET valid_to=datetime('now') WHERE org_id=? AND id=?`, org.String(), ok.String())

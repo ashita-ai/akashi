@@ -84,9 +84,6 @@ func main() {
 		"Benchmarked against Claude and Gemini on 200 sample documents."
 	rejClaude := "Slightly higher latency on long documents"
 	rejGemini := "Inconsistent formatting in structured output"
-	scoreClaude := float32(0.80)
-	scoreGPT := float32(0.85)
-	scoreGemini := float32(0.70)
 	relevance := float32(0.9)
 
 	resp, err := client.Trace(ctx, akashi.TraceRequest{
@@ -95,9 +92,8 @@ func main() {
 		Confidence:   0.85,
 		Reasoning:    &reasoning,
 		Alternatives: []akashi.TraceAlternative{
-			{Label: "GPT-4o", Score: &scoreGPT, Selected: true},
-			{Label: "Claude 3.5 Sonnet", Score: &scoreClaude, Selected: false, RejectionReason: &rejClaude},
-			{Label: "Gemini 1.5 Pro", Score: &scoreGemini, Selected: false, RejectionReason: &rejGemini},
+			{Label: "Claude 3.5 Sonnet", RejectionReason: &rejClaude},
+			{Label: "Gemini 1.5 Pro", RejectionReason: &rejGemini},
 		},
 		Evidence: []akashi.TraceEvidence{
 			{

@@ -71,9 +71,7 @@ A recovery middleware wraps all HTTP handlers. If a handler panics, the stack tr
 
 ## Multi-Tenancy Isolation
 
-All data is scoped by `org_id`. Every database query includes an `org_id` WHERE clause. SSE event subscriptions are org-scoped. The storage layer enforces org boundaries independently of the handler layer (defense-in-depth).
-
-Tenant isolation is enforced via `org_id` WHERE clauses on every query. All storage-layer functions require `org_id` as a parameter and include it in query predicates.
+All data is scoped by `org_id`. Every database query, join, count, and mutation requires `org_id` as a parameter and filters by it at the storage layer independently of the handler layer (defense-in-depth). SSE event subscriptions are also org-scoped.
 
 Access grants are org-scoped: a grant in one organization cannot authorize access to data in another organization. The `access_grants` table includes `org_id` in all queries, and grant lookups enforce both `org_id` and `grantee_id`.
 
@@ -83,6 +81,7 @@ Access grants are org-scoped: a grant in one organization cannot authorize acces
 - **Event log immutability**: The event log does not support UPDATE or DELETE in normal application operation.
 - **Credential management**: Database credentials and API keys are provided via environment variables. No credentials are stored in code. `.env` files are gitignored.
 - **API key confidentiality**: API keys are returned exactly once at creation time. They are stored only as Argon2id hashes. They are excluded from JSON serialization (`json:"-"` tag on `APIKeyHash`). They are not included in log output.
+- **GDPR tombstone erasure**: Right-to-be-forgotten requests scrub PII fields via `POST /v1/decisions/{id}/erase` while preserving structural records and content-hash proofs (subject to legal holds). See [docs/erasure.md](docs/erasure.md).
 - **Request IDs**: Every request is assigned a UUID for correlation across logs. Client-provided `X-Request-ID` headers are accepted; otherwise a server-generated UUID is used.
 
 ## Threat Model

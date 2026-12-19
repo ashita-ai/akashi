@@ -14,7 +14,7 @@ A decision records what an agent decided and why:
 | `outcome` | What was decided (e.g. `"microservices"`, `"approve"`). |
 | `reasoning` | Optional explanation. |
 | `confidence` | 0–1 score. |
-| `alternatives` | Other options considered (labels, scores, rejection reasons). |
+| `alternatives` | Other options considered (labels and rejection reasons). |
 | `evidence` | References used (URIs, content, relevance). |
 | `bindings` | Named parameters this decision *sets*, and the values it sets them to. The one field where conflict detection is an exact join rather than an inference — two decisions binding the same parameter to different values conflict by lookup, no model involved. |
 
@@ -24,12 +24,12 @@ Decisions are bi-temporal: `valid_from`/`valid_to` (business time) and `transact
 
 ## Trace Flow
 
-When running Akashi [with services](../README.md#with-services), a request to
-`POST /v1/trace` records a decision in this order.
+With [services](https://github.com/ashita-ai/akashi/blob/main/README.md#with-services), `POST /v1/trace` records
+a decision in this order:
 
-1. **Type canonicalization** — `decision_type` is lowercased, then mapped through the org's
-   alias table or Levenshtein-matched to a standard type. The submitted spelling is kept in
-   `metadata.original_decision_type`. See [quality-scoring.md](quality-scoring.md#type-canonicalization-this-rewrites-your-input).
+1. **Type canonicalization** — Akashi trims and lowercases the submitted type and resolves
+   existing aliases. [Spelling suggestions](quality-scoring.md#type-canonicalization) leave
+   custom types intact.
 
 2. **Completeness score** — Structural heuristic over reasoning, alternatives, evidence,
    confidence, outcome, and precedent ref. Computed on what the agent submitted.
@@ -40,17 +40,22 @@ When running Akashi [with services](../README.md#with-services), a request to
 4. **Embeddings** — If enabled, compute two vectors concurrently (full and
    outcome-only), plus one per evidence item. See [subsystems.md](subsystems.md#what-gets-embedded).
 
-5. **Confidence deflation** — Self-reported confidence is reduced when unsupported by
-   evidence, alternatives, or reasoning; the original is kept in metadata. See
-   [quality-scoring.md](quality-scoring.md#confidence-deflation).
-
-6. **Transactional write** — Decision, alternatives, evidence, bindings, and the search
+5. **Transactional write** — Decision with reported confidence, alternatives, evidence, bindings, and the search
    outbox entry in one transaction.
 
-7. **Notifications** — `akashi_decisions` (LISTEN/NOTIFY) for real-time subscribers.
+6. **Notifications** — `akashi_decisions` (LISTEN/NOTIFY) for real-time subscribers.
 
-8. **Claims and conflict scoring** — After commit, Akashi checks declared settings.
+7. **Claims and conflict scoring** — After commit, Akashi checks declared settings.
    With Qdrant and embeddings, it also compares similar decisions.
+
+### Project Resolution and Workspace Aliases
+
+A Git remote or repository URL can normalize the project name on a trace:
+
+- Akashi preserves the submitted project name in `client.project_submitted`.
+- The HTTP trace handler uses `context.repo_url` (supply a credential-free remote) to infer the project and strips `repo_url` before storing the context.
+- Only an explicit admin action creates a persistent project alias for future traces.
+- If a project name already has active decisions of its own, it takes precedence over a workspace alias (the alias remains stored and resumes applying if that project has no current decisions). The same precedence applies to explicit MCP project filters.
 
 ---
 
@@ -81,7 +86,7 @@ Key points relevant to the decision model:
 
 - **decisions** — Current-state table read by every query path; `embedding`,
   `outcome_embedding` nullable. Derived from `agent_events`, which is the append-only source
-  of truth (see [ADR-003](../adrs/ADR-003-event-sourced-bitemporal-model.md)).
+  of truth (see [ADR-003](https://github.com/ashita-ai/akashi/blob/main/adrs/ADR-003-event-sourced-bitemporal-model.md)).
 - **alternatives**, **evidence** — Child rows written in the same transaction.
 - **decision_bindings** — Named parameter/value pairs the decision sets, with canonicalized
   join keys.

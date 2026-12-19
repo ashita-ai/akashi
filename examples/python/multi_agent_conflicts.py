@@ -85,9 +85,8 @@ def main() -> None:
             "dedicated service with its own network boundary."
         ),
         alternatives=[
-            TraceAlternative(label="Microservices + Kafka", score=0.88, selected=True),
             TraceAlternative(
-                label="Modular monolith", score=0.65, selected=False,
+                label="Modular monolith",
                 rejection_reason="Cannot isolate PCI scope at the network level",
             ),
         ],
@@ -111,9 +110,8 @@ def main() -> None:
             "PCI isolation via code-level access controls and schema separation."
         ),
         alternatives=[
-            TraceAlternative(label="Modular monolith", score=0.82, selected=True),
             TraceAlternative(
-                label="Microservices", score=0.60, selected=False,
+                label="Microservices",
                 rejection_reason="Operational overhead exceeds team capacity",
             ),
         ],

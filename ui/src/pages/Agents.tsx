@@ -110,6 +110,7 @@ export default function Agents() {
   const [createOpen, setCreateOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const [selectedRole, setSelectedRole] = useState<AgentRole>("agent");
   const [sortField, setSortField] = useState<SortField>("created_at");
   const [sortDir, setSortDir] = useState<SortDir>("asc");
@@ -123,7 +124,7 @@ export default function Agents() {
     }
   }
 
-  const { data: agents, isPending } = useQuery({
+  const { data: agents, isPending, isError, error } = useQuery({
     queryKey: ["agents", "with-stats"],
     queryFn: listAgentsWithStats,
   });
@@ -146,6 +147,10 @@ export default function Agents() {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["agents"] });
       setDeleteTarget(null);
+      setDeleteError(null);
+    },
+    onError: (err) => {
+      setDeleteError(err instanceof ApiError ? err.message : "Failed to delete agent");
     },
   });
 
@@ -204,7 +209,7 @@ export default function Agents() {
                 <div className="space-y-2">
                   <Label htmlFor="role">Role</Label>
                   <Select value={selectedRole} onValueChange={(value) => setSelectedRole(value as AgentRole)}>
-                    <SelectTrigger>
+                    <SelectTrigger id="role">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
@@ -268,6 +273,10 @@ export default function Agents() {
             <Skeleton key={i} className="h-10 w-full" />
           ))}
         </div>
+      ) : isError ? (
+        <p role="alert" className="text-sm text-destructive py-8 text-center">
+          {error instanceof ApiError ? error.message : "Failed to load agents."}
+        </p>
       ) : !sortedAgents.length ? (
         <p className="text-sm text-muted-foreground py-8 text-center">
           No agents registered.
@@ -314,7 +323,7 @@ export default function Agents() {
           </TableHeader>
           <TableBody>
             {sortedAgents.map((agent) => (
-              <TableRow key={agent.id} className="cursor-pointer">
+              <TableRow key={agent.id}>
                 <TableCell className="font-mono text-sm">
                   <Link
                     to={`/decisions?agent=${encodeURIComponent(agent.agent_id)}`}
@@ -354,9 +363,10 @@ export default function Agents() {
                   {agent.agent_id !== "admin" && (
                     <Dialog
                       open={deleteTarget === agent.agent_id}
-                      onOpenChange={(open) =>
-                        setDeleteTarget(open ? agent.agent_id : null)
-                      }
+                      onOpenChange={(open) => {
+                        setDeleteTarget(open ? agent.agent_id : null);
+                        if (!open) setDeleteError(null);
+                      }}
                     >
                       <DialogTrigger asChild>
                         <Button variant="ghost" size="icon" aria-label={`Delete ${agent.agent_id}`}>
@@ -370,19 +380,28 @@ export default function Agents() {
                           associated runs, events, and decisions. This
                           action cannot be undone.
                         </DialogDescription>
+                        {deleteError && (
+                          <p role="alert" className="text-sm text-destructive">
+                            {deleteError}
+                          </p>
+                        )}
                         <DialogFooter>
                           <Button
                             variant="outline"
-                            onClick={() => setDeleteTarget(null)}
+                            onClick={() => {
+                              setDeleteTarget(null);
+                              setDeleteError(null);
+                            }}
                           >
                             Cancel
                           </Button>
                           <Button
                             variant="destructive"
                             disabled={deleteMutation.isPending}
-                            onClick={() =>
-                              deleteMutation.mutate(agent.agent_id)
-                            }
+                            onClick={() => {
+                              setDeleteError(null);
+                              deleteMutation.mutate(agent.agent_id);
+                            }}
                           >
                             {deleteMutation.isPending
                               ? "Deleting\u2026"

@@ -191,6 +191,8 @@ describe("handleSSEEvent", () => {
     expect(invalidatedKeys).toEqual([
       ["dashboard"],
       ["analytics"],
+      ["changes"],
+      ["supersedes-suggestions"],
       ["resolution-batches"],
       ["conflict-groups"],
       ["conflicts"],

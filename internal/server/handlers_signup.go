@@ -137,10 +137,11 @@ func (h *Handlers) HandleSignup(w http.ResponseWriter, r *http.Request) {
 	// --- Build MCP config snippet ---
 	scheme := "https"
 	if r.TLS == nil {
-		if fwd := r.Header.Get("X-Forwarded-Proto"); fwd != "" {
-			scheme = fwd
-		} else {
-			scheme = "http"
+		scheme = "http"
+		if h.trustProxy {
+			if fwd := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))); fwd == "http" || fwd == "https" {
+				scheme = fwd
+			}
 		}
 	}
 	baseURL := scheme + "://" + r.Host

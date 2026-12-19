@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/ashita-ai/akashi/internal/compact"
@@ -105,18 +107,84 @@ func TestResolveConflictGroup_ChecksBothCurrentDecisions(t *testing.T) {
 	}{
 		{"missing winner", "UPDATE scored_conflicts SET decision_a_id = ? WHERE id = ?", uuid.NewString(), strPtr("agent-a")},
 		{"stale winner ownership", "UPDATE decisions SET agent_id = ? WHERE id = (SELECT decision_a_id FROM scored_conflicts WHERE id = ?)", "agent-c", strPtr("agent-a")},
+		{"stale losing owner", "UPDATE decisions SET agent_id = ? WHERE id = (SELECT decision_b_id FROM scored_conflicts WHERE id = ?)", "agent-c", strPtr("agent-a")},
+		{"winner owns both sides", "UPDATE decisions SET agent_id = ? WHERE id = (SELECT decision_b_id FROM scored_conflicts WHERE id = ?)", "agent-a", strPtr("agent-a")},
+		{"unrelated pair without winner", "UPDATE scored_conflicts SET agent_b = ? WHERE id = ?", "agent-c", nil},
 		{"foreign losing decision", "UPDATE decisions SET org_id = ? WHERE id = (SELECT decision_b_id FROM scored_conflicts WHERE id = ?)", uuid.NewString(), strPtr("agent-a")},
 		{"revised decision without winner", "UPDATE decisions SET valid_to = ? WHERE id = (SELECT decision_b_id FROM scored_conflicts WHERE id = ?)", "2025-01-02T03:04:05Z", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db, group := newLegacyGroup(t)
+			first := insertLegacyPair(t, db, group, nil, nil)
 			id := insertLegacyPair(t, db, group, nil, nil)
 			_, err := db.RawDB().ExecContext(ctx, tc.change, tc.value, id.String())
 			require.NoError(t, err)
-			n, err := db.ResolveConflictGroup(ctx, group, uuid.Nil, "resolved", "admin", nil, tc.winner, nil, storage.MutationAuditEntry{})
+			n, err := db.ResolveConflictGroup(ctx, group, uuid.Nil, "resolved", "admin", nil, tc.winner, strPtr("genuine"), storage.MutationAuditEntry{Operation: "resolve_group"})
 			require.ErrorIs(t, err, storage.ErrRevisedDecisions)
 			require.Zero(t, n)
+			c, err := db.GetConflict(ctx, first, uuid.Nil)
+			require.NoError(t, err)
+			assert.Equal(t, "open", c.Status)
+			assert.Nil(t, c.WinningDecisionID)
 		})
+	}
+}
+
+func TestReviewPreservesForeignLabel(t *testing.T) {
+	ctx := t.Context()
+	db, group := newLegacyGroup(t)
+	id := insertLegacyPair(t, db, group, nil, nil)
+	_, err := db.RawDB().ExecContext(ctx,
+		`INSERT INTO conflict_labels (scored_conflict_id, org_id, label, labeled_by)
+		 VALUES (?, ?, 'genuine', 'reviewer')`, id.String(), uuid.NewString())
+	require.NoError(t, err)
+	label := strPtr("unrelated_false_positive")
+	_, err = db.UpdateConflictStatusWithAudit(ctx, id, uuid.Nil, "false_positive", "admin", nil, nil, label, storage.MutationAuditEntry{})
+	require.Error(t, err)
+	_, err = db.ResolveConflictGroup(ctx, group, uuid.Nil, "false_positive", "admin", nil, nil, label, storage.MutationAuditEntry{})
+	require.Error(t, err)
+	c, err := db.GetConflict(ctx, id, uuid.Nil)
+	require.NoError(t, err)
+	assert.Equal(t, "open", c.Status)
+	var got string
+	require.NoError(t, db.RawDB().QueryRowContext(ctx, "SELECT label FROM conflict_labels WHERE scored_conflict_id = ?", id.String()).Scan(&got))
+	assert.Equal(t, "genuine", got)
+}
+
+func TestResolveConflictGroup_RollsBackIncompleteReview(t *testing.T) {
+	ctx := t.Context()
+	db, group := newLegacyGroup(t)
+	first := insertLegacyPair(t, db, group, nil, nil)
+	second := insertLegacyPair(t, db, group, nil, nil)
+	// A legacy pair can have names sorted independently of IDs.
+	_, err := db.RawDB().ExecContext(ctx, "UPDATE scored_conflicts SET agent_a = agent_b, agent_b = agent_a WHERE id = ?", second.String())
+	require.NoError(t, err)
+	resolve := func() (int, error) {
+		return db.ResolveConflictGroup(ctx, group, uuid.Nil, "resolved", "admin", nil, strPtr("agent-b"), strPtr("genuine"), storage.MutationAuditEntry{Operation: "review"})
+	}
+	for _, event := range []string{"INSERT ON conflict_labels", "UPDATE ON scored_conflicts", "INSERT ON mutation_audit_log"} {
+		_, err := db.RawDB().ExecContext(ctx, "CREATE TEMP TRIGGER skip_review BEFORE "+event+" BEGIN SELECT RAISE(IGNORE); END")
+		require.NoError(t, err)
+		n, err := resolve()
+		require.Error(t, err, event)
+		require.Zero(t, n)
+		var changed int
+		err = db.RawDB().QueryRowContext(ctx,
+			`SELECT (SELECT count(*) FROM scored_conflicts WHERE status <> 'open') +
+			        (SELECT count(*) FROM conflict_labels) +
+			        (SELECT count(*) FROM mutation_audit_log WHERE operation = 'review')`).Scan(&changed)
+		require.NoError(t, err)
+		assert.Zero(t, changed)
+		_, err = db.RawDB().ExecContext(ctx, "DROP TRIGGER skip_review")
+		require.NoError(t, err)
+	}
+	n, err := resolve()
+	require.NoError(t, err)
+	require.Equal(t, 2, n)
+	for _, id := range []uuid.UUID{first, second} {
+		c, err := db.GetConflict(ctx, id, uuid.Nil)
+		require.NoError(t, err)
+		assert.Equal(t, &c.DecisionBID, c.WinningDecisionID)
 	}
 }
 
@@ -191,4 +259,54 @@ func TestGroupResolutionVisibility(t *testing.T) {
 		model.ErasedSentinel, uuid.Nil.String(), replacement.ID.String())
 	require.NoError(t, err)
 	check(grants, nil)
+}
+
+func TestConflictRecencyUsesFractionalSeconds(t *testing.T) {
+	ctx := t.Context()
+	db, group := newLegacyGroup(t)
+	first := insertLegacyPair(t, db, group, nil, nil)
+	second := insertLegacyPair(t, db, group, nil, nil)
+	cutoff := time.Date(2026, 1, 1, 0, 0, 0, 1, time.UTC)
+	exact := cutoff.Format(time.RFC3339Nano)
+	before := "2026-01-01T00:00:00Z"
+	raw := db.RawDB()
+	_, err := raw.Exec("UPDATE scored_conflicts SET detected_at=CASE WHEN id=? THEN ? ELSE ? END WHERE org_id=?", second.String(), exact, before, uuid.Nil.String())
+	require.NoError(t, err)
+	_, err = raw.Exec("UPDATE conflict_groups SET last_detected_at=? WHERE id=? AND org_id=?", exact, group.String(), uuid.Nil.String())
+	require.NoError(t, err)
+	since := storage.ConflictGroupFilters{DetectedSince: &cutoff}
+	page, err := db.ListConflictGroups(ctx, uuid.Nil, since, 1, 0)
+	require.NoError(t, err)
+	require.Len(t, page, 1)
+	require.NotNil(t, page[0].Representative)
+	assert.Equal(t, second, page[0].Representative.ID)
+	pairs, err := db.ListConflicts(ctx, uuid.Nil, storage.ConflictFilters{}, 1, 1)
+	require.NoError(t, err)
+	require.Len(t, pairs, 1)
+	assert.Equal(t, first, pairs[0].ID)
+	cutoff = cutoff.Add(time.Nanosecond)
+	count, err := db.CountConflictGroups(ctx, uuid.Nil, since)
+	require.NoError(t, err)
+	assert.Zero(t, count)
+}
+
+func TestCheckConflictPairScope(t *testing.T) {
+	ctx := t.Context()
+	db, group := newLegacyGroup(t)
+	id := insertLegacyPair(t, db, group, nil, nil)
+	insertLegacyPair(t, db, group, nil, nil)
+	pair, err := db.GetConflict(ctx, id, uuid.Nil)
+	require.NoError(t, err)
+	a, b := pair.DecisionAID, pair.DecisionBID
+	for _, ids := range [][]uuid.UUID{{a}, {b}, {a, b, a}} {
+		filters := storage.ConflictFilters{DecisionIDs: ids, StatusIn: []string{"open"}}
+		rows, err := db.ListConflicts(ctx, uuid.Nil, filters, 10, 0)
+		require.NoError(t, err)
+		require.Len(t, rows, 1)
+		assert.Equal(t, id, rows[0].ID)
+		filters.StatusIn = []string{"resolved", "false_positive"}
+		rows, err = db.ListConflicts(ctx, uuid.Nil, filters, 10, 0)
+		require.NoError(t, err)
+		assert.Empty(t, rows)
+	}
 }

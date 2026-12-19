@@ -13,12 +13,8 @@ import (
 	"github.com/ashita-ai/akashi/internal/storage"
 )
 
-// mockStore embeds storage.Store so we only need to override the methods
-// used by tracehealth.Service.Compute. Calls to any other method will panic,
-// which is acceptable for these unit tests.
 type mockStore struct {
 	storage.Store
-
 	qualityStats           storage.DecisionQualityStats
 	qualityStatsErr        error
 	evidenceStats          storage.EvidenceCoverageStats
@@ -186,20 +182,12 @@ func TestComputeStatus_FourOpenConflictsNeedsAttention(t *testing.T) {
 	assert.Equal(t, "needs_attention", computeStatus(qs, 4))
 }
 
-func TestNew(t *testing.T) {
-	ms := &mockStore{}
-	svc := New(ms)
-	require.NotNil(t, svc)
-	assert.Equal(t, ms, svc.db)
-}
-
 func TestCompute_InsufficientData(t *testing.T) {
 	ms := &mockStore{
 		qualityStats: storage.DecisionQualityStats{Total: 0},
 	}
-	svc := New(ms)
 
-	m, err := svc.Compute(context.Background(), uuid.New(), nil, nil)
+	m, err := Compute(context.Background(), ms, uuid.New(), nil, nil)
 	require.NoError(t, err)
 	assert.Equal(t, "insufficient_data", m.Status)
 	assert.NotNil(t, m.Completeness)
@@ -252,9 +240,8 @@ func TestCompute_HealthyOrg(t *testing.T) {
 			{DecisionType: "security", Count: 20},
 		},
 	}
-	svc := New(ms)
 
-	m, err := svc.Compute(context.Background(), uuid.New(), nil, nil)
+	m, err := Compute(context.Background(), ms, uuid.New(), nil, nil)
 	require.NoError(t, err)
 	assert.Equal(t, "healthy", m.Status)
 
@@ -319,9 +306,8 @@ func TestCompute_NoHighConfOmitsSignals(t *testing.T) {
 		outcomeSignals:         storage.OutcomeSignalsSummary{DecisionsTotal: 10},
 		highConfOutcomeSignals: storage.HighConfOutcomeSignals{Total: 0}, // no high-conf decisions
 	}
-	svc := New(ms)
 
-	m, err := svc.Compute(context.Background(), uuid.New(), nil, nil)
+	m, err := Compute(context.Background(), ms, uuid.New(), nil, nil)
 	require.NoError(t, err)
 	assert.Nil(t, m.HighConfOutcomeSignals, "should be nil when Total == 0")
 }
@@ -335,9 +321,8 @@ func TestCompute_NoConflictsOmitsConflictMetrics(t *testing.T) {
 		conflictCounts: storage.ConflictStatusCounts{Total: 0},
 		outcomeSignals: storage.OutcomeSignalsSummary{DecisionsTotal: 10},
 	}
-	svc := New(ms)
 
-	m, err := svc.Compute(context.Background(), uuid.New(), nil, nil)
+	m, err := Compute(context.Background(), ms, uuid.New(), nil, nil)
 	require.NoError(t, err)
 	assert.Nil(t, m.Conflicts, "conflicts should be nil when total == 0")
 }
@@ -346,9 +331,8 @@ func TestCompute_QualityStatsError(t *testing.T) {
 	ms := &mockStore{
 		qualityStatsErr: errors.New("db timeout"),
 	}
-	svc := New(ms)
 
-	_, err := svc.Compute(context.Background(), uuid.New(), nil, nil)
+	_, err := Compute(context.Background(), ms, uuid.New(), nil, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "quality stats")
 	assert.Contains(t, err.Error(), "db timeout")
@@ -359,9 +343,8 @@ func TestCompute_EvidenceStatsError(t *testing.T) {
 		qualityStats:     storage.DecisionQualityStats{Total: 5, AvgCompleteness: 0.5},
 		evidenceStatsErr: errors.New("connection refused"),
 	}
-	svc := New(ms)
 
-	_, err := svc.Compute(context.Background(), uuid.New(), nil, nil)
+	_, err := Compute(context.Background(), ms, uuid.New(), nil, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "evidence stats")
 }
@@ -372,9 +355,8 @@ func TestCompute_ConflictCountsError(t *testing.T) {
 		evidenceStats: storage.EvidenceCoverageStats{TotalDecisions: 5},
 		conflictErr:   errors.New("table missing"),
 	}
-	svc := New(ms)
 
-	_, err := svc.Compute(context.Background(), uuid.New(), nil, nil)
+	_, err := Compute(context.Background(), ms, uuid.New(), nil, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "conflict status counts")
 }
@@ -386,9 +368,8 @@ func TestCompute_OutcomeSignalsError(t *testing.T) {
 		conflictCounts: storage.ConflictStatusCounts{},
 		outcomeErr:     errors.New("query failed"),
 	}
-	svc := New(ms)
 
-	_, err := svc.Compute(context.Background(), uuid.New(), nil, nil)
+	_, err := Compute(context.Background(), ms, uuid.New(), nil, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "outcome signals")
 }
@@ -401,9 +382,8 @@ func TestCompute_ConfidenceDistributionError(t *testing.T) {
 		outcomeSignals: storage.OutcomeSignalsSummary{DecisionsTotal: 5},
 		confidenceErr:  errors.New("connection reset"),
 	}
-	svc := New(ms)
 
-	_, err := svc.Compute(context.Background(), uuid.New(), nil, nil)
+	_, err := Compute(context.Background(), ms, uuid.New(), nil, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "confidence distribution")
 }
@@ -416,8 +396,7 @@ func TestCompute_HighConfOutcomeSignalsError(t *testing.T) {
 		outcomeSignals:     storage.OutcomeSignalsSummary{DecisionsTotal: 5},
 		highConfOutcomeErr: errors.New("index missing"),
 	}
-	svc := New(ms)
-	_, err := svc.Compute(context.Background(), uuid.New(), nil, nil)
+	_, err := Compute(context.Background(), ms, uuid.New(), nil, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "high-conf outcome signals")
 }
@@ -430,9 +409,8 @@ func TestCompute_ConfidenceCalibrationError(t *testing.T) {
 		outcomeSignals: storage.OutcomeSignalsSummary{DecisionsTotal: 5},
 		calibrationErr: errors.New("query failed"),
 	}
-	svc := New(ms)
 
-	_, err := svc.Compute(context.Background(), uuid.New(), nil, nil)
+	_, err := Compute(context.Background(), ms, uuid.New(), nil, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "confidence calibration")
 }
@@ -445,9 +423,8 @@ func TestCompute_DecisionTypeDistributionError(t *testing.T) {
 		outcomeSignals: storage.OutcomeSignalsSummary{DecisionsTotal: 5},
 		typeDistErr:    errors.New("table missing"),
 	}
-	svc := New(ms)
 
-	_, err := svc.Compute(context.Background(), uuid.New(), nil, nil)
+	_, err := Compute(context.Background(), ms, uuid.New(), nil, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "decision type distribution")
 }
@@ -521,9 +498,8 @@ func TestCompute_CompletenessByTypeEnriched(t *testing.T) {
 			{DecisionType: "security", Count: 10, AvgCompleteness: 0.35},
 		},
 	}
-	svc := New(ms)
 
-	m, err := svc.Compute(context.Background(), uuid.New(), nil, nil)
+	m, err := Compute(context.Background(), ms, uuid.New(), nil, nil)
 	require.NoError(t, err)
 	require.Len(t, m.CompletenessByType, 2)
 
@@ -566,7 +542,7 @@ func TestComputeGaps_OutcomeSignals_NeverCited(t *testing.T) {
 
 	found := false
 	for _, g := range gaps {
-		if g == "80 decisions (80%) have never been cited as a precedent. Set precedent_ref when tracing to build the attribution graph." {
+		if g == "80 decisions (80%) have never been cited as a precedent." {
 			found = true
 		}
 	}
@@ -720,7 +696,7 @@ func TestConfidenceCalibrationGap_Fallback_HighAvg(t *testing.T) {
 	g := confidenceCalibrationGap(cal, cd)
 
 	assert.Contains(t, g, "Avg confidence is 0.89")
-	assert.Contains(t, g, "above the recommended 0.4")
+	assert.Contains(t, g, "Calibration is unverified")
 }
 
 // Tier 3: Distribution shape fallback — high overconfident percentage.
@@ -854,4 +830,21 @@ func TestConfidenceCalibrationGap_ZeroRevisionRateIsNotEvidence(t *testing.T) {
 	})
 
 	assert.NotEmpty(t, g, "a dead proxy must not be reported as calibration")
+}
+
+func TestSummarySkipsDetailedQueries(t *testing.T) {
+	ms := &mockStore{
+		qualityStats:   storage.DecisionQualityStats{Total: 5},
+		evidenceStats:  storage.EvidenceCoverageStats{WithEvidence: 2},
+		conflictCounts: storage.ConflictStatusCounts{Total: 4, Open: 3},
+		confidenceErr:  errors.New("unexpected per-agent query"),
+	}
+	summary, err := Summary(t.Context(), ms, uuid.New())
+	require.NoError(t, err)
+	require.NotNil(t, summary.Conflicts)
+	assert.Equal(t, 3, summary.Conflicts.OpenIndividual)
+	assert.Equal(t, 2, summary.Evidence.WithEvidence)
+	assert.Nil(t, summary.ConfidenceDistribution)
+	assert.Nil(t, summary.ConfidenceCalibration)
+	assert.NotNil(t, summary.OutcomeSignals)
 }

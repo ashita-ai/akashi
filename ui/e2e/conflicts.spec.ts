@@ -538,11 +538,11 @@ test.describe("Conflicts page", () => {
         body: JSON.stringify({ data: [sampleConflictGroup], total: 1, has_more: false, limit: 25, offset: 0 }),
       }),
     );
-    await page.route("**/v1/conflicts/c-001/review-preview*", (route) =>
-      route.fulfill({ json: { data: { preview_token: "p-kbd", active_count: 1, related_count: 0, blocked_count: 0, conflicts: [] } } }),
+    await page.route("**/v1/conflicts/c-001/preview*", (route) =>
+      route.fulfill({ json: { data: { token: "p-kbd", related: [] } } }),
     );
-    await page.route("**/v1/conflicts/c-001*", (route) =>
-      route.fulfill({ json: { data: { conflict: sampleConflictGroup.representative, recommendation: null } } }),
+    await page.route("**/v1/conflicts/c-001", (route) =>
+      route.fulfill({ json: { data: sampleConflictGroup.representative } }),
     );
     await page.route("**/v1/agents*", (route) => route.fulfill({ json: { data: { agents: [] } } }));
     await page.route("**/v1/decisions/facets*", (route) => route.fulfill({ json: { data: { projects: [], types: [] } } }));

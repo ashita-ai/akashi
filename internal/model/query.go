@@ -30,13 +30,20 @@ type TimeRange struct {
 
 // QueryRequest is the request body for POST /v1/query.
 type QueryRequest struct {
+	// SkipTotal is for internal readers that discard the total. The store
+	// returns zero in that position and can stop after the requested page.
+	SkipTotal bool `json:"-"`
 	// EvidencePath matches a document reference exactly for internal project checks.
 	EvidencePath string `json:"-"`
 	// TaskReference restricts internal checks to a whole work item identifier.
 	TaskReference string `json:"-"`
+	// TaskTitle matches a complete task name from trace attribution.
+	TaskTitle string `json:"-"`
 
 	// DeclaredBindingKey selects an exact canonical key for internal precedent checks.
 	DeclaredBindingKey string `json:"-"`
+	// DeclaredParameter additionally requires the exact label before pagination.
+	DeclaredParameter string `json:"-"`
 
 	Filters  QueryFilters `json:"filters"`
 	Include  []string     `json:"include,omitempty"`
@@ -174,8 +181,12 @@ type CheckResponse struct {
 	BindingMatchesIncomplete bool   `json:"-"`
 	// EvidencePathMatch explains a partial match on a document reference.
 	EvidencePathMatch bool `json:"-"`
-	// TaskReferenceMatch identifies a whole identifier in text or attribution.
+	// DecisionIDLookup is a request for one current record, without a topic to recommend.
+	DecisionIDLookup bool `json:"-"`
+	// TaskReferenceMatch identifies a work item or an exact recorded task name.
 	TaskReferenceMatch bool `json:"-"`
+	// RecentActivity is opt-in project history outside the search verdict.
+	RecentActivity []Decision `json:"recent_activity,omitempty"`
 	// BrowseOnly marks a recency-ordered page without a topic to match.
 	BrowseOnly bool `json:"-"`
 	// PartialMatch identifies topical context that needs verification before reuse.

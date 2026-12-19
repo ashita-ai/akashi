@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -93,37 +94,16 @@ func TestCheck_QueryScopedConflicts_FiltersByDecisionID(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// 2. SetStandardTypes
-// ---------------------------------------------------------------------------
-
-func TestSetStandardTypes_WiresCustomTypes(t *testing.T) {
-	t.Parallel()
-	ms := &traceStore{
-		traceRun:      model.AgentRun{ID: uuid.New()},
-		traceDecision: model.Decision{ID: uuid.New()},
+// A custom type can be one edit from a standard type.
+func TestPrepareTracePreservesCustomType(t *testing.T) {
+	svc := New(&traceStore{}, embedding.NewNoopProvider(3), nil, testLogger(), nil)
+	for _, kind := range []string{"deployment", "deployments", "planning", "planting", "trade-off"} {
+		params, _, err := svc.prepareTrace(t.Context(), uuid.Nil, TraceInput{
+			AgentID: "agent-1", Decision: model.TraceDecision{DecisionType: "  " + strings.ToUpper(kind) + " ", Outcome: "Record the plan", Confidence: .7},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, kind, params.Decision.DecisionType)
 	}
-	svc := New(ms, embedding.NewNoopProvider(3), nil, testLogger(), nil)
-
-	// Custom standard type "migration_plan" — typo "migration_pln" (distance 1) should canonicalize.
-	svc.SetStandardTypes([]string{"migration_plan", "rollout_policy"})
-	assert.Equal(t, map[string]bool{"migration_plan": true, "rollout_policy": true}, svc.effectiveStandardTypes())
-
-	params, _, alias, err := svc.prepareTrace(context.Background(), uuid.Nil, TraceInput{
-		AgentID: "agent-1",
-		Decision: model.TraceDecision{
-			DecisionType: "migration_pln",
-			Outcome:      "run blue-green migration",
-			Confidence:   0.7,
-		},
-	})
-	require.NoError(t, err)
-	assert.Equal(t, "migration_plan", params.Decision.DecisionType)
-	require.NotNil(t, alias)
-	assert.Equal(t, "migration_plan", alias.Canonical)
-
-	// Empty slice restores defaults.
-	svc.SetStandardTypes(nil)
-	assert.Equal(t, quality.DefaultStandardDecisionTypes, svc.effectiveStandardTypes())
 }
 
 // ---------------------------------------------------------------------------
@@ -272,7 +252,7 @@ func TestPrepareTrace_EvidenceUsesEmbedBatch(t *testing.T) {
 	emb := &batchCountingEmbedder{dims: 3}
 	svc := New(ms, emb, nil, testLogger(), nil)
 
-	params, _, _, err := svc.prepareTrace(context.Background(), uuid.Nil, TraceInput{
+	params, _, err := svc.prepareTrace(context.Background(), uuid.Nil, TraceInput{
 		AgentID: "agent-ev",
 		Decision: model.TraceDecision{
 			DecisionType: "architecture",
@@ -466,9 +446,7 @@ func TestConsensusScoresBatch_EmptyIDsSkipsHealthyRPC(t *testing.T) {
 	srch := &countingHealthySearcher{}
 	svc := New(ms, fakeEmbedder{dims: 3}, srch, testLogger(), nil)
 
-	res, err := svc.ConsensusScoresBatch(context.Background(), nil, uuid.Nil)
-	require.NoError(t, err)
-	assert.Empty(t, res)
+	require.NoError(t, svc.EnrichScopedConsensus(t.Context(), uuid.Nil, nil, nil))
 	assert.Equal(t, int32(0), srch.healthyCalls.Load(), "empty ids should skip Qdrant Healthy() RPC")
 }
 
@@ -540,7 +518,7 @@ func TestPrepareTrace_BindingExtraction(t *testing.T) {
 	t.Run("nil extractor keeps declared behavior unchanged", func(t *testing.T) {
 		t.Parallel()
 		svc := newSvc(nil)
-		params, _, _, err := svc.prepareTrace(context.Background(), uuid.Nil, TraceInput{
+		params, _, err := svc.prepareTrace(context.Background(), uuid.Nil, TraceInput{
 			AgentID: "agent-1",
 			Decision: model.TraceDecision{
 				DecisionType: "architecture",
@@ -566,7 +544,7 @@ func TestPrepareTrace_BindingExtraction(t *testing.T) {
 		}
 		svc := newSvc(ext)
 		reasoning := "Measured p99 under 64 connections with 5m TTL."
-		params, _, _, err := svc.prepareTrace(context.Background(), uuid.Nil, TraceInput{
+		params, _, err := svc.prepareTrace(context.Background(), uuid.Nil, TraceInput{
 			AgentID: "agent-1",
 			Decision: model.TraceDecision{
 				DecisionType: "architecture",
@@ -599,7 +577,7 @@ func TestPrepareTrace_BindingExtraction(t *testing.T) {
 			},
 		}
 		svc := newSvc(ext)
-		params, _, _, err := svc.prepareTrace(context.Background(), uuid.Nil, TraceInput{
+		params, _, err := svc.prepareTrace(context.Background(), uuid.Nil, TraceInput{
 			AgentID: "agent-1",
 			Decision: model.TraceDecision{
 				DecisionType: "architecture",
@@ -624,7 +602,7 @@ func TestPrepareTrace_BindingExtraction(t *testing.T) {
 			bindings: []model.Binding{{Parameter: "other_key", Value: "1"}},
 		}
 		svc := newSvc(ext)
-		_, _, _, err := svc.prepareTrace(context.Background(), uuid.Nil, TraceInput{
+		_, _, err := svc.prepareTrace(context.Background(), uuid.Nil, TraceInput{
 			AgentID: "agent-1",
 			Decision: model.TraceDecision{
 				DecisionType: "architecture",
@@ -650,7 +628,7 @@ func TestPrepareTrace_BindingExtraction(t *testing.T) {
 			},
 		}
 		svc := newSvc(ext)
-		params, _, _, err := svc.prepareTrace(context.Background(), uuid.Nil, TraceInput{
+		params, _, err := svc.prepareTrace(context.Background(), uuid.Nil, TraceInput{
 			AgentID: "agent-1",
 			Decision: model.TraceDecision{
 				DecisionType: "architecture",
@@ -670,7 +648,7 @@ func TestPrepareTrace_BindingExtraction(t *testing.T) {
 			err: errors.New("llm timeout"),
 		}
 		svc := newSvc(ext)
-		params, _, _, err := svc.prepareTrace(context.Background(), uuid.Nil, TraceInput{
+		params, _, err := svc.prepareTrace(context.Background(), uuid.Nil, TraceInput{
 			AgentID: "agent-1",
 			Decision: model.TraceDecision{
 				DecisionType: "architecture",

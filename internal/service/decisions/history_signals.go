@@ -7,6 +7,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/ashita-ai/akashi/internal/model"
+	"github.com/ashita-ai/akashi/internal/storage"
 )
 
 // EnrichHistory adds the current review state to a page of visible history.
@@ -30,10 +31,10 @@ func (s *Service) EnrichHistoryPage(ctx context.Context, orgID uuid.UUID, page [
 	for i, d := range page {
 		ids[i] = d.ID
 	}
-	var feedback map[uuid.UUID]model.AssessmentSummary
+	var feedback map[uuid.UUID]storage.DecisionFeedback
 	var err error
 	if !vector {
-		feedback, err = s.db.GetManualAssessmentSummaryBatch(ctx, orgID, ids)
+		feedback, err = s.db.GetDecisionFeedbackBatch(ctx, orgID, ids)
 		if err != nil {
 			return fmt.Errorf("assessment summaries failed: %w", err)
 		}
@@ -46,7 +47,7 @@ func (s *Service) EnrichHistoryPage(ctx context.Context, orgID uuid.UUID, page [
 		if !vector {
 			d.AssessmentSummary = nil
 			if a, ok := feedback[d.ID]; ok {
-				d.AssessmentSummary = &a
+				a.ApplyTo(d)
 			}
 		}
 		sig := signals[d.ID]

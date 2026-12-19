@@ -56,15 +56,5 @@ func TestReconciliationSignals(t *testing.T) {
 	require.NoError(t, err)
 	assert.Zero(t, summary.NeverSuperseded)
 	assert.Equal(t, 2, summary.RevisedWithin48h)
-	high, err := db.GetHighConfOutcomeSignals(ctx, org, &base, &until)
-	require.NoError(t, err)
-	assert.Equal(t, 2, high.RevisedWithin48h)
-	cal, err := db.GetConfidenceCalibration(ctx, org, &base, &until)
-	require.NoError(t, err)
-	require.Len(t, cal.Tiers, 1)
-	assert.Equal(t, 100.0, cal.Tiers[0].RevisionRate)
-	require.Len(t, cal.ByAgent, 2)
-	for _, agent := range cal.ByAgent {
-		assert.Equal(t, 100.0, agent.RevisionRate)
-	}
+
 }

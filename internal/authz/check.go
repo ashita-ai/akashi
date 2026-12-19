@@ -29,6 +29,16 @@ func FilterCheckResponse(ctx context.Context, db storage.Store, orgID uuid.UUID,
 	resp.Decisions = filtered
 	resp.HasPrecedent = len(filtered) > 0
 
+	if len(resp.RecentActivity) > 0 {
+		filteredRecent := make([]model.Decision, 0, len(resp.RecentActivity))
+		for _, d := range resp.RecentActivity {
+			if granted[d.AgentID] {
+				filteredRecent = append(filteredRecent, d)
+			}
+		}
+		resp.RecentActivity = filteredRecent
+	}
+
 	filteredConflicts := make([]model.DecisionConflict, 0, len(resp.Conflicts))
 	for _, c := range resp.Conflicts {
 		if granted[c.AgentA] && granted[c.AgentB] {

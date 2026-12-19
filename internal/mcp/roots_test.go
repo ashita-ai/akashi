@@ -1,11 +1,15 @@
 package mcp
 
 import (
+	"net/url"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"testing"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestInferProjectFromRoots(t *testing.T) {
@@ -90,7 +94,7 @@ func TestGitRepoName(t *testing.T) {
 	})
 
 	t.Run("non-existent path returns empty", func(t *testing.T) {
-		assert.Empty(t, gitRepoName("/tmp/no-such-directory-akashi-test-xyz"))
+		assert.Empty(t, gitRepoName(filepath.Join(t.TempDir(), "missing")))
 	})
 
 	t.Run("non-git directory returns empty", func(t *testing.T) {
@@ -116,61 +120,31 @@ func TestInferProjectFromRootsWithGit(t *testing.T) {
 		assert.Equal(t, "ssh-project", inferProjectFromRootsWithGit(roots))
 	})
 
-	t.Run("non-git path returns empty", func(t *testing.T) {
-		roots := []mcplib.Root{{URI: "file:///tmp/my-cool-project"}}
-		// /tmp/my-cool-project doesn't exist so git fails; must NOT fall back to
-		// directory name (which could be a workspace name, not a repo name).
-		assert.Empty(t, inferProjectFromRootsWithGit(roots))
+	t.Run("nested directory uses the remote name", func(t *testing.T) {
+		dir := makeGitRepo(t, "https://example.invalid/team/catalog.git")
+		nested := filepath.Join(dir, "workspace name")
+		require.NoError(t, os.Mkdir(nested, 0o700))
+		assert.Equal(t, "catalog", gitRepoName(nested))
+		uri := (&url.URL{Scheme: "file", Path: nested}).String()
+		assert.Equal(t, "catalog", inferProjectFromRootsWithGit([]mcplib.Root{{URI: uri}}))
+	})
+
+	t.Run("local clone does not expose a workspace name", func(t *testing.T) {
+		dir := makeGitRepo(t, filepath.Join(t.TempDir(), "private-workspace"))
+		assert.Empty(t, gitRepoName(dir))
+		assert.Empty(t, inferProjectFromRootsWithGit([]mcplib.Root{{URI: "file://" + dir}}))
+	})
+
+	t.Run("non-git directory and filesystem root", func(t *testing.T) {
+		for _, path := range []string{t.TempDir(), "/"} {
+			assert.Empty(t, inferProjectFromRootsWithGit([]mcplib.Root{{URI: "file://" + path}}))
+		}
 	})
 
 	t.Run("non-file URI skipped", func(t *testing.T) {
 		roots := []mcplib.Root{{URI: "https://example.com/repo"}}
 		assert.Empty(t, inferProjectFromRootsWithGit(roots))
 	})
-}
-
-func TestParseRepoNameFromURL(t *testing.T) {
-	tests := []struct {
-		name    string
-		repoURL string
-		want    string
-	}{
-		// Accepted inputs.
-		{"SSH with .git", "git@github.com:ArdentAILabs/mono.git", "mono"},
-		{"SSH without .git", "git@github.com:ArdentAILabs/mono", "mono"},
-		{"HTTPS with .git", "https://github.com/ArdentAILabs/mono.git", "mono"},
-		{"HTTPS without .git", "https://github.com/ArdentAILabs/mono", "mono"},
-		{"HTTPS with trailing slash", "https://github.com/org/repo/", "repo"},
-		{"HTTPS with port", "https://github.com:443/org/repo.git", "repo"},
-		{"ssh scheme URL", "ssh://git@github.com/org/repo.git", "repo"},
-		{"file scheme URL", "file:///srv/git/mirror/repo.git", "repo"},
-		{"nested GitLab path", "git@gitlab.com:team/subgroup/repo.git", "repo"},
-		{"whitespace trimmed", "  https://github.com/org/repo.git\n", "repo"},
-		// Query strings and fragments must be stripped, not pass through.
-		{"query string stripped", "https://github.com/org/repo.git?foo=bar", "repo"},
-		{"fragment stripped", "https://github.com/org/repo.git#readme", "repo"},
-		{"query without .git", "https://github.com/org/repo?utm=x", "repo"},
-		// Rejected inputs — each previously slipped through and became a
-		// garbage entry in decisions.project / project_links.
-		{"empty returns empty", "", ""},
-		{"whitespace only returns empty", "   ", ""},
-		{"no separator returns empty", "just-a-name", ""},
-		{"only separator returns empty", "/", ""},
-		{"bare filesystem path rejected", "/etc/passwd", ""},
-		{"scheme with no path rejected", "https://", ""},
-		{"lone colon rejected", "a:", ""},
-		{"leading colon rejected", ":b", ""},
-		{"double colon rejected", "::", ""},
-		{"SSH with empty path rejected", "git@host:", ""},
-		{"SSH pointing at .git only rejected", "git@host:.git", ""},
-		{"SSH pointing at dot rejected", "git@host:.", ""},
-		{"path traversal rejected", "foo/..", ""},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, parseRepoNameFromURL(tt.repoURL))
-		})
-	}
 }
 
 func TestRootURIs(t *testing.T) {

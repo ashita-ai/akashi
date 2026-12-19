@@ -1,6 +1,7 @@
 package sqlite
 
 import (
+	"context"
 	"database/sql"
 	"encoding/binary"
 	"encoding/json"
@@ -11,6 +12,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/pgvector/pgvector-go"
+
+	"github.com/ashita-ai/akashi/internal/storage"
 )
 
 // IsDuplicateKey returns true if err is a SQLite UNIQUE constraint violation.
@@ -75,20 +78,7 @@ func parseNullUUID(s sql.NullString) *uuid.UUID {
 	return &id
 }
 
-// parseTime parses a TEXT column (RFC 3339 or SQLite datetime format) into time.Time.
-func parseTime(s string) time.Time {
-	// Try RFC 3339 first (what we write), then SQLite's default datetime format.
-	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
-		return t
-	}
-	if t, err := time.Parse(time.RFC3339, s); err == nil {
-		return t
-	}
-	if t, err := time.Parse("2006-01-02 15:04:05", s); err == nil {
-		return t
-	}
-	return time.Time{}
-}
+func parseTime(s string) time.Time { return storage.ParseSQLiteTime(s) }
 
 // parseNullTime parses an optional TEXT column into *time.Time.
 func parseNullTime(s sql.NullString) *time.Time {
@@ -161,4 +151,21 @@ func uuidSliceToJSON(ids []uuid.UUID) string {
 		strs[i] = fmt.Sprintf("%q", id.String())
 	}
 	return "[" + strings.Join(strs, ",") + "]"
+}
+
+// execExact fails the enclosing transaction's operation if SQLite silently
+// skips a write, for example when an upsert's ownership check fails.
+func execExact(ctx context.Context, tx *sql.Tx, want int, query string, args ...any) error {
+	result, err := tx.ExecContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != int64(want) {
+		return fmt.Errorf("expected to write %d rows, wrote %d", want, n)
+	}
+	return nil
 }

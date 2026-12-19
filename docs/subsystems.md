@@ -1,7 +1,7 @@
 # Subsystem Reference
 
 This reference covers embeddings, rate limiting and Qdrant search when running
-Akashi [with services](../README.md#with-services). See [decisions](decisions.md),
+Akashi [with services](https://github.com/ashita-ai/akashi/blob/main/README.md#with-services). See [decisions](decisions.md),
 [conflicts](conflicts.md), [configuration](configuration.md) and the [runbook](runbook.md).
 
 ---
@@ -93,7 +93,7 @@ If embedding fails for a decision (provider error, timeout, etc.), the decision 
 
 ```go
 type Limiter interface {
-    Allow(ctx context.Context, key string) (bool, error)
+    Allow(ctx context.Context, key string) (Result, error)
     Close() error
 }
 ```
@@ -110,15 +110,12 @@ In-memory token bucket with per-key independent buckets.
 
 ### Key Construction
 
-The middleware constructs keys as `org:<uuid>:agent:<id>`, giving each agent within each org an independent rate limit. Platform admins bypass rate limiting entirely. Unauthenticated paths (health, auth token) pass through.
+- **Authenticated requests:** `org:<uuid>:agent:<id>` for agent/JWT credentials, and `org:<uuid>:key:<key_id>` for managed API keys. Platform admins bypass rate limiting.
+- **Unauthenticated paths** (`/auth/token`, `/health`, etc.): Rate-limited per client IP as `ip:<client_ip>` (respecting `AKASHI_TRUST_PROXY` when configured).
 
 ### HTTP Behavior
 
-When rate limited, the server returns `429 Too Many Requests` with a JSON error body:
-
-```json
-{"error": "rate limit exceeded"}
-```
+When rate limited, the server returns `429 Too Many Requests` with the standard JSON error envelope (`{"error": {"code": "RATE_LIMITED", "message": "..."}, "meta": {...}}`) and `Retry-After` / `X-RateLimit-*` headers.
 
 ### Enterprise Extension
 
@@ -220,10 +217,7 @@ why an old rule changed. Direct assessments still count. A majority of
 incorrect assessments removes all five boosts.
 
 **The authoritative formula is the doc comment on `ReScore` in `internal/search/search.go`** —
-read it there rather than trusting a copy. The version this page used to carry had already
-drifted: it showed citations as a fixed logarithmic cap, when they are percentile-normalized
-within the org whenever percentile data is available, falling back to the log form only when it
-is not.
+read it there for exact weights and edge cases. The high-level components are:
 
 - **Assessment (primary, 40%)**: Explicit correctness feedback from `akashi_assess`. Contributes 0 when no assessments exist.
 - **Citations (25%)**: Percentile-normalized within the org when percentile data is available; falls back to a logarithmic cap (saturating at 5 citations) when it is not.

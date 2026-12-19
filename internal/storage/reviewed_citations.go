@@ -6,11 +6,6 @@ import (
 	"github.com/google/uuid"
 )
 
-// SQLiteAssessmentOrder is the newest verdict first for assessment alias a.
-// Sort both SQLite UTC datetimes and UTC RFC3339Nano values chronologically.
-// A whole second must precede its fractions. Break ties by insertion order.
-const SQLiteAssessmentOrder = `replace(rtrim(a.created_at,'Z'),' ','T') DESC, a.rowid DESC`
-
 // ReviewedCitations counts later active citing decisions, not rulings. A
 // citation records a reference. It need not imply agreement or adoption.
 type ReviewedCitations struct {
@@ -40,9 +35,7 @@ func ReviewOutcomeQuery(orgID uuid.UUID, from, to *time.Time, sqlite bool) (stri
 	erased := a.bind(ErasedSentinel)
 	stamp := func(column string) string {
 		if sqlite {
-			// Stored UTC RFC3339Nano and legacy SQLite whole-second UTC times.
-			// Strip the suffix so a whole second sorts before its fractions.
-			return "replace(rtrim(" + column + ",'Z'),' ','T')"
+			return SQLiteTime(column)
 		}
 		return column
 	}

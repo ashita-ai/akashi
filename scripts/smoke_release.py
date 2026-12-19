@@ -9,6 +9,7 @@ import os
 import re
 import secrets
 import signal
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -98,9 +99,9 @@ async def lite_session(binary, home, version, *, traces=(), previous=None):
         info = hello["serverInfo"]
         check(info["name"] == "akashi" and info["version"] == version, f"wrong akashi-local build: {info}")
         names = {t["name"] for t in (await rpc(2, "tools/list", {}))["tools"]}
-        check({"akashi_trace", "akashi_conflicts", "akashi_resolve"} <= names, "missing MCP tools")
+        check({"akashi_check", "akashi_trace", "akashi_conflicts", "akashi_resolve"} <= names, "missing MCP tools")
 
-        # The previous process must have drained its scoring queue on EOF.
+        # The conflict visible at trace time must survive a restart.
         if previous is not None:
             method, ids, note = previous
             groups = await tool(3, "akashi_conflicts", status="open", format="full", project="*")
@@ -124,8 +125,13 @@ async def lite_session(binary, home, version, *, traces=(), previous=None):
             remaining = await tool(5, "akashi_conflicts", status="open", project="*")
             check(remaining["total"] == 0, "resolved conflict still open in akashi-local")
 
+            handoff = await tool(6, "akashi_check", project="release", query="unrelatedquasar", resume=True)
+            check(not handoff["has_precedent"] and "precedent_ref_hint" not in handoff, "history promoted to precedent")
+            recent = {row["id"] for row in handoff["recent_activity"]}
+            check(set(ids) <= recent, "resume lost project history after restart")
+
         written = []
-        for i, item in enumerate(traces, start=6):
+        for i, item in enumerate(traces, start=7):
             trace = await tool(i, "akashi_trace", confidence=0.95, repo_url=REPO, **item)
             written.append(str(uuid.UUID(trace["decision_id"])))
         return written
@@ -157,6 +163,17 @@ async def smoke_lite(binary, version):
             *args, previous=("text_claims", [a, b], "Keep worker TLS enabled."), traces=[second]
         )
         await lite_session(*args, previous=("binding_v1", [original, other], "Keep the current cache."))
+        # A reviewer choosing a rule and agents citing it are both history.
+        # Neither observation establishes whether the rule worked.
+        async with local_server(binary, home) as (_, _, tool):
+            for i in range(3):
+                await tool(2+i, "akashi_trace", decision_type="implementation", confidence=0.8,
+                           repo_url=REPO, outcome=f"Configure worker {i} for transport.", precedent_ref=a)
+        with contextlib.closing(sqlite3.connect(Path(home) / "local.db")) as db:
+            check(db.execute("SELECT count(*) FROM decisions WHERE precedent_ref=?", (a,)).fetchone()[0] == 3,
+                  "lost citations")
+            check(db.execute("SELECT count(*) FROM decision_assessments").fetchone()[0] == 0,
+                  "citations or conflict resolution generated outcome assessments")
 
 
 def docker(*args, env=None, timeout=45):

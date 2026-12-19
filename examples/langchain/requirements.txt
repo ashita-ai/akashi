@@ -1,3 +1,6 @@
 langchain>=0.3,<1
 langchain-openai>=0.3,<1
-akashi-langchain>=0.1.0
+# Install the Akashi Python SDK and LangChain integration from this checkout:
+#   pip install -e ../../sdk/python -e ../../sdk/integrations/langchain
+-e ../../sdk/python
+-e ../../sdk/integrations/langchain

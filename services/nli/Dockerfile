@@ -7,12 +7,16 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 # Download model weights at build time so the container starts fast.
+ENV HF_HOME=/app/.cache/huggingface
 ARG NLI_MODEL=cross-encoder/nli-deberta-v3-base
 RUN python -c "from transformers import AutoTokenizer, AutoModelForSequenceClassification; \
     AutoTokenizer.from_pretrained('${NLI_MODEL}'); \
     AutoModelForSequenceClassification.from_pretrained('${NLI_MODEL}')"
 
 COPY app.py .
+
+RUN useradd --system --uid 10001 --no-create-home nli && chown -R nli:nli /app
+USER nli
 
 ENV NLI_MODEL=${NLI_MODEL}
 EXPOSE 5000

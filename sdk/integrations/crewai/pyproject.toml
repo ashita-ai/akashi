@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "CrewAI hooks for Akashi decision tracing"
 readme = "README.md"
 requires-python = ">=3.10"
-license = "MIT"
+license = "Apache-2.0"
 dependencies = [
     "akashi>=0.1.0",
     "crewai>=0.70,<2",

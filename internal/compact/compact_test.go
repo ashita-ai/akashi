@@ -171,14 +171,14 @@ func TestGenerateContextNote(t *testing.T) {
 			d: model.Decision{
 				PrecedentCitationCount: 3,
 			},
-			want: "Never superseded. Cited as precedent 3 times.",
+			want: "Cited as precedent 3 times.",
 		},
 		{
 			name: "never superseded and won conflict",
 			d: model.Decision{
 				ConflictFate: model.ConflictFate{Won: 2},
 			},
-			want: "Never superseded. Won 2 conflict resolution(s).",
+			want: "Won 2 conflict resolution(s).",
 		},
 		{
 			name: "stood over 30 days before revision",
@@ -504,8 +504,8 @@ func TestGenerateCheckSummaryAndHelpers(t *testing.T) {
 		}
 		summary := compact.GenerateCheckSummary(decs, conflicts)
 		assert.Contains(t, summary, "2 prior decisions across 2 types.")
-		assert.Contains(t, summary, "never superseded")
-		assert.Contains(t, summary, "cited 3 times")
+		assert.NotContains(t, summary, "never superseded")
+		assert.NotContains(t, summary, "cited 3 times")
 		assert.Contains(t, summary, "assessed correct 2/2")
 		assert.Contains(t, summary, "1 conflict(s) resolved with winner declared.")
 	})
@@ -617,6 +617,32 @@ func TestCheckResult(t *testing.T) {
 	clean := model.CheckResponse{Decisions: resp.Decisions[1:]}
 	assert.Equal(t, idHint.String(), compact.CheckResult(clean, true)["precedent_ref_hint"])
 	assert.NotContains(t, compact.CheckResult(clean, false), "precedent_ref_hint")
+}
+
+func TestCheckResultExcerptsSecondaryLeadsOnly(t *testing.T) {
+	long := strings.Repeat("樹", compact.MaxCompactReasoning+5) + " except on weekends."
+	resp := model.CheckResponse{PartialMatch: true, HasPrecedent: true, Decisions: []model.Decision{
+		{ID: uuid.New(), Outcome: long},
+		{ID: uuid.New(), Outcome: long, PrecedentRef: uuidPtr(uuid.New()), PrecedentReason: &long, ConflictCount: 1},
+		{ID: uuid.New(), Outcome: "Do not allow retries."},
+	}}
+	result := compact.CheckResult(resp, true)
+	rows := result["decisions"].([]map[string]any)
+	assert.Equal(t, long, rows[0]["outcome"])
+	assert.NotContains(t, rows[0], "outcome_truncated")
+	assert.Equal(t, compact.Truncate(long, compact.MaxCompactReasoning), rows[1]["outcome"])
+	assert.Equal(t, true, rows[1]["outcome_truncated"])
+	assert.Equal(t, compact.Truncate(long, compact.MaxCompactReasoning), rows[1]["precedent_reason"])
+	assert.Equal(t, resp.Decisions[1].ID, rows[1]["id"])
+	assert.Equal(t, 1, rows[1]["conflict_count"])
+	assert.NotContains(t, rows[2], "outcome_truncated")
+	assert.Contains(t, result["summary"], "full format")
+	assert.NotContains(t, result, "precedent_ref_hint")
+	assert.Equal(t, long, resp.Decisions[1].Outcome)
+	resp.PartialMatch = false
+	direct := compact.CheckResult(resp, true)["decisions"].([]map[string]any)
+	assert.Equal(t, long, direct[1]["outcome"])
+	assert.Equal(t, long, direct[1]["precedent_reason"])
 }
 
 func TestCheckResultBoundsReplacementExcerpts(t *testing.T) {
@@ -833,4 +859,32 @@ func TestBindingEvidenceInConciseResults(t *testing.T) {
 		c.ScoringMethod = "llm"
 		assert.Equal(t, raw, compact.Conflict(c, "")["explanation"])
 	}
+}
+
+func TestReferenceSummaryWarnsAboutFeedback(t *testing.T) {
+	for _, page := range []model.CheckResponse{
+		{PartialMatch: true}, {EvidencePathMatch: true, PartialMatch: true}, {TaskReferenceMatch: true, PartialMatch: true},
+	} {
+		page.Decisions = []model.Decision{{ID: uuid.New(), Outcome: "Use this option.", AssessmentSummary: &model.AssessmentSummary{Total: 1, Incorrect: 1}}}
+		result := compact.CheckResult(page, true)
+		assert.Contains(t, result["summary"], "assessed incorrect")
+		assert.Equal(t, true, result["action_needed"])
+		assert.NotContains(t, result, "precedent_ref_hint")
+	}
+}
+
+func TestBrowseSummary(t *testing.T) {
+	resp := model.CheckResponse{BrowseOnly: true}
+	summary := func() string { return compact.CheckResult(resp, true)["summary"].(string) }
+	assert.Contains(t, summary(), "No visible decisions")
+	assert.NotContains(t, summary(), "terms")
+	d := model.Decision{ID: uuid.New(), Outcome: "Archive paid invoices.", CreatedAt: time.Date(2026, 4, 11, 22, 30, 0, 0, time.FixedZone("PDT", -7*3600))}
+	resp.Decisions = []model.Decision{d}
+	assert.Contains(t, summary(), "2026-04-12")
+	assert.Contains(t, summary(), "recency")
+	resp.Decisions[0].AssessmentSummary = &model.AssessmentSummary{Total: 1, Incorrect: 1}
+	assert.Contains(t, summary(), "assessed incorrect")
+	assert.Contains(t, summary(), "2026-04-12")
+	resp.BrowseOnly = false
+	assert.NotContains(t, summary(), "recency")
 }

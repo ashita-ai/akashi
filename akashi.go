@@ -43,7 +43,6 @@ import (
 	"github.com/ashita-ai/akashi/internal/ratelimit"
 	"github.com/ashita-ai/akashi/internal/search"
 	"github.com/ashita-ai/akashi/internal/server"
-	"github.com/ashita-ai/akashi/internal/service/autoassess"
 	"github.com/ashita-ai/akashi/internal/service/autoresolve"
 	"github.com/ashita-ai/akashi/internal/service/decisions"
 	"github.com/ashita-ai/akashi/internal/service/embedding"
@@ -349,7 +348,6 @@ func New(opts ...Option) (*App, error) {
 
 	// Create decision service.
 	decisionSvc := decisions.New(db, embedder, searcher, logger, conflictScorer)
-	decisionSvc.SetStandardTypes(cfg.StandardDecisionTypes)
 	scoreBudget := max(5*time.Minute, cfg.ConflictLLMTimeout*6)
 	if cfg.ConflictLLMModel != "" {
 		// Allow at least one full local validation plus time for discovery.
@@ -368,12 +366,6 @@ func New(opts ...Option) (*App, error) {
 	// the cache instance stored on App. Set here so it's available from the first search.
 	pctCache := search.NewPercentileCache()
 	decisionSvc.SetPercentileCache(pctCache)
-
-	// Auto-assessor: generates assessments from observable signals (supersession,
-	// conflict resolution, citation threshold). Wired into both the decision
-	// service (for trace-time signals) and the MCP server (for resolve-time signals).
-	assessor := autoassess.New(db, logger)
-	decisionSvc.SetAutoAssessor(assessor)
 
 	// Completeness ingest gate (#715). Disabled by default; operators opt in
 	// via AKASHI_MIN_COMPLETENESS_MODE=warn|reject. The mode string was
@@ -455,7 +447,7 @@ func New(opts ...Option) (*App, error) {
 
 	// MCP server.
 	mcpSrv := mcp.New(db, decisionSvc, grantCache, logger, version, cfg.HighConfidenceWarnThreshold, quality.BuildStandardTypes(cfg.StandardDecisionTypes))
-	mcpSrv.SetAutoAssessor(assessor)
+
 	mcpSrv.SetPendingAssessor(pendingAssess)
 	mcpSrv.SetCompletenessProfiles(cfg.CompletenessProfiles)
 

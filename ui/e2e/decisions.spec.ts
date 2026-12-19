@@ -129,7 +129,13 @@ test.describe("Decisions list", () => {
       if (path.endsWith("/facets")) return route.fulfill({ json: { data: { types: ["architecture"], projects: ["demo"] } } });
       if (path.endsWith("/runs/r-001")) return route.fulfill({ json: { data: {
         run: { id: sampleDecision.run_id, agent_id: sampleDecision.agent_id, started_at: sampleDecision.created_at, status: "completed" },
-        decisions: [sampleDecision],
+        decisions: [{ ...sampleDecision, outcome_score: 1,
+          assessment_summary: { total: 1, correct: 0, partially_correct: 0, incorrect: 1 } }],
+        events: Array.from({ length: 51 }, (_, i) => ({
+          id: `event-${i}`, sequence_num: i + 1, event_type: "tool_call",
+          occurred_at: sampleDecision.created_at, payload: { file: `batch-${i + 1}.csv` },
+        })),
+        truncated_events: true,
         decision_enrichments: {
           [sampleDecision.id]: {
             integrity: { status: "verified" }, revisions: { count: 0, items: [] },
@@ -150,6 +156,19 @@ test.describe("Decisions list", () => {
     await expect(page.getByRole("combobox", { name: "Sort by" })).toHaveValue("confidence");
     await expect(page.getByRole("button", { name: "Sort ascending" })).toBeVisible();
     await decision.click();
+    await expect(page.getByText("Hash matches")).toBeVisible();
+    await expect(page.getByText("1 incorrect")).toBeVisible();
+    await expect(page.getByText("Outcome Score")).toHaveCount(0);
+    await expect(page.getByText(sampleDecision.reasoning)).toBeInViewport();
+    await expect(page.getByText("The event list may be incomplete.")).toBeVisible();
+    await page.getByText("Event timeline (51)").click();
+    await expect(page.getByText(/batch-1\.csv/)).toBeVisible();
+    await expect(page.getByText(/batch-51\.csv/)).toHaveCount(0);
+    await page.getByRole("button", { name: "Next events" }).click();
+    await expect(page.getByText(/batch-51\.csv/)).toBeVisible();
+    await page.getByRole("button", { name: "Previous events" }).click();
+    await expect(page.getByText(/batch-1\.csv/)).toBeVisible();
+    await page.getByText("Event timeline (51)").click();
     const review = page.getByRole("link", { name: /Review conflict/ });
     await expect(review).toBeVisible();
     expect(await page.getByRole("main").evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);

@@ -177,8 +177,9 @@ func TestReportGold_ZeroBaseRateExplainsTheSkip(t *testing.T) {
 
 func TestRunGoldMode_RejectsNonPositiveConcurrency(t *testing.T) {
 	ctx := context.Background()
-	assert.Equal(t, 1, runGoldMode(ctx, 10, 0, "gpt-4o-mini", time.Second, "", false, nil))
-	assert.Equal(t, 1, runGoldMode(ctx, 10, -2, "gpt-4o-mini", time.Second, "", false, nil))
+	assert.Equal(t, 1, runGoldMode(ctx, 10, 0, "gpt-4o-mini", time.Second, "", conflicts.SplitAll, false, false, nil))
+	assert.Equal(t, 1, runGoldMode(ctx, 10, -2, "gpt-4o-mini", time.Second, "", conflicts.SplitAll, false, false, nil))
+	assert.Equal(t, 1, runGoldMode(ctx, 10, 2, "gpt-4o-mini", time.Second, "", conflicts.SplitLockedBlind, false, false, nil))
 }
 
 func TestReportGold_SeparatesBindingAndBindingExtractedChannels(t *testing.T) {

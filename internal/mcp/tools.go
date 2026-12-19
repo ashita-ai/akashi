@@ -7,7 +7,6 @@ import (
 	"strings"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
-	mcpserver "github.com/mark3labs/mcp-go/server"
 
 	"github.com/ashita-ai/akashi/internal/authz"
 	"github.com/ashita-ai/akashi/internal/compact"
@@ -27,6 +26,9 @@ func (s *Server) registerTools() {
 			mcplib.WithOpenWorldHintAnnotation(false),
 			mcplib.WithString("query",
 				mcplib.Description("The decision question without sensitive details or an exact setting (cache.ttl), work ID (BOOK-42) or repository path (src/read.go). Omit to browse recent activity."),
+			),
+			mcplib.WithBoolean("resume",
+				mcplib.Description("Resuming a task? With query and one project, fill unused slots with recent_activity. These are leads only."),
 			),
 			mcplib.WithString("decision_type",
 				mcplib.Description("Omit unless restricting results to a known category. Required only for prior_resolutions."),
@@ -395,7 +397,7 @@ func (s *Server) resolveProjectFilter(ctx context.Context, request mcplib.CallTo
 		}
 	}
 	if repoURL := request.GetString("repo_url", ""); repoURL != "" {
-		if project := parseRepoNameFromURL(repoURL); project != "" {
+		if project := model.ProjectFromRemote(repoURL); project != "" {
 			return &project
 		}
 	}
@@ -410,17 +412,6 @@ func (s *Server) handleCheck(ctx context.Context, request mcplib.CallToolRequest
 		return errorResult("authentication required"), nil
 	}
 
-	// Even a failed lookup invalidates a previous recommendation.
-	offeredHint := false
-	if session := mcpserver.ClientSessionFromContext(ctx); session != nil && session.SessionID() != "" {
-		defer func() { s.checkCache.Store(session.SessionID(), offeredHint) }()
-	}
-
-	// Notify the IDE hook gate that this agent called akashi_check.
-	if s.onCheck != nil {
-		s.onCheck(claims.AgentID)
-	}
-
 	// decision_type is optional — normalize if provided.
 	decisionType := strings.ToLower(strings.TrimSpace(request.GetString("decision_type", "")))
 	query := request.GetString("query", "")
@@ -433,6 +424,7 @@ func (s *Server) handleCheck(ctx context.Context, request mcplib.CallToolRequest
 	}
 
 	checkInput := decisions.CheckInput{
+		Resume:       request.GetBool("resume", false),
 		Granted:      granted,
 		DecisionType: decisionType,
 		Query:        query,
@@ -454,14 +446,15 @@ func (s *Server) handleCheck(ctx context.Context, request mcplib.CallToolRequest
 
 	var result any = resp
 	if request.GetString("format", "concise") != "full" {
-		concise := compact.CheckResult(resp, model.RoleAtLeast(claims.Role, model.RoleAgent))
-		_, offeredHint = concise["precedent_ref_hint"]
-		result = concise
+		result = compact.CheckResult(resp, model.RoleAtLeast(claims.Role, model.RoleAgent))
 	}
 	resultData, err := json.Marshal(result)
 	if err != nil {
-		offeredHint = false
 		return errorResult("could not encode check results"), nil
+	}
+	// A failed or invalid request did not complete a check.
+	if s.onCheck != nil {
+		s.onCheck(claims.AgentID)
 	}
 
 	return &mcplib.CallToolResult{
@@ -478,8 +471,7 @@ func (s *Server) handleStats(ctx context.Context, _ mcplib.CallToolRequest) (*mc
 		return errorResult("authentication required"), nil
 	}
 
-	svc := tracehealth.New(s.db)
-	metrics, err := svc.Compute(ctx, orgID, nil, nil)
+	metrics, err := tracehealth.Summary(ctx, s.db, orgID)
 	if err != nil {
 		return errorResult(fmt.Sprintf("failed to compute trace health: %v", err)), nil
 	}
@@ -494,11 +486,11 @@ func (s *Server) handleStats(ctx context.Context, _ mcplib.CallToolRequest) (*mc
 		return errorResult(fmt.Sprintf("failed to get false positive rate: %v", err)), nil
 	}
 
-	resultData, _ := json.MarshalIndent(map[string]any{
+	resultData, _ := json.Marshal(map[string]any{
 		"trace_health":        metrics,
 		"agents":              agentCount,
 		"false_positive_rate": falsePositiveRate,
-	}, "", "  ")
+	})
 
 	return &mcplib.CallToolResult{
 		Content: []mcplib.Content{

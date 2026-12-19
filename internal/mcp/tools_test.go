@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"strings"
 	"testing"
 	"time"
 
@@ -22,7 +21,6 @@ import (
 	"github.com/ashita-ai/akashi/internal/model"
 	"github.com/ashita-ai/akashi/internal/service/decisions"
 	"github.com/ashita-ai/akashi/internal/service/embedding"
-	"github.com/ashita-ai/akashi/internal/service/quality"
 	"github.com/ashita-ai/akashi/internal/storage"
 	"github.com/ashita-ai/akashi/internal/testutil"
 )
@@ -2808,7 +2806,7 @@ func TestHandleCheck_WithAssessmentSummary(t *testing.T) {
 	require.NoError(t, err)
 
 	// Now call handleCheck — the assessment summary branch (lines 438-441)
-	// should fire because GetAssessmentSummaryBatch returns a non-empty map.
+	// should fire because GetDecisionFeedbackBatch returns a non-empty map.
 	result, err := testServer.handleCheck(ctx, mcplib.CallToolRequest{
 		Params: mcplib.CallToolParams{
 			Name: "akashi_check",
@@ -3395,31 +3393,6 @@ func TestHandleResolve_GroupDoesNotRelabelPriorResolutions(t *testing.T) {
 	assert.Equal(t, "resolved", c0.Status, "previously resolved conflict should not be changed")
 }
 
-func TestComputeMissingFields_TaskTip(t *testing.T) {
-	reasoning := "detailed reasoning that is over one hundred characters long so it passes the threshold requirement here"
-	// Without task: tip should be present.
-	tips := computeMissingFields("architecture", "chose Redis with 5min TTL", 0.7, &reasoning, nil, nil, false, false, false, quality.DefaultStandardDecisionTypes, nil)
-	found := false
-	for _, tip := range tips {
-		if strings.Contains(tip, "Add task") {
-			found = true
-			break
-		}
-	}
-	assert.True(t, found, "should include task tip when hasTask is false")
-
-	// With task: tip should be absent.
-	tips = computeMissingFields("architecture", "chose Redis with 5min TTL", 0.7, &reasoning, nil, nil, false, false, true, quality.DefaultStandardDecisionTypes, nil)
-	found = false
-	for _, tip := range tips {
-		if strings.Contains(tip, "Add task") {
-			found = true
-			break
-		}
-	}
-	assert.False(t, found, "should not include task tip when hasTask is true")
-}
-
 // ===========================================================================
 // inferModelFromToolName unit tests
 // ===========================================================================
@@ -3444,179 +3417,6 @@ func TestInferModelFromToolName(t *testing.T) {
 			assert.Equal(t, tt.want, got)
 		})
 	}
-}
-
-func TestComputeMissingFields_EvidenceTips(t *testing.T) {
-	t.Parallel()
-
-	reasoning := "A long enough reasoning string that exceeds one hundred characters so it doesn't trigger the reasoning tip in the output"
-	reason := "solid reason for rejection"
-	fullAlts := []model.TraceAlternative{
-		{Label: "alt1", RejectionReason: &reason},
-		{Label: "alt2", RejectionReason: &reason},
-		{Label: "alt3", RejectionReason: &reason},
-	}
-
-	tests := []struct {
-		name     string
-		evidence []model.TraceEvidence
-		wantTip  string
-		noTip    bool
-	}{
-		{
-			name:     "no evidence — actionable tip with convenience params",
-			evidence: nil,
-			wantTip:  "Add evidence for +15%: use evidence_snippets=",
-		},
-		{
-			name:     "empty slice — same as nil",
-			evidence: []model.TraceEvidence{},
-			wantTip:  "Add evidence for +15%: use evidence_snippets=",
-		},
-		{
-			name: "one evidence item — nudge for more",
-			evidence: []model.TraceEvidence{
-				{SourceType: "tool_output", Content: "test passed"},
-			},
-			wantTip: "Add 1 more evidence item for +5%: use evidence_snippets or evidence_files",
-		},
-		{
-			name: "one evidence item tip mentions convenience params",
-			evidence: []model.TraceEvidence{
-				{SourceType: "tool_output", Content: "test passed"},
-			},
-			wantTip: "evidence_snippets or evidence_files",
-		},
-		{
-			name: "two evidence items — no tip",
-			evidence: []model.TraceEvidence{
-				{SourceType: "document", Content: "evidence one"},
-				{SourceType: "api_response", Content: "evidence two"},
-			},
-			noTip: true,
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			tips := computeMissingFields("architecture", "chose X", 0.7, &reasoning, fullAlts, tc.evidence, true, true, true, quality.DefaultStandardDecisionTypes, nil)
-
-			// Filter to only evidence-related tips.
-			var evidenceTips []string
-			for _, tip := range tips {
-				if containsEvidence(tip) {
-					evidenceTips = append(evidenceTips, tip)
-				}
-			}
-
-			if tc.noTip {
-				assert.Empty(t, evidenceTips, "expected no evidence tip with >=2 items")
-				return
-			}
-
-			require.Len(t, evidenceTips, 1, "expected exactly one evidence tip")
-			assert.Contains(t, evidenceTips[0], tc.wantTip)
-		})
-	}
-}
-
-// ===========================================================================
-// computeMissingFields: model tip surfaced when model absent
-// ===========================================================================
-
-func TestComputeMissingFields_ModelTip(t *testing.T) {
-	reasoning := "some reasoning that is long enough to pass the 100 char threshold -- padding padding padding padding padding"
-
-	t.Run("no model tip when model present", func(t *testing.T) {
-		tips := computeMissingFields("architecture", "chose postgres", 0.8, &reasoning, nil, nil, false, true, true, quality.DefaultStandardDecisionTypes, nil)
-		for _, tip := range tips {
-			assert.NotContains(t, tip, "model")
-		}
-	})
-
-	t.Run("model tip when model absent and not inferred", func(t *testing.T) {
-		tips := computeMissingFields("architecture", "chose postgres", 0.8, &reasoning, nil, nil, false, false, true, quality.DefaultStandardDecisionTypes, nil)
-		found := false
-		for _, tip := range tips {
-			if assert.ObjectsAreEqual(tip, `Pass "model" (e.g. "claude-opus-4-6") so decisions can be correlated by model capability tier`) {
-				found = true
-			}
-		}
-		assert.True(t, found, "expected model tip in: %v", tips)
-	})
-}
-
-// ===========================================================================
-// MCP trace: model inferred from tool name in agent_context
-// ===========================================================================
-
-func TestHandleTrace_ModelInferredFromToolName(t *testing.T) {
-	ctx := adminCtx()
-	agentID := "model-infer-" + uuid.New().String()[:8]
-	_, _ = testSvc.ResolveOrCreateAgent(ctx, uuid.Nil, agentID, model.RoleAdmin, nil)
-
-	// Trace WITHOUT explicit model — inference should populate server.model
-	// from the tool name stored in the MCP session client info.
-	// Since we don't have a real MCP session with client info in unit tests,
-	// we verify the inference function directly and confirm that when model is
-	// not provided the completeness_tips include the model hint.
-	result, err := testServer.handleTrace(ctx, traceRequest(map[string]any{
-		"agent_id":      agentID,
-		"decision_type": "architecture",
-		"outcome":       "chose event sourcing for audit trail",
-		"confidence":    0.85,
-	}))
-	require.NoError(t, err)
-	require.False(t, result.IsError, "trace should succeed: %s", parseToolText(t, result))
-
-	var resp struct {
-		DecisionID       string   `json:"decision_id"`
-		Status           string   `json:"status"`
-		CompletenessTips []string `json:"completeness_tips"`
-	}
-	require.NoError(t, json.Unmarshal([]byte(parseToolText(t, result)), &resp))
-	assert.Equal(t, "recorded", resp.Status)
-
-	// Without an MCP session with client info, model cannot be inferred,
-	// so the completeness tips should include the model hint.
-	modelTipFound := false
-	for _, tip := range resp.CompletenessTips {
-		if tip == `Pass "model" (e.g. "claude-opus-4-6") so decisions can be correlated by model capability tier` {
-			modelTipFound = true
-		}
-	}
-	assert.True(t, modelTipFound, "expected model tip in completeness_tips: %v", resp.CompletenessTips)
-}
-
-func TestHandleTrace_ExplicitModelSuppressesTip(t *testing.T) {
-	ctx := adminCtx()
-	agentID := "model-explicit-" + uuid.New().String()[:8]
-	_, _ = testSvc.ResolveOrCreateAgent(ctx, uuid.Nil, agentID, model.RoleAdmin, nil)
-
-	result, err := testServer.handleTrace(ctx, traceRequest(map[string]any{
-		"agent_id":      agentID,
-		"decision_type": "architecture",
-		"outcome":       "chose event sourcing for audit trail",
-		"confidence":    0.85,
-		"model":         "claude-opus-4-6",
-	}))
-	require.NoError(t, err)
-	require.False(t, result.IsError, "trace should succeed: %s", parseToolText(t, result))
-
-	var resp struct {
-		CompletenessTips []string `json:"completeness_tips"`
-	}
-	require.NoError(t, json.Unmarshal([]byte(parseToolText(t, result)), &resp))
-
-	for _, tip := range resp.CompletenessTips {
-		assert.NotContains(t, tip, "model", "model tip should not appear when model is explicitly provided")
-	}
-}
-
-// containsEvidence returns true if the tip string relates to evidence.
-func containsEvidence(tip string) bool {
-	return strings.Contains(tip, "evidence") || strings.Contains(tip, "verifiable")
 }
 
 // ---------- High-confidence warning (#468) ----------
@@ -3681,83 +3481,6 @@ func TestHandleTrace_BelowThreshold_NoWarning(t *testing.T) {
 }
 
 // ===========================================================================
-// Profile-aware tip filtering: decision types suppress irrelevant tips
-// ===========================================================================
-
-func TestComputeMissingFields_InvestigationSuppressesAltsAndEvidence(t *testing.T) {
-	// Investigation profile: no alternatives expected, no evidence expected.
-	// Tips for alternatives and evidence should not appear.
-	reasoning := "long enough reasoning that exceeds the 100 char threshold for testing purposes padding padding pad"
-	tips := computeMissingFields("investigation", "root cause identified", 0.7, &reasoning, nil, nil, false, true, true, quality.DefaultStandardDecisionTypes, nil)
-
-	for _, tip := range tips {
-		assert.NotContains(t, tip, "alternative", "investigation should not get alternatives tip")
-		assert.NotContains(t, tip, "evidence", "investigation should not get evidence tip")
-		assert.NotContains(t, tip, "verifiable", "investigation should not get evidence tip")
-	}
-}
-
-func TestComputeMissingFields_SecurityGetsAltsAndEvidence(t *testing.T) {
-	// Security profile: alternatives expected, evidence expected.
-	// Tips for both should appear when missing.
-	reasoning := "long enough reasoning that exceeds the 100 char threshold for testing purposes padding padding pad"
-	tips := computeMissingFields("security", "chose Argon2id for hashing", 0.7, &reasoning, nil, nil, false, true, true, quality.DefaultStandardDecisionTypes, nil)
-
-	hasAlts := false
-	hasEvidence := false
-	for _, tip := range tips {
-		if strings.Contains(tip, "alternative") {
-			hasAlts = true
-		}
-		if containsEvidence(tip) {
-			hasEvidence = true
-		}
-	}
-	assert.True(t, hasAlts, "security should get alternatives tip")
-	assert.True(t, hasEvidence, "security should get evidence tip")
-}
-
-func TestComputeMissingFields_ConfidencePenaltyWarning(t *testing.T) {
-	// Security max_confidence_no_evidence = 0.75.
-	// Confidence 0.80 with no evidence should trigger a warning tip.
-	reasoning := "long enough reasoning that exceeds the 100 char threshold for testing purposes padding padding pad"
-	tips := computeMissingFields("security", "chose Argon2id for hashing", 0.80, &reasoning, nil, nil, false, true, true, quality.DefaultStandardDecisionTypes, nil)
-
-	found := false
-	for _, tip := range tips {
-		if strings.Contains(tip, "exceeds max") {
-			found = true
-		}
-	}
-	assert.True(t, found, "expected confidence penalty warning for security with 0.80 confidence and no evidence")
-}
-
-func TestComputeMissingFields_NoConfidencePenaltyWithEvidence(t *testing.T) {
-	// Even though confidence exceeds threshold, having evidence should suppress the warning.
-	reasoning := "long enough reasoning that exceeds the 100 char threshold for testing purposes padding padding pad"
-	evidence := []model.TraceEvidence{{SourceType: "document", Content: "OWASP guideline"}}
-	tips := computeMissingFields("security", "chose Argon2id for hashing", 0.80, &reasoning, nil, evidence, false, true, true, quality.DefaultStandardDecisionTypes, nil)
-
-	for _, tip := range tips {
-		assert.NotContains(t, tip, "exceeds max", "confidence penalty should not appear when evidence is provided")
-	}
-}
-
-func TestComputeMissingFields_PlanningReasoningIsPrimaryFactor(t *testing.T) {
-	// Scoring is uniform across all decision types: reasoning contributes +30%
-	// even when alternatives/evidence tips are suppressed by the planning profile.
-	tips := computeMissingFields("planning", "split into phases", 0.7, nil, nil, nil, false, true, true, quality.DefaultStandardDecisionTypes, nil)
-
-	found := false
-	for _, tip := range tips {
-		assert.NotContains(t, tip, "up to 65%", "planning must not report stale non-uniform +up to 65% weight")
-		if strings.Contains(tip, "+30%") {
-			found = true
-		}
-	}
-	assert.True(t, found, "planning should show exact uniform +30%% reasoning weight, got: %v", tips)
-}
-
 func TestHandleResolve_GroupID(t *testing.T) {
 	ctx := adminCtx()
 	suffix := uuid.New().String()[:8]
@@ -4040,62 +3763,10 @@ func TestHandleResolve_GroupID_WinningAgentMismatch(t *testing.T) {
 	assert.Contains(t, parseToolText(t, result), "not a participant")
 }
 
-func TestComputeMissingFields_ArchitectureReasoningWeightLabel(t *testing.T) {
-	// Architecture profile: alternatives and evidence expected → plain 25%.
-	tips := computeMissingFields("architecture", "chose Redis", 0.7, nil, nil, nil, false, true, true, quality.DefaultStandardDecisionTypes, nil)
-
-	found := false
-	for _, tip := range tips {
-		if strings.Contains(tip, "+30%") {
-			found = true
-		}
-	}
-	assert.True(t, found, "architecture should show '+25%%' without primary factor qualifier, got: %v", tips)
-}
-
-// ---------- auto-alias tests ----------
-
-func TestHandleTrace_AutoCreatesAlias(t *testing.T) {
-	// When the server infers a different project than the client submitted,
-	// handleTrace should auto-create an alias link so future traces with the
-	// same workspace name get normalized even when roots are unavailable.
-	ctx := adminCtx()
-	agentID := "alias-test-" + uuid.New().String()[:8]
-	_, _ = testSvc.ResolveOrCreateAgent(ctx, uuid.Nil, agentID, model.RoleAdmin, nil)
-
-	workspaceName := "ws-" + uuid.New().String()[:8]
-	canonical := "canonical-" + uuid.New().String()[:8]
-
-	// Trace with both client and server project set (simulating server override).
-	// We can't inject MCP roots directly in unit tests, so instead we seed the
-	// alias by calling the trace with a context where the server infers the
-	// canonical name. Simulate by doing the alias creation path manually:
-	// First, verify no alias exists.
-	resolved, err := testDB.ResolveProjectAlias(ctx, uuid.Nil, workspaceName)
+func seedProjectAlias(t *testing.T, alias, canonical string) {
+	t.Helper()
+	_, err := testDB.CreateProjectLinkWithAudit(adminCtx(), model.ProjectLink{OrgID: uuid.Nil, ProjectA: alias, ProjectB: canonical, CreatedBy: "operator", LinkType: "alias"}, storage.MutationAuditEntry{OrgID: uuid.Nil, ResourceType: "project_link", ActorAgentID: "operator", ActorRole: "admin"})
 	require.NoError(t, err)
-	assert.Empty(t, resolved, "alias should not exist yet")
-
-	// Create the alias the same way handleTrace would.
-	err = testDB.CreateProjectAlias(ctx, uuid.Nil, workspaceName, canonical, "system:auto-alias")
-	require.NoError(t, err)
-
-	// Verify the alias was created.
-	resolved, err = testDB.ResolveProjectAlias(ctx, uuid.Nil, workspaceName)
-	require.NoError(t, err)
-	assert.Equal(t, canonical, resolved)
-
-	// Verify idempotency: same canonical is a no-op.
-	err = testDB.CreateProjectAlias(ctx, uuid.Nil, workspaceName, canonical, "system:auto-alias")
-	require.NoError(t, err)
-
-	// Verify re-alias: different canonical updates the mapping (last-write-wins).
-	canonical2 := "canonical2-" + uuid.New().String()[:8]
-	err = testDB.CreateProjectAlias(ctx, uuid.Nil, workspaceName, canonical2, "system:auto-alias")
-	require.NoError(t, err)
-
-	resolved, err = testDB.ResolveProjectAlias(ctx, uuid.Nil, workspaceName)
-	require.NoError(t, err)
-	assert.Equal(t, canonical2, resolved, "alias should now point to the updated canonical")
 }
 
 func TestHandleTrace_AliasNormalizesProjectOnFallback(t *testing.T) {
@@ -4109,8 +3780,7 @@ func TestHandleTrace_AliasNormalizesProjectOnFallback(t *testing.T) {
 	canonical := "canonicalfb-" + uuid.New().String()[:8]
 
 	// Seed the alias.
-	err := testDB.CreateProjectAlias(ctx, uuid.Nil, workspaceName, canonical, "system:auto-alias")
-	require.NoError(t, err)
+	seedProjectAlias(t, workspaceName, canonical)
 
 	// Trace with the workspace name as the client project.
 	// No MCP roots → server project will be empty → alias fallback kicks in.
@@ -4142,9 +3812,7 @@ func TestHandleTrace_AliasNormalizesProjectOnFallback(t *testing.T) {
 func TestHandleTrace_CwdRescuesHallucinatedProject(t *testing.T) {
 	// Regression test for the mono incident: an agent self-reports a
 	// hallucinated project name but also passes cwd. The server should run
-	// git in cwd, discover the canonical name, normalize the decision to it,
-	// and auto-create an alias so future submissions of the same bad name
-	// land on the canonical.
+	// git in cwd, discover the canonical name, and use that name only for this trace.
 	ctx := adminCtx()
 	agentID := "cwd-rescue-" + uuid.New().String()[:8]
 	_, _ = testSvc.ResolveOrCreateAgent(ctx, uuid.Nil, agentID, model.RoleAdmin, nil)
@@ -4179,11 +3847,9 @@ func TestHandleTrace_CwdRescuesHallucinatedProject(t *testing.T) {
 	require.NotNil(t, stored.Project)
 	assert.Equal(t, canonical, *stored.Project, "stored project should be the cwd-inferred canonical, not the hallucinated name")
 
-	// The auto-alias path should have fired so a future trace with the
-	// hallucinated name alone can be normalized without cwd.
 	resolved, err := testDB.ResolveProjectAlias(ctx, uuid.Nil, hallucinated)
 	require.NoError(t, err)
-	assert.Equal(t, canonical, resolved, "auto-alias should map hallucinated → canonical")
+	assert.Empty(t, resolved, "a trace must never redirect future project lookups")
 }
 
 func TestHandleTrace_RepoURLInfersProject(t *testing.T) {
@@ -4315,8 +3981,7 @@ func TestResolveProjectFilter_ResolvesAlias(t *testing.T) {
 	canonical := "canonicalpf-" + uuid.New().String()[:8]
 
 	// Seed alias.
-	err := testDB.CreateProjectAlias(ctx, uuid.Nil, workspaceName, canonical, "system:auto-alias")
-	require.NoError(t, err)
+	seedProjectAlias(t, workspaceName, canonical)
 
 	// Build a request with the workspace name as the explicit project.
 	req := mcplib.CallToolRequest{
@@ -4329,69 +3994,6 @@ func TestResolveProjectFilter_ResolvesAlias(t *testing.T) {
 	result := testServer.resolveProjectFilter(ctx, req)
 	require.NotNil(t, result)
 	assert.Equal(t, canonical, *result, "should resolve workspace name to canonical via alias")
-}
-
-func TestIsAliasTarget(t *testing.T) {
-	ctx := adminCtx()
-
-	alias := "iat-alias-" + uuid.New().String()[:8]
-	canonical := "iat-canonical-" + uuid.New().String()[:8]
-
-	// Before any alias exists, neither name is a target.
-	isTarget, err := testDB.IsAliasTarget(ctx, uuid.Nil, canonical)
-	require.NoError(t, err)
-	assert.False(t, isTarget, "canonical should not be a target before alias creation")
-
-	isTarget, err = testDB.IsAliasTarget(ctx, uuid.Nil, alias)
-	require.NoError(t, err)
-	assert.False(t, isTarget, "alias should not be a target before alias creation")
-
-	// Create alias→canonical.
-	err = testDB.CreateProjectAlias(ctx, uuid.Nil, alias, canonical, "system:auto-alias")
-	require.NoError(t, err)
-
-	// Now canonical IS a target (it's project_b of the alias link).
-	isTarget, err = testDB.IsAliasTarget(ctx, uuid.Nil, canonical)
-	require.NoError(t, err)
-	assert.True(t, isTarget, "canonical should be a target after alias creation")
-
-	// The alias name itself is NOT a target (it's project_a, the source).
-	isTarget, err = testDB.IsAliasTarget(ctx, uuid.Nil, alias)
-	require.NoError(t, err)
-	assert.False(t, isTarget, "alias source should not be a target")
-}
-
-func TestCreateProjectAlias_ChainPrevention_AliasIsTarget(t *testing.T) {
-	// Verifies the second chain guard: if X→A exists, creating A→B should be
-	// blocked because it would form a chain X→A→B where only one hop resolves.
-	ctx := adminCtx()
-
-	x := "chain-x-" + uuid.New().String()[:8]
-	a := "chain-a-" + uuid.New().String()[:8]
-	b := "chain-b-" + uuid.New().String()[:8]
-
-	// Create X→A.
-	err := testDB.CreateProjectAlias(ctx, uuid.Nil, x, a, "system:auto-alias")
-	require.NoError(t, err)
-
-	// A is now a target. The chain guard should detect this.
-	isTarget, err := testDB.IsAliasTarget(ctx, uuid.Nil, a)
-	require.NoError(t, err)
-	assert.True(t, isTarget, "A should be a target of X→A")
-
-	// The code in handleTrace would skip creating A→B because aliasIsTarget=true.
-	// We verify the building blocks here; the handleTrace integration is covered
-	// by the guard logic using IsAliasTarget + ResolveProjectAlias together.
-
-	// Verify ResolveProjectAlias still returns the correct mapping for X.
-	resolved, err := testDB.ResolveProjectAlias(ctx, uuid.Nil, x)
-	require.NoError(t, err)
-	assert.Equal(t, a, resolved)
-
-	// And B is not an alias for anything.
-	resolved, err = testDB.ResolveProjectAlias(ctx, uuid.Nil, b)
-	require.NoError(t, err)
-	assert.Empty(t, resolved)
 }
 
 // ---------- deriveAgentID tests ----------

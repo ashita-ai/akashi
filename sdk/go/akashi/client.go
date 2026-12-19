@@ -428,11 +428,14 @@ func (c *Client) Assess(ctx context.Context, decisionID uuid.UUID, req AssessReq
 // ListAssessments returns the full assessment history for a decision, newest first.
 // Multiple rows from the same assessor reflect verdict changes over time.
 func (c *Client) ListAssessments(ctx context.Context, decisionID uuid.UUID) ([]AssessResponse, error) {
-	var items []AssessResponse
-	if _, err := c.doGetList(ctx, "/v1/decisions/"+decisionID.String()+"/assessments", &items); err != nil {
+	var resp AssessmentListResponse
+	if err := c.get(ctx, "/v1/decisions/"+decisionID.String()+"/assessments", &resp); err != nil {
 		return nil, err
 	}
-	return items, nil
+	if resp.Assessments == nil {
+		return []AssessResponse{}, nil
+	}
+	return resp.Assessments, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -724,6 +727,28 @@ func (c *Client) getNoAuth(ctx context.Context, path string, dest any) error {
 	}
 
 	return lastErr
+}
+
+// execStreamRequest adds auth and session headers and executes a streaming HTTP
+// request (SSE or NDJSON export) using a shallow copy of the client with
+// Timeout disabled so long-lived streams are not killed after 30s.
+func (c *Client) execStreamRequest(ctx context.Context, req *http.Request) (*http.Response, error) {
+	req.Header.Set("User-Agent", userAgent)
+	req.Header.Set("X-Akashi-Session", c.sessionID.String())
+
+	token, err := c.tokenMgr.getToken(ctx)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+
+	streamClient := *c.client
+	streamClient.Timeout = 0
+	resp, execErr := streamClient.Do(req)
+	if execErr != nil {
+		return nil, fmt.Errorf("akashi: %s %s: %w", req.Method, req.URL.Path, execErr)
+	}
+	return resp, nil
 }
 
 // execRequest adds auth and session headers, executes the HTTP request, and

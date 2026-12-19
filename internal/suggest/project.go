@@ -1,13 +1,10 @@
-// Package projectsuggest produces "did you mean" suggestions for unknown
-// project names rejected by the trace endpoints. The matcher is biased
-// toward substring containment because the dominant failure mode is agents
-// passing a path-style or org-prefixed name (e.g. "ArdentAILabs/mono",
-// "ardent-mono") when the canonical project is the basename ("mono").
-package projectsuggest
+// Package suggest offers spelling hints without changing submitted names.
+package suggest
 
 import (
 	"sort"
 	"strings"
+	"unicode/utf8"
 )
 
 // MaxSuggestions caps the number of "did you mean" candidates surfaced in
@@ -19,10 +16,10 @@ const MaxSuggestions = 3
 // "ardent-mono" → "mono", while filtering unrelated names.
 const Threshold = 0.5
 
-// Suggest returns up to MaxSuggestions known project names that resemble
+// Projects returns up to MaxSuggestions known project names that resemble
 // the submitted string, ordered by descending similarity. Returns nil
 // when no candidate clears Threshold or the inputs are empty.
-func Suggest(submitted string, known []string) []string {
+func Projects(submitted string, known []string) []string {
 	submitted = strings.TrimSpace(submitted)
 	if submitted == "" || len(known) == 0 {
 		return nil
@@ -71,7 +68,7 @@ func FormatRejectionSuffix(submitted string, known []string) string {
 	if len(known) == 0 {
 		return ""
 	}
-	suggestions := Suggest(submitted, known)
+	suggestions := Projects(submitted, known)
 
 	var b strings.Builder
 	if len(suggestions) > 0 {
@@ -106,61 +103,8 @@ func similarityScore(a, b string) float64 {
 	if strings.Contains(a, b) || strings.Contains(b, a) {
 		return 0.9
 	}
-	dist := levenshtein(a, b)
-	maxLen := len(a)
-	if len(b) > maxLen {
-		maxLen = len(b)
-	}
-	if maxLen == 0 {
-		return 0
-	}
-	return 1 - float64(dist)/float64(maxLen)
-}
-
-// levenshtein returns the edit distance between a and b using a single-row
-// dynamic programming table. Inputs are treated as byte slices, which is
-// adequate for project names (ASCII identifiers in practice).
-func levenshtein(a, b string) int {
-	if a == b {
-		return 0
-	}
-	if len(a) == 0 {
-		return len(b)
-	}
-	if len(b) == 0 {
-		return len(a)
-	}
-	prev := make([]int, len(b)+1)
-	curr := make([]int, len(b)+1)
-	for j := range prev {
-		prev[j] = j
-	}
-	for i := 1; i <= len(a); i++ {
-		curr[0] = i
-		for j := 1; j <= len(b); j++ {
-			cost := 1
-			if a[i-1] == b[j-1] {
-				cost = 0
-			}
-			curr[j] = minInt(
-				prev[j]+1,      // deletion
-				curr[j-1]+1,    // insertion
-				prev[j-1]+cost, // substitution
-			)
-		}
-		prev, curr = curr, prev
-	}
-	return prev[len(b)]
-}
-
-func minInt(values ...int) int {
-	m := values[0]
-	for _, v := range values[1:] {
-		if v < m {
-			m = v
-		}
-	}
-	return m
+	length := max(utf8.RuneCountInString(a), utf8.RuneCountInString(b))
+	return 1 - float64(levenshtein(a, b))/float64(length)
 }
 
 func joinQuoted(items []string) string {

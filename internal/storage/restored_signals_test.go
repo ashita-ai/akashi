@@ -141,5 +141,19 @@ func TestRestoredDecisionSupersessionVelocity(t *testing.T) {
 }
 
 func TestPostgresRevisionTimeBounds(t *testing.T) {
-	checkRevisionTimeBounds(t, testDB, isolatedTestOrg(t))
+	ctx, org := t.Context(), isolatedTestOrg(t)
+	checkRevisionTimeBounds(t, testDB, org)
+	high, err := testDB.GetHighConfOutcomeSignals(ctx, org, nil, nil)
+	require.NoError(t, err)
+	assert.Equal(t, 2, high.RevisedWithin48h)
+	cal, err := testDB.GetConfidenceCalibration(ctx, org, nil, nil)
+	require.NoError(t, err)
+	require.Len(t, cal.Tiers, 1)
+	assert.Equal(t, 25.0, cal.Tiers[0].RevisionRate)
+	require.Len(t, cal.ByAgent, 1)
+	assert.Equal(t, 25.0, cal.ByAgent[0].RevisionRate)
+}
+
+func TestPostgresCitationCoverage(t *testing.T) {
+	checkCitationCoverage(t, testDB, isolatedTestOrg(t))
 }

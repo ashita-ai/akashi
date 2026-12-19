@@ -15,10 +15,8 @@ import (
 	mcpserver "github.com/mark3labs/mcp-go/server"
 
 	"github.com/ashita-ai/akashi/internal/auth"
-	"github.com/ashita-ai/akashi/internal/authz"
 	"github.com/ashita-ai/akashi/internal/ctxutil"
 	"github.com/ashita-ai/akashi/internal/model"
-	"github.com/ashita-ai/akashi/internal/projectsuggest"
 	"github.com/ashita-ai/akashi/internal/service/decisions"
 	"github.com/ashita-ai/akashi/internal/storage"
 )
@@ -206,7 +204,7 @@ func (s *Server) handleTrace(ctx context.Context, request mcplib.CallToolRequest
 		return errorResult(fmt.Sprintf("failed to record decision: %v", err)), nil
 	}
 
-	resultData := s.formatTraceResponse(ctx, args, agentContext, result)
+	resultData := s.formatTraceResponse(args, result)
 	if idemOwned {
 		s.completeTraceIdempotency(ctx, orgID, args.agentID, args.idemKey, resultData)
 	}
@@ -422,7 +420,7 @@ func (s *Server) buildTraceContext(ctx context.Context, orgID uuid.UUID, claims 
 	}
 	if _, hasProject := serverCtx["project"]; !hasProject {
 		if repoURL := request.GetString("repo_url", ""); repoURL != "" {
-			if project := parseRepoNameFromURL(repoURL); project != "" {
+			if project := model.ProjectFromRemote(repoURL); project != "" {
 				serverCtx["project"] = project
 			}
 		}
@@ -467,130 +465,13 @@ func (s *Server) buildTraceContext(ctx context.Context, orgID uuid.UUID, claims 
 		clientCtx["operator"] = agent.Name
 	}
 
-	if errRes := s.resolveTraceProject(ctx, orgID, serverCtx, clientCtx); errRes != nil {
-		return nil, nil, errRes
+	agentContext, rejection, err := s.decisionSvc.TraceContext(ctx, orgID, claims, serverCtx, clientCtx, "")
+	if err != nil {
+		s.logger.Error("project validation failed", "error", err)
+		return nil, nil, errorResult("project validation failed, retry the trace")
 	}
-
-	agentContext := map[string]any{}
-	if len(serverCtx) > 0 {
-		agentContext["server"] = serverCtx
-	}
-	if len(clientCtx) > 0 {
-		agentContext["client"] = clientCtx
+	if rejection != "" {
+		return nil, nil, errorResult(rejection)
 	}
 	return sessionID, agentContext, nil
-}
-
-// resolveTraceProject normalizes the project across server inference, alias
-// resolution, and org project validation.
-func (s *Server) resolveTraceProject(ctx context.Context, orgID uuid.UUID, serverCtx, clientCtx map[string]any) *mcplib.CallToolResult {
-	serverProject, _ := serverCtx["project"].(string)
-	clientProject, _ := clientCtx["project"].(string)
-
-	if serverProject != "" && clientProject != "" && serverProject != clientProject {
-		s.logger.Info("project normalized from server inference",
-			"original", clientProject,
-			"canonical", serverProject,
-		)
-		clientCtx["project_submitted"] = clientProject
-		clientCtx["project"] = serverProject
-		s.maybeAutoCreateProjectAlias(ctx, orgID, clientProject, serverProject)
-	} else if clientProject != "" && serverProject == "" {
-		if errRes := s.resolveOrValidateClientProject(ctx, orgID, clientProject, clientCtx); errRes != nil {
-			return errRes
-		}
-	}
-
-	// Reject traces with no project when the org already has projects.
-	finalProject, _ := clientCtx["project"].(string)
-	if finalProject == "" {
-		finalProject, _ = serverCtx["project"].(string)
-	}
-	if finalProject == "" {
-		hasProjects, hpErr := s.db.HasAnyProjects(ctx, orgID)
-		if hpErr != nil {
-			s.logger.Error("has-any-projects check failed", "error", hpErr)
-			return errorResult(fmt.Sprintf("project validation failed: %v", hpErr))
-		}
-		if hasProjects {
-			return errorResult(
-				"project is required: pass project, cwd, or repo_url on the trace call, " +
-					"or configure MCP roots so the server can detect the project from git",
-			)
-		}
-	}
-	return nil
-}
-
-// maybeAutoCreateProjectAlias creates an alias→canonical link when server
-// inference overrides a client-submitted workspace name, guarding against chains.
-func (s *Server) maybeAutoCreateProjectAlias(ctx context.Context, orgID uuid.UUID, alias, canonical string) {
-	canonicalIsAlias := false
-	if existing, err := s.db.ResolveProjectAlias(ctx, orgID, canonical); err == nil && existing != "" {
-		canonicalIsAlias = true
-	}
-	aliasIsTarget := false
-	if isTarget, err := s.db.IsAliasTarget(ctx, orgID, alias); err == nil && isTarget {
-		aliasIsTarget = true
-	}
-	switch {
-	case canonicalIsAlias:
-		s.logger.Debug("skipping alias creation: canonical is itself an alias",
-			"alias", alias, "canonical", canonical)
-	case aliasIsTarget:
-		s.logger.Debug("skipping alias creation: alias name is already a canonical target",
-			"alias", alias, "canonical", canonical)
-	default:
-		if err := s.db.CreateProjectAlias(ctx, orgID, alias, canonical, "system:auto-alias"); err != nil {
-			s.logger.Warn("failed to auto-create project alias (non-fatal)",
-				"alias", alias, "canonical", canonical, "error", err)
-		} else {
-			s.logger.Info("auto-created project alias",
-				"alias", alias, "canonical", canonical)
-		}
-	}
-}
-
-// resolveOrValidateClientProject resolves a client-submitted project via alias
-// lookup or validates it against existing org projects when no server inference
-// is available.
-func (s *Server) resolveOrValidateClientProject(ctx context.Context, orgID uuid.UUID, clientProject string, clientCtx map[string]any) *mcplib.CallToolResult {
-	canonical, aliasErr := s.db.ResolveProjectAlias(ctx, orgID, clientProject)
-	if aliasErr == nil && canonical != "" {
-		s.logger.Info("project normalized from alias",
-			"original", clientProject,
-			"canonical", canonical,
-		)
-		clientCtx["project_submitted"] = clientProject
-		clientCtx["project"] = canonical
-		return nil
-	}
-
-	allowed, existsErr := s.db.ProjectKnownOrFirst(ctx, orgID, clientProject)
-	if existsErr != nil {
-		s.logger.Error("project existence check failed",
-			"project", clientProject, "error", existsErr)
-		return errorResult(fmt.Sprintf("project validation failed: %v", existsErr))
-	}
-	if allowed {
-		return nil
-	}
-
-	var suffix string
-	granted, grantErr := authz.LoadGrantedSet(ctx, s.db, ctxutil.ClaimsFromContext(ctx), nil)
-	if grantErr == nil {
-		if distinct, kerr := s.db.DistinctProjects(ctx, orgID, granted); kerr == nil {
-			suffix = projectsuggest.FormatRejectionSuffix(clientProject, distinct)
-		} else {
-			s.logger.Warn("distinct projects lookup failed (suggestions suppressed)", "error", kerr)
-		}
-	}
-	return errorResult(fmt.Sprintf(
-		"unknown project %q: no server-side git verification available and no alias mapping exists. "+
-			"Retry this call with cwd set to your current git working directory "+
-			"(the server will run git there to find the canonical name), "+
-			"or with repo_url set to the repo's git remote URL. "+
-			"If neither is available, ensure MCP roots are configured or ask an admin to create a project alias.%s",
-		clientProject, suffix,
-	))
 }

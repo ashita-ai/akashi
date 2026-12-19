@@ -3101,7 +3101,7 @@ func TestDecisionImmutability_AllowsNoopUpdate(t *testing.T) {
 
 // ---------------------------------------------------------------------------
 // Tests: Assessments (CreateAssessment, ListAssessments, GetAssessmentSummary,
-//        GetAssessmentSummaryBatch, UpdateOutcomeScore)
+//        GetDecisionFeedbackBatch)
 // ---------------------------------------------------------------------------
 
 func TestCreateAssessment_HappyPath(t *testing.T) {
@@ -3272,7 +3272,7 @@ func TestGetAssessmentSummary_LatestPerAssessorOnly(t *testing.T) {
 	assert.Equal(t, 1, summary.Incorrect)
 }
 
-func TestGetAssessmentSummaryBatch(t *testing.T) {
+func TestGetDecisionFeedbackBatch(t *testing.T) {
 	ctx := context.Background()
 	suffix := uuid.New().String()[:8]
 	agentID := "assessbatch-" + suffix
@@ -3301,19 +3301,19 @@ func TestGetAssessmentSummaryBatch(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	batch, err := testDB.GetAssessmentSummaryBatch(ctx, uuid.Nil, []uuid.UUID{d1.ID, d2.ID})
+	batch, err := testDB.GetDecisionFeedbackBatch(ctx, uuid.Nil, []uuid.UUID{d1.ID, d2.ID})
 	require.NoError(t, err)
 	assert.Len(t, batch, 2)
 	assert.Equal(t, 1, batch[d1.ID].Correct)
 	assert.Equal(t, 1, batch[d2.ID].PartiallyCorrect)
 
 	// Empty slice returns nil.
-	empty, err := testDB.GetAssessmentSummaryBatch(ctx, uuid.Nil, []uuid.UUID{})
+	empty, err := testDB.GetDecisionFeedbackBatch(ctx, uuid.Nil, []uuid.UUID{})
 	require.NoError(t, err)
 	assert.Nil(t, empty)
 }
 
-func TestUpdateOutcomeScore(t *testing.T) {
+func TestAssessmentScoreRoundTrip(t *testing.T) {
 	ctx := context.Background()
 	suffix := uuid.New().String()[:8]
 	agentID := "outscore-" + suffix
@@ -3330,24 +3330,14 @@ func TestUpdateOutcomeScore(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	// Set a score.
-	score := float32(0.92)
-	err = testDB.UpdateOutcomeScore(ctx, uuid.Nil, d.ID, &score)
+	require.Nil(t, d.OutcomeScore)
+	_, err = testDB.CreateAssessment(ctx, uuid.Nil, model.DecisionAssessment{DecisionID: d.ID, AssessorAgentID: "reviewer", Outcome: model.AssessmentPartiallyCorrect})
 	require.NoError(t, err)
-
 	// Verify round-trip.
 	got, err := testDB.GetDecision(ctx, uuid.Nil, d.ID, storage.GetDecisionOpts{})
 	require.NoError(t, err)
 	require.NotNil(t, got.OutcomeScore)
-	assert.InDelta(t, 0.92, float64(*got.OutcomeScore), 0.001)
-
-	// Clear the score.
-	err = testDB.UpdateOutcomeScore(ctx, uuid.Nil, d.ID, nil)
-	require.NoError(t, err)
-
-	got2, err := testDB.GetDecision(ctx, uuid.Nil, d.ID, storage.GetDecisionOpts{})
-	require.NoError(t, err)
-	assert.Nil(t, got2.OutcomeScore)
+	assert.InDelta(t, 0.5, float64(*got.OutcomeScore), 0.001)
 }
 
 // ---------------------------------------------------------------------------
@@ -3942,11 +3932,11 @@ func TestCountEligibleDecisions(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Tests: Conflicts (GetConflictCount, GetConflictCountsBatch, GetConflict,
+// Tests: Conflicts (OpenConflictCount, GetConflictSignalsBatchScoped, GetConflict,
 //        UpdateConflictStatusWithAudit)
 // ---------------------------------------------------------------------------
 
-func TestGetConflictCount_ForDecision(t *testing.T) {
+func TestOpenConflictCount_ForDecision(t *testing.T) {
 	ctx := context.Background()
 	suffix := uuid.New().String()[:8]
 
@@ -3983,17 +3973,14 @@ func TestGetConflictCount_ForDecision(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	count, err := testDB.GetConflictCount(ctx, dA.ID, uuid.Nil)
+	missing := uuid.New()
+	counts, err := testDB.GetConflictSignalsBatchScoped(ctx, []uuid.UUID{dA.ID, missing}, uuid.Nil, nil)
 	require.NoError(t, err)
-	assert.GreaterOrEqual(t, count, 1)
-
-	// Nonexistent decision should have 0 conflicts.
-	count2, err := testDB.GetConflictCount(ctx, uuid.New(), uuid.Nil)
-	require.NoError(t, err)
-	assert.Equal(t, 0, count2)
+	assert.GreaterOrEqual(t, counts[dA.ID].Open, 1)
+	assert.Zero(t, counts[missing].Open)
 }
 
-func TestGetConflictCountsBatch(t *testing.T) {
+func TestGetConflictSignalsBatchScoped(t *testing.T) {
 	ctx := context.Background()
 	suffix := uuid.New().String()[:8]
 
@@ -4034,11 +4021,11 @@ func TestGetConflictCountsBatch(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	counts, err := testDB.GetConflictCountsBatch(ctx, []uuid.UUID{dA.ID, dB.ID, dC.ID}, uuid.Nil)
+	counts, err := testDB.GetConflictSignalsBatchScoped(ctx, []uuid.UUID{dA.ID, dB.ID, dC.ID}, uuid.Nil, nil)
 	require.NoError(t, err)
-	assert.GreaterOrEqual(t, counts[dA.ID], 1)
-	assert.GreaterOrEqual(t, counts[dB.ID], 1)
-	assert.Equal(t, 0, counts[dC.ID]) // no conflict
+	assert.GreaterOrEqual(t, counts[dA.ID].Open, 1)
+	assert.GreaterOrEqual(t, counts[dB.ID].Open, 1)
+	assert.Equal(t, 0, counts[dC.ID].Open) // no conflict
 
 	// Visibility of one decision must not disclose a hidden peer. A page
 	// containing only one side still counts the pair if both are visible.
@@ -4072,7 +4059,7 @@ func TestGetConflictCountsBatch(t *testing.T) {
 	assert.False(t, scoped[dA.ID].BlockCitation)
 
 	// Empty batch.
-	emptyCounts, err := testDB.GetConflictCountsBatch(ctx, []uuid.UUID{}, uuid.Nil)
+	emptyCounts, err := testDB.GetConflictSignalsBatchScoped(ctx, []uuid.UUID{}, uuid.Nil, nil)
 	require.NoError(t, err)
 	assert.Empty(t, emptyCounts)
 }
@@ -5044,12 +5031,26 @@ func TestEraseDecision(t *testing.T) {
 	})
 	require.NoError(t, err)
 
+	_, err = testDB.CreateAssessment(ctx, uuid.Nil, model.DecisionAssessment{
+		DecisionID: d.ID, AssessorAgentID: agentID, Outcome: model.AssessmentIncorrect, Notes: &reasoning,
+	})
+	require.NoError(t, err)
+	beforeNotes, err := testDB.ListAssessments(ctx, uuid.Nil, d.ID)
+	require.NoError(t, err)
+	require.Len(t, beforeNotes, 1)
+	assert.Equal(t, &reasoning, beforeNotes[0].Notes)
 	result, err := testDB.EraseDecision(ctx, uuid.Nil, d.ID, "GDPR request", agentID, &storage.MutationAuditEntry{
 		RequestID: "erase-" + suffix, OrgID: uuid.Nil,
 		ActorAgentID: agentID, ActorRole: "admin",
 		Operation: "erase_decision", ResourceType: "decision",
 	})
 	require.NoError(t, err)
+	afterNotes, err := testDB.ListAssessments(ctx, uuid.Nil, d.ID)
+	require.NoError(t, err)
+	require.Len(t, afterNotes, 1)
+	assert.Nil(t, afterNotes[0].Notes)
+	assert.Equal(t, beforeNotes[0].ID, afterNotes[0].ID)
+	assert.Equal(t, beforeNotes[0].Outcome, afterNotes[0].Outcome)
 	assert.Equal(t, d.ID, result.Erasure.DecisionID)
 	assert.Equal(t, agentID, result.Erasure.ErasedBy)
 	assert.Equal(t, "GDPR request", result.Erasure.Reason)
@@ -7109,9 +7110,7 @@ func TestGetDecisionOutcomeSignalsBatch_WithPrecedentCitations(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, 1, visible[precedent.ID].PrecedentCitationCount)
 	}
-	n, err := testDB.GetPrecedentCitationCount(ctx, uuid.Nil, precedent.ID)
-	require.NoError(t, err)
-	assert.Equal(t, 1, n)
+
 }
 
 func TestGetDecisionOutcomeSignalsBatch_WithConflictFate(t *testing.T) {
@@ -7243,12 +7242,12 @@ func TestBatchDeleteDecisions_WithData(t *testing.T) {
 	assert.Equal(t, int64(3), result.Assessments, "should delete 3 assessments")
 }
 
-func TestGetConflictCount(t *testing.T) {
+func TestOpenConflictCount(t *testing.T) {
 	ctx := context.Background()
 
-	count, err := testDB.GetConflictCount(ctx, uuid.New(), uuid.Nil)
+	counts, err := testDB.GetConflictSignalsBatchScoped(ctx, []uuid.UUID{uuid.New()}, uuid.Nil, nil)
 	require.NoError(t, err)
-	assert.Equal(t, 0, count)
+	assert.Empty(t, counts)
 }
 
 // ---------------------------------------------------------------------------
@@ -10362,40 +10361,6 @@ func TestInsertMutationAudit_WithBeforeAndAfterData(t *testing.T) {
 		AfterData:    map[string]any{"name": "new"},
 		Metadata:     map[string]any{"reason": "test"},
 	})
-	require.NoError(t, err)
-}
-
-// ---------------------------------------------------------------------------
-// Tests: UpdateOutcomeScore — on a real decision
-// ---------------------------------------------------------------------------
-
-func TestUpdateOutcomeScore_Success(t *testing.T) {
-	ctx := context.Background()
-	suffix := uuid.New().String()[:8]
-	agentID := "outcome-score-" + suffix
-
-	_, err := testDB.CreateAgent(ctx, model.Agent{
-		AgentID: agentID, OrgID: uuid.Nil, Name: agentID, Role: model.RoleAgent,
-		Metadata: map[string]any{},
-	})
-	require.NoError(t, err)
-
-	run, err := testDB.CreateRun(ctx, model.CreateRunRequest{AgentID: agentID})
-	require.NoError(t, err)
-
-	dec, err := testDB.CreateDecision(ctx, model.Decision{
-		RunID: run.ID, AgentID: agentID,
-		DecisionType: "score_test", Outcome: "test",
-		Confidence: 0.7, Metadata: map[string]any{},
-	})
-	require.NoError(t, err)
-
-	score := float32(0.85)
-	err = testDB.UpdateOutcomeScore(ctx, uuid.Nil, dec.ID, &score)
-	require.NoError(t, err)
-
-	// Set to nil.
-	err = testDB.UpdateOutcomeScore(ctx, uuid.Nil, dec.ID, nil)
 	require.NoError(t, err)
 }
 

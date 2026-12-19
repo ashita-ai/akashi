@@ -41,32 +41,28 @@ func (db *DB) GetOutcomeSignalsSummary(ctx context.Context, orgID uuid.UUID, fro
 	}
 
 	// Decision-level counts: total, never_superseded, revised_within_48h, citation coverage.
-	// Uses EXISTS subqueries to avoid joins that would multiply rows.
+	// A decision with multiple active citations counts once.
 	err := db.pool.QueryRow(ctx, `
 		SELECT
 		    COUNT(*)::int,
 		    COUNT(*) FILTER (WHERE rev.revised_at IS NULL)::int,
 		    COUNT(*) FILTER (WHERE `+revisedWithin48h+`)::int,
-		    COUNT(*) FILTER (WHERE NOT EXISTS (
-		        SELECT 1 FROM decisions cit
-		        WHERE cit.precedent_ref = d.id AND cit.org_id = d.org_id AND cit.valid_to IS NULL
-		    ))::int,
-		    COUNT(*) FILTER (WHERE EXISTS (
-		        SELECT 1 FROM decisions cit
-		        WHERE cit.precedent_ref = d.id AND cit.org_id = d.org_id AND cit.valid_to IS NULL
-		    ))::int
+		    COUNT(*) FILTER (WHERE d.id IN (
+                SELECT precedent_ref FROM decisions
+                WHERE org_id = $1 AND valid_to IS NULL AND precedent_ref IS NOT NULL
+            ))::int
 		FROM decisions d`+firstRevisionJoin+`
 		WHERE d.org_id = $1`+timeFilter, args...).Scan(
 		&s.DecisionsTotal,
 		&s.NeverSuperseded,
 		&s.RevisedWithin48h,
-		&s.NeverCited,
 		&s.CitedAtLeastOnce,
 	)
 	if err != nil {
 		return s, fmt.Errorf("storage: outcome signals summary: %w", err)
 	}
 
+	s.NeverCited = s.DecisionsTotal - s.CitedAtLeastOnce
 	q, reviewArgs := ReviewOutcomeQuery(orgID, from, to, false)
 	if err := s.ScanReviewOutcomes(db.pool.QueryRow(ctx, q, reviewArgs...)); err != nil {
 		return s, fmt.Errorf("storage: review outcomes: %w", err)
