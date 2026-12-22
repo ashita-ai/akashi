@@ -22,13 +22,7 @@ test("quick start supports keyboard navigation and keeps setup commands in order
   await expect(complete).toBeFocused();
   await expect(panel).toHaveAccessibleName("With services");
   await expect(panel).toContainText("docker compose -f docker-compose.complete.yml up -d");
-
-  const alternate = panel.locator("details");
-  await alternate.locator("summary").click();
-  const [env, commands] = await alternate.locator("pre").allInnerTexts();
-  expect(env).toContain("AKASHI_JWT_PRIVATE_KEY=/data/jwt_private.pem");
-  expect(env).toContain("AKASHI_JWT_PUBLIC_KEY=/data/jwt_public.pem");
-  expect(commands).toMatch(/docker compose -f docker-compose\.complete\.yml run --rm keygen[\s\S]+docker compose up -d --build akashi[\s\S]+\/readyz/);
+  await expect(panel).toContainText("claude mcp add --transport http");
   await complete.press("Tab");
   await expect(panel).toBeFocused();
 
@@ -42,7 +36,7 @@ test("quick start supports keyboard navigation and keeps setup commands in order
   await expect(local).toBeFocused();
 });
 
-test("small screens keep setup and SDK commands readable and copyable", async ({ page }) => {
+test("small screens keep setup, features, and SDK commands readable and copyable", async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 720 });
   await page.emulateMedia({ reducedMotion: "reduce" });
   await page.goto(site);
@@ -51,8 +45,7 @@ test("small screens keep setup and SDK commands readable and copyable", async ({
   for (const tab of await page.getByRole("tab").all()) {
     await tab.click();
     await expect(tab).toHaveAttribute("aria-selected", "true");
-    if (await tab.innerText() === "With services") await page.locator("#qs-cloud summary").click();
-    const clipped = await page.locator(".hero-grid, .qs-tabs, .qs-pane pre, .sdk-install").evaluateAll(
+    const clipped = await page.locator(".hero-grid, .features-grid, .qs-tabs, .qs-pane pre, .sdk-install, .proof, .route, .route div, .track").evaluateAll(
       nodes => nodes.filter(node => node.clientWidth && node.scrollWidth > node.clientWidth + 1)
         .map(node => node.className || node.tagName),
     );
@@ -93,19 +86,6 @@ test("review outcome changes the recorded implementation, citation and result", 
   await expect(page.locator("#experiment")).toBeInViewport();
 });
 
-test("the citation replay separates model proposals from client checks", async ({ page }) => {
-  await page.goto(site + "#citation-test");
-  const proof = page.locator("#citation-test");
-  await expect(proof.getByRole("meter", { name: "Correct with records alone" })).toHaveAttribute("value", "24");
-  await expect(proof.getByRole("meter", { name: "Correct with review history" })).toHaveAttribute("value", "48");
-  await expect(proof.getByRole("meter", { name: "Withheld by the model" })).toHaveAttribute("value", "0");
-  await expect(proof.getByRole("meter", { name: "Withheld by the client check" })).toHaveAttribute("value", "48");
-  await expect(proof.getByRole("link")).toHaveAttribute("href", /examples\/python\/handoff$/);
-  await expect(proof).toContainText("96 synthetic cases");
-  await expect(proof).toContainText("That step needed no model call.");
-  await expect(proof).toContainText("example host allows 4 of 32 writes");
-});
-
 test("compare approved policies across every tested minute", async ({ page }) => {
   await page.goto(site + "#experiment");
   const age = page.getByRole("slider", { name: "Age of arrival estimate" });
@@ -130,25 +110,6 @@ test("compare approved policies across every tested minute", async ({ page }) =>
   await expect(page.locator("#age-value")).toHaveText("100 min");
 });
 
-test("the diagrams fit a phone and explain the two ways to run Akashi", async ({ page }) => {
-  await page.setViewportSize({ width: 320, height: 720 });
-  await page.goto(site);
-  const diagram = page.getByRole("figure", { name: "Where does Qdrant fit?" });
-  await expect(diagram).toContainText("SQLite alone");
-  await expect(diagram).toContainText("PostgreSQL");
-  await expect(diagram).toContainText("Qdrant and an embedding provider");
-  const example = page.locator("#search-example");
-  await expect(example.getByRole("meter", { name: "Semantic, rephrased" })).toHaveAttribute("value", "6");
-  await expect(example.getByRole("meter", { name: "Text, rephrased" })).toHaveAttribute("value", "0");
-  await example.getByText("Inspect the six searches").click();
-  await expect(example.locator("tbody tr")).toHaveCount(6);
-  await expect(example.locator("tbody tr").nth(1)).toContainText("money back");
-  const clipped = await page.locator(".proof, .route, .route div, .track").evaluateAll(
-    nodes => nodes.filter(node => node.scrollWidth > node.clientWidth + 1).map(node => node.className),
-  );
-  expect(clipped).toEqual([]);
-});
-
 test.describe("static HTML fallback", () => {
   test.use({ javaScriptEnabled: false });
 
@@ -162,12 +123,10 @@ test.describe("static HTML fallback", () => {
     for (const name of ["Self-contained", "With services"]) {
       await expect(page.getByRole("heading", { name })).toBeVisible();
     }
-    // Playwright's visibility check alone treats opacity: 0 as visible.
     const transparent = await page.locator("[data-reveal]").evaluateAll(
       nodes => nodes.filter(node => getComputedStyle(node).opacity === "0").length,
     );
     expect(transparent).toBe(0);
-    await page.locator("#qs-cloud summary").click();
     await expect(page.getByRole("link", { name: "self-hosting guide" })).toBeVisible();
   });
 });

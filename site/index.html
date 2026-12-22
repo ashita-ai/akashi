@@ -36,8 +36,6 @@
       --green:        #34d399;
       --green-glow:   rgba(52,211,153,0.18);
       --yellow:       #fbbf24;
-      --red:          #f87171;
-      --purple:       #a78bfa;
       --font-sans:    "Helvetica Neue", Helvetica, -apple-system, BlinkMacSystemFont, sans-serif;
       --font-mono:    "SF Mono", "Fira Code", "Cascadia Code", Consolas, "Liberation Mono", monospace;
       --r:            6px;
@@ -61,7 +59,6 @@
       overflow-x: hidden;
     }
 
-    /* Vignette over grid */
     body::before {
       content: '';
       position: fixed;
@@ -76,7 +73,6 @@
     a { color: var(--accent); text-decoration: none; transition: color 0.15s; }
     a:hover { color: var(--accent-hi); }
 
-    /* ── SCROLLBAR ──────────────────────────────────────────── */
     ::-webkit-scrollbar { width: 6px; height: 6px; }
     ::-webkit-scrollbar-track { background: transparent; }
     ::-webkit-scrollbar-thumb { background: rgba(59,130,246,0.25); border-radius: 3px; }
@@ -107,10 +103,8 @@
       font-size: 1rem;
       color: var(--text);
       letter-spacing: -0.01em;
-      text-decoration: none;
     }
-    .nav-logo:hover { color: var(--text); text-decoration: none; }
-
+    .nav-logo:hover { color: var(--text); }
     .nav-logo svg {
       width: 20px;
       height: 20px;
@@ -119,11 +113,7 @@
     }
 
     .nav-links { display: flex; align-items: center; gap: 2rem; list-style: none; }
-    .nav-links a {
-      font-size: 0.85rem;
-      color: var(--text-dim);
-      letter-spacing: 0.01em;
-    }
+    .nav-links a { font-size: 0.85rem; color: var(--text-dim); letter-spacing: 0.01em; }
     .nav-links a:hover { color: var(--text); }
 
     .nav-cta {
@@ -143,34 +133,28 @@
       border-color: var(--border-hi);
       color: var(--text) !important;
       background: rgba(59,130,246,0.06);
-      text-decoration: none;
     }
 
     /* ── LAYOUT ──────────────────────────────────────────────── */
     .container { max-width: 1100px; margin: 0 auto; padding: 0 2.5rem; }
 
-    section {
-      padding: 7rem 0;
-      overflow: hidden;
-    }
+    section { padding: 4.75rem 0; overflow: hidden; }
 
     .section-divider {
       height: 1px;
       background: linear-gradient(to right, transparent 0%, rgba(59,130,246,0.08) 20%, rgba(59,130,246,0.08) 80%, transparent 100%);
-      margin: 0;
     }
 
-    /* Subtle spotlight for alternate sections */
-    #conflicts, #audit-trail {
+    #example {
       background: radial-gradient(ellipse 80% 50% at 50% 0%, rgba(59,130,246,0.03) 0%, transparent 70%);
     }
 
     .sec-num {
       position: absolute;
-      top: 3rem;
+      top: 0;
       right: 0;
       font-family: var(--font-mono);
-      font-size: 8rem;
+      font-size: 6.5rem;
       font-weight: 700;
       background: linear-gradient(180deg, rgba(59,130,246,0.08) 0%, rgba(59,130,246,0.02) 100%);
       -webkit-background-clip: text;
@@ -182,7 +166,7 @@
       letter-spacing: -0.04em;
     }
 
-    /* ── TYPE HELPERS ────────────────────────────────────────── */
+    /* ── TYPOGRAPHY ──────────────────────────────────────────── */
     .eyebrow {
       display: inline-flex;
       align-items: center;
@@ -193,7 +177,7 @@
       letter-spacing: 0.14em;
       text-transform: uppercase;
       color: var(--accent);
-      margin-bottom: 1rem;
+      margin-bottom: 0.85rem;
     }
     .eyebrow::before {
       content: '';
@@ -205,8 +189,8 @@
     }
 
     h1 {
-      font-size: clamp(2.6rem, 5.5vw, 4rem);
-      font-weight: 200;
+      font-size: clamp(2.5rem, 5.2vw, 3.8rem);
+      font-weight: 300;
       letter-spacing: -0.035em;
       line-height: 1.08;
       background: linear-gradient(155deg, #ffffff 0%, #e8f0ff 35%, #93c5fd 100%);
@@ -215,7 +199,6 @@
       background-clip: text;
     }
 
-    /* Bold accent line in hero h1 */
     .h1-accent {
       display: block;
       font-weight: 800;
@@ -227,21 +210,24 @@
     }
 
     h2 {
-      font-size: clamp(1.8rem, 3.5vw, 2.6rem);
+      font-size: clamp(1.7rem, 3.2vw, 2.35rem);
       font-weight: 250;
       letter-spacing: -0.03em;
-      line-height: 1.13;
+      line-height: 1.15;
       background: linear-gradient(155deg, #f5f8ff 0%, #c8d8ff 100%);
       -webkit-background-clip: text;
       -webkit-text-fill-color: transparent;
       background-clip: text;
     }
 
-    h3 {
-      font-size: 1rem;
-      font-weight: 600;
-      letter-spacing: -0.01em;
-      color: var(--text);
+    h3 { font-size: 1rem; font-weight: 600; letter-spacing: -0.01em; color: var(--text); }
+
+    .intro-para {
+      max-width: 62ch;
+      color: var(--text-dim);
+      font-size: 0.98rem;
+      line-height: 1.75;
+      margin-top: 1rem;
     }
 
     /* ── BUTTONS ─────────────────────────────────────────────── */
@@ -256,9 +242,7 @@
       cursor: pointer;
       transition: all 0.18s;
       border: 1px solid transparent;
-      text-decoration: none;
     }
-    .btn:hover { text-decoration: none; }
 
     .btn-primary {
       background: var(--accent);
@@ -286,16 +270,8 @@
     }
 
     /* ── HERO ─────────────────────────────────────────────────── */
-    #hero {
-      min-height: 100vh;
-      display: flex;
-      flex-direction: column;
-      justify-content: center;
-      padding: 5rem 0 6rem;
-      overflow: hidden;
-    }
+    #hero { padding: 4.5rem 0 4rem; overflow: hidden; }
 
-    /* Glow bloom behind headline */
     #hero .hero-grid > div:first-child::before {
       content: '';
       position: absolute;
@@ -310,14 +286,13 @@
       z-index: 0;
     }
 
-    #hero .container { width: 100%; }
-    .hero-grid > div { min-width: 0; overflow-wrap: anywhere; }
     .hero-grid {
       display: grid;
       grid-template-columns: 1fr 1fr;
-      gap: 4rem;
+      gap: 3.5rem;
       align-items: center;
     }
+    .hero-grid > div { min-width: 0; overflow-wrap: anywhere; }
 
     .hero-badge {
       display: inline-flex;
@@ -330,7 +305,7 @@
       font-size: 0.72rem;
       color: var(--accent-hi);
       background: rgba(59,130,246,0.06);
-      margin-bottom: 1.75rem;
+      margin-bottom: 1.5rem;
       width: fit-content;
       animation: fadeUp 0.6s ease both;
     }
@@ -349,28 +324,26 @@
       50% { opacity: 0.5; transform: scale(0.85); }
     }
 
-    .hero-h1 { font-weight: 300; animation: fadeUp 0.6s 0.1s ease both; }
+    .hero-h1 { animation: fadeUp 0.6s 0.08s ease both; }
     .hero-sub {
-      margin-top: 1.5rem;
-      font-size: 1.1rem;
+      margin-top: 1.25rem;
+      font-size: 1.05rem;
       color: var(--text-dim);
-      line-height: 1.75;
+      line-height: 1.7;
       max-width: 480px;
-      animation: fadeUp 0.6s 0.2s ease both;
+      animation: fadeUp 0.6s 0.16s ease both;
     }
 
     .hero-actions {
       display: flex;
       gap: 0.75rem;
-      margin-top: 2.25rem;
+      margin-top: 2rem;
       flex-wrap: wrap;
-      animation: fadeUp 0.6s 0.3s ease both;
+      animation: fadeUp 0.6s 0.24s ease both;
     }
 
-    /* ── TERMINAL ─────────────────────────────────────────────── */
-    .terminal-wrap {
-      animation: fadeUp 0.7s 0.35s ease both;
-    }
+    /* ── TERMINAL DEMO ────────────────────────────────────────── */
+    .terminal-wrap { animation: fadeUp 0.65s 0.3s ease both; }
 
     .terminal {
       background: var(--bg-code);
@@ -411,11 +384,11 @@
 
     .demo-question, .run strong {
       font-family: var(--font-sans, system-ui, sans-serif);
-      font-size: 1.2rem;
+      font-size: 1.18rem;
       line-height: 1.38;
       letter-spacing: -0.02em;
     }
-    .demo-label { margin: 1.25rem 0 0.5rem; color: var(--text-dim); }
+    .demo-label { margin: 1.1rem 0 0.5rem; color: var(--text-dim); }
     .demo-options:not([hidden]) { display: flex; gap: 0.4rem; }
     .demo-options button {
       flex: 1;
@@ -431,70 +404,164 @@
     .demo-options button:hover { border-color: var(--accent-hi); }
     .demo-options button[aria-pressed=true] { background: #bfdbfe; color: #0c1632; font-weight: 700; }
     .demo-options button:focus-visible { outline: 2px solid var(--yellow); outline-offset: 3px; }
-    .run { margin-top: 1.2rem; padding-top: 1rem; border-top: 1px solid var(--border); }
+    .run { margin-top: 1.1rem; padding-top: 1rem; border-top: 1px solid var(--border); }
     .run p { color: var(--text-dim); }
-    .run code { display: block; margin: 0.35rem 0 1.1rem; font: inherit; font-size: 1rem; color: #bfdbfe; }
-    .run strong { display: block; color: var(--green); font-weight: 650; margin-bottom: 0.3rem; }
+    .run code { display: block; margin: 0.35rem 0 1rem; font: inherit; font-size: 1rem; color: #bfdbfe; }
+    .run strong { display: block; color: var(--green); font-weight: 650; margin-bottom: 0.25rem; }
     #open-rule strong { color: var(--yellow); }
-    .demo-link { display: inline-block; margin-top: 1rem; color: var(--accent-hi); }
-    #experiment, #citation-test, #search-example, #storage { scroll-margin-top: 6rem; }
+    .demo-link { display: inline-block; margin-top: 0.9rem; color: var(--accent-hi); font-size: 0.85rem; }
     .demo-link:hover { text-decoration: underline; }
-    @media (max-width: 400px) {
-      .demo-options button { font-size: 0.7rem; }
-      .run code { font-size: 0.82rem; }
+    #experiment { scroll-margin-top: 5.5rem; }
+
+    /* ── INTEGRATIONS STRIP ──────────────────────────────────── */
+    .int-strip {
+      padding: 1.15rem 0;
+      border-top: 1px solid var(--rule);
+      border-bottom: 1px solid var(--rule);
+      background: rgba(59,130,246,0.012);
     }
 
-    /* ── SECTION ANIMATIONS ──────────────────────────────────── */
+    .int-strip .container { display: flex; align-items: center; gap: 1.75rem; flex-wrap: wrap; }
+    .int-label {
+      font-size: 0.7rem;
+      font-family: var(--font-mono);
+      text-transform: uppercase;
+      letter-spacing: 0.12em;
+      color: var(--text-muted);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .int-items { display: flex; gap: 0.55rem; flex-wrap: wrap; align-items: center; }
+    .int-item {
+      padding: 0.22rem 0.7rem;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      font-size: 0.75rem;
+      color: var(--text-dim);
+      font-family: var(--font-mono);
+      white-space: nowrap;
+    }
+
+    /* ── ANIMATIONS ──────────────────────────────────────────── */
     @keyframes fadeUp {
-      from { opacity: 0; transform: translateY(18px); }
+      from { opacity: 0; transform: translateY(16px); }
       to   { opacity: 1; transform: translateY(0); }
     }
 
     @media (prefers-reduced-motion: no-preference) {
-      [data-reveal].is-visible { animation: fadeUp 0.55s ease backwards; }
+      [data-reveal].is-visible { animation: fadeUp 0.5s ease backwards; }
       [data-reveal].is-visible:focus-within { animation: none; }
-      [data-reveal-delay="1"].is-visible { animation-delay: 0.1s; }
-      [data-reveal-delay="2"].is-visible { animation-delay: 0.2s; }
-      [data-reveal-delay="3"].is-visible { animation-delay: 0.3s; }
-      [data-reveal-delay="4"].is-visible { animation-delay: 0.4s; }
-      [data-reveal-delay="5"].is-visible { animation-delay: 0.5s; }
+      [data-reveal-delay="1"].is-visible { animation-delay: 0.08s; }
+      [data-reveal-delay="2"].is-visible { animation-delay: 0.16s; }
+      [data-reveal-delay="3"].is-visible { animation-delay: 0.24s; }
     }
 
+    /* ── KEY FEATURES / DECISION MODEL ───────────────────────── */
+    .features-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 1.1rem;
+      margin-top: 2.25rem;
+    }
+
+    .feature-card {
+      padding: 1.5rem 1.6rem;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--r-lg);
+      display: flex;
+      flex-direction: column;
+      gap: 0.65rem;
+      transition: border-color 0.2s, transform 0.2s;
+      overflow-wrap: anywhere;
+    }
+    .feature-card:hover {
+      border-color: var(--border-hi);
+      transform: translateY(-2px);
+      box-shadow: 0 12px 32px rgba(0,0,0,0.3);
+    }
+
+    .feature-tag {
+      font-family: var(--font-mono);
+      font-size: 0.76rem;
+      font-weight: 600;
+      color: var(--accent-hi);
+    }
+    .feature-tag.green { color: var(--green); }
+    .feature-tag.yellow { color: var(--yellow); }
+
+    .feature-card h3 { font-size: 0.96rem; }
+    .feature-card p { font-size: 0.85rem; color: var(--text-dim); line-height: 1.65; }
+    .feature-card code { font-family: var(--font-mono); font-size: 0.82em; color: var(--text-code); }
+
+    .lifecycle {
+      display: flex;
+      align-items: center;
+      gap: 0.4rem;
+      margin-top: 0.35rem;
+      flex-wrap: wrap;
+    }
+    .lstate {
+      padding: 0.16rem 0.55rem;
+      border-radius: 999px;
+      font-size: 0.7rem;
+      font-family: var(--font-mono);
+      font-weight: 500;
+      border: 1px solid;
+    }
+    .ls-open          { border-color: var(--yellow); color: var(--yellow); background: rgba(251,191,36,0.07); }
+    .ls-resolved      { border-color: var(--green); color: var(--green); background: rgba(52,211,153,0.07); }
+    .ls-falsepositive { border-color: var(--text-muted); color: var(--text-muted); }
+    .la { color: var(--text-muted); font-size: 0.72rem; font-family: var(--font-mono); }
+
+    .section-links {
+      display: flex;
+      gap: 1.5rem;
+      flex-wrap: wrap;
+      margin-top: 1.75rem;
+      font-size: 0.88rem;
+    }
+    .section-links a { color: var(--accent-hi); }
+    .section-links a:hover { text-decoration: underline; }
+
+    /* ── EXAMPLE FIGURES ─────────────────────────────────────── */
     .proof {
-      margin-top: 2rem;
-      padding: clamp(1rem, 3vw, 2rem);
+      margin-top: 1.75rem;
+      padding: clamp(1rem, 3vw, 1.75rem);
       background: var(--bg-card);
       border: 1px solid var(--border-hi);
       border-radius: var(--r-lg);
       overflow-wrap: anywhere;
     }
-    .proof figcaption { font-size: 1.35rem; font-weight: 650; margin-bottom: 1rem; }
-    .proof p { font-size: 0.96rem; color: var(--text-dim); max-width: 80ch; }
-    .proof .proof-note { margin-top: 1rem; font-size: 0.87rem; }
-    .routes { margin-top: 1.25rem; }
+    .proof figcaption { font-size: 1.2rem; font-weight: 650; margin-bottom: 0.85rem; }
+    .proof p { font-size: 0.92rem; color: var(--text-dim); max-width: 80ch; }
+    .proof .proof-note { margin-top: 0.85rem; font-size: 0.84rem; }
+
+    .routes { margin-top: 1rem; }
     .route {
       display: grid;
       grid-template-columns: 1fr 8% 1.35fr 8% 1.3fr;
       align-items: center;
-      padding: 1rem;
+      padding: 0.9rem 1rem;
       border-radius: 6px;
       border: 1px solid transparent;
       line-height: 1.5;
     }
-    .route + .route { margin-top: 0.65rem; }
+    .route + .route { margin-top: 0.55rem; }
     .route:nth-child(odd) { background-color: var(--bg-elevated); }
     .route[aria-current=true] { border-color: var(--accent-hi); background: var(--accent-sub); }
     .route small {
       display: block;
       color: var(--text-dim);
-      font: 0.7rem/1.5 var(--font-mono);
+      font: 0.68rem/1.5 var(--font-mono);
       letter-spacing: 0.06em;
       text-transform: uppercase;
-      margin-bottom: 0.5rem;
+      margin-bottom: 0.35rem;
     }
     .route b, .route code { display: block; }
-    .route code { color: #bfdbfe; font: 0.96rem/1.65 var(--font-mono); }
-    .route div span { color: var(--text-dim); font-size: 0.84rem; }
+    .route code { color: #bfdbfe; font: 0.94rem/1.6 var(--font-mono); }
+    .route div span { color: var(--text-dim); font-size: 0.82rem; }
     .route .edge { height: 2px; margin: 0 22%; color: var(--accent-hi); background: currentColor; }
     .edge::after {
       content: "";
@@ -508,36 +575,18 @@
       transform: rotate(45deg);
     }
     #path-open .edge { color: var(--yellow); }
-    .scores { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr)); gap: 1.6rem 3.5rem; margin-top: 1.6rem; }
-    .scores h3 { font-size: 1rem; }
-    .score { margin-top: 0.6rem; display: grid; grid-template-columns: 5rem 1fr auto; align-items: center; gap: 0.5rem; font-size: 0.9rem; color: var(--text-dim); }
-    .score b { font: 600 0.95rem var(--font-mono); color: var(--text); }
-    .score meter { width: 100%; height: 1.25rem; accent-color: var(--accent-hi); }
-    .score meter::-webkit-meter-bar { background: #293857; border: none; }
-    .score meter::-webkit-meter-optimum-value { background: var(--accent-hi); }
-    .score meter::-moz-meter-bar { background: var(--accent-hi); }
-    #qs-cloud summary { margin-bottom: 0.75rem; }
-    #qs-cloud summary, .search-proof summary { color: var(--accent-hi); cursor: pointer; margin-top: 1rem; }
-    .search-proof table { border-collapse: collapse; width: 100%; margin-top: 1rem; font-size: 0.9rem; text-align: left; }
-    .search-proof th, .search-proof td { padding-block: 0.75rem; border-bottom: 1px solid var(--border); }
-    .search-proof th:first-child { font-weight: 500; padding-right: 0.6rem; }
-    .search-proof th:not(:first-child), .search-proof td { text-align: center; padding-inline: 0.3rem; }
-    .search-proof th span { display: block; font-size: 0.85rem; color: var(--text-dim); }
-    @media (max-width: 420px) {
-      .search-proof table { font-size: 0.8rem; }
-      .search-proof th span { font-size: 0.78rem; }
-    }
+
     .age-picker, .series { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 0.5rem; }
-    .age-picker output { color: var(--accent-hi); font: 600 1.2rem var(--font-mono); }
-    .plot { --position: 30%; margin: 0.75rem 0.55rem 1.6rem; }
+    .age-picker output { color: var(--accent-hi); font: 600 1.15rem var(--font-mono); }
+    .plot { --position: 30%; margin: 0.65rem 0.55rem 1.35rem; }
     #age { display: block; width: calc(100% + 1.1rem); margin-inline: -0.55rem; height: 2rem; cursor: pointer; accent-color: var(--accent-hi); }
     .axis { display: grid; grid-template-columns: repeat(4, 1fr); color: var(--text-dim); font: 0.75rem var(--font-mono); }
     .axis span:not(:first-child, :last-child) { transform: translateX(-0.6em); }
     .axis span:last-child { position: absolute; right: 0; }
-    .series { font-size: 0.92rem; margin-top: 1.25rem; }
+    .series { font-size: 0.9rem; margin-top: 1.1rem; }
     .series strong { font-family: var(--font-mono); color: var(--green); }
     .series[data-rejected] strong { color: #ffad94; }
-    .track { grid-column: 1 / -1; height: 1rem; background: #293857; border-radius: 4px; }
+    .track { grid-column: 1 / -1; height: 0.95rem; background: #293857; border-radius: 4px; }
     .track div { height: 100%; border-radius: 4px 0 0 4px; background: var(--green); }
     .track::after {
       z-index: 2;
@@ -545,128 +594,25 @@
       position: absolute;
       left: var(--position);
       top: -0.25rem;
-      height: 1.5rem;
+      height: 1.45rem;
       width: 3px;
       background: white;
       outline: 1px solid var(--bg);
       transform: translateX(-50%);
     }
     #range-description strong { color: var(--text); }
-    @media (max-width: 760px) {
-      .route { grid-template-columns: 1fr; padding: 0.85rem; }
-      .route .edge { width: 2px; height: 1.2rem; margin: 0.75rem 0.35rem; }
-      .edge::after { top: auto; bottom: 0; right: -3px; transform: rotate(135deg); }
-      .route small { margin-bottom: 0.15rem; }
-    }
 
-    /* ── PRIMITIVES ──────────────────────────────────────────── */
-    .primitives {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 1.25rem;
-      margin-top: 3rem;
-    }
-
-    .primitive-card {
-      padding: 2rem;
-      background: var(--bg-card);
-      border: 1px solid var(--border);
-      border-radius: var(--r-lg);
-      position: relative;
-      overflow: hidden;
-      transition: border-color 0.2s, transform 0.2s;
-    }
-    .primitive-card:hover {
-      border-color: var(--border-hi);
-      transform: translateY(-3px);
-      box-shadow: 0 12px 40px rgba(0,0,0,0.35);
-    }
-
-    .pc-check:hover { box-shadow: 0 0 40px rgba(59,130,246,0.10), 0 12px 40px rgba(0,0,0,0.3); }
-    .pc-trace:hover { box-shadow: 0 0 40px rgba(52,211,153,0.08), 0 12px 40px rgba(0,0,0,0.3); }
-
-    .primitive-card::after {
-      content: '';
-      position: absolute;
-      top: 0; left: 0; right: 0;
-      height: 1px;
-    }
-    .pc-check::after { background: linear-gradient(to right, var(--accent), transparent); }
-    .pc-trace::after { background: linear-gradient(to right, var(--green), transparent); }
-
-    .primitive-fn {
-      font-family: var(--font-mono);
-      font-size: 1rem;
-      font-weight: 600;
-      margin-bottom: 0.85rem;
-    }
-    .pc-check .primitive-fn { color: var(--accent); }
-    .pc-trace .primitive-fn { color: var(--green); }
-
-    .primitive-card p {
-      font-size: 0.875rem;
-      color: var(--text-dim);
-      line-height: 1.75;
-      margin-bottom: 1.25rem;
-    }
-
-    .returns {
-      list-style: none;
-      display: flex;
-      flex-direction: column;
-      gap: 0.4rem;
-    }
-    .returns li {
-      font-size: 0.82rem;
-      color: var(--text-dim);
-      display: flex;
-      align-items: flex-start;
-      gap: 0.6rem;
-    }
-    .returns li::before {
-      content: '↳';
-      font-family: var(--font-mono);
-      color: var(--text-muted);
-      flex-shrink: 0;
-      font-size: 0.78rem;
-    }
-
-
-    /* ── CONFLICTS ───────────────────────────────────────────── */
-    .lifecycle {
-      display: flex;
-      align-items: center;
-      gap: 0.6rem;
-      margin-top: 2rem;
-      flex-wrap: wrap;
-    }
-
-    .lstate {
-      padding: 0.3rem 0.75rem;
-      border-radius: 999px;
-      font-size: 0.78rem;
-      font-family: var(--font-mono);
-      font-weight: 500;
-      border: 1px solid;
-    }
-
-    .ls-open     { border-color: var(--yellow);  color: var(--yellow);  background: rgba(251,191,36,0.07); }
-    .ls-resolved      { border-color: var(--green); color: var(--green); background: rgba(52,211,153,0.07); }
-    .ls-falsepositive { border-color: var(--text-muted); color: var(--text-muted); background: transparent; }
-
-    .la { color: var(--text-muted); font-size: 0.8rem; font-family: var(--font-mono); }
-
-    /* ── QUICK START ─────────────────────────────────────────── */
+    /* ── QUICK START & SDKS ──────────────────────────────────── */
     .qs-tabs:not([hidden]) {
       display: flex;
       gap: 0;
-      margin-top: 2.5rem;
+      margin-top: 2rem;
       border-bottom: 1px solid var(--border);
     }
 
     .qs-tab {
       padding: 0.55rem 1.2rem;
-      font-size: 0.83rem;
+      font-size: 0.85rem;
       font-weight: 500;
       color: var(--text-dim);
       background: none;
@@ -679,20 +625,19 @@
     }
     .qs-tab:hover { color: var(--text); }
     .qs-tab[aria-selected="true"] { color: var(--accent-hi); border-bottom-color: var(--accent); }
-    .qs-pane { padding-top: 1.5rem; }
-    .qs-pane h3 { margin-bottom: 0.8rem; }
+    .qs-pane { padding-top: 1.35rem; }
+    .qs-pane h3 { margin-bottom: 0.7rem; }
     .qs-pane[role="tabpanel"] h3 { display: none; }
-    .qs-pane .intro-para { margin: 0 0 1rem; max-width: 70ch; }
-    .qs-pane pre + pre { margin-top: 1rem; }
-    .tab-note code { color: var(--text-code); }
+    .qs-pane .intro-para { margin: 0 0 0.9rem; max-width: 70ch; }
+    .tab-note { margin-top: 0.8rem; font-size: 0.84rem; color: var(--text-dim); line-height: 1.65; }
+    .tab-note code { font-family: var(--font-mono); font-size: 0.86em; color: var(--text-code); }
 
-    /* ── CODE BLOCKS ─────────────────────────────────────────── */
     pre {
       background: linear-gradient(175deg, rgba(255,255,255,0.018) 0%, transparent 50%), var(--bg-code);
       border: 1px solid var(--border);
       border-left: 3px solid rgba(59,130,246,0.5);
       border-radius: var(--r-lg);
-      padding: 1.25rem 1.5rem;
+      padding: 1.15rem 1.4rem;
       overflow-x: auto;
       font-family: var(--font-mono);
       font-size: 0.8rem;
@@ -700,152 +645,47 @@
       color: var(--text-code);
       box-shadow: inset 0 1px 0 rgba(255,255,255,0.03);
     }
+    pre .hl { color: var(--text); }
+    pre .c  { color: var(--text-muted); }
 
-    pre .hl  { color: var(--text); }
-    pre .c   { color: var(--text-muted); }
-    pre .k   { color: var(--purple); }
-    pre .s   { color: #93c5fd; }
-    pre .kw  { color: #f87171; }
-    pre .fn  { color: var(--accent-hi); }
-
-    .tab-note {
-      margin-top: 0.85rem;
-      font-size: 0.83rem;
-      color: var(--text-dim);
-      line-height: 1.65;
-    }
-
-    /* ── MCP TOOLS ───────────────────────────────────────────── */
-    .mcp-command {
-      margin-top: 2rem;
-    }
-
-    .mcp-grid {
-      display: grid;
-      grid-template-columns: repeat(3, 1fr);
-      gap: 1px;
-      margin-top: 2.5rem;
-      border: 1px solid var(--border);
-      border-radius: var(--r-lg);
-      overflow: hidden;
-    }
-
-    .mcp-cell {
-      padding: 1.4rem 1.6rem;
-      background: var(--bg-card);
-      transition: background 0.2s;
-      border-right: 1px solid var(--border);
-      border-bottom: 1px solid var(--border);
-    }
-    .mcp-cell:hover {
-      background: var(--bg-elevated);
-      box-shadow: inset 0 0 0 1px rgba(59,130,246,0.12);
-    }
-    .mcp-cell:nth-child(3n) { border-right: none; }
-    .mcp-cell:nth-child(n+7) { border-bottom: none; }
-
-    .mcp-name {
-      overflow-wrap: anywhere;
-      font-family: var(--font-mono);
-      font-size: 0.82rem;
-      color: var(--accent-hi);
-      margin-bottom: 0.5rem;
-    }
-    .mcp-cell p {
-      font-size: 0.8rem;
-      color: var(--text-dim);
-      line-height: 1.6;
-    }
-
-    /* ── AUDIT FIELDS ────────────────────────────────────────── */
-    .fields-grid {
-      display: grid;
-      grid-template-columns: repeat(4, 1fr);
-      gap: 1px;
-      margin-top: 3rem;
-      border: 1px solid var(--border);
-      border-radius: var(--r-lg);
-      overflow: hidden;
-    }
-
-    .field-cell {
-      padding: 1.5rem;
-      background: var(--bg-card);
-      border-right: 1px solid var(--border);
-      border-bottom: 1px solid var(--border);
-      transition: background 0.2s;
-    }
-    .field-cell:hover {
-      background: var(--bg-elevated);
-      box-shadow: inset 0 0 0 1px rgba(59,130,246,0.1);
-    }
-    .field-cell:nth-child(4n) { border-right: none; }
-    .field-cell:nth-child(n+5) { border-bottom: none; }
-
-    .field-tag {
-      display: inline-block;
-      font-family: var(--font-mono);
-      font-size: 0.65rem;
-      font-weight: 600;
-      letter-spacing: 0.1em;
-      text-transform: uppercase;
-      color: var(--accent);
-      background: var(--accent-sub);
-      border: 1px solid rgba(59,130,246,0.2);
-      border-radius: 3px;
-      padding: 0.12rem 0.4rem;
-      margin-bottom: 0.7rem;
-    }
-
-    .field-cell h4 {
-      font-size: 0.875rem;
-      font-weight: 600;
-      color: var(--text);
-      margin-bottom: 0.35rem;
-    }
-    .field-cell p {
-      font-size: 0.78rem;
-      color: var(--text-dim);
-      line-height: 1.6;
-    }
-
-    /* ── SDKS ────────────────────────────────────────────────── */
     .sdk-row {
       display: grid;
       grid-template-columns: repeat(3, 1fr);
-      gap: 1.25rem;
-      margin-top: 3rem;
+      gap: 1rem;
+      margin-top: 2.25rem;
     }
 
     .sdk-card {
-      padding: 1.75rem;
+      padding: 1.25rem 1.4rem;
       background: var(--bg-card);
       border: 1px solid var(--border);
       border-radius: var(--r-lg);
       display: flex;
       flex-direction: column;
-      gap: 1rem;
+      gap: 0.75rem;
       transition: border-color 0.2s, transform 0.2s;
     }
     .sdk-card:hover {
       border-color: var(--border-hi);
-      transform: translateY(-3px);
-      box-shadow: 0 0 30px rgba(59,130,246,0.08), 0 12px 32px rgba(0,0,0,0.3);
+      transform: translateY(-2px);
     }
 
     .sdk-header {
       display: flex;
       align-items: center;
+      justify-content: space-between;
       gap: 0.6rem;
       font-weight: 600;
-      font-size: 0.95rem;
+      font-size: 0.9rem;
     }
+    .sdk-header-left { display: flex; align-items: center; gap: 0.55rem; }
+    .sdk-header a { font-size: 0.8rem; font-weight: 500; }
 
     .lang-badge {
-      padding: 0.18rem 0.5rem;
+      padding: 0.16rem 0.45rem;
       border-radius: 4px;
       font-family: var(--font-mono);
-      font-size: 0.72rem;
+      font-size: 0.7rem;
       font-weight: 700;
       letter-spacing: 0.04em;
     }
@@ -857,23 +697,19 @@
       background: var(--bg-code);
       border: 1px solid var(--border);
       border-radius: var(--r);
-      padding: 0.6rem 0.85rem;
+      padding: 0.55rem 0.75rem;
       font-family: var(--font-mono);
-      font-size: 0.75rem;
+      font-size: 0.73rem;
       color: var(--text-code);
       overflow-wrap: anywhere;
-      line-height: 1.6;
+      line-height: 1.55;
     }
-
-    .sdk-card p { font-size: 0.83rem; color: var(--text-dim); line-height: 1.65; }
-    .sdk-card a { font-size: 0.83rem; }
 
     /* ── FOOTER ──────────────────────────────────────────────── */
     footer {
       border-top: 1px solid var(--rule);
-      padding: 3rem 0;
+      padding: 2.5rem 0;
       background: linear-gradient(180deg, rgba(0,0,0,0.15) 0%, rgba(0,0,0,0.3) 100%);
-      position: relative;
     }
 
     footer::before {
@@ -893,13 +729,7 @@
       flex-wrap: wrap;
       gap: 1.5rem;
     }
-
-    .footer-brand {
-      display: flex;
-      flex-direction: column;
-      gap: 0.35rem;
-    }
-
+    .footer-brand { display: flex; flex-direction: column; gap: 0.3rem; }
     .footer-logo {
       display: flex;
       align-items: center;
@@ -907,113 +737,49 @@
       font-weight: 600;
       font-size: 0.95rem;
       color: var(--text);
-      letter-spacing: -0.01em;
     }
     .footer-logo svg { width: 17px; height: 17px; color: var(--accent); }
-
     .footer-copy { font-size: 0.78rem; color: var(--text-muted); }
 
-    .footer-links {
-      display: flex;
-      gap: 2rem;
-      list-style: none;
-      flex-wrap: wrap;
-    }
+    .footer-links { display: flex; gap: 1.75rem; list-style: none; flex-wrap: wrap; }
     .footer-links a { font-size: 0.82rem; color: var(--text-dim); }
     .footer-links a:hover { color: var(--text); }
 
-    /* ── INTRO PARA ──────────────────────────────────────────── */
-    .intro-para {
-      max-width: 580px;
-      color: var(--text-dim);
-      font-size: 1rem;
-      line-height: 1.8;
-      margin-top: 1.25rem;
-    }
-
-    /* ── INTEGRATIONS STRIP ──────────────────────────────────── */
-    .int-strip {
-      padding: 1.25rem 0;
-      border-bottom: 1px solid var(--rule);
-      background: rgba(59,130,246,0.012);
-    }
-
-    .int-strip .container {
-      display: flex;
-      align-items: center;
-      gap: 2rem;
-      flex-wrap: wrap;
-    }
-
-    .int-label {
-      font-size: 0.7rem;
-      font-family: var(--font-mono);
-      text-transform: uppercase;
-      letter-spacing: 0.12em;
-      color: var(--text-muted);
-      white-space: nowrap;
-      flex-shrink: 0;
-    }
-
-    .int-items {
-      display: flex;
-      gap: 0.6rem;
-      flex-wrap: wrap;
-      align-items: center;
-    }
-
-    .int-item {
-      padding: 0.22rem 0.7rem;
-      background: var(--bg-card);
-      border: 1px solid var(--border);
-      border-radius: 999px;
-      font-size: 0.75rem;
-      color: var(--text-dim);
-      font-family: var(--font-mono);
-      white-space: nowrap;
-      transition: border-color 0.2s, color 0.2s, background 0.2s;
-    }
-
-    .int-item:hover {
-      border-color: rgba(59,130,246,0.5);
-      color: var(--accent-hi);
-      background: var(--accent-sub);
-      box-shadow: 0 0 12px rgba(59,130,246,0.12), inset 0 0 0 1px rgba(59,130,246,0.08);
-    }
-
-
-    @media (max-width: 600px) {
-      .int-strip .container { gap: 1rem; }
-    }
-
     /* ── RESPONSIVE ──────────────────────────────────────────── */
     @media (max-width: 860px) {
-      .hero-grid     { grid-template-columns: 1fr; }
-      .primitives    { grid-template-columns: 1fr; }
-      .mcp-grid      { grid-template-columns: 1fr 1fr; }
-      .fields-grid   { grid-template-columns: repeat(2, 1fr); }
+      .hero-grid     { grid-template-columns: 1fr; gap: 2.5rem; }
+      .features-grid { grid-template-columns: repeat(2, 1fr); }
       .sdk-row       { grid-template-columns: 1fr; }
       nav            { padding: 0 1.25rem; }
       .container     { padding: 0 1.25rem; }
-      section        { padding: 5rem 0; }
+      section        { padding: 3.75rem 0; }
       .nav-links     { display: none; }
       .sec-num       { display: none; }
     }
 
-    @media (max-width: 520px) {
-      .mcp-grid    { grid-template-columns: 1fr; }
-      .fields-grid { grid-template-columns: 1fr; }
+    @media (max-width: 760px) {
+      .route { grid-template-columns: 1fr; padding: 0.85rem; }
+      .route .edge { width: 2px; height: 1.1rem; margin: 0.65rem 0.35rem; }
+      .edge::after { top: auto; bottom: 0; right: -3px; transform: rotate(135deg); }
+      .route small { margin-bottom: 0.15rem; }
+    }
+
+    @media (max-width: 560px) {
+      .features-grid { grid-template-columns: 1fr; }
       h1 { font-size: 2.2rem; }
-      #hero { padding: 2rem 0 3rem; }
-      .hero-sub { margin-top: 1rem; line-height: 1.55; font-size: 1rem; }
-      .hero-actions { margin-top: 1.5rem; }
-      .hero-grid { gap: 2rem; }
+      #hero { padding: 2.25rem 0 2.75rem; }
+      .hero-sub { margin-top: 1rem; line-height: 1.55; font-size: 0.98rem; }
+      .hero-actions { margin-top: 1.4rem; }
       .hero-badge { font-size: 0.65rem; }
       .qs-tab { flex: 1; min-height: 44px; padding: 0.6rem 0.25rem; }
       .terminal-body, pre { padding: 1rem; }
-      .fd { flex-direction: column; gap: 0.1rem; }
-      .fd + .fd { margin-top: 0.4rem; }
       pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+      .int-strip .container { gap: 0.85rem; }
+    }
+
+    @media (max-width: 400px) {
+      .demo-options button { font-size: 0.7rem; }
+      .run code { font-size: 0.82rem; }
     }
 
     @media (prefers-reduced-motion: reduce) {
@@ -1036,10 +802,9 @@
     Akashi
   </a>
   <ul class="nav-links">
-    <li><a href="#how-it-works">How it works</a></li>
+    <li><a href="#features">Features</a></li>
+    <li><a href="#experiment">Example</a></li>
     <li><a href="#quick-start">Quick start</a></li>
-    <li><a href="#mcp">MCP</a></li>
-    <li><a href="#sdks">SDKs</a></li>
     <li><a href="docs/">Docs</a></li>
   </ul>
   <a href="https://github.com/ashita-ai/akashi" class="nav-cta" target="_blank" rel="noopener">
@@ -1061,7 +826,7 @@
         </div>
         <h1 class="hero-h1">Version control<br/><span class="h1-accent">for AI decisions.</span></h1>
         <p class="hero-sub">
-          Multi-agent AI systems make decisions across sessions with no shared history. Starting with coding agents over MCP, Akashi lets every agent check what your team agreed on, flag conflicts and cite the decision it followed.
+          Coding agents make choices across sessions with no shared memory. Over MCP or HTTP, Akashi lets every agent check what your team approved, flag conflicts, and cite the decision it followed.
         </p>
         <div class="hero-actions">
           <a href="#quick-start" class="btn btn-primary">Get started</a>
@@ -1073,7 +838,7 @@
         </div>
       </div>
 
-      <div class="terminal-wrap" style="position:relative;">
+      <div class="terminal-wrap">
         <div class="terminal">
           <div class="terminal-bar">
             <div class="td td-r"></div>
@@ -1123,6 +888,7 @@
     <span class="int-label">Works with</span>
     <div class="int-items">
       <span class="int-item">Claude Code</span>
+      <span class="int-item">Cursor</span>
       <span class="int-item">LangChain</span>
       <span class="int-item">CrewAI</span>
       <span class="int-item">Vercel AI SDK</span>
@@ -1131,15 +897,76 @@
   </div>
 </div>
 
+<!-- ── KEY FEATURES & DECISIONS ──────────────────────────────────── -->
+<section id="features">
+  <div class="container">
+    <span class="sec-num">01</span>
+    <div class="eyebrow" data-reveal>Features &amp; decision model</div>
+    <h2 data-reveal data-reveal-delay="1">Check before deciding.<br/>Record what you chose.</h2>
+    <p class="intro-para" data-reveal data-reveal-delay="2">Every decision captures the choice, rationale, rejected alternatives, evidence, structured settings, and citations—backed by nine MCP tools and an immutable audit log.</p>
+
+    <div class="features-grid">
+      <div class="feature-card" data-reveal data-reveal-delay="1">
+        <div class="feature-tag">akashi_check</div>
+        <h3>Check precedents first</h3>
+        <p>Search by topic, declared setting (<code>bindings</code>), ticket ID, or file path. Surfaces approved winners, open conflicts, and suggested citations—even when a rejected proposal matches first.</p>
+      </div>
+
+      <div class="feature-card" data-reveal data-reveal-delay="2">
+        <div class="feature-tag green">akashi_trace</div>
+        <h3>Bi-temporal decision log</h3>
+        <p>Record what was chosen, why, rejected alternatives, evidence, and <code>precedent_ref</code> links. Tracks both business time (<code>valid_from</code>/<code>valid_to</code>) and transaction time.</p>
+      </div>
+
+      <div class="feature-card" data-reveal data-reveal-delay="3">
+        <div class="feature-tag yellow">akashi_conflicts · akashi_resolve</div>
+        <h3>Conflict detection &amp; review</h3>
+        <p>Catch contradictory declared settings and semantic disagreements. Pick a winner, replace both with a synthesis decision, or dismiss false alarms with reversible review batches.</p>
+        <div class="lifecycle" aria-label="Conflict lifecycle">
+          <span class="lstate ls-open">open</span>
+          <span class="la">→</span>
+          <span class="lstate ls-resolved">resolved</span>
+          <span class="la">or</span>
+          <span class="lstate ls-falsepositive">false_positive</span>
+        </div>
+      </div>
+
+      <div class="feature-card" data-reveal data-reveal-delay="1">
+        <div class="feature-tag">akashi_assess</div>
+        <h3>Outcome feedback loop</h3>
+        <p>Mark past decisions <code>correct</code>, <code>partially_correct</code>, or <code>incorrect</code> once results are known. Direct assessments feed straight back into search ranking and citation advice.</p>
+      </div>
+
+      <div class="feature-card" data-reveal data-reveal-delay="2">
+        <div class="feature-tag green">Integrity proofs</div>
+        <h3>Tamper-evident history</h3>
+        <p>SHA-256 content hashes and Merkle tree batch proofs detect silent edits to recorded decisions with no external infrastructure required.</p>
+      </div>
+
+      <div class="feature-card" data-reveal data-reveal-delay="3">
+        <div class="feature-tag">Two ways to run</div>
+        <h3>Local SQLite or shared server</h3>
+        <p>Start in seconds with <code>akashi-local</code> (single Go binary + SQLite over stdio), or run the full server with PostgreSQL 18+, Qdrant semantic search, and the audit dashboard.</p>
+      </div>
+    </div>
+
+    <div class="section-links">
+      <a href="docs/decisions/">Decision model &amp; trace flow →</a>
+      <a href="docs/conflicts/">Conflict detection &amp; review →</a>
+      <a href="docs/checking-decisions/">All 9 MCP tools &amp; citations →</a>
+    </div>
+  </div>
+</section>
+
 <div class="section-divider"></div>
 
-<!-- ── PROBLEM ────────────────────────────────────────────────────── -->
-<section id="problem">
-  <div class="container" style="position:relative;">
-    <span class="sec-num">01</span>
-    <div class="eyebrow">The problem · Three recorded runs</div>
-    <h2 id="experiment">Why decisions drift across agents.</h2>
-    <p class="intro-para">Without shared history, agents contradict earlier work, relitigate settled choices and leave no audit trail. Below, three coding agents started with the same unfinished function and two proposals for <code>eta.max_age_minutes</code> — only the review outcome changed.</p>
+<!-- ── RECORDED EXAMPLE ──────────────────────────────────────────── -->
+<section id="example">
+  <div class="container">
+    <span class="sec-num">02</span>
+    <div class="eyebrow">Recorded example · Three agent runs</div>
+    <h2 id="experiment">Same task, different approved decision.</h2>
+    <p class="intro-para">Three coding agents started from the same unfinished function and two proposals for <code>eta.max_age_minutes</code> (17 vs 43). Only the review outcome in Akashi changed.</p>
 
     <figure class="proof" aria-labelledby="proof-title">
       <figcaption id="proof-title">Follow the citation</figcaption>
@@ -1170,7 +997,7 @@
     </figure>
 
     <figure class="proof comparison" aria-labelledby="compare-title">
-      <figcaption id="compare-title">When do the results differ?</figcaption>
+      <figcaption id="compare-title">When do the two approved rules differ?</figcaption>
       <div class="age-picker">
         <label for="age">Age of arrival estimate</label>
         <output for="age" id="age-value">30 min</output>
@@ -1188,157 +1015,24 @@
         </div>
       </div>
       <p id="range-description">The green bars show accepted ages, including each cutoff. The two functions disagree at <strong>26 of 101</strong> tested ages, from 18 through 43 minutes.</p>
-      <p class="proof-note">Applies both recorded rules across 0–100 minutes to show how the review changed behavior.</p>
     </figure>
 
-    <figure id="citation-test" class="proof" aria-labelledby="citation-title">
-      <figcaption id="citation-title">Did the agent cite the right rule?</figcaption>
-      <p>One local model saw two values for each of 12 settings. The approved value changed between runs. A correct proposal had to match the value and cite the decision that approved it.</p>
-      <div class="scores">
-        <div>
-          <h3>Correct proposals after review</h3>
-          <div class="score"><span>Records</span><meter aria-label="Correct with records alone" min="0" max="48" value="24"></meter><b>24/48</b></div>
-          <div class="score"><span>Check</span><meter aria-label="Correct with review history" min="0" max="48" value="48"></meter><b>48/48</b></div>
-        </div>
-        <div>
-          <h3>Disputed changes withheld</h3>
-          <div class="score"><span>Model</span><meter aria-label="Withheld by the model" min="0" max="48" value="0"></meter><b>0/48</b></div>
-          <div class="score"><span>Client</span><meter aria-label="Withheld by the client check" min="0" max="48" value="48"></meter><b>48/48</b></div>
-        </div>
-      </div>
-      <p class="proof-note">Across 96 synthetic cases, review history lifted model accuracy to 48/48, while the client check blocked all 48 disputed edits and read all 48 exact supported values directly. That step needed no model call.</p>
-      <p class="proof-note">In a separate file-edit test, the example host allows 4 of 32 writes and halts writes whenever a winner is marked incorrect. <a class="demo-link" href="https://github.com/ashita-ai/akashi/tree/main/examples/python/handoff">Run the file test and inspect the replies →</a></p>
-    </figure>
-  </div>
-</section>
-
-<div class="section-divider"></div>
-
-<!-- ── HOW IT WORKS ───────────────────────────────────────────────── -->
-<section id="how-it-works">
-  <div class="container" style="position:relative;">
-    <span class="sec-num">02</span>
-    <div class="eyebrow" data-reveal>How it works</div>
-    <h2 data-reveal data-reveal-delay="1">Check what changed.<br/>Record what you chose.</h2>
-
-    <div class="primitives">
-      <div class="primitive-card pc-check" data-reveal data-reveal-delay="2">
-        <div class="primitive-fn">akashi_check</div>
-        <p>Search by task or setting within the project. A review can point to an older decision, even when a rejected proposal appears first.</p>
-        <ul class="returns">
-          <li>Matching decisions and their rationale</li>
-          <li>Active conflicts in the decision area</li>
-          <li>Past reviews when the decision type is known</li>
-          <li>A suggested citation when the evidence supports it</li>
-        </ul>
-      </div>
-      <div class="primitive-card pc-trace" data-reveal data-reveal-delay="3">
-        <div class="primitive-fn" style="color:var(--green);">akashi_trace</div>
-        <p>Leave the next agent a clear decision. Include the reason, evidence and any setting the choice fixes. Cite an earlier decision only if it influenced this one.</p>
-        <ul class="returns">
-          <li>Decision, confidence and rationale</li>
-          <li>Rejected alternatives and tradeoffs</li>
-          <li>Supporting evidence with provenance</li>
-          <li>Links to earlier decisions</li>
-        </ul>
-      </div>
-    </div>
-
-    <figure id="storage" class="proof storage" aria-labelledby="storage-title">
-      <figcaption id="storage-title">Where does Qdrant fit?</figcaption>
-      <p>Akashi runs two ways. The self-contained setup uses SQLite alone. With services, Akashi stores decisions in PostgreSQL. Add Qdrant and an embedding provider to search by meaning.</p>
-      <div class="routes">
-        <div class="route">
-          <div><small>Self-contained</small><b>MCP over stdio</b></div>
-          <span class="edge" aria-hidden="true"></span>
-          <div><small>Local file</small><b>SQLite</b></div>
-          <span class="edge" aria-hidden="true"></span>
-          <div><small>Lookup</small><b>Text and settings</b></div>
-        </div>
-        <div class="route">
-          <div><small>With services</small><b>MCP or API over HTTP</b></div>
-          <span class="edge" aria-hidden="true"></span>
-          <div><small>Decision history</small><b>PostgreSQL</b></div>
-          <span class="edge" aria-hidden="true"></span>
-          <div><small>Lookup</small><b>Text and settings</b></div>
-        </div>
-        <div class="route">
-          <div><small>Optional server search</small><b>Embed the query</b></div>
-          <span class="edge" aria-hidden="true"></span>
-          <div><small>Vector index</small><b>Qdrant</b></div>
-          <span class="edge" aria-hidden="true"></span>
-          <div><small>Candidate IDs</small><b>Load matching records</b></div>
-        </div>
-      </div>
-      <p class="proof-note">Ollama or OpenAI can turn a question into a vector. Qdrant finds nearby decisions. Akashi loads the records from PostgreSQL and checks access. A similarity score alone cannot settle a conflict.</p>
-    </figure>
-
-    <figure class="proof search-proof" id="search-example" aria-labelledby="search-title">
-      <figcaption id="search-title">What if the agent uses different words?</figcaption>
-      <p>One record says “Allow a full refund within 21 days of purchase.” The query asks for “money back window after buying.” Text search returned no results. Semantic search ranked the refund rule first.</p>
-      <div class="scores">
-        <div>
-          <h3>Exact wording</h3>
-          <div class="score">Text <meter min="0" max="6" value="6" aria-label="Text, exact wording"></meter><b>6/6</b></div>
-          <div class="score">Semantic <meter min="0" max="6" value="6" aria-label="Semantic, exact wording"></meter><b>6/6</b></div>
-        </div>
-        <div>
-          <h3>Rephrased question</h3>
-          <div class="score">Text <meter min="0" max="6" value="0" aria-label="Text, rephrased"></meter><b>0/6</b></div>
-          <div class="score">Semantic <meter min="0" max="6" value="6" aria-label="Semantic, rephrased"></meter><b>6/6</b></div>
-        </div>
-      </div>
-      <p class="proof-note">Each bar counts searches that returned the intended decision first. This small, deliberately varied set illustrates how retrieval works. It measures neither conflict detection nor accuracy on other projects.</p>
-      <details>
-        <summary>Inspect the six searches</summary>
-        <p class="proof-note">One isolated project contained six synthetic decisions. Each full sentence and each paraphrase went to <code>POST /v1/search</code> twice, with semantic search off and on. The server used PostgreSQL text search or Qdrant with <code>mxbai-embed-large</code> through Ollama. The table gives the target’s rank for each paraphrase. A dash means the target was absent.</p>
-        <table>
-          <thead><tr><th scope="col">Query and target decision</th><th scope="col">Text</th><th scope="col">Semantic</th></tr></thead>
-          <tbody>
-            <tr><th scope="row">maximum age for delivery predictions<span>Use a seventeen minute freshness limit for arrival estimates.</span></th><td>4</td><td>1</td></tr>
-            <tr><th scope="row">money back window after buying<span>Allow a full refund within 21 days of purchase.</span></th><td>—</td><td>1</td></tr>
-            <tr><th scope="row">dormant user deletion deadline<span>Keep inactive accounts for twelve months before removal.</span></th><td>—</td><td>1</td></tr>
-            <tr><th scope="row">recipient proof on expensive shipments<span>Require a signature at the door for high value parcels.</span></th><td>—</td><td>1</td></tr>
-            <tr><th scope="row">inventory refresh interval<span>Cache the warehouse stock count for five seconds.</span></th><td>—</td><td>1</td></tr>
-            <tr><th scope="row">weekend bike collection location<span>Offer bicycle pickup at the station only on Sundays.</span></th><td>—</td><td>1</td></tr>
-          </tbody>
-        </table>
-      </details>
-    </figure>
-
-  </div>
-</section>
-
-<div class="section-divider"></div>
-
-<!-- ── CONFLICT DETECTION ─────────────────────────────────────────── -->
-<section id="conflicts">
-  <div class="container" style="position:relative;">
-    <span class="sec-num">03</span>
-    <div class="eyebrow" data-reveal>Conflict detection</div>
-    <h2 data-reveal data-reveal-delay="1">Which decision still applies?</h2>
-    <p class="intro-para" data-reveal data-reveal-delay="2">Two different values for the same setting can signal a conflict. They can also describe different environments, or a change the team intended. Review the scope and evidence before choosing a winner.</p>
-    <p class="intro-para" data-reveal data-reveal-delay="3">The self-contained setup checks text and explicit settings. With services, Akashi can also use semantic search and an optional model to compare decisions. A match can miss an exception. A reviewer can choose a winner, replace both decisions with a new one or dismiss a false alarm.</p>
-
-    <div class="lifecycle" data-reveal data-reveal-delay="4">
-      <div class="lstate ls-open">open</div>
-      <div class="la">→</div>
-      <div class="lstate ls-resolved">resolved</div>
-      <div class="la">or</div>
-      <div class="lstate ls-falsepositive">false_positive</div>
+    <div class="section-links">
+      <a href="https://github.com/ashita-ai/akashi/tree/main/examples/python/handoff">Inspect the handoff &amp; citation replay harness on GitHub →</a>
+      <a href="docs/conflict-detection/">Read detector internals &amp; benchmarks →</a>
     </div>
   </div>
 </section>
 
 <div class="section-divider"></div>
 
-<!-- ── QUICK START ────────────────────────────────────────────────── -->
+<!-- ── QUICK START & SDKS ────────────────────────────────────────── -->
 <section id="quick-start">
-  <div class="container" style="position:relative;">
-    <span class="sec-num">04</span>
+  <div class="container">
+    <span class="sec-num">03</span>
     <div class="eyebrow" data-reveal>Quick start</div>
-    <h2>Choose how Akashi runs.</h2>
-    <p class="intro-para">Both setups expose the same nine MCP tools. Choose where agents share decision history. Run the commands from the <a href="https://github.com/ashita-ai/akashi">Akashi repository</a>.</p>
+    <h2>Run locally or with shared services.</h2>
+    <p class="intro-para">Both setups expose the same nine MCP tools. Run the commands from the <a href="https://github.com/ashita-ai/akashi">Akashi repository</a>, or see the <a href="docs/self-hosting/">self-hosting guide</a> to bring your own PostgreSQL.</p>
 
     <div class="qs-tabs" hidden role="tablist" aria-label="Setup options">
       <button class="qs-tab" role="tab" id="tab-local" aria-controls="qs-local">Self-contained</button>
@@ -1347,190 +1041,55 @@
 
     <div id="qs-local" class="qs-pane">
       <h3>Self-contained</h3>
-      <p class="intro-para">Choose this setup for agents on one machine. An MCP client launches the executable and communicates over standard input and output.</p>
-      <pre><span class="c"># Build with Go and Make, then initialize MCP + local SQLite DB</span>
+      <p class="intro-para">Single Go binary backed by SQLite (<code>~/.akashi/local.db</code>) speaking MCP over stdio. Zero Docker or API keys required.</p>
+      <pre><span class="c"># Build, initialize MCP + local SQLite DB, and verify</span>
 <span class="hl">make build-local</span>
 <span class="hl">./bin/akashi-local init</span>
 ./bin/akashi-local doctor
 
 <span class="c"># Or register manually with Claude Code</span>
 claude mcp add akashi -- "$PWD/bin/akashi-local"</pre>
-      <p class="tab-note">Other MCP clients can launch <code>bin/akashi-local</code> directly. Decisions stay in SQLite at <code>~/.akashi/local.db</code>. Text and setting checks run locally without Qdrant or a model. Run Akashi with services for the dashboard and <a href="#search-example">semantic search</a>.</p>
+      <p class="tab-note">Supports full-text search and declared-setting conflicts locally. Connect Claude Code or Cursor hooks via the <a href="docs/hooks/">IDE hooks guide</a>.</p>
     </div>
 
     <div id="qs-complete" class="qs-pane">
       <h3>With services</h3>
-      <p class="intro-para">Choose this setup for agents that share a server. Start the services below or connect an existing PostgreSQL database.</p>
+      <p class="intro-para">Shared HTTP API, Streamable HTTP MCP endpoint, audit dashboard, PostgreSQL 18+, Qdrant semantic search, and NLI sidecar.</p>
       <pre><span class="c"># Start PostgreSQL, Qdrant, Ollama, NLI sidecar, and Akashi in Docker</span>
 <span class="hl">docker compose -f docker-compose.complete.yml up -d</span>
+curl -fsS --retry 10 --retry-connrefused --retry-delay 3 http://localhost:8080/readyz
 
-<span class="c"># Check readiness once the server has started</span>
-curl -fsS --retry 10 --retry-connrefused --retry-delay 3 http://localhost:8080/readyz</pre>
-      <p class="tab-note">Open <code>http://localhost:8080</code> for the dashboard. This setup includes Ollama for embeddings and Qdrant for semantic search. The first run downloads about 7 GB of models in the background. Track progress with <code>docker compose -f docker-compose.complete.yml logs -f ollama-init</code>.</p>
-
-      <details id="qs-cloud">
-        <summary>Use an existing PostgreSQL database instead</summary>
-      <p class="intro-para">Use Docker Compose 2.24+ and PostgreSQL 18+ with pgvector and TimescaleDB. This setup runs without Qdrant and uses full-text search. Set the following values in <code>.env</code>. Replace the connection string and admin key with your own.</p>
-      <pre><span class="k">DATABASE_URL</span>=<span class="s">postgres://user:password@host:5432/akashi?sslmode=require</span>
-<span class="k">AKASHI_ADMIN_API_KEY</span>=<span class="s">replace-with-a-random-secret</span>
-<span class="k">AKASHI_JWT_PRIVATE_KEY</span>=<span class="s">/data/jwt_private.pem</span>
-<span class="k">AKASHI_JWT_PUBLIC_KEY</span>=<span class="s">/data/jwt_public.pem</span></pre>
-      <pre><span class="c"># Prepare the signing keys and writable data directory</span>
-docker compose -f docker-compose.complete.yml run --rm keygen
-
-<span class="c"># Build and start Akashi against your database</span>
-<span class="hl">docker compose up -d --build akashi</span>
-curl -fsS --retry 10 --retry-connrefused --retry-delay 3 http://localhost:8080/readyz</pre>
-      <p class="tab-note">Run <code>docker compose up -d akashi</code> again after editing <code>.env</code>. For embeddings, vector search and deployment options, see the <a href="https://github.com/ashita-ai/akashi/blob/main/docs/self-hosting.md">self-hosting guide</a>.</p>
-      </details>
-    </div>
-  </div>
-</section>
-
-<div class="section-divider"></div>
-
-<!-- ── MCP ────────────────────────────────────────────────────────── -->
-<section id="mcp">
-  <div class="container" style="position:relative;">
-    <span class="sec-num">05</span>
-    <div class="eyebrow" data-reveal>MCP integration</div>
-    <h2 data-reveal data-reveal-delay="1">Nine tools. Start with a check.</h2>
-
-    <div class="mcp-command" data-reveal data-reveal-delay="2">
-      <pre><span class="c"># Claude Code with the local Docker stack</span>
+<span class="c"># Connect Claude Code over Streamable HTTP MCP</span>
 <span class="hl">claude mcp add --transport http --scope user akashi http://localhost:8080/mcp \
   --header "Authorization: ApiKey admin:${AKASHI_ADMIN_API_KEY:-admin}"</span></pre>
+      <p class="tab-note">Open <code>http://localhost:8080</code> for the dashboard. For an existing PostgreSQL database or Helm deployment, see <a href="docs/self-hosting/">Self-Hosting &amp; Docker</a>.</p>
     </div>
-
-    <div class="mcp-grid" data-reveal data-reveal-delay="3">
-      <div class="mcp-cell">
-        <div class="mcp-name">akashi_check</div>
-        <p>Check a project and a question, setting, work ID or file path. Verify partial matches before citing a decision.</p>
-      </div>
-      <div class="mcp-cell">
-        <div class="mcp-name">akashi_trace</div>
-        <p>Record a choice, its rationale and evidence. Include any affected callers or exceptions. Cite the decision that influenced the choice.</p>
-      </div>
-      <div class="mcp-cell">
-        <div class="mcp-name">akashi_assess</div>
-        <p>Mark a past decision as correct, incorrect, or partially correct. Assessments feed back into search re-ranking.</p>
-      </div>
-      <div class="mcp-cell">
-        <div class="mcp-name">akashi_query</div>
-        <p>Resume a session by ID, filter by agent or decision type, or search by text.</p>
-      </div>
-      <div class="mcp-cell">
-        <div class="mcp-name">akashi_conflicts</div>
-        <p>List grouped conflicts between agents. Filter by severity, category, and status. Returns representative examples per conflict group.</p>
-      </div>
-      <div class="mcp-cell">
-        <div class="mcp-name">akashi_resolve</div>
-        <p>With review authority, choose a winner or mark a false alarm. Record why.</p>
-      </div>
-      <div class="mcp-cell">
-        <div class="mcp-name">akashi_pending_assessments</div>
-        <p>Find earlier decisions where you may now know whether the choice worked.</p>
-      </div>
-      <div class="mcp-cell">
-        <div class="mcp-name">akashi_stats</div>
-        <p>Inspect decision activity and trends across agents.</p>
-      </div>
-      <div class="mcp-cell">
-        <div class="mcp-name">akashi_reconcile</div>
-        <p>Record a new decision that replaces both sides of a conflict and closes the dispute.</p>
-      </div>
-    </div>
-  </div>
-</section>
-
-<div class="section-divider"></div>
-
-<!-- ── AUDIT TRAIL ────────────────────────────────────────────────── -->
-<section id="audit-trail">
-  <div class="container" style="position:relative;">
-    <span class="sec-num">06</span>
-    <div class="eyebrow" data-reveal>Audit trail</div>
-    <h2 data-reveal data-reveal-delay="1">Follow a decision back to its source.</h2>
-    <p class="intro-para" data-reveal data-reveal-delay="2">A trace can link a choice to the session, evidence and alternatives behind it. The details depend on what the agent supplied.</p>
-
-    <div class="fields-grid" data-reveal data-reveal-delay="3">
-      <div class="field-cell">
-        <div class="field-tag">DEC</div>
-        <h4>Decision + confidence</h4>
-        <p>What was chosen, expressed as a concrete outcome, with a 0–1 confidence score from the agent.</p>
-      </div>
-      <div class="field-cell">
-        <div class="field-tag">RSN</div>
-        <h4>Reasoning</h4>
-        <p>The reason the agent chose this approach and the constraints it considered.</p>
-      </div>
-      <div class="field-cell">
-        <div class="field-tag">ALT</div>
-        <h4>Rejected alternatives</h4>
-        <p>Other approaches the agent recorded and why it set them aside.</p>
-      </div>
-      <div class="field-cell">
-        <div class="field-tag">EVD</div>
-        <h4>Supporting evidence</h4>
-        <p>Links, measurements and observations supporting the choice.</p>
-      </div>
-      <div class="field-cell">
-        <div class="field-tag">CNF</div>
-        <h4>Conflicts</h4>
-        <p>Potential disagreements and the status of each review.</p>
-      </div>
-      <div class="field-cell">
-        <div class="field-tag">INT</div>
-        <h4>Integrity proof</h4>
-        <p>SHA-256 content hash and Merkle tree batch verification. Tamper detection without external infrastructure.</p>
-      </div>
-      <div class="field-cell">
-        <div class="field-tag">TMP</div>
-        <h4>Bi-temporal model</h4>
-        <p>Both business time (valid_from/valid_to) and transaction time — point-in-time queries and full history.</p>
-      </div>
-      <div class="field-cell">
-        <div class="field-tag">AGT</div>
-        <h4>Agent identity</h4>
-        <p>The session, client, model and project when available.</p>
-      </div>
-    </div>
-  </div>
-</section>
-
-<div class="section-divider"></div>
-
-<!-- ── SDKS ───────────────────────────────────────────────────────── -->
-<section id="sdks">
-  <div class="container" style="position:relative;">
-    <span class="sec-num">07</span>
-    <div class="eyebrow" data-reveal>SDKs</div>
-    <h2 data-reveal data-reveal-delay="1">Native clients for Go,<br/>Python, and TypeScript.</h2>
 
     <div class="sdk-row">
-      <div class="sdk-card" data-reveal data-reveal-delay="2">
-        <div class="sdk-header"><span class="lang-badge lb-go">Go</span> Go SDK</div>
+      <div class="sdk-card">
+        <div class="sdk-header">
+          <span class="sdk-header-left"><span class="lang-badge lb-go">Go</span> Go SDK</span>
+          <a href="https://github.com/ashita-ai/akashi/tree/main/sdk/go">Source →</a>
+        </div>
         <div class="sdk-install">go get github.com/ashita-ai/akashi/sdk/go/akashi</div>
-        <p>Idiomatic Go client with automatic token refresh, retries, SSE streaming, and 70+ methods across decisions, conflicts, assessments, and admin APIs.</p>
-        <a href="https://github.com/ashita-ai/akashi/tree/main/sdk/go">View source →</a>
       </div>
-      <div class="sdk-card" data-reveal data-reveal-delay="3">
-        <div class="sdk-header"><span class="lang-badge lb-py">Py</span> Python SDK</div>
+      <div class="sdk-card">
+        <div class="sdk-header">
+          <span class="sdk-header-left"><span class="lang-badge lb-py">Py</span> Python SDK</span>
+          <a href="https://github.com/ashita-ai/akashi/tree/main/sdk/python">Source →</a>
+        </div>
         <div class="sdk-install">pip install git+https://github.com/ashita-ai/akashi.git#subdirectory=sdk/python</div>
-        <p>Sync and async clients with Pydantic v2 types. Companion packages in <code style="font-family:var(--font-mono);font-size:0.85em;">sdk/integrations/</code> add LangChain and CrewAI adapters.</p>
-        <a href="https://github.com/ashita-ai/akashi/tree/main/sdk/python">View source →</a>
       </div>
-      <div class="sdk-card" data-reveal data-reveal-delay="4">
-        <div class="sdk-header"><span class="lang-badge lb-ts">TS</span> TypeScript SDK</div>
+      <div class="sdk-card">
+        <div class="sdk-header">
+          <span class="sdk-header-left"><span class="lang-badge lb-ts">TS</span> TypeScript SDK</span>
+          <a href="https://github.com/ashita-ai/akashi/tree/main/sdk/typescript">Source →</a>
+        </div>
         <div class="sdk-install">cd sdk/typescript &amp;&amp; npm install &amp;&amp; npm run build</div>
-        <p>Zero-dependency client using native <code style="font-family:var(--font-mono);font-size:0.85em;">fetch</code>. Companion package in <code style="font-family:var(--font-mono);font-size:0.85em;">sdk/integrations/vercel-ai</code> adds Vercel AI SDK middleware.</p>
-        <a href="https://github.com/ashita-ai/akashi/tree/main/sdk/typescript">View source →</a>
       </div>
     </div>
   </div>
 </section>
-
-<div class="section-divider"></div>
 
 <!-- ── FOOTER ─────────────────────────────────────────────────────── -->
 <footer>
