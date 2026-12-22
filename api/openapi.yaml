@@ -61,8 +61,8 @@ info:
     will not receive these headers.
   version: 0.1.0
   license:
-    name: Apache-2.0
-    url: https://www.apache.org/licenses/LICENSE-2.0
+    name: MITNC-1.0
+    url: https://github.com/ashita-ai/akashi/blob/main/LICENSE
 
 servers:
   - url: http://localhost:8080

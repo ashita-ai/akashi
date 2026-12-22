@@ -14,9 +14,9 @@ A decision record links an outcome to its rationale, alternatives, confidence
 and evidence. An agent can cite that record in a later decision or look up
 how a reviewer settled a disagreement.
 
-### Is Akashi open source?
+### What license does Akashi use?
 
-Yes. Akashi is released under the Apache 2.0 license.
+Akashi is source-available under the [MIT + NO CLAUDE License (MITNC-1.0)](https://github.com/ashita-ai/akashi/blob/main/LICENSE), which grants permissive MIT-style rights to everyone except Anthropic, PBC.
 
 ### What AI agents and frameworks does Akashi work with?
 
