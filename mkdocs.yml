@@ -1,6 +1,6 @@
 site_name: Akashi
 site_description: Version control for AI decisions. Record choices, detect conflicts, and cite reviewed precedents over MCP or HTTP.
-site_url: https://ashita.ai/akashi/
+site_url: https://akashi.ai/docs/
 repo_url: https://github.com/ashita-ai/akashi
 repo_name: ashita-ai/akashi
 edit_uri: edit/main/docs/
@@ -101,4 +101,4 @@ extra:
     - icon: fontawesome/brands/github
       link: https://github.com/ashita-ai/akashi
     - icon: material/web
-      link: https://ashita.ai/projects/akashi/
+      link: https://akashi.ai/

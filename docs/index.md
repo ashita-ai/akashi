@@ -2,7 +2,7 @@
 
 **Version control for AI decisions.** Akashi gives coding agents and multi-agent systems a shared, tamper-evident record of what was decided, why it was chosen, what alternatives were rejected, and how disagreements were resolved.
 
-Agents consult Akashi before acting (`akashi_check`), record consequential choices (`akashi_trace`), and log whether earlier choices worked (`akashi_assess`). You can also explore the [interactive browser demos](https://ashita.ai/akashi/demos/).
+Agents consult Akashi before acting (`akashi_check`), record consequential choices (`akashi_trace`), and log whether earlier choices worked (`akashi_assess`). You can also explore the [interactive browser demos](https://akashi.ai/).
 
 ---
 

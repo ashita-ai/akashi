@@ -1,6 +1,6 @@
 # Akashi Documentation
 
-Browse the searchable docs at **[ashita.ai/akashi](https://ashita.ai/akashi/)** (and [interactive demos](https://ashita.ai/akashi/demos/)), or start from [index.md](index.md) right here on GitHub.
+Browse the searchable docs at **[akashi.ai/docs](https://akashi.ai/docs/)** (and [interactive demos](https://akashi.ai/)), or start from [index.md](index.md) right here on GitHub.
 
 ## Quick Links
 

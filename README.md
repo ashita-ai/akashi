@@ -10,7 +10,7 @@ On Tuesday, your team tried 12 export workers. Disk I/O saturated, so a reviewer
 
 Akashi records every proposal, its rationale, and how reviewers resolved disagreements. When Friday's agent calls `akashi_check` for `export.concurrency`, Akashi points it to the approved value (`4`)—and if a search turns up only the rejected proposal (`12`), Akashi warns against using it.
 
-[Documentation (ashita.ai/akashi)](https://ashita.ai/akashi/) · [Interactive demos](https://ashita.ai/akashi/demos/) · [OpenAPI spec](api/openapi.yaml)
+[akashi.ai](https://akashi.ai/) · [Documentation](https://akashi.ai/docs/) · [OpenAPI spec](api/openapi.yaml)
 
 ---
 
@@ -95,7 +95,7 @@ The script tests two conflicting proposals for `preview.minutes` (`17` vs `43`) 
 | Reviewer marks that choice `incorrect` | File unchanged |
 | Reviewer corrects the assessment | Writes `17` and decision ID |
 
-See [`examples/python/handoff/`](examples/python/handoff/) for details, or explore [three recorded coding runs in the interactive demos](https://ashita.ai/akashi/demos/#experiment).
+See [`examples/python/handoff/`](examples/python/handoff/) for details, or explore [three recorded coding runs on akashi.ai](https://akashi.ai/#experiment).
 
 ---
 
@@ -170,7 +170,7 @@ claude mcp add --transport http --scope user akashi http://localhost:8080/mcp \
 
 ## Documentation
 
-Browse the full searchable docs at **[ashita.ai/akashi](https://ashita.ai/akashi/)** or start locally in [`docs/`](docs/):
+Browse the full searchable docs at **[akashi.ai/docs](https://akashi.ai/docs/)** or start locally in [`docs/`](docs/):
 
 ### Getting Started
 - [Self-Hosting & Docker](docs/self-hosting.md) — PostgreSQL-only, full Docker Compose stack, and SQLite upgrades

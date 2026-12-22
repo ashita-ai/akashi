@@ -64,7 +64,7 @@ test("small screens keep setup and SDK commands readable and copyable", async ({
     "pip install git+https://github.com/ashita-ai/akashi.git#subdirectory=sdk/python",
     "cd sdk/typescript && npm install && npm run build",
   ]);
-  await expect(page.locator("nav a", { hasText: "Docs" })).toHaveAttribute("href", "../");
+  await expect(page.locator("nav a", { hasText: "Docs" })).toHaveAttribute("href", "docs/");
 });
 
 test("review outcome changes the recorded implementation, citation and result", async ({ page }) => {
